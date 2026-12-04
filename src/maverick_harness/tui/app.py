@@ -15,6 +15,33 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 
 
+from typing import Any
+
+from maverick_harness.permissions.gate import Approver
+from maverick_harness.permissions.policy import PermissionPolicy
+
+
+def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approver:
+    """Create a synchronous [y/N/a] Rich approval callback for the TUI."""
+
+    def approve(tool_name: str, args: dict[str, Any]) -> bool:
+        details = "\n".join(f"  {k}: {str(v)[:160]}" for k, v in args.items())
+        console.print(
+            Panel(
+                f"[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
+                title="[bold yellow]Approval Required[/bold yellow]",
+                border_style="yellow",
+            )
+        )
+        answer = console.input("[bold yellow]Allow? [y/N/a (always)]: [/bold yellow]").strip().lower()
+        if answer == "a":
+            policy.auto_approve = True
+            console.print("[dim]Auto-approve enabled for the rest of this session.[/dim]")
+            return True
+        return answer in {"y", "yes"}
+
+    return approve
+
 async def run_tui(
     runner: HarnessRunner,
     *,

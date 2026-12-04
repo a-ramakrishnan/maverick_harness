@@ -3,7 +3,10 @@ from pydantic_ai.messages import ModelMessage
 
 from maverick_harness.agent.factory import DEFAULT_MODEL, create_model
 from maverick_harness.agent.prompts import build_system_prompt
+from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
+from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.tools.registry import get_tools
+
 
 
 class CodingAgent:
@@ -15,9 +18,12 @@ class CodingAgent:
         *,
         read_only: bool = False,
         max_steps: int = 25,
+        policy: PermissionPolicy | None = None,
+        approver: Approver | None = None,
     ) -> None:
         self.model_spec = model_spec
         self.max_steps = max_steps
+        self.policy = policy or PermissionPolicy(auto_approve=False)
         self.message_history: list[ModelMessage] = []
 
         self._agent = Agent(
@@ -25,7 +31,8 @@ class CodingAgent:
             instructions=build_system_prompt(read_only=read_only),
         )
         for tool_fn in get_tools(read_only=read_only):
-            self._agent.tool_plain(tool_fn)
+            gated = wrap_tool_with_permission(tool_fn, self.policy, approver)
+            self._agent.tool_plain(gated)
 
     def run_turn(self, user_prompt: str) -> str:
         """Run one user turn (may execute multiple LLM <-> tool steps internally)."""

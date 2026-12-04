@@ -16,6 +16,10 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.tui.app import run_tui
 
+from rich.console import Console
+from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.tui.app import make_terminal_approver, run_tui
+
 
 async def _run_headless(
     runner: HarnessRunner,
@@ -77,24 +81,49 @@ async def _run_headless(
     default=None,
     help="Write a JSONL trajectory log of all HarnessEvents to this path.",
 )
+@click.option(
+    "--auto-approve",
+    is_flag=True,
+    default=False,
+    help="Auto-approve mutating tools (write/edit/bash). Hard-deny rules still apply.",
+)
+
 def main(
     model: str,
     read_only: bool,
     max_steps: int,
+    auto_approve: bool,
     prompt: str | None,
     trace: Path | None,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
-    agent = CodingAgent(model_spec=model, read_only=read_only, max_steps=max_steps)
-    runner = HarnessRunner(agent)
+    policy = PermissionPolicy(auto_approve=auto_approve)
 
     if prompt is not None:
+        agent = CodingAgent(
+            model_spec=model,
+            read_only=read_only,
+            max_steps=max_steps,
+            policy=policy,
+            approver=None,
+        )
+        runner = HarnessRunner(agent)
         code = asyncio.run(_run_headless(runner, prompt, trace_path=trace))
         sys.exit(code)
 
-    asyncio.run(run_tui(runner, read_only=read_only, trace_path=trace))
+    console = Console()
+    approver = None if auto_approve else make_terminal_approver(console, policy)
+    agent = CodingAgent(
+        model_spec=model,
+        read_only=read_only,
+        max_steps=max_steps,
+        policy=policy,
+        approver=approver,
+    )
+    runner = HarnessRunner(agent)
+    asyncio.run(run_tui(runner, read_only=read_only, trace_path=trace, console=console))
 
 
 if __name__ == "__main__":
