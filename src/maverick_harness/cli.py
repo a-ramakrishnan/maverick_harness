@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import click
+from rich.console import Console
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agent.loop import CodingAgent
@@ -14,10 +15,10 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
-from maverick_harness.tui.app import run_tui
-
-from rich.console import Console
 from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.sandbox.base import SandboxBackend
+from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
+from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tui.app import make_terminal_approver, run_tui
 
 
@@ -87,6 +88,24 @@ async def _run_headless(
     default=False,
     help="Auto-approve mutating tools (write/edit/bash). Hard-deny rules still apply.",
 )
+@click.option(
+    "--sandbox",
+    "sandbox_type",
+    type=click.Choice(["local", "docker"]),
+    default="local",
+    show_default=True,
+    help="Where shell commands execute ('local' host or isolated 'docker' container).",
+)
+@click.option(
+    "--docker-image",
+    default=DEFAULT_DOCKER_IMAGE,
+    show_default=True,
+    help="Docker image used when --sandbox=docker.",
+)
+
+
+
+
 
 def main(
     model: str,
@@ -95,10 +114,15 @@ def main(
     auto_approve: bool,
     prompt: str | None,
     trace: Path | None,
+    sandbox_type: str,
+    docker_image: str,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
+    sandbox: SandboxBackend = (
+        DockerSandbox(image=docker_image) if sandbox_type == "docker" else LocalSandbox()
+    )
     policy = PermissionPolicy(auto_approve=auto_approve)
 
     if prompt is not None:
@@ -108,9 +132,13 @@ def main(
             max_steps=max_steps,
             policy=policy,
             approver=None,
+            sandbox=sandbox,
         )
         runner = HarnessRunner(agent)
-        code = asyncio.run(_run_headless(runner, prompt, trace_path=trace))
+        try:
+            code = asyncio.run(_run_headless(runner, prompt, trace_path=trace))
+        finally:
+            agent.close()
         sys.exit(code)
 
     console = Console()
@@ -121,9 +149,13 @@ def main(
         max_steps=max_steps,
         policy=policy,
         approver=approver,
+        sandbox=sandbox,
     )
     runner = HarnessRunner(agent)
-    asyncio.run(run_tui(runner, read_only=read_only, trace_path=trace, console=console))
+    try:
+        asyncio.run(run_tui(runner, read_only=read_only, trace_path=trace, console=console))
+    finally:
+        agent.close()
 
 
 if __name__ == "__main__":

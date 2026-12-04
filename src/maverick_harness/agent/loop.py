@@ -5,8 +5,9 @@ from maverick_harness.agent.factory import DEFAULT_MODEL, create_model
 from maverick_harness.agent.prompts import build_system_prompt
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.sandbox.base import SandboxBackend
+from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.registry import get_tools
-
 
 
 class CodingAgent:
@@ -20,17 +21,19 @@ class CodingAgent:
         max_steps: int = 25,
         policy: PermissionPolicy | None = None,
         approver: Approver | None = None,
+        sandbox: SandboxBackend | None = None
     ) -> None:
         self.model_spec = model_spec
         self.max_steps = max_steps
         self.policy = policy or PermissionPolicy(auto_approve=False)
         self.message_history: list[ModelMessage] = []
+        self.sandbox: SandboxBackend = sandbox or LocalSandbox()
 
         self._agent = Agent(
             model=create_model(model_spec),
             instructions=build_system_prompt(read_only=read_only),
         )
-        for tool_fn in get_tools(read_only=read_only):
+        for tool_fn in get_tools(read_only=read_only, sandbox=self.sandbox):
             gated = wrap_tool_with_permission(tool_fn, self.policy, approver)
             self._agent.tool_plain(gated)
 
@@ -52,3 +55,7 @@ class CodingAgent:
     def reset(self) -> None:
         """Clear conversation history to start a fresh session."""
         self.message_history = []
+
+    def close(self) -> None:
+        """Release any sandbox resources (e.g. Docker container)."""
+        self.sandbox.close()

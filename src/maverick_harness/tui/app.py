@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 from prompt_toolkit import PromptSession
 from rich.console import Console
@@ -13,10 +14,6 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
-
-
-from typing import Any
-
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import PermissionPolicy
 
@@ -47,6 +44,7 @@ async def run_tui(
     *,
     read_only: bool = False,
     trace_path: Path | None = None,
+    console: Console | None = None,
 ) -> None:
     """Interactive terminal REPL connected to the headless HarnessRunner."""
     console = Console()
@@ -55,14 +53,17 @@ async def run_tui(
 
     mode_label = "read-only" if read_only else "full (read/write/bash)"
     trace_line = f"\n[dim]Trace:[/dim] {trace_path}" if trace_path else ""
+    approval_label = "auto" if runner.agent.policy.auto_approve else "ask [y/N/a]"
     console.print(
         Panel.fit(
             f"[bold cyan]Maverick Harness[/bold cyan]\n"
-            f"[dim]Model:[/dim] {runner.agent.model_spec}   "
-            f"[dim]Mode:[/dim] {mode_label}\n"
-            f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
-            f"[dim]Commands:[/dim] /clear to reset history, /exit to quit",
-            border_style="cyan",
+                        f"[dim]Model:[/dim] {runner.agent.model_spec}   "
+                        f"[dim]Mode:[/dim] {mode_label}\n"
+                        f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
+                        f"[dim]Approvals:[/dim] {approval_label}\n"
+                        f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
+                        f"[dim]Commands:[/dim] /clear to reset history, /exit to quit",
+                        border_style="cyan",
         )
     )
 
