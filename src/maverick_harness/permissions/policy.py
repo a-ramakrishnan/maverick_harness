@@ -40,9 +40,13 @@ class PermissionPolicy:
         *,
         auto_approve: bool = False,
         container_mode: bool = False,
+        read_only_tools: set[str] | None = None,
     ) -> None:
         self.auto_approve = auto_approve
         self.container_mode = container_mode
+        self.read_only_tools = (
+                    set(read_only_tools) if read_only_tools is not None else set(READ_ONLY_TOOL_NAMES)
+                )
 
     def evaluate(self, tool_name: str, args: dict[str, Any]) -> tuple[Decision, str]:
         """Return (Decision, reason) for a proposed tool call."""
@@ -59,7 +63,7 @@ class PermissionPolicy:
                     return Decision.DENY, f"Blocked dangerous shell command ({label})."
 
         # 2. Read-only tools are always safe to run without interrupting the user
-        if tool_name in READ_ONLY_TOOL_NAMES:
+        if tool_name in self.read_only_tools:
             return Decision.ALLOW, "Read-only tool."
 
         # 3. Mutating tools (write_file, edit_file, run_bash)

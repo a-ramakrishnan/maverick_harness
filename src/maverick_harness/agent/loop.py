@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from typing import Any
+
 from pydantic_ai import Agent, UsageLimitExceeded, UsageLimits
 from pydantic_ai.messages import ModelMessage
 
@@ -23,6 +26,8 @@ class CodingAgent:
         approver: Approver | None = None,
         sandbox: SandboxBackend | None = None,
         autonomous: bool = False,
+        tools: list[Callable[..., Any]] | None = None,
+        system_prompt: str | None = None,
     ) -> None:
         self.model_spec = model_spec
         self.max_steps = max_steps
@@ -30,11 +35,22 @@ class CodingAgent:
         self.message_history: list[ModelMessage] = []
         self.sandbox: SandboxBackend = sandbox or LocalSandbox()
 
+        instructions = (
+            system_prompt
+            if system_prompt is not None
+            else build_system_prompt(read_only=read_only, autonomous=autonomous)
+        )
         self._agent = Agent(
             model=create_model(model_spec),
-            instructions=build_system_prompt(read_only=read_only, autonomous=autonomous),
+            instructions=instructions,
         )
-        for tool_fn in get_tools(read_only=read_only, sandbox=self.sandbox):
+
+        tool_list = (
+            tools
+            if tools is not None
+            else get_tools(read_only=read_only, sandbox=self.sandbox)
+        )
+        for tool_fn in tool_list:
             gated = wrap_tool_with_permission(tool_fn, self.policy, approver)
             self._agent.tool_plain(gated)
 
