@@ -2,6 +2,7 @@ import platform
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 from maverick_harness.sandbox.base import CommandResult
@@ -20,6 +21,7 @@ class DockerSandbox:
         *,
         image: str = DEFAULT_DOCKER_IMAGE,
         network_enabled: bool = False,
+        daemon_approver: Callable[[str], bool] | None = None,
     ) -> None:
         if not shutil.which("docker"):
             raise RuntimeError("Docker CLI not found on PATH. Install Docker Desktop or Colima first.")
@@ -27,6 +29,7 @@ class DockerSandbox:
         self.workspace_root = (workspace_root or Path.cwd()).resolve()
         self.image = image
         self.network_enabled = network_enabled
+        self.daemon_approver = daemon_approver
         self._container_id: str | None = None
 
     def _ensure_started(self) -> str:
@@ -85,6 +88,13 @@ class DockerSandbox:
         """Start Docker Desktop or Colima on macOS if the daemon is not running."""
         if self._is_daemon_ready():
             return
+
+        if self.daemon_approver is not None:
+                    approved = self.daemon_approver(
+                        "Docker daemon is not running. Start Docker Desktop / Colima now?"
+                    )
+                    if not approved:
+                        raise RuntimeError("Docker daemon is not running (auto-start declined by user).")
 
         if platform.system() == "Darwin":
             if Path("/Applications/Docker.app").exists():

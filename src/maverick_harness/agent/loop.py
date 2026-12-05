@@ -21,7 +21,8 @@ class CodingAgent:
         max_steps: int = 25,
         policy: PermissionPolicy | None = None,
         approver: Approver | None = None,
-        sandbox: SandboxBackend | None = None
+        sandbox: SandboxBackend | None = None,
+        autonomous: bool = False,
     ) -> None:
         self.model_spec = model_spec
         self.max_steps = max_steps
@@ -31,7 +32,7 @@ class CodingAgent:
 
         self._agent = Agent(
             model=create_model(model_spec),
-            instructions=build_system_prompt(read_only=read_only),
+            instructions=build_system_prompt(read_only=read_only, autonomous=autonomous),
         )
         for tool_fn in get_tools(read_only=read_only, sandbox=self.sandbox):
             gated = wrap_tool_with_permission(tool_fn, self.policy, approver)

@@ -102,7 +102,12 @@ async def _run_headless(
     show_default=True,
     help="Docker image used when --sandbox=docker.",
 )
-
+@click.option(
+    "--container-mode",
+    is_flag=True,
+    default=False,
+    help="Relax workspace path & sudo guards (ONLY use inside an already-isolated benchmark container).",
+)
 
 
 
@@ -116,14 +121,26 @@ def main(
     trace: Path | None,
     sandbox_type: str,
     docker_image: str,
+    container_mode: bool,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
+    if container_mode:
+        os.environ["MAVERICK_CONTAINER_MODE"] = "1"
 
+    console = Console()
+
+    def _approve_docker_start(message: str) -> bool:
+        ans = console.input(f"[bold yellow]{message} [Y/n]: [/bold yellow]").strip().lower()
+        return ans in {"", "y", "yes"}
+
+    daemon_approver = _approve_docker_start if prompt is None else None
     sandbox: SandboxBackend = (
-        DockerSandbox(image=docker_image) if sandbox_type == "docker" else LocalSandbox()
+        DockerSandbox(image=docker_image, daemon_approver=daemon_approver)
+        if sandbox_type == "docker"
+        else LocalSandbox(allow_outside_workspace=container_mode)
     )
-    policy = PermissionPolicy(auto_approve=auto_approve)
+    policy = PermissionPolicy(auto_approve=auto_approve, container_mode=container_mode)
 
     if prompt is not None:
         agent = CodingAgent(
@@ -133,6 +150,7 @@ def main(
             policy=policy,
             approver=None,
             sandbox=sandbox,
+            autonomous=True,
         )
         runner = HarnessRunner(agent)
         try:
@@ -141,7 +159,6 @@ def main(
             agent.close()
         sys.exit(code)
 
-    console = Console()
     approver = None if auto_approve else make_terminal_approver(console, policy)
     agent = CodingAgent(
         model_spec=model,
@@ -150,13 +167,13 @@ def main(
         policy=policy,
         approver=approver,
         sandbox=sandbox,
+        autonomous=False,
     )
     runner = HarnessRunner(agent)
     try:
         asyncio.run(run_tui(runner, read_only=read_only, trace_path=trace, console=console))
     finally:
         agent.close()
-
 
 if __name__ == "__main__":
     main()

@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 
@@ -6,6 +7,8 @@ IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
 SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
 SECRET_NAMES = {"id_rsa", "id_ed25519", "credentials.json"}
 
+def _is_container_mode() -> bool:
+    return os.getenv("MAVERICK_CONTAINER_MODE") == "1"
 
 def _is_secret_path(path: Path) -> bool:
     """Return True if the file likely contains secrets (e.g. .env, private keys)."""
@@ -18,15 +21,39 @@ def _is_secret_path(path: Path) -> bool:
 
 
 def _resolve_path(path: str) -> Path | str:
-    """Resolve a path inside the workspace root and block secret files."""
+    """Resolve a path inside the workspace root (or anywhere in container mode) and block secret files."""
     root = Path.cwd().resolve()
     target = (root / path).resolve()
-    if not target.is_relative_to(root):
+    if not _is_container_mode() and not target.is_relative_to(root):
         return f"Error: path '{path}' escapes workspace root."
     if _is_secret_path(target):
         return f"Error: access to sensitive file '{path}' is blocked."
     return target
 
+def _resolve_glob(pattern: str) -> tuple[Path, str] | str:
+    """Resolve a glob pattern (relative or absolute) into (base_dir, rel_pattern)."""
+    root = Path.cwd().resolve()
+    if not pattern.startswith("/"):
+        return root, pattern
+
+    # Split static directory prefix before the first glob wildcard
+    parts = Path(pattern).parts
+    static_parts: list[str] = []
+    wildcard_idx = len(parts)
+    for i, part in enumerate(parts):
+        if any(ch in part for ch in "*?["):
+            wildcard_idx = i
+            break
+        static_parts.append(part)
+
+    base = Path(*static_parts).resolve() if static_parts else Path("/")
+    rel_pattern = str(Path(*parts[wildcard_idx:])) if wildcard_idx < len(parts) else "*"
+
+    if not _is_container_mode() and not base.is_relative_to(root):
+        return f"Error: glob pattern '{pattern}' escapes workspace root."
+    if not base.exists():
+        return f"Error: directory not found for glob pattern: '{pattern}'."
+    return base, rel_pattern
 
 def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
     """Read a text file with line numbers.
@@ -119,19 +146,25 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
 
 
 def glob_files(pattern: str = "**/*") -> str:
-    """Find files matching a glob pattern in the workspace.
+    """Find files matching a glob pattern in the workspace."""
+    resolved = _resolve_glob(pattern)
+    if isinstance(resolved, str):
+        return resolved
+    base, rel_pattern = resolved
 
-    Args:
-        pattern: Glob pattern (e.g. 'src/**/*.py', '*.toml').
-    """
     root = Path.cwd().resolve()
     matches: list[str] = []
+    try:
+        candidates = sorted(base.glob(rel_pattern))
+    except (NotImplementedError, ValueError, OSError) as e:
+        return f"Error: invalid glob pattern '{pattern}': {e}"
 
-    for p in sorted(root.glob(pattern)):
+    for p in candidates:
         if any(part in IGNORED_DIRS for part in p.parts):
             continue
         if p.is_file() and not _is_secret_path(p):
-            matches.append(str(p.relative_to(root)))
+            display = str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
+            matches.append(display)
 
     if not matches:
         return f"No files matched pattern: {pattern}"
@@ -150,10 +183,20 @@ def grep_search(pattern: str, glob_pattern: str = "**/*") -> str:
     except re.error as e:
         return f"Error: invalid regex '{pattern}': {e}"
 
+    resolved = _resolve_glob(glob_pattern)
+    if isinstance(resolved, str):
+        return resolved
+    base, rel_pattern = resolved
+
+    try:
+        candidates = sorted(base.glob(rel_pattern))
+    except (NotImplementedError, ValueError, OSError) as e:
+        return f"Error: invalid glob pattern '{glob_pattern}': {e}"
+
     root = Path.cwd().resolve()
     hits: list[str] = []
 
-    for p in sorted(root.glob(glob_pattern)):
+    for p in candidates:
         if not p.is_file() or any(part in IGNORED_DIRS for part in p.parts) or _is_secret_path(p):
             continue
         try:
@@ -161,11 +204,11 @@ def grep_search(pattern: str, glob_pattern: str = "**/*") -> str:
                 p.read_text(encoding="utf-8").splitlines(), start=1
             ):
                 if regex.search(line):
-                    rel = p.relative_to(root)
+                    rel = p.relative_to(root) if p.is_relative_to(root) else p
                     hits.append(f"{rel}:{line_no}: {line.strip()}")
                     if len(hits) >= 100:
                         return "\n".join(hits) + "\n... (truncated at 100 matches)"
-        except (UnicodeDecodeError, PermissionError):
+        except (UnicodeDecodeError, PermissionError, OSError):
             continue
 
     return "\n".join(hits) if hits else f"No matches found for pattern '{pattern}'."

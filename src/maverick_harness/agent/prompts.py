@@ -30,6 +30,7 @@ def build_system_prompt(
     workspace: Path | None = None,
     *,
     read_only: bool = False,
+    autonomous: bool = False,
 ) -> str:
     """Build the core system instructions for the coding agent."""
     cwd = (workspace or Path.cwd()).resolve()
@@ -52,6 +53,16 @@ Core workflow:
 4. Don't repeat failing calls: if a tool call fails or returns unexpected output, change your approach instead of retrying identical arguments.
 5. Be concise and factual: cite exact file paths and report real command outputs. Never invent files or test results."""
 
+    autonomy_block = ""
+    if autonomous:
+        autonomy_block = """
+Execution mode: AUTONOMOUS (non-interactive).
+- There is no user available to answer follow-up questions or run commands for you.
+- Never ask "would you like me to..." or tell the user to run steps locally.
+- If a required CLI, language runtime, or library is missing and you have shell access, install it yourself and verify it works.
+- Do not finish until every requested artifact, file, and test has been executed and verified.
+"""
+
     return f"""\
 You are Maverick, a disciplined terminal coding agent operating in: {cwd}
 
@@ -59,4 +70,5 @@ Environment snapshot:
 {env_snapshot}
 
 {workflow}
+{autonomy_block}
 """
