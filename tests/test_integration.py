@@ -12,6 +12,7 @@ from maverick_harness.harness.events import (
     ToolCallFinished,
     ToolCallStarted,
 )
+from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.permissions.policy import PermissionPolicy
 
@@ -78,3 +79,11 @@ def test_domain_agnostic_agent_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert agent.policy.read_only_tools == {"get_quote"}
     agent.close()
+
+def test_harness_runner_exposes_core_methods(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    runner = HarnessRunner(CodingAgent(model_spec="openai:gpt-5-mini"))
+    assert callable(runner.run_turn)
+    assert callable(runner.compact_now)
+    assert callable(runner.reset)
+    runner.agent.close()
