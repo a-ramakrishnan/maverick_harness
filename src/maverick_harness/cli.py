@@ -108,10 +108,6 @@ async def _run_headless(
     default=False,
     help="Relax workspace path & sudo guards (ONLY use inside an already-isolated benchmark container).",
 )
-
-
-
-
 def main(
     model: str,
     read_only: bool,
@@ -125,13 +121,15 @@ def main(
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
-    if container_mode:
-        os.environ["MAVERICK_CONTAINER_MODE"] = "1"
 
     console = Console()
 
     def _approve_docker_start(message: str) -> bool:
-        ans = console.input(f"[bold yellow]{message} [Y/n]: [/bold yellow]").strip().lower()
+        ans = (
+            console.input(f"[bold yellow]{message} [Y/n]: [/bold yellow]")
+            .strip()
+            .lower()
+        )
         return ans in {"", "y", "yes"}
 
     daemon_approver = _approve_docker_start if prompt is None else None
@@ -171,9 +169,12 @@ def main(
     )
     runner = HarnessRunner(agent)
     try:
-        asyncio.run(run_tui(runner, read_only=read_only, trace_path=trace, console=console))
+        asyncio.run(
+            run_tui(runner, read_only=read_only, trace_path=trace, console=console)
+        )
     finally:
         agent.close()
+
 
 if __name__ == "__main__":
     main()

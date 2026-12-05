@@ -72,11 +72,22 @@ class HarnessRunner:
                             async with node.stream(run.ctx) as stream:
                                 async for event in stream:
                                     if isinstance(event, FunctionToolCallEvent):
-                                        sig = (event.part.tool_name, str(event.part.args))
+                                        sig = (
+                                            event.part.tool_name,
+                                            str(event.part.args),
+                                        )
                                         recent_calls.append(sig)
                                         if (
-                                            len(recent_calls) >= MAX_IDENTICAL_TOOL_CALLS
-                                            and len(set(recent_calls[-MAX_IDENTICAL_TOOL_CALLS:])) == 1
+                                            len(recent_calls)
+                                            >= MAX_IDENTICAL_TOOL_CALLS
+                                            and len(
+                                                set(
+                                                    recent_calls[
+                                                        -MAX_IDENTICAL_TOOL_CALLS:
+                                                    ]
+                                                )
+                                            )
+                                            == 1
                                         ):
                                             yield RunError(
                                                 message=(

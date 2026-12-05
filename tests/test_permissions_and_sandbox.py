@@ -11,12 +11,21 @@ def test_policy_host_vs_container_mode() -> None:
     container_policy = PermissionPolicy(auto_approve=True, container_mode=True)
 
     # Host blocks sudo & rm -rf /
-    assert host_policy.evaluate("run_bash", {"command": "sudo apt-get update"})[0] is Decision.DENY
+    assert (
+        host_policy.evaluate("run_bash", {"command": "sudo apt-get update"})[0]
+        is Decision.DENY
+    )
     assert host_policy.evaluate("run_bash", {"command": "rm -rf /"})[0] is Decision.DENY
 
     # Container allows sudo, STILL blocks rm -rf /
-    assert container_policy.evaluate("run_bash", {"command": "sudo apt-get update"})[0] is Decision.ALLOW
-    assert container_policy.evaluate("run_bash", {"command": "rm -rf /"})[0] is Decision.DENY
+    assert (
+        container_policy.evaluate("run_bash", {"command": "sudo apt-get update"})[0]
+        is Decision.ALLOW
+    )
+    assert (
+        container_policy.evaluate("run_bash", {"command": "rm -rf /"})[0]
+        is Decision.DENY
+    )
 
 
 def test_policy_custom_domain_read_only_tools() -> None:
@@ -30,10 +39,14 @@ def test_permission_gate_approve_and_reject(tmp_path: Path) -> None:
     bash_tool = make_bash_tool(sb)
     policy = PermissionPolicy(auto_approve=False)
 
-    rejected = wrap_tool_with_permission(bash_tool, policy, approver=lambda _n, _a: False)
+    rejected = wrap_tool_with_permission(
+        bash_tool, policy, approver=lambda _n, _a: False
+    )
     assert "user rejected" in rejected(command="echo hi")
 
-    approved = wrap_tool_with_permission(bash_tool, policy, approver=lambda _n, _a: True)
+    approved = wrap_tool_with_permission(
+        bash_tool, policy, approver=lambda _n, _a: True
+    )
     assert "hi" in approved(command="echo hi")
 
     non_interactive = wrap_tool_with_permission(bash_tool, policy, approver=None)

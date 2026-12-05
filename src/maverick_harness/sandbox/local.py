@@ -10,17 +10,19 @@ class LocalSandbox:
     name = "local"
 
     def __init__(
-            self,
-            workspace_root: Path | None = None,
-            *,
-            allow_outside_workspace: bool = False,
-        ) -> None:
-            self.workspace_root = (workspace_root or Path.cwd()).resolve()
-            self.allow_outside_workspace = allow_outside_workspace
+        self,
+        workspace_root: Path | None = None,
+        *,
+        allow_outside_workspace: bool = False,
+    ) -> None:
+        self.workspace_root = (workspace_root or Path.cwd()).resolve()
+        self.allow_outside_workspace = allow_outside_workspace
 
     def _resolve_workdir(self, workdir: str) -> Path | str:
         target = (self.workspace_root / workdir).resolve()
-        if not self.allow_outside_workspace and not target.is_relative_to(self.workspace_root):
+        if not self.allow_outside_workspace and not target.is_relative_to(
+            self.workspace_root
+        ):
             return f"Error: workdir '{workdir}' escapes workspace root."
         if not target.exists() or not target.is_dir():
             return f"Error: workdir does not exist or is not a directory: '{workdir}'."

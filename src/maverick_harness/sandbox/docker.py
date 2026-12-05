@@ -24,7 +24,9 @@ class DockerSandbox:
         daemon_approver: Callable[[str], bool] | None = None,
     ) -> None:
         if not shutil.which("docker"):
-            raise RuntimeError("Docker CLI not found on PATH. Install Docker Desktop or Colima first.")
+            raise RuntimeError(
+                "Docker CLI not found on PATH. Install Docker Desktop or Colima first."
+            )
 
         self.workspace_root = (workspace_root or Path.cwd()).resolve()
         self.image = image
@@ -90,11 +92,13 @@ class DockerSandbox:
             return
 
         if self.daemon_approver is not None:
-                    approved = self.daemon_approver(
-                        "Docker daemon is not running. Start Docker Desktop / Colima now?"
-                    )
-                    if not approved:
-                        raise RuntimeError("Docker daemon is not running (auto-start declined by user).")
+            approved = self.daemon_approver(
+                "Docker daemon is not running. Start Docker Desktop / Colima now?"
+            )
+            if not approved:
+                raise RuntimeError(
+                    "Docker daemon is not running (auto-start declined by user)."
+                )
 
         if platform.system() == "Darwin":
             if Path("/Applications/Docker.app").exists():
@@ -156,7 +160,9 @@ class DockerSandbox:
                 timed_out=True,
             )
         except (OSError, RuntimeError, ValueError) as e:
-            return CommandResult(exit_code=1, stderr=f"Error executing in Docker sandbox: {e}")
+            return CommandResult(
+                exit_code=1, stderr=f"Error executing in Docker sandbox: {e}"
+            )
 
     def close(self) -> None:
         """Stop and remove the session container if it was started."""

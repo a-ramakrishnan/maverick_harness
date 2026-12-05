@@ -32,7 +32,9 @@ def test_load_project_memory_discovers_and_truncates(tmp_path: Path) -> None:
     assert "project memory truncated" in truncated
 
 
-def test_diagnostics_and_write_file_hook(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_diagnostics_and_write_file_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(tmp_path)
 
     bad_py = tmp_path / "bad.py"
@@ -52,17 +54,29 @@ def test_diagnostics_and_write_file_hook(tmp_path: Path, monkeypatch: pytest.Mon
 def test_compaction_and_pinned_rules_survive_multiple_rounds() -> None:
     msgs = [
         ModelRequest(parts=[UserPromptPart(content="Refactor core module.")]),
-        ModelRequest(parts=[UserPromptPart(content="!PIN -> NEVER WRITE TO THE FOLDER")]),
+        ModelRequest(
+            parts=[UserPromptPart(content="!PIN -> NEVER WRITE TO THE FOLDER")]
+        ),
     ]
     for i in range(20):
         msgs.append(
             ModelResponse(
-                parts=[ToolCallPart(tool_name="read_file", args={"path": f"f{i}.py"}, tool_call_id=f"c{i}")]
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": f"f{i}.py"},
+                        tool_call_id=f"c{i}",
+                    )
+                ]
             )
         )
         msgs.append(
             ModelRequest(
-                parts=[ToolReturnPart(tool_name="read_file", content="x" * 5000, tool_call_id=f"c{i}")]
+                parts=[
+                    ToolReturnPart(
+                        tool_name="read_file", content="x" * 5000, tool_call_id=f"c{i}"
+                    )
+                ]
             )
         )
 
@@ -77,12 +91,22 @@ def test_compaction_and_pinned_rules_survive_multiple_rounds() -> None:
     for i in range(15):
         c1.append(
             ModelResponse(
-                parts=[ToolCallPart(tool_name="read_file", args={"path": f"g{i}.py"}, tool_call_id=f"d{i}")]
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": f"g{i}.py"},
+                        tool_call_id=f"d{i}",
+                    )
+                ]
             )
         )
         c1.append(
             ModelRequest(
-                parts=[ToolReturnPart(tool_name="read_file", content="y" * 5000, tool_call_id=f"d{i}")]
+                parts=[
+                    ToolReturnPart(
+                        tool_name="read_file", content="y" * 5000, tool_call_id=f"d{i}"
+                    )
+                ]
             )
         )
 
@@ -92,7 +116,9 @@ def test_compaction_and_pinned_rules_survive_multiple_rounds() -> None:
     assert str(c2[0].parts[0].content).startswith("[PINNED MEMORY")
 
 
-def test_skills_progressive_disclosure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_skills_progressive_disclosure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(tmp_path)
     skill_dir = tmp_path / ".maverick" / "skills" / "demo-skill"
     skill_dir.mkdir(parents=True)

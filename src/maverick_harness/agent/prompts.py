@@ -15,7 +15,9 @@ def _build_env_snapshot(cwd: Path) -> str:
     available = [b for b in PROBED_BINARIES if shutil.which(b)]
     entries: list[str] = []
     for p in sorted(cwd.iterdir()):
-        if p.name in IGNORED_TOP_LEVEL or (p.name.startswith(".env.") and p.name != ".env.example"):
+        if p.name in IGNORED_TOP_LEVEL or (
+            p.name.startswith(".env.") and p.name != ".env.example"
+        ):
             continue
         entries.append(f"{p.name}/" if p.is_dir() else p.name)
 
@@ -39,7 +41,9 @@ def build_system_prompt(
     cwd = (workspace or Path.cwd()).resolve()
     env_snapshot = _build_env_snapshot(cwd)
     memory = load_project_memory(cwd)
-    memory_block = f"\nProject instructions (from workspace):\n{memory}\n" if memory else ""
+    memory_block = (
+        f"\nProject instructions (from workspace):\n{memory}\n" if memory else ""
+    )
 
     skills_catalog = format_skills_catalog(cwd)
     skills_block = f"\n{skills_catalog}\n" if skills_catalog else ""

@@ -48,7 +48,11 @@ class CodingAgent:
         tool_list = (
             tools
             if tools is not None
-            else get_tools(read_only=read_only, sandbox=self.sandbox)
+            else get_tools(
+                read_only=read_only,
+                sandbox=self.sandbox,
+                container_mode=self.policy.container_mode,
+            )
         )
         for tool_fn in tool_list:
             gated = wrap_tool_with_permission(tool_fn, self.policy, approver)

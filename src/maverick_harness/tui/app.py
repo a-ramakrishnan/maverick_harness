@@ -31,14 +31,21 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
                 border_style="yellow",
             )
         )
-        answer = console.input("[bold yellow]Allow? [y/N/a (always)]: [/bold yellow]").strip().lower()
+        answer = (
+            console.input("[bold yellow]Allow? [y/N/a (always)]: [/bold yellow]")
+            .strip()
+            .lower()
+        )
         if answer == "a":
             policy.auto_approve = True
-            console.print("[dim]Auto-approve enabled for the rest of this session.[/dim]")
+            console.print(
+                "[dim]Auto-approve enabled for the rest of this session.[/dim]"
+            )
             return True
         return answer in {"y", "yes"}
 
     return approve
+
 
 async def run_tui(
     runner: HarnessRunner,
@@ -58,14 +65,13 @@ async def run_tui(
     console.print(
         Panel.fit(
             f"[bold cyan]Maverick Harness[/bold cyan]\n"
-                        f"[dim]Model:[/dim] {runner.agent.model_spec}   "
-                        f"[dim]Mode:[/dim] {mode_label}\n"
-                        f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
-                        f"[dim]Approvals:[/dim] {approval_label}\n"
-                        f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
-                        f"[dim]Commands:[/dim] /compact, /clear, /exit   [dim]Pin rule:[/dim] !PIN -> <rule>"
-                        f"[dim]Commands:[/dim] /clear to reset history, /exit to quit",
-                        border_style="cyan",
+            f"[dim]Model:[/dim] {runner.agent.model_spec}   "
+            f"[dim]Mode:[/dim] {mode_label}\n"
+            f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
+            f"[dim]Approvals:[/dim] {approval_label}\n"
+            f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
+            f"[dim]Commands:[/dim] /compact, /clear, /exit   [dim]Pin rule:[/dim] !PIN -> <rule>",
+            border_style="cyan",
         )
     )
 
@@ -87,7 +93,9 @@ async def run_tui(
             continue
         if user_input == "/compact":
             before, after = runner.compact_now()
-            console.print(f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens.[/magenta]")
+            console.print(
+                f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens.[/magenta]"
+            )
             continue
 
         console.print()
@@ -100,8 +108,12 @@ async def run_tui(
                     f"[dim]{event.args}[/dim]"
                 )
             elif isinstance(event, ToolCallFinished):
-                first_line = event.output_preview.splitlines()[0] if event.output_preview else ""
-                console.print(f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]")
+                first_line = (
+                    event.output_preview.splitlines()[0] if event.output_preview else ""
+                )
+                console.print(
+                    f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]"
+                )
             elif isinstance(event, AssistantReply):
                 subtitle = (
                     f"[dim]steps: {event.requests} • "

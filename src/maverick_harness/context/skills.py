@@ -47,7 +47,9 @@ def discover_skills(
         meta = _parse_frontmatter(text)
         name = meta.get("name") or skill_file.parent.name
         description = meta.get("description") or "No description provided."
-        skills[name] = SkillMetadata(name=name, description=description, path=skill_file)
+        skills[name] = SkillMetadata(
+            name=name, description=description, path=skill_file
+        )
     return skills
 
 
@@ -56,10 +58,7 @@ def format_skills_catalog(workspace: Path | None = None) -> str:
     skills = discover_skills(workspace)
     if not skills:
         return ""
-    lines = [
-        f"- `{s.name}`: {s.description}"
-        for s in skills.values()
-    ]
+    lines = [f"- `{s.name}`: {s.description}" for s in skills.values()]
     return (
         "Available skills (call `load_skill(name)` when a skill applies to your task):\n"
         + "\n".join(lines)

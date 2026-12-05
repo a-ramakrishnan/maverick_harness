@@ -3,35 +3,28 @@ from collections.abc import Callable
 from maverick_harness.context.skills import load_skill
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
-from maverick_harness.tools.files import (
-    edit_file,
-    glob_files,
-    grep_search,
-    read_file,
-    write_file,
-)
+from maverick_harness.tools.files import make_file_tools
 from maverick_harness.tools.shell import make_bash_tool
 
-READ_ONLY_TOOLS: list[Callable] = [
-    read_file,
-    glob_files,
-    grep_search,
-    load_skill,
-]
 
 def get_tools(
     *,
     read_only: bool = False,
     sandbox: SandboxBackend | None = None,
+    container_mode: bool = False,
 ) -> list[Callable]:
     """Return the tool functions to expose to an agent."""
-    if read_only:
-        return list(READ_ONLY_TOOLS)
+    ro_file_tools, rw_file_tools = make_file_tools(
+        allow_outside_workspace=container_mode
+    )
+    read_only_tools: list[Callable] = [*ro_file_tools, load_skill]
 
-    backend = sandbox or LocalSandbox()
+    if read_only:
+        return read_only_tools
+
+    backend = sandbox or LocalSandbox(allow_outside_workspace=container_mode)
     return [
-        *READ_ONLY_TOOLS,
-        write_file,
-        edit_file,
+        *read_only_tools,
+        *rw_file_tools,
         make_bash_tool(backend),
     ]

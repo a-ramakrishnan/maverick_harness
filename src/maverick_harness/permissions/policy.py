@@ -21,14 +21,20 @@ READ_ONLY_TOOL_NAMES = {"read_file", "glob_files", "grep_search", "load_skill"}
 #     (re.compile(r":\(\)\s*\{\s*:\|:&\s*\};:"), "fork bomb"),
 # ]
 ALWAYS_DENY_BASH_PATTERNS = [
-    (re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|~|\$HOME|\*)(?:\s|$)"), "destructive recursive rm"),
+    (
+        re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|~|\$HOME|\*)(?:\s|$)"),
+        "destructive recursive rm",
+    ),
     (re.compile(r"\b(mkfs|dd\s+if=|shutdown|reboot)\b"), "destructive system command"),
     (re.compile(r":\(\)\s*\{\s*:\|:&\s*\};:"), "fork bomb"),
 ]
 
 HOST_ONLY_DENY_BASH_PATTERNS = [
     (re.compile(r"\bsudo\b"), "privilege escalation via sudo"),
-    (re.compile(r"(curl|wget)\b.*\|\s*(sh|bash|zsh)\b"), "piping remote script directly into shell"),
+    (
+        re.compile(r"(curl|wget)\b.*\|\s*(sh|bash|zsh)\b"),
+        "piping remote script directly into shell",
+    ),
 ]
 
 
@@ -45,8 +51,10 @@ class PermissionPolicy:
         self.auto_approve = auto_approve
         self.container_mode = container_mode
         self.read_only_tools = (
-                    set(read_only_tools) if read_only_tools is not None else set(READ_ONLY_TOOL_NAMES)
-                )
+            set(read_only_tools)
+            if read_only_tools is not None
+            else set(READ_ONLY_TOOL_NAMES)
+        )
 
     def evaluate(self, tool_name: str, args: dict[str, Any]) -> tuple[Decision, str]:
         """Return (Decision, reason) for a proposed tool call."""
@@ -69,4 +77,7 @@ class PermissionPolicy:
         # 3. Mutating tools (write_file, edit_file, run_bash)
         if self.auto_approve:
             return Decision.ALLOW, "Auto-approved."
-        return Decision.ASK, f"Tool '{tool_name}' modifies workspace or executes shell commands."
+        return (
+            Decision.ASK,
+            f"Tool '{tool_name}' modifies workspace or executes shell commands.",
+        )

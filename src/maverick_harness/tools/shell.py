@@ -22,6 +22,7 @@ def _truncate_head_tail(text: str) -> str:
         + text[-TAIL_CHARS:]
     )
 
+
 def _resolve_workdir(workdir: str) -> Path | str:
 
     root = Path.cwd().resolve()

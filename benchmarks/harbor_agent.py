@@ -33,8 +33,12 @@ class MaverickHarborAgent(BaseAgent):
     async def setup(self, environment: BaseEnvironment) -> None:
         """Upload maverick_harness source and install into an isolated venv inside the container."""
         await environment.exec(f"mkdir -p {CONTAINER_APP_DIR}")
-        await environment.upload_file(REPO_ROOT / "pyproject.toml", f"{CONTAINER_APP_DIR}/pyproject.toml")
-        await environment.upload_file(REPO_ROOT / "README.md", f"{CONTAINER_APP_DIR}/README.md")
+        await environment.upload_file(
+            REPO_ROOT / "pyproject.toml", f"{CONTAINER_APP_DIR}/pyproject.toml"
+        )
+        await environment.upload_file(
+            REPO_ROOT / "README.md", f"{CONTAINER_APP_DIR}/README.md"
+        )
         await environment.upload_dir(REPO_ROOT / "src", f"{CONTAINER_APP_DIR}/src")
 
         install_cmd = (

@@ -67,10 +67,18 @@ def _summarize_middle(messages: list[ModelMessage]) -> str:
                 args_str = str(part.args).replace("\n", " ")[:140]
                 lines.append(f"- [call] {part.tool_name}({args_str})")
             elif isinstance(part, ToolReturnPart):
-                first_line = str(part.content).strip().splitlines()[0][:140] if part.content else ""
+                first_line = (
+                    str(part.content).strip().splitlines()[0][:140]
+                    if part.content
+                    else ""
+                )
                 lines.append(f"  -> [result:{part.tool_name}] {first_line}")
             elif isinstance(part, TextPart):
-                snippet = part.content.strip().splitlines()[0][:160] if part.content.strip() else ""
+                snippet = (
+                    part.content.strip().splitlines()[0][:160]
+                    if part.content.strip()
+                    else ""
+                )
                 if snippet:
                     lines.append(f"- [assistant] {snippet}")
 

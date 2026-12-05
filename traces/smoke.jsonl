@@ -1,3 +1,0 @@
-{"ts": "2026-11-21T16:38:18.176434+00:00", "event_type": "ToolCallStarted", "tool_name": "glob_files", "args": "{\"pattern\":\"src/**/*.py\"}"}
-{"ts": "2026-11-21T16:38:18.180590+00:00", "event_type": "ToolCallFinished", "tool_name": "glob_files", "output_preview": "src/maverick_harness/__init__.py\nsrc/maverick_harness/agent/__init__.py\nsrc/maverick_harness/agent/factory.py\nsrc/maverick_harness/agent/loop.py\nsrc/maverick_harness/agent/prompts.py\nsrc/maverick_harn..."}
-{"ts": "2026-11-21T16:38:22.983643+00:00", "event_type": "AssistantReply", "text": "There are 20 Python (.py) files under src/.", "input_tokens": 1664, "output_tokens": 430, "requests": 2}

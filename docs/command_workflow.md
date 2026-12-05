@@ -1,6 +1,6 @@
 # Maverick Harness — Command Workflow (Function-Level Trace)
 
-> End-to-end execution map showing exactly how a command travels through `maverick_harness` from CLI invocation down to every module, class, and function (as of **Lesson 3**).
+> End-to-end execution map showing exactly how a command travels through `maverick_harness` from CLI invocation down to every module, class, and function (as of **Lesson 4 — Context Engineering**).
 
 ---
 
@@ -13,41 +13,57 @@ sequenceDiagram
     participant CLI as cli.py<br/>main() / _run_headless()
     participant TUI as tui/app.py<br/>run_tui() / approve()
     participant Runner as harness/runner.py<br/>HarnessRunner.run_turn()
+    participant Compact as context/compaction.py<br/>maybe_compact()
     participant Trace as harness/trace.py<br/>TraceLogger
     participant Agent as agent/loop.py<br/>CodingAgent (_agent)
     participant Gate as permissions/gate.py<br/>gated_tool()
     participant Policy as permissions/policy.py<br/>PermissionPolicy
-    participant Tool as tools/shell.py<br/>make_bash_tool().run_bash()
+    participant Tools as tools/files.py & shell.py
+    participant Diag as context/diagnostics.py<br/>check_file_diagnostics()
     participant Sandbox as sandbox/docker.py<br/>DockerSandbox
 
     User->>CLI: uv run maverick-harness --sandbox docker
     CLI->>CLI: Build Sandbox, PermissionPolicy, CodingAgent, HarnessRunner
     CLI->>TUI: asyncio.run(run_tui(runner, ...))
-    User->>TUI: "Run 'uname -a && pwd'"
+    User->>TUI: "Fix bug in app.py" (or "!PIN -> NEVER TOUCH /etc")
     TUI->>Runner: async for event in runner.run_turn(user_input)
     Runner->>Agent: async with self.agent._agent.iter(prompt, message_history, limits)
-    Agent-->>Runner: CallToolsNode -> FunctionToolCallEvent(run_bash, args)
+    Agent-->>Runner: ModelRequestNode
+    Runner->>Compact: maybe_compact(run.ctx.state.message_history, max_tokens)
+    Note over Compact: Preserves !PIN -> rules verbatim<br/>and never splits ToolCall/ToolReturn pairs
+    Compact-->>Runner: (compacted, did_compact)
+    opt did_compact == True
+        Runner-->>TUI: yield ContextCompacted
+        TUI->>Trace: tracer.log_event(event)
+    end
+    Agent-->>Runner: CallToolsNode -> FunctionToolCallEvent(tool, args)
     Runner->>Runner: Doom-loop check (MAX_IDENTICAL_TOOL_CALLS = 3)
     Runner-->>TUI: yield ToolCallStarted
     TUI->>Trace: tracer.log_event(event)
-    Agent->>Gate: gated_tool(command="uname -a && pwd")
-    Gate->>Policy: evaluate("run_bash", kwargs)
-    Policy-->>Gate: (Decision.ASK, reason)
-    Gate->>TUI: approver("run_bash", kwargs) -> [y/N/a]
-    User->>TUI: "y"
-    TUI-->>Gate: True
-    Gate->>Tool: run_bash(command="uname -a && pwd", workdir=".", timeout_seconds=30)
-    Tool->>Tool: clamp timeout_seconds (1..120)
-    Tool->>Sandbox: sandbox.run(command, workdir, timeout_seconds)
-    Sandbox->>Sandbox: _resolve_container_workdir(".") -> "/workspace"
-    Sandbox->>Sandbox: _ensure_started() -> _ensure_daemon_running() -> docker run -d
-    Sandbox->>Sandbox: subprocess.run(["docker", "exec", ...])
-    Sandbox-->>Tool: CommandResult(exit_code=0, stdout="Linux ...", stderr="")
-    Tool->>Tool: _truncate_head_tail(output)
-    Tool-->>Agent: formatted string ("exit_code: 0\n--- stdout ---\n...")
-    Agent-->>Runner: FunctionToolResultEvent
+    Agent->>Gate: gated_tool(**kwargs)
+    Gate->>Policy: evaluate(tool_name, kwargs)
+    Policy-->>Gate: (ALLOW | ASK | DENY, reason)
+    opt Decision.ASK
+        Gate->>TUI: approver(tool_name, kwargs) -> [y/N/a]
+        User->>TUI: "y" (or "a" for session auto-approve)
+        TUI-->>Gate: True
+    end
+    alt File Tool (write_file / edit_file)
+        Gate->>Tools: write_file / edit_file -> _resolve_path() -> _is_secret_path()
+        Tools->>Diag: check_file_diagnostics(target)
+        Diag-->>Tools: "" or "SyntaxError / F821 / JSONDecodeError..."
+    else Shell Tool (run_bash)
+        Gate->>Tools: make_bash_tool().run_bash() -> clamp timeout (1..120s)
+        Tools->>Sandbox: sandbox.run(command, workdir, timeout_seconds)
+        Sandbox->>Sandbox: _ensure_started() -> _ensure_daemon_running() (asks [Y/n] if interactive)
+        Sandbox->>Sandbox: subprocess.run(["docker", "exec", ...])
+        Sandbox-->>Tools: CommandResult(exit_code, stdout, stderr, timed_out)
+        Tools->>Tools: _truncate_head_tail(output) (4k head + 11k tail)
+    end
+    Tools-->>Agent: formatted tool output string
+    Agent-->>Runner: FunctionToolResultEvent(part=ToolReturnPart)
     Runner-->>TUI: yield ToolCallFinished
-    Agent-->>Runner: Final LLM text + RunUsage
+    Agent-->>Runner: Final LLM text + run.result.usage
     Runner->>Agent: self.agent.message_history = run.result.all_messages()
     Runner-->>TUI: yield AssistantReply(text, input_tokens, output_tokens, requests)
     TUI->>Trace: tracer.log_event(event)
@@ -65,137 +81,100 @@ When you run:
 ```bash
 uv run maverick-harness --sandbox docker --trace traces/session.jsonl
 ```
+or headlessly (e.g., via Harbor / Terminal-Bench):
+```bash
+uv run maverick-harness --container-mode --auto-approve --max-steps 50 --prompt "..." --trace traces/run.jsonl
+```
 
 1. **Entrypoint (`pyproject.toml` -> `src/maverick_harness/cli.py`)**
    - `[project.scripts]` maps `maverick-harness` -> `maverick_harness.cli:main`.
-   - Click parses flags (`--model`, `--read-only`, `--max-steps`, `--auto-approve`, `--prompt`, `--trace`, `--sandbox`, `--docker-image`) and calls `cli.main(...)`.
-   - Sets `PYDANTIC_AI_NO_BANNER=1`.
+   - Click parses flags (`--model`, `--read-only`, `--max-steps`, `--auto-approve`, `--prompt`, `--trace`, `--sandbox`, `--docker-image`, `--container-mode`).
+   - Sets `PYDANTIC_AI_NO_BANNER=1` and (if `--container-mode`) `MAVERICK_CONTAINER_MODE=1`.
 
 2. **Backend & Policy Construction (`cli.main`)**
    - **Sandbox selection:**
-     - If `sandbox_type == "docker"` -> `DockerSandbox(image=docker_image)` (`sandbox/docker.py`: verifies `docker` CLI exists via `shutil.which("docker")`; does **not** start a container yet—lazy startup).
-     - Else -> `LocalSandbox()` (`sandbox/local.py`: stores `self.workspace_root = Path.cwd().resolve()`).
-   - **Permission policy:** `PermissionPolicy(auto_approve=auto_approve)` (`permissions/policy.py`).
-   - **Approver callback:**
-     - Headless (`--prompt` set): `approver = None` (mutating tools require `--auto-approve`).
-     - Interactive TUI: `approver = None if auto_approve else make_terminal_approver(console, policy)` (`tui/app.py`).
+     - `sandbox_type == "docker"` -> `DockerSandbox(image=docker_image, daemon_approver=...)`:
+       - Interactive TUI passes `_approve_docker_start` (`[Y/n]` prompt if Docker daemon is stopped).
+       - Headless (`--prompt`) passes `daemon_approver=None` (auto-starts cleanly).
+     - Else -> `LocalSandbox(allow_outside_workspace=container_mode)`.
+   - **Permission policy:** `PermissionPolicy(auto_approve=auto_approve, container_mode=container_mode)` (`permissions/policy.py`).
+     - Supports custom `read_only_tools: set[str]` so non-coding harnesses (e.g., financial) can plug in their own read-only tool names.
 
-3. **Agent & Tool Registration (`agent/loop.py` -> `CodingAgent.__init__`)**
-   - `create_model(model_spec)` (`agent/factory.py`):
-     - Calls `load_dotenv()`.
-     - Splits `"provider:model_name"` (e.g. `"openai:gpt-5-mini"` or `"openrouter:anthropic/claude-sonnet-4"`).
-     - Validates `OPENAI_API_KEY` or `OPENROUTER_API_KEY` and returns `OpenAIChatModel(OpenAIProvider)` or `OpenRouterModel(OpenRouterProvider)`.
-   - `build_system_prompt(read_only=read_only)` (`agent/prompts.py`):
-     - Calls `_build_env_snapshot(cwd)` (OS, Python version, `shutil.which` CLI probe, top-level entries excluding `.env` / `.git` / `.venv`).
-     - Selects `read_only` or full workflow instructions.
-   - `get_tools(read_only=read_only, sandbox=self.sandbox)` (`tools/registry.py`):
-     - Always includes `READ_ONLY_TOOLS`: `[read_file, glob_files, grep_search]`.
-     - If `not read_only`: adds `[write_file, edit_file, make_bash_tool(self.sandbox)]`.
-   - **Permission wrapping loop:**
-     - For each `tool_fn`, calls `wrap_tool_with_permission(tool_fn, self.policy, approver)` (`permissions/gate.py`).
-     - `@wraps(tool_fn)` preserves `__name__`, type annotations, and `__doc__` so Pydantic AI generates the exact original JSON tool schema.
-     - Registers each `gated_tool` onto `self._agent.tool_plain(gated)`.
+3. **Agent, Context & Tool Registration (`agent/loop.py` -> `CodingAgent.__init__`)**
+   - **Domain-agnostic hooks:** Accepts optional `tools: list[Callable]` and `system_prompt: str` overrides so any external domain harness can reuse the full engine directly.
+   - **Model routing (`agent/factory.py` -> `create_model`):** Loads `.env`, splits `provider:model_name`, validates `OPENAI_API_KEY` or `OPENROUTER_API_KEY`, and returns `OpenAIChatModel` or `OpenRouterModel`.
+   - **System prompt assembly (`agent/prompts.py` -> `build_system_prompt`):**
+     1. `_build_env_snapshot(cwd)`: OS, Python version, available CLIs (`git`, `uv`, `pytest`, `ruff`, `gcc`, `rg`, `docker`), top-level entries.
+     2. `load_project_memory(cwd)` (`context/memory.py`): Auto-discovers `MAVERICK.md`, `AGENTS.md`, `CLAUDE.md` (capped at `8,000` chars).
+     3. `format_skills_catalog(cwd)` (`context/skills.py`): Scans `.maverick/skills/*/SKILL.md` frontmatter and injects ONLY `name` + 1-line `description` (progressive disclosure).
+     4. Workflow instructions (`read_only` vs. full) + `AUTONOMOUS` execution rules (when `autonomous=True` in headless `--prompt` mode).
+   - **Tool registry (`tools/registry.py` -> `get_tools`):**
+     - `READ_ONLY_TOOLS`: `[read_file, glob_files, grep_search, load_skill]`.
+     - Full mode adds: `[write_file, edit_file, make_bash_tool(self.sandbox)]`.
+   - **Permission wrapping (`permissions/gate.py` -> `wrap_tool_with_permission`):**
+     - Wraps every tool with `@wraps(tool_fn)` (preserving name, type hints, and docstring for Pydantic AI's JSON tool schema) and registers via `self._agent.tool_plain(gated)`.
 
 4. **Runner & Frontend Launch (`cli.main`)**
-   - Wraps `CodingAgent` in `HarnessRunner(agent)` (`harness/runner.py`), initializing `self._lock = asyncio.Lock()`.
-   - Branches on `prompt`:
-     - **Headless:** `asyncio.run(_run_headless(runner, prompt, trace_path=trace))` -> exits with `0` (success) or `1` (`RunError`).
-     - **Interactive TUI:** `asyncio.run(run_tui(runner, read_only=read_only, trace_path=trace, console=console))`.
-   - Both paths are wrapped in `try ... finally: agent.close()`.
+   - Wraps `CodingAgent` in `HarnessRunner(agent)` (`harness/runner.py`), initializing `self._lock = asyncio.Lock()` and `self.max_context_tokens = 32_000`.
+   - Runs `_run_headless(...)` (if `--prompt`) or `run_tui(...)` (interactive), always inside `try ... finally: agent.close()`.
 
 ---
 
-## Phase 2: Turn Execution & Event Streaming (Function-Level Trace)
+## Phase 2: Turn Execution, Mid-Turn Compaction & Tool Dispatch
 
-Suppose the user enters: `"Run 'uname -a && pwd' using run_bash"`.
+1. **Input & TUI Commands (`tui/app.py` -> `run_tui`)**
+   - `PromptSession.prompt_async("\nyou > ")` reads user input asynchronously.
+   - Local slash commands:
+     - `/clear` -> `runner.reset()` -> `agent.reset()`.
+     - `/compact` -> `runner.compact_now()` -> `compact_messages(agent.message_history)`.
+     - `/exit` / `/quit` -> exits cleanly.
+   - Any line starting with `!PIN -> <rule>` is automatically preserved verbatim across all future compactions.
 
-1. **Input Capture (`tui/app.py` -> `run_tui`)**
-   - `PromptSession.prompt_async("\nyou > ")` reads user input without blocking the event loop.
-   - Checks local slash commands (`/exit`, `/quit`, `/clear` -> `runner.reset()` -> `agent.reset()`).
-   - Iterates `async for event in runner.run_turn(user_input):`.
-
-2. **Single-Flight Graph Iteration (`harness/runner.py` -> `HarnessRunner.run_turn`)**
-   - Acquires `async with self._lock:` (prevents concurrent turns from corrupting `message_history`).
-   - Creates `UsageLimits(request_limit=self.agent.max_steps)` and `recent_calls = []`.
-   - Enters `async with self.agent._agent.iter(user_prompt, message_history=..., usage_limits=limits) as run:`.
-   - Pydantic AI sends the system prompt + `message_history` + tool JSON schemas + user prompt to the LLM.
-   - LLM responds with a tool call request: `run_bash(command="uname -a && pwd")`.
-   - Graph enters `CallToolsNode` (`Agent.is_call_tools_node(node)` is `True`).
+2. **Mid-Turn Context Compaction (`harness/runner.py` -> `context/compaction.py`)**
+   - Inside `async with self.agent._agent.iter(...) as run:`, on every `ModelRequestNode` (`Agent.is_model_request_node(node)`):
+     - Checks `estimate_tokens(run.ctx.state.message_history)` against `self.max_context_tokens`.
+     - If exceeded, `maybe_compact()` -> `compact_messages()`:
+       1. `extract_pinned_instructions(messages)`: scans all messages for `!PIN -> <rule>` lines (deduplicated, verbatim).
+       2. `_extract_first_prompt(messages[0])`: recovers the original user goal cleanly (stripping prior compaction headers).
+       3. `_summarize_middle(messages[1:split_idx])`: folds older tool calls/returns into a deterministic 1-line-per-step digest (capped at `6,000` chars).
+       4. Aligns `split_idx` onto a `ModelResponse` boundary so no `ToolCallPart`/`ToolReturnPart` pair is ever split.
+       5. Places `[PINNED MEMORY — NEVER COMPACT — READ BEFORE ANY ACTION]` at the very top of `new_messages[0]`, writes back to `run.ctx.state.message_history`, and yields `ContextCompacted`.
 
 3. **Tool Call Interception & Doom-Loop Check (`HarnessRunner.run_turn`)**
-   - Opens `async with node.stream(run.ctx) as stream:`.
-   - Receives `FunctionToolCallEvent`:
-     - Builds signature `sig = (event.part.tool_name, str(event.part.args))`.
-     - Appends to `recent_calls`. If the last `3` signatures are identical (`MAX_IDENTICAL_TOOL_CALLS = 3`), yields `RunError("Doom-loop detected...")` and returns early.
-     - Otherwise yields `ToolCallStarted(tool_name=sig[0], args=sig[1])`.
-   - `run_tui` / `_run_headless` receives `ToolCallStarted`:
-     - If `tracer` is active -> `TraceLogger.log_event(event)` appends a timestamped JSON line to `--trace`.
-     - Prints `⚡ run_bash {"command": "uname -a && pwd"}`.
+   - On `CallToolsNode` (`Agent.is_call_tools_node(node)`), streams `FunctionToolCallEvent` and `FunctionToolResultEvent`:
+     - Tracks `recent_calls`; 3 identical consecutive `(tool_name, args)` calls trigger `RunError("Doom-loop detected...")` and abort the turn cleanly.
+     - Yields `ToolCallStarted` -> tool runs -> yields `ToolCallFinished` (from `event.part.content` and `event.part.tool_name`).
 
-4. **Permission Evaluation (`permissions/gate.py` -> `gated_tool`)**
-   - Pydantic AI invokes the registered `gated_tool(**kwargs)` in a worker thread.
-   - Calls `policy.evaluate("run_bash", kwargs)` (`permissions/policy.py`):
-     1. **Hard `DENY` check first** (runs even if `auto_approve=True`): tests `command` against `DANGEROUS_BASH_PATTERNS` (`rm -rf /`, `sudo`, `mkfs`/`dd`, `curl | sh`, fork bomb). If matched -> returns `(Decision.DENY, reason)` -> `gated_tool` returns `"Permission denied..."` string to the LLM.
-     2. **Read-only check:** if `tool_name in READ_ONLY_TOOL_NAMES` -> `(Decision.ALLOW, ...)`.
-     3. **Mutating tool check:** if `self.auto_approve` -> `(Decision.ALLOW, ...)`, else -> `(Decision.ASK, ...)`.
-   - On `Decision.ASK`:
-     - If `approver is None` (headless without `--auto-approve`) -> returns `"Permission denied..."`.
-     - Otherwise calls `make_terminal_approver(...).approve("run_bash", kwargs)` (`tui/app.py`):
-       - Renders yellow Rich `Panel` (`Approval Required`) and prompts `[y/N/a (always)]`.
-       - `'a'` sets `policy.auto_approve = True` and returns `True`; `'y'`/`'yes'` returns `True`; anything else returns `False` (returning a denial string to the LLM).
+4. **Permission Evaluation (`permissions/gate.py` -> `permissions/policy.py`)**
+   - `PermissionPolicy.evaluate(tool_name, kwargs)`:
+     1. **Hard `DENY` first** (`ALWAYS_DENY_BASH_PATTERNS`: `rm -rf /`, `mkfs`/`dd`/`shutdown`/`reboot`, fork bombs; plus `HOST_ONLY_DENY_BASH_PATTERNS`: `sudo`, `curl | sh` when `container_mode=False`).
+     2. **Read-only auto-`ALLOW`** (`tool_name in self.read_only_tools`, including `load_skill`).
+     3. **Mutating tools:** `ALLOW` if `auto_approve=True`, else `ASK` -> calls `make_terminal_approver(...).approve()` (`[y/N/a]`) or denies if `approver is None`.
 
-5. **Shell Tool Adapter (`tools/shell.py` -> `make_bash_tool().run_bash`)**
-   - Clamps `timeout_seconds` into `[MIN_TIMEOUT_SECONDS=1, MAX_TIMEOUT_SECONDS=120]`.
-   - Calls `sandbox.run(command=command, workdir=workdir, timeout_seconds=clamped)`.
+5. **Tool Execution Paths**
+   - **File & Search Tools (`tools/files.py` + `context/diagnostics.py`):**
+     - `_resolve_path(path)` blocks workspace escapes (unless `MAVERICK_CONTAINER_MODE == "1"`) and blocks secrets (`_is_secret_path`: `.env`, `.env.*` except templates, `*.pem`, `*.key`, `id_rsa`).
+     - `_resolve_glob(pattern)` splits static absolute prefixes (e.g., `/app/**/*.py` -> `Path("/app"), "**/*.py"`) so `Path.glob` never raises `NotImplementedError`.
+     - `write_file` & `edit_file` immediately call `check_file_diagnostics(target)` (`ast.parse` + `ruff --select E9,F63,F7,F82` for `.py`, `json.loads` for `.json`, `bash -n` for `.sh`, `gcc -fsyntax-only` for `.c`) and append `⚠️ Diagnostics:` if any error is detected.
+   - **Skill Loader (`context/skills.py` -> `load_skill`):**
+     - Looks up `name` in `discover_skills()` and returns the full `SKILL.md` body on demand.
+   - **Shell Tool (`tools/shell.py` -> `sandbox/local.py` or `sandbox/docker.py`):**
+     - `make_bash_tool(sandbox)` clamps `timeout_seconds` to `1..120`, delegates to `sandbox.run(...)`, and applies `_truncate_head_tail()` (`4,000` head + `11,000` tail chars).
+     - `DockerSandbox`: `_resolve_container_workdir` -> `_ensure_started` -> `_ensure_daemon_running` (with optional `[Y/n]` prompt) -> `docker run -d --rm -v <workspace>:/workspace --network none --memory 1g --cpus 2 --pids-limit 256` -> `docker exec`.
 
-6. **Sandbox Execution**
-   - **If `DockerSandbox` (`sandbox/docker.py`):**
-     1. `_resolve_container_workdir(workdir)`: verifies `(workspace_root / workdir).resolve().is_relative_to(workspace_root)` and maps it to POSIX `/workspace/<rel>`.
-     2. `_ensure_started()`: if `_container_id is None`, calls `_ensure_daemon_running()`:
-        - `_is_daemon_ready()` checks `docker info`.
-        - On macOS (`Darwin`), wakes Docker Desktop (`open -a Docker`) or `colima start` and polls up to `30s`.
-        - Launches `docker run -d --rm -v <workspace>:/workspace -w /workspace --memory 1g --cpus 2 --pids-limit 256 --network none <image> sleep infinity` and caches `_container_id`.
-     3. Executes `subprocess.run(["docker", "exec", "-w", container_cwd, container_id, "sh", "-c", command], timeout=timeout_seconds)`.
-     4. Returns `CommandResult(exit_code, stdout, stderr, timed_out)`.
-   - **If `LocalSandbox` (`sandbox/local.py`):**
-     1. `_resolve_workdir(workdir)`: verifies workspace confinement and directory existence.
-     2. Executes `subprocess.run(command, shell=True, cwd=cwd, timeout=timeout_seconds)`.
-     3. Returns `CommandResult`.
-
-7. **Output Formatting & Tool Result Streaming**
-   - `make_bash_tool().run_bash` formats `exit_code`, `stdout`, `stderr` and applies `_truncate_head_tail()` (keeps first `4,000` chars + last `11,000` chars so bottom tracebacks are never lost).
-   - Pydantic AI emits `FunctionToolResultEvent(part=ToolReturnPart(...))`.
-   - `HarnessRunner.run_turn` yields `ToolCallFinished(tool_name=event.part.tool_name, output_preview=content[:200])`.
-   - `run_tui` logs to `TraceLogger` and prints `✓ run_bash ...`.
-
-8. **Next LLM Iteration & Final Reply**
-   - Pydantic AI feeds the tool output back to the LLM (`ModelRequestNode`).
-   - The LLM either calls another tool (repeating steps 3–7) or produces a final text response (`End` node).
-   - `HarnessRunner.run_turn` updates `self.agent.message_history = run.result.all_messages()`, reads `usage = run.result.usage`, and yields `AssistantReply(text, input_tokens, output_tokens, requests)`.
-   - `run_tui` logs to `TraceLogger` and prints the Rich `Panel(Markdown(event.text), subtitle="steps • tokens")`.
-   - `_run_headless` logs to `TraceLogger`, writes `event.text` to `stdout`, and writes `[usage]` to `stderr`.
+6. **Completion, Usage & Tracing**
+   - On completion, `HarnessRunner.run_turn` updates `self.agent.message_history = run.result.all_messages()`, reads `usage = run.result.usage`, and yields `AssistantReply(text, input_tokens, output_tokens, requests)`.
+   - Both `run_tui` and `_run_headless` log every `HarnessEvent` to `TraceLogger.log_event()` (append-only UTC JSONL) when `--trace` is passed.
 
 ---
 
-## Phase 3: File & Search Tool Path (`tools/files.py`)
+## Phase 3: Shutdown & Benchmark Adapter
 
-When the LLM calls `read_file`, `write_file`, `edit_file`, `glob_files`, or `grep_search`:
-1. Passes through `gated_tool` -> `PermissionPolicy.evaluate()`:
-   - `read_file`, `glob_files`, `grep_search` -> `Decision.ALLOW` (no prompt).
-   - `write_file`, `edit_file` -> `Decision.ASK` (prompts `[y/N/a]` unless `auto_approve=True`).
-2. Inside `tools/files.py`:
-   - `_resolve_path(path)` resolves `(Path.cwd() / path).resolve()`, rejects escapes (`not target.is_relative_to(root)`), and rejects secrets via `_is_secret_path(target)` (`.env`, `.env.*` except templates, `*.pem`, `*.key`, `id_rsa`, etc.).
-   - `edit_file` checks exact match count (`0` -> scans for first non-empty line and returns nearby line numbers as a hint; `>1` -> asks for more context; `1` -> replaces in place).
-   - `grep_search` compiles Python regex (`re.compile`), skips `IGNORED_DIRS` and `_is_secret_path`, and caps at 100 matches.
-
----
-
-## Phase 4: Shutdown & Cleanup
-
-When the user types `/exit`, presses `Ctrl+C` / `Ctrl+D`, or a headless `--prompt` run finishes:
-1. `cli.main`'s `finally:` block calls `agent.close()` (`agent/loop.py`).
-2. `CodingAgent.close()` calls `self.sandbox.close()`.
-3. For `DockerSandbox`: runs `docker rm -f <self._container_id>` and resets `_container_id = None` (leaving zero orphaned containers).
+- **Shutdown:** `cli.main`'s `finally:` block calls `agent.close()` -> `self.sandbox.close()` (`docker rm -f <container_id>` for `DockerSandbox`).
+- **Harbor / Terminal-Bench Adapter (`benchmarks/harbor_agent.py`):**
+  - Strictly isolated outside `src/maverick_harness/`.
+  - `MaverickHarborAgent.setup()`: uploads `src/`, `pyproject.toml`, `README.md` into `/opt/maverick`, bootstraps `curl`/`uv` if needed, and installs Maverick into an isolated `/opt/maverick/.venv` (Python 3.12).
+  - `MaverickHarborAgent.run()`: invokes `/opt/maverick/.venv/bin/maverick-harness --container-mode --auto-approve --max-steps 50 --trace ... --prompt ...` and writes `maverick_run.log`.
 
 ---
 
@@ -203,19 +182,24 @@ When the user types `/exit`, presses `Ctrl+C` / `Ctrl+D`, or a headless `--promp
 
 | File | Key Classes / Functions | Role |
 | :--- | :--- | :--- |
-| `src/maverick_harness/cli.py` | `main()`, `_run_headless()` | CLI entrypoint, flag parsing, composition root, `finally: agent.close()` |
-| `src/maverick_harness/tui/app.py` | `run_tui()`, `make_terminal_approver()` | Interactive REPL, Rich panels, `[y/N/a]` approval prompt |
-| `src/maverick_harness/harness/events.py` | `ToolCallStarted`, `ToolCallFinished`, `AssistantReply`, `RunError` | Framework-agnostic Pydantic event contract |
-| `src/maverick_harness/harness/runner.py` | `HarnessRunner.run_turn()`, `reset()` | Single-flight lock, `agent.iter()` streaming, doom-loop guard, usage extraction |
+| `src/maverick_harness/cli.py` | `main()`, `_run_headless()` | CLI entrypoint, flags (`--container-mode`, `--sandbox`, `--trace`), composition root |
+| `src/maverick_harness/tui/app.py` | `run_tui()`, `make_terminal_approver()` | Interactive REPL (`/compact`, `/clear`, `/exit`), Rich panels, `[y/N/a]` prompt |
+| `src/maverick_harness/harness/events.py` | `ToolCallStarted`, `ToolCallFinished`, `ContextCompacted`, `AssistantReply`, `RunError` | Framework-agnostic Pydantic event contract |
+| `src/maverick_harness/harness/runner.py` | `HarnessRunner.run_turn()`, `compact_now()`, `reset()` | Single-flight lock, mid-turn compaction, `agent.iter()` streaming, doom-loop guard |
 | `src/maverick_harness/harness/trace.py` | `TraceLogger.log_event()` | Append-only UTC JSONL trajectory logger |
-| `src/maverick_harness/agent/factory.py` | `create_model()` | `.env` loading + `openai:` / `openrouter:` model routing |
-| `src/maverick_harness/agent/prompts.py` | `build_system_prompt()`, `_build_env_snapshot()` | System instructions + OS/CLI/workspace snapshot |
-| `src/maverick_harness/agent/loop.py` | `CodingAgent`, `run_turn()`, `reset()`, `close()` | Wires model + prompt + permission-gated tools + `message_history` |
-| `src/maverick_harness/permissions/policy.py` | `Decision`, `PermissionPolicy.evaluate()` | `ALLOW` / `ASK` / `DENY` rules + dangerous bash regexes |
+| `src/maverick_harness/agent/factory.py` | `create_model()` | `.env` loading + `openai:` / `openrouter:` provider routing |
+| `src/maverick_harness/agent/prompts.py` | `build_system_prompt()`, `_build_env_snapshot()` | System prompt + env snapshot + memory + skills catalog + `autonomous` mode |
+| `src/maverick_harness/agent/loop.py` | `CodingAgent`, `run_turn()`, `reset()`, `close()` | Domain-agnostic agent wrapper (custom `tools`, `system_prompt`, `policy`, `sandbox`) |
+| `src/maverick_harness/context/memory.py` | `load_project_memory()` | Auto-discovers `MAVERICK.md`, `AGENTS.md`, `CLAUDE.md` |
+| `src/maverick_harness/context/diagnostics.py` | `check_file_diagnostics()` | Instant non-executing `.py`/`.json`/`.sh`/`.c` static checks after edits |
+| `src/maverick_harness/context/compaction.py` | `estimate_tokens()`, `extract_pinned_instructions()`, `compact_messages()`, `maybe_compact()` | Mid-turn compaction preserving `!PIN ->` rules verbatim & valid tool-call pairs |
+| `src/maverick_harness/context/skills.py` | `discover_skills()`, `format_skills_catalog()`, `load_skill()` | Progressive-disclosure `.maverick/skills/*/SKILL.md` loader |
+| `src/maverick_harness/permissions/policy.py` | `Decision`, `PermissionPolicy.evaluate()` | Configurable `read_only_tools`, `container_mode`, `ALLOW` / `ASK` / `DENY` rules |
 | `src/maverick_harness/permissions/gate.py` | `wrap_tool_with_permission()` | `@wraps` decorator enforcing `PermissionPolicy` before tool execution |
-| `src/maverick_harness/tools/registry.py` | `get_tools()` | Returns `READ_ONLY_TOOLS` or full tool set bound to `sandbox` |
-| `src/maverick_harness/tools/files.py` | `read_file()`, `write_file()`, `edit_file()`, `glob_files()`, `grep_search()` | Workspace-confined, secret-filtered file & regex search tools |
-| `src/maverick_harness/tools/shell.py` | `make_bash_tool()`, `_truncate_head_tail()` | Timeout clamping, sandbox delegation, head+tail log truncation |
+| `src/maverick_harness/tools/registry.py` | `get_tools()` | Returns `READ_ONLY_TOOLS` (incl. `load_skill`) or full toolset bound to `sandbox` |
+| `src/maverick_harness/tools/files.py` | `read_file()`, `write_file()`, `edit_file()`, `glob_files()`, `grep_search()`, `_resolve_glob()` | Workspace-confined, secret-filtered, diagnostic-hooked file & regex search tools |
+| `src/maverick_harness/tools/shell.py` | `make_bash_tool()`, `_truncate_head_tail()` | Timeout clamping, sandbox delegation, 4k head + 11k tail log truncation |
 | `src/maverick_harness/sandbox/base.py` | `CommandResult`, `SandboxBackend` | Execution backend Protocol contract |
-| `src/maverick_harness/sandbox/local.py` | `LocalSandbox.run()`, `_resolve_workdir()`, `close()` | Host `subprocess.run` backend |
-| `src/maverick_harness/sandbox/docker.py` | `DockerSandbox.run()`, `_ensure_started()`, `_ensure_daemon_running()`, `close()` | Isolated persistent Linux container backend + macOS auto-start |
+| `src/maverick_harness/sandbox/local.py` | `LocalSandbox.run()`, `_resolve_workdir()`, `close()` | Host `subprocess.run` backend (supports `allow_outside_workspace`) |
+| `src/maverick_harness/sandbox/docker.py` | `DockerSandbox.run()`, `_ensure_started()`, `_ensure_daemon_running()`, `close()` | Isolated persistent Linux container backend + macOS `[Y/n]` daemon auto-start |
+| `benchmarks/harbor_agent.py` | `MaverickHarborAgent.setup()`, `run()` | Isolated Terminal-Bench / Harbor adapter |

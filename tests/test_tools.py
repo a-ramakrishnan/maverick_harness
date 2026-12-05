@@ -6,13 +6,16 @@ from maverick_harness.tools.files import (
     edit_file,
     glob_files,
     grep_search,
+    make_file_tools,
     read_file,
     write_file,
 )
 from maverick_harness.tools.shell import run_bash
 
 
-def test_write_read_and_edit_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_write_read_and_edit_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(tmp_path)
 
     write_msg = write_file("app.py", "def greet():\n    return 'hello'\n")
@@ -28,7 +31,9 @@ def test_write_read_and_edit_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "return 'maverick'" in (tmp_path / "app.py").read_text(encoding="utf-8")
 
 
-def test_edit_file_mismatch_gives_line_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_edit_file_mismatch_gives_line_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(tmp_path)
     write_file("sample.py", "alpha = 1\nbeta = 2\ngamma = 3\n")
 
@@ -37,9 +42,11 @@ def test_edit_file_mismatch_gives_line_hint(tmp_path: Path, monkeypatch: pytest.
     assert "line(s): 2" in err
 
 
-def test_secret_and_escape_protection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_secret_and_escape_protection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("MAVERICK_CONTAINER_MODE", raising=False)
+    # monkeypatch.delenv("MAVERICK_CONTAINER_MODE", raising=False)
     (tmp_path / ".env").write_text("OPENAI_API_KEY=secret\n", encoding="utf-8")
     (tmp_path / ".env.example").write_text("OPENAI_API_KEY=\n", encoding="utf-8")
 
@@ -49,13 +56,15 @@ def test_secret_and_escape_protection(tmp_path: Path, monkeypatch: pytest.Monkey
     assert ".env\n" not in glob_files("**/*") + "\n"
 
 
-def test_absolute_glob_host_vs_container_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_absolute_glob_host_vs_container_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("MAVERICK_CONTAINER_MODE", raising=False)
     assert "escapes workspace root" in glob_files("/etc/hosts*")
 
-    monkeypatch.setenv("MAVERICK_CONTAINER_MODE", "1")
-    out = glob_files(f"{tmp_path}/*.py")
+    container_ro, _ = make_file_tools(allow_outside_workspace=True)
+    container_glob = container_ro[1]
+    out = container_glob(f"{tmp_path}/*.py")
     assert "No files matched" in out  # Did NOT crash with NotImplementedError
 
 
@@ -67,12 +76,14 @@ def test_regex_grep_search(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert "invalid regex" in grep_search("[unclosed")
 
 
-def test_run_bash_truncation_and_workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_bash_truncation_and_workdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "sub").mkdir()
 
     out = run_bash(
-        'python3 -c "print(\'A\' * 20000 + \'\\nBOTTOM_TRACEBACK\')"',
+        "python3 -c \"print('A' * 20000 + '\\nBOTTOM_TRACEBACK')\"",
         timeout_seconds=999999,
     )
     assert "BOTTOM_TRACEBACK" in out

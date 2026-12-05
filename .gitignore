@@ -75,5 +75,5 @@ dmypy.json
 .DS_Store
 Thumbs.db
 
-traces/jobs/
+traces/
 jobs/
