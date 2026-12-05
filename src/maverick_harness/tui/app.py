@@ -8,6 +8,7 @@ from rich.panel import Panel
 
 from maverick_harness.harness.events import (
     AssistantReply,
+    ContextCompacted,
     RunError,
     ToolCallFinished,
     ToolCallStarted,
@@ -47,7 +48,7 @@ async def run_tui(
     console: Console | None = None,
 ) -> None:
     """Interactive terminal REPL connected to the headless HarnessRunner."""
-    console = Console()
+    console = console or Console()
     session: PromptSession[str] = PromptSession()
     tracer = TraceLogger(trace_path) if trace_path else None
 
@@ -62,6 +63,7 @@ async def run_tui(
                         f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
                         f"[dim]Approvals:[/dim] {approval_label}\n"
                         f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
+                        f"[dim]Commands:[/dim] /compact, /clear, /exit   [dim]Pin rule:[/dim] !PIN -> <rule>"
                         f"[dim]Commands:[/dim] /clear to reset history, /exit to quit",
                         border_style="cyan",
         )
@@ -82,6 +84,10 @@ async def run_tui(
         if user_input == "/clear":
             runner.reset()
             console.print("[yellow]Conversation history cleared.[/yellow]")
+            continue
+        if user_input == "/compact":
+            before, after = runner.compact_now()
+            console.print(f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens.[/magenta]")
             continue
 
         console.print()
@@ -108,6 +114,12 @@ async def run_tui(
                         subtitle=subtitle,
                         border_style="blue",
                     )
+                )
+            elif isinstance(event, ContextCompacted):
+                console.print(
+                    f"  [magenta]📦 Context compacted: "
+                    f"{event.before_messages} -> {event.after_messages} msgs "
+                    f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens)[/magenta]"
                 )
             elif isinstance(event, RunError):
                 console.print(f"[bold red]Error:[/bold red] {event.message}")

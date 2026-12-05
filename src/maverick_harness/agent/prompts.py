@@ -3,6 +3,9 @@ import shutil
 import sys
 from pathlib import Path
 
+from maverick_harness.context.memory import load_project_memory
+from maverick_harness.context.skills import format_skills_catalog
+
 IGNORED_TOP_LEVEL = {".git", ".venv", "__pycache__", "node_modules", ".env"}
 PROBED_BINARIES = ("git", "python3", "uv", "pytest", "ruff", "gcc", "rg", "docker")
 
@@ -35,6 +38,11 @@ def build_system_prompt(
     """Build the core system instructions for the coding agent."""
     cwd = (workspace or Path.cwd()).resolve()
     env_snapshot = _build_env_snapshot(cwd)
+    memory = load_project_memory(cwd)
+    memory_block = f"\nProject instructions (from workspace):\n{memory}\n" if memory else ""
+
+    skills_catalog = format_skills_catalog(cwd)
+    skills_block = f"\n{skills_catalog}\n" if skills_catalog else ""
 
     if read_only:
         workflow = """\
@@ -71,4 +79,6 @@ Environment snapshot:
 
 {workflow}
 {autonomy_block}
+{memory_block}
+{skills_block}
 """

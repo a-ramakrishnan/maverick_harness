@@ -19,9 +19,16 @@ class AssistantReply(BaseModel):
     output_tokens: int = 0
     requests: int = 0
 
+class ContextCompacted(BaseModel):
+    """Emitted when message history is automatically compacted mid-run."""
+
+    before_messages: int
+    after_messages: int
+    tokens_before: int
+    tokens_after: int
 
 class RunError(BaseModel):
     message: str
 
 
-HarnessEvent = ToolCallStarted | ToolCallFinished | AssistantReply | RunError
+HarnessEvent = ToolCallStarted | ToolCallFinished | AssistantReply | ContextCompacted | RunError

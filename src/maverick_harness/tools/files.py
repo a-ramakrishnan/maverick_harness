@@ -2,6 +2,8 @@ import os
 import re
 from pathlib import Path
 
+from maverick_harness.context.diagnostics import check_file_diagnostics
+
 MAX_OUTPUT_CHARS = 12_000
 IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
 SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
@@ -97,7 +99,10 @@ def write_file(path: str, content: str) -> str:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        return f"Wrote {len(content)} chars to {path}"
+        diag = check_file_diagnostics(target)
+        msg = f"Wrote {len(content)} chars to {path}"
+        return f"{msg}\n⚠️ Diagnostics:\n{diag}" if diag else msg
+
     except OSError as e:
         return f"Error writing {path}: {e}"
 
@@ -142,7 +147,10 @@ def edit_file(path: str, old_text: str, new_text: str) -> str:
 
     updated = content.replace(old_text, new_text, 1)
     target.write_text(updated, encoding="utf-8")
-    return f"Successfully edited {path}"
+    diag = check_file_diagnostics(target)
+    msg = f"Successfully edited {path}"
+    return f"{msg}\n⚠️ Diagnostics:\n{diag}" if diag else msg
+
 
 
 def glob_files(pattern: str = "**/*") -> str:
