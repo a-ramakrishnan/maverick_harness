@@ -45,6 +45,7 @@ class HarnessRunner:
         async with self._lock:
             limits = UsageLimits(request_limit=self.agent.max_steps)
             recent_calls: list[tuple[str, str]] = []
+            self.agent.subagent_usage[:] = [0, 0, 0]
 
             try:
                 async with self.agent._agent.iter(
@@ -117,11 +118,13 @@ class HarnessRunner:
                 if run.result is not None:
                     self.agent.message_history = run.result.all_messages()
                     usage = run.result.usage
+                    sub_in, sub_out, sub_req = self.agent.subagent_usage
                     yield AssistantReply(
                         text=str(run.result.output),
-                        input_tokens=getattr(usage, "input_tokens", 0) or 0,
-                        output_tokens=getattr(usage, "output_tokens", 0) or 0,
-                        requests=getattr(usage, "requests", 0) or 0,
+                        input_tokens=(getattr(usage, "input_tokens", 0) or 0) + sub_in,
+                        output_tokens=(getattr(usage, "output_tokens", 0) or 0)
+                        + sub_out,
+                        requests=(getattr(usage, "requests", 0) or 0) + sub_req,
                     )
 
             except UsageLimitExceeded:

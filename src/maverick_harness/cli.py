@@ -7,7 +7,8 @@ import click
 from rich.console import Console
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
-from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.agents.catalog import BUILTIN_AGENTS
+from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.harness.events import (
     AssistantReply,
     RunError,
@@ -53,6 +54,14 @@ async def _run_headless(
 
 @click.command()
 @click.option(
+    "--agent",
+    "agent_name",
+    type=click.Choice(sorted(BUILTIN_AGENTS)),
+    default="build",
+    show_default=True,
+    help="Agent persona to run ('build', 'plan', 'explore', or 'reviewer').",
+)
+@click.option(
     "--model",
     default=DEFAULT_MODEL,
     show_default=True,
@@ -66,10 +75,9 @@ async def _run_headless(
 )
 @click.option(
     "--max-steps",
-    default=25,
-    show_default=True,
+    default=None,
     type=int,
-    help="Maximum LLM/tool request steps per turn.",
+    help="Override the active agent spec's max step limit.",
 )
 @click.option(
     "--prompt",
@@ -109,9 +117,10 @@ async def _run_headless(
     help="Relax workspace path & sudo guards (ONLY use inside an already-isolated benchmark container).",
 )
 def main(
+    agent_name: str,
     model: str,
     read_only: bool,
-    max_steps: int,
+    max_steps: int | None,
     auto_approve: bool,
     prompt: str | None,
     trace: Path | None,
@@ -121,7 +130,6 @@ def main(
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
-
     console = Console()
 
     def _approve_docker_start(message: str) -> bool:
@@ -141,10 +149,11 @@ def main(
     policy = PermissionPolicy(auto_approve=auto_approve, container_mode=container_mode)
 
     if prompt is not None:
-        agent = CodingAgent(
+        agent = build_agent_from_spec(
+            agent_name,
             model_spec=model,
-            read_only=read_only,
-            max_steps=max_steps,
+            read_only_override=read_only,
+            max_steps_override=max_steps,
             policy=policy,
             approver=None,
             sandbox=sandbox,
@@ -158,10 +167,11 @@ def main(
         sys.exit(code)
 
     approver = None if auto_approve else make_terminal_approver(console, policy)
-    agent = CodingAgent(
+    agent = build_agent_from_spec(
+        agent_name,
         model_spec=model,
-        read_only=read_only,
-        max_steps=max_steps,
+        read_only_override=read_only,
+        max_steps_override=max_steps,
         policy=policy,
         approver=approver,
         sandbox=sandbox,

@@ -11,7 +11,12 @@ class Decision(StrEnum):
     DENY = "deny"
 
 
-READ_ONLY_TOOL_NAMES = {"read_file", "glob_files", "grep_search", "load_skill"}
+READ_ONLY_TOOL_NAMES = {
+    "read_file",
+    "glob_files",
+    "grep_search",
+    "load_skill",
+}
 
 # DANGEROUS_BASH_PATTERNS = [
 #     (re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|~|\$HOME|\*)\b"), "destructive recursive rm"),

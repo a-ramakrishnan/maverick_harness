@@ -6,6 +6,8 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 
+from maverick_harness.agents.catalog import BUILTIN_AGENTS
+from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -65,12 +67,14 @@ async def run_tui(
     console.print(
         Panel.fit(
             f"[bold cyan]Maverick Harness[/bold cyan]\n"
+            f"[dim]Agent:[/dim] {runner.agent.agent_name}   "
             f"[dim]Model:[/dim] {runner.agent.model_spec}   "
             f"[dim]Mode:[/dim] {mode_label}\n"
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
             f"[dim]Approvals:[/dim] {approval_label}\n"
             f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
-            f"[dim]Commands:[/dim] /compact, /clear, /exit   [dim]Pin rule:[/dim] !PIN -> <rule>",
+            f"[dim]Commands:[/dim] /agent <name>, /compact, /clear, /exit   "
+            f"[dim]Pin:[/dim] !PIN -> <rule>",
             border_style="cyan",
         )
     )
@@ -95,6 +99,34 @@ async def run_tui(
             before, after = runner.compact_now()
             console.print(
                 f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens.[/magenta]"
+            )
+            continue
+        if user_input.startswith("/agent"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or parts[1].strip() not in BUILTIN_AGENTS:
+                names = ", ".join(sorted(BUILTIN_AGENTS))
+                console.print(
+                    f"[yellow]Usage: /agent <name>  (available: {names})[/yellow]"
+                )
+                continue
+            new_name = parts[1].strip()
+            approver = (
+                None
+                if runner.agent.policy.auto_approve
+                else make_terminal_approver(console, runner.agent.policy)
+            )
+            runner.agent = build_agent_from_spec(
+                new_name,
+                model_spec=runner.agent.model_spec,
+                read_only_override=read_only,
+                max_steps_override=runner.agent.max_steps,
+                policy=runner.agent.policy,
+                approver=approver,
+                sandbox=runner.agent.sandbox,
+                autonomous=False,
+            )
+            console.print(
+                f"[cyan]Switched active agent to '{new_name}' (fresh context).[/cyan]"
             )
             continue
 
@@ -122,7 +154,7 @@ async def run_tui(
                 console.print(
                     Panel(
                         Markdown(event.text),
-                        title="[bold cyan]maverick[/bold cyan]",
+                        title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
                         subtitle=subtitle,
                         border_style="blue",
                     )
