@@ -5,6 +5,7 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.table import Table
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
@@ -15,6 +16,7 @@ from maverick_harness.harness.events import (
     ToolCallStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.harness.swarm import SwarmRunner, load_swarm_tasks
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
@@ -50,6 +52,71 @@ async def _run_headless(
             exit_code = 1
 
     return exit_code
+
+
+async def _run_swarm_cli(
+    *,
+    swarm_file: Path,
+    model: str,
+    concurrency: int,
+    auto_approve: bool,
+    container_mode: bool,
+    traces_dir: Path | None,
+    swarm_output: Path | None,
+    console: Console,
+) -> int:
+    """Run a batch of SwarmTasks concurrently and render a Rich summary table."""
+    tasks = load_swarm_tasks(swarm_file)
+    console.print(
+        f"[bold cyan]Starting Maverick Swarm:[/bold cyan] "
+        f"{len(tasks)} task(s) • concurrency={concurrency} • model={model}"
+    )
+
+    swarm = SwarmRunner(
+        default_model=model,
+        max_concurrency=concurrency,
+        auto_approve=auto_approve,
+        container_mode=container_mode,
+        traces_dir=traces_dir,
+    )
+    report = await swarm.run_all(tasks)
+
+    table = Table(title="Maverick Swarm Report")
+    table.add_column("Task ID", style="bold")
+    table.add_column("Agent")
+    table.add_column("Status")
+    table.add_column("Steps", justify="right")
+    table.add_column("Tokens (in/out)", justify="right")
+    table.add_column("Time", justify="right")
+    table.add_column("Preview")
+
+    for r in report.results:
+        status_cell = "[green]ok[/green]" if r.status == "ok" else "[red]error[/red]"
+        raw_preview = r.output if r.status == "ok" else r.error
+        preview = raw_preview.replace("\n", " ")[:60]
+        table.add_row(
+            r.task_id,
+            r.agent_name,
+            status_cell,
+            str(r.requests),
+            f"{r.input_tokens:,}/{r.output_tokens:,}",
+            f"{r.duration_seconds:.1f}s",
+            preview,
+        )
+
+    console.print(table)
+    console.print(
+        f"[dim]Summary: {report.succeeded}/{len(report.results)} succeeded • "
+        f"total steps={report.total_requests} • "
+        f"tokens={report.total_input_tokens:,} in / {report.total_output_tokens:,} out[/dim]"
+    )
+
+    if swarm_output is not None:
+        swarm_output.parent.mkdir(parents=True, exist_ok=True)
+        swarm_output.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[dim]Full report written to {swarm_output}[/dim]")
+
+    return 0 if report.failed == 0 else 1
 
 
 @click.command()
@@ -88,7 +155,7 @@ async def _run_headless(
     "--trace",
     type=click.Path(path_type=Path),
     default=None,
-    help="Write a JSONL trajectory log of all HarnessEvents to this path.",
+    help="Write a JSONL trajectory log (or directory of per-task traces for --swarm-file).",
 )
 @click.option(
     "--auto-approve",
@@ -116,6 +183,25 @@ async def _run_headless(
     default=False,
     help="Relax workspace path & sudo guards (ONLY use inside an already-isolated benchmark container).",
 )
+@click.option(
+    "--swarm-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Run a JSON array of SwarmTasks concurrently and exit.",
+)
+@click.option(
+    "--concurrency",
+    default=4,
+    show_default=True,
+    type=int,
+    help="Maximum concurrent workers when using --swarm-file.",
+)
+@click.option(
+    "--swarm-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path to save the full SwarmReport JSON.",
+)
 def main(
     agent_name: str,
     model: str,
@@ -127,10 +213,28 @@ def main(
     sandbox_type: str,
     docker_image: str,
     container_mode: bool,
+    swarm_file: Path | None,
+    concurrency: int,
+    swarm_output: Path | None,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
     console = Console()
+
+    if swarm_file is not None:
+        code = asyncio.run(
+            _run_swarm_cli(
+                swarm_file=swarm_file,
+                model=model,
+                concurrency=concurrency,
+                auto_approve=auto_approve,
+                container_mode=container_mode,
+                traces_dir=trace,
+                swarm_output=swarm_output,
+                console=console,
+            )
+        )
+        sys.exit(code)
 
     def _approve_docker_start(message: str) -> bool:
         ans = (
