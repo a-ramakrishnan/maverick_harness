@@ -1,0 +1,321 @@
+import json
+import re
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+from maverick_harness.agent.factory import DEFAULT_MODEL
+from maverick_harness.harness.swarm import (
+    SAFE_TASK_ID_RE,
+    AgentFactory,
+    SwarmRunner,
+    SwarmTask,
+    SwarmTaskResult,
+)
+from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE
+
+
+class EvalCase(BaseModel):
+    """One declarative evaluation task with composable deterministic checks.
+
+    Note: `verify_command` runs on the host workspace (outside Docker sandboxes);
+    only use trusted eval suites.
+    """
+
+    id: str
+    prompt: str
+    agent_name: str = "explore"
+    model_spec: str | None = None
+    max_steps: int | None = None
+    must_contain: list[str] = Field(default_factory=list)
+    must_not_contain: list[str] = Field(default_factory=list)
+    regex_match: list[str] = Field(default_factory=list)
+    expected_files: list[str] = Field(default_factory=list)
+    verify_command: str | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        if (
+            not value
+            or value in {".", ".."}
+            or ".." in value
+            or not SAFE_TASK_ID_RE.match(value)
+        ):
+            raise ValueError(
+                f"Invalid eval case id '{value}': must match [A-Za-z0-9._-]+ and cannot contain '..' or path separators."
+            )
+        return value
+
+    @field_validator("regex_match")
+    @classmethod
+    def _validate_regexes(cls, patterns: list[str]) -> list[str]:
+        for pattern in patterns:
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise ValueError(f"Invalid regex '{pattern}': {e}") from e
+        return patterns
+
+
+class CheckResult(BaseModel):
+    """Outcome of a single grader assertion."""
+
+    name: str
+    passed: bool
+    detail: str = ""
+
+
+class EvalCaseResult(BaseModel):
+    """Combined execution + grading outcome for one EvalCase."""
+
+    case_id: str
+    model_spec: str
+    passed: bool
+    score: float
+    checks: list[CheckResult]
+    task_result: SwarmTaskResult
+
+
+class EvalReport(BaseModel):
+    """Aggregated evaluation scorecard across an entire suite."""
+
+    suite_name: str
+    model_spec: str
+    results: list[EvalCaseResult]
+
+    @property
+    def total(self) -> int:
+        return len(self.results)
+
+    @property
+    def passed_count(self) -> int:
+        return sum(1 for r in self.results if r.passed)
+
+    @property
+    def pass_rate(self) -> float:
+        return (self.passed_count / self.total) if self.total else 0.0
+
+    @property
+    def mean_score(self) -> float:
+        return (sum(r.score for r in self.results) / self.total) if self.total else 0.0
+
+    @property
+    def total_requests(self) -> int:
+        return sum(r.task_result.requests for r in self.results)
+
+    @property
+    def total_input_tokens(self) -> int:
+        return sum(r.task_result.input_tokens for r in self.results)
+
+    @property
+    def total_output_tokens(self) -> int:
+        return sum(r.task_result.output_tokens for r in self.results)
+
+
+CustomGrader = Callable[[EvalCase, SwarmTaskResult], list[CheckResult]]
+
+
+def grade_case(
+    case: EvalCase,
+    result: SwarmTaskResult,
+    *,
+    default_model: str = DEFAULT_MODEL,
+    workspace: Path | None = None,
+    custom_grader: CustomGrader | None = None,
+) -> EvalCaseResult:
+    """Grade one SwarmTaskResult against an EvalCase's deterministic checks."""
+    root = (workspace or Path.cwd()).resolve()
+    checks: list[CheckResult] = []
+    output_lower = result.output.lower()
+
+    checks.append(
+        CheckResult(
+            name="worker_ok",
+            passed=result.status == "ok",
+            detail="" if result.status == "ok" else result.error,
+        )
+    )
+
+    for needle in case.must_contain:
+        ok = needle.lower() in output_lower
+        checks.append(
+            CheckResult(
+                name=f"must_contain:{needle}",
+                passed=ok,
+                detail="" if ok else f"Missing expected substring '{needle}'",
+            )
+        )
+
+    for forbidden in case.must_not_contain:
+        ok = forbidden.lower() not in output_lower
+        checks.append(
+            CheckResult(
+                name=f"must_not_contain:{forbidden}",
+                passed=ok,
+                detail="" if ok else f"Found forbidden substring '{forbidden}'",
+            )
+        )
+
+    for pattern in case.regex_match:
+        try:
+            ok = bool(re.search(pattern, result.output))
+            detail = "" if ok else f"Regex did not match: {pattern}"
+        except re.error as e:
+            ok = False
+            detail = f"Invalid regex '{pattern}': {e}"
+        checks.append(CheckResult(name=f"regex:{pattern}", passed=ok, detail=detail))
+
+    for rel_path in case.expected_files:
+        target = (root / rel_path).resolve()
+        if not target.is_relative_to(root):
+            checks.append(
+                CheckResult(
+                    name=f"file_exists:{rel_path}",
+                    passed=False,
+                    detail=f"Expected file path escapes workspace: {rel_path}",
+                )
+            )
+            continue
+        ok = target.exists()
+        checks.append(
+            CheckResult(
+                name=f"file_exists:{rel_path}",
+                passed=ok,
+                detail="" if ok else f"Expected file not found: {rel_path}",
+            )
+        )
+
+    if case.verify_command:
+        try:
+            proc = subprocess.run(
+                case.verify_command,
+                shell=True,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            ok = proc.returncode == 0
+            detail = (
+                ""
+                if ok
+                else f"exit={proc.returncode}: {(proc.stderr or proc.stdout)[:200]}"
+            )
+        except subprocess.TimeoutExpired:
+            ok = False
+            detail = "verify_command timed out after 60s"
+        except OSError as e:
+            ok = False
+            detail = f"verify_command failed: {e}"
+        checks.append(CheckResult(name="verify_command", passed=ok, detail=detail))
+
+    if custom_grader is not None:
+        checks.extend(custom_grader(case, result))
+
+    passed_checks = sum(1 for c in checks if c.passed)
+    score = round(passed_checks / len(checks), 4) if checks else 0.0
+    passed = all(c.passed for c in checks)
+
+    return EvalCaseResult(
+        case_id=case.id,
+        model_spec=case.model_spec or default_model,
+        passed=passed,
+        score=score,
+        checks=checks,
+        task_result=result,
+    )
+
+
+def load_eval_suite(path: Path) -> list[EvalCase]:
+    """Load and validate a JSON array of EvalCase objects (safe unique IDs & valid regexes)."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise TypeError(
+            f"Expected a JSON list of eval cases in {path}, got {type(raw).__name__}."
+        )
+    cases = [EvalCase.model_validate(item) for item in raw]
+    seen: set[str] = set()
+    for c in cases:
+        if c.id in seen:
+            raise ValueError(f"Duplicate eval case id: '{c.id}'")
+        seen.add(c.id)
+    return cases
+
+
+class EvalRunner:
+    """Executes an EvalCase suite via SwarmRunner and grades every result."""
+
+    def __init__(
+        self,
+        *,
+        suite_name: str = "maverick-evals",
+        default_model: str = DEFAULT_MODEL,
+        max_concurrency: int = 4,
+        auto_approve: bool = False,
+        container_mode: bool = False,
+        read_only: bool = False,
+        max_steps_override: int | None = None,
+        sandbox_type: Literal["local", "docker"] = "local",
+        docker_image: str = DEFAULT_DOCKER_IMAGE,
+        traces_dir: Path | None = None,
+        workspace: Path | None = None,
+        agent_factory: AgentFactory | None = None,
+        custom_grader: CustomGrader | None = None,
+    ) -> None:
+        self.suite_name = suite_name
+        self.default_model = default_model
+        self.workspace = workspace
+        self.custom_grader = custom_grader
+        self._swarm = SwarmRunner(
+            default_model=default_model,
+            max_concurrency=max_concurrency,
+            auto_approve=auto_approve,
+            container_mode=container_mode,
+            read_only=read_only,
+            max_steps_override=max_steps_override,
+            sandbox_type=sandbox_type,
+            docker_image=docker_image,
+            traces_dir=traces_dir,
+            agent_factory=agent_factory,
+        )
+
+    async def run(self, cases: list[EvalCase]) -> EvalReport:
+        """Run all eval cases in parallel and return a graded EvalReport."""
+        swarm_tasks = [
+            SwarmTask(
+                id=c.id,
+                prompt=c.prompt,
+                agent_name=c.agent_name,
+                model_spec=c.model_spec,
+                max_steps=c.max_steps,
+            )
+            for c in cases
+        ]
+        swarm_report = await self._swarm.run_all(swarm_tasks)
+        graded = [
+            grade_case(
+                case,
+                task_res,
+                default_model=self.default_model,
+                workspace=self.workspace,
+                custom_grader=self.custom_grader,
+            )
+            for case, task_res in zip(cases, swarm_report.results, strict=True)
+        ]
+        used_models = {r.model_spec for r in graded}
+        report_model = (
+            (next(iter(used_models)) if len(used_models) == 1 else "mixed")
+            if used_models
+            else self.default_model
+        )
+
+        return EvalReport(
+            suite_name=self.suite_name,
+            model_spec=report_model,
+            results=graded,
+        )

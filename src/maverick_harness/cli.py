@@ -11,6 +11,7 @@ from rich.table import Table
 from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.evals.runner import EvalRunner, load_eval_suite
 from maverick_harness.harness.events import (
     AssistantReply,
     RunError,
@@ -71,7 +72,6 @@ async def _run_swarm_cli(
     console: Console,
 ) -> int:
     """Run a batch of SwarmTasks concurrently and render a Rich summary table."""
-
     try:
         tasks = load_swarm_tasks(swarm_file)
     except (ValueError, TypeError, OSError) as e:
@@ -143,6 +143,83 @@ async def _run_swarm_cli(
     return 0 if report.failed == 0 else 1
 
 
+async def _run_eval_cli(
+    *,
+    eval_file: Path,
+    model: str,
+    concurrency: int,
+    read_only: bool,
+    max_steps: int | None,
+    auto_approve: bool,
+    container_mode: bool,
+    sandbox_type: Literal["local", "docker"],
+    docker_image: str,
+    traces_dir: Path | None,
+    eval_output: Path | None,
+    console: Console,
+) -> int:
+    """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
+    try:
+        cases = load_eval_suite(eval_file)
+    except (ValueError, TypeError, OSError) as e:
+        click.echo(f"[error] Invalid eval file '{eval_file}': {e}", err=True)
+        return 1
+
+    console.print(
+        f"[bold cyan]Running Maverick Eval Suite:[/bold cyan] "
+        f"{eval_file.name} • {len(cases)} case(s) • concurrency={concurrency} • model={model}"
+    )
+
+    runner = EvalRunner(
+        suite_name=eval_file.stem,
+        default_model=model,
+        max_concurrency=concurrency,
+        auto_approve=auto_approve,
+        container_mode=container_mode,
+        read_only=read_only,
+        max_steps_override=max_steps,
+        sandbox_type=sandbox_type,
+        docker_image=docker_image,
+        traces_dir=traces_dir,
+    )
+    report = await runner.run(cases)
+
+    table = Table(title=f"Eval Scorecard — {report.suite_name}")
+    table.add_column("Case ID", style="bold")
+    table.add_column("Pass")
+    table.add_column("Score", justify="right")
+    table.add_column("Steps", justify="right")
+    table.add_column("Tokens (in/out)", justify="right")
+    table.add_column("Failed Checks")
+
+    for r in report.results:
+        pass_cell = "[green]PASS[/green]" if r.passed else "[red]FAIL[/red]"
+        failed = ", ".join(c.name for c in r.checks if not c.passed) or "-"
+        table.add_row(
+            r.case_id,
+            pass_cell,
+            f"{r.score:.2f}",
+            str(r.task_result.requests),
+            f"{r.task_result.input_tokens:,}/{r.task_result.output_tokens:,}",
+            failed[:60],
+        )
+
+    console.print(table)
+    console.print(
+        f"[bold]Pass rate:[/bold] {report.pass_rate * 100:.1f}% "
+        f"({report.passed_count}/{report.total}) • "
+        f"[bold]Mean score:[/bold] {report.mean_score:.2f} • "
+        f"[dim]tokens={report.total_input_tokens:,} in / {report.total_output_tokens:,} out[/dim]"
+    )
+
+    if eval_output is not None:
+        eval_output.parent.mkdir(parents=True, exist_ok=True)
+        eval_output.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[dim]Eval report written to {eval_output}[/dim]")
+
+    return 0 if report.passed_count == report.total else 1
+
+
 @click.command()
 @click.option(
     "--agent",
@@ -150,7 +227,7 @@ async def _run_swarm_cli(
     type=click.Choice(sorted(BUILTIN_AGENTS)),
     default="build",
     show_default=True,
-    help="Agent persona to run ('build', 'plan', 'explore', or 'reviewer'). Ignored with --swarm-file (tasks default to 'explore').",
+    help="Agent persona to run ('build', 'plan', 'explore', or 'reviewer'). Ignored with --swarm-file/--eval-file.",
 )
 @click.option(
     "--model",
@@ -179,7 +256,7 @@ async def _run_swarm_cli(
     "--trace",
     type=click.Path(path_type=Path),
     default=None,
-    help="Write a JSONL trajectory log (or directory of per-task traces for --swarm-file).",
+    help="Write a JSONL trajectory log (or directory of per-task traces for --swarm-file/--eval-file).",
 )
 @click.option(
     "--auto-approve",
@@ -218,13 +295,25 @@ async def _run_swarm_cli(
     default=4,
     show_default=True,
     type=int,
-    help="Maximum concurrent workers when using --swarm-file.",
+    help="Maximum concurrent workers when using --swarm-file or --eval-file.",
 )
 @click.option(
     "--swarm-output",
     type=click.Path(path_type=Path),
     default=None,
     help="Optional path to save the full SwarmReport JSON.",
+)
+@click.option(
+    "--eval-file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Run a JSON array of graded EvalCases concurrently and print a Scorecard.",
+)
+@click.option(
+    "--eval-output",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional path to save the full EvalReport JSON.",
 )
 def main(
     agent_name: str,
@@ -240,10 +329,45 @@ def main(
     swarm_file: Path | None,
     concurrency: int,
     swarm_output: Path | None,
+    eval_file: Path | None,
+    eval_output: Path | None,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
+    active_modes = [
+        name
+        for name, val in (
+            ("--prompt", prompt),
+            ("--swarm-file", swarm_file),
+            ("--eval-file", eval_file),
+        )
+        if val is not None
+    ]
+    if len(active_modes) > 1:
+        raise click.UsageError(
+            f"Cannot combine {' and '.join(active_modes)}; choose only one mode."
+        )
+
     console = Console()
+
+    if eval_file is not None:
+        code = asyncio.run(
+            _run_eval_cli(
+                eval_file=eval_file,
+                model=model,
+                concurrency=concurrency,
+                read_only=read_only,
+                max_steps=max_steps,
+                auto_approve=auto_approve,
+                container_mode=container_mode,
+                sandbox_type=cast(Literal["local", "docker"], sandbox_type),
+                docker_image=docker_image,
+                traces_dir=trace,
+                eval_output=eval_output,
+                console=console,
+            )
+        )
+        sys.exit(code)
 
     if swarm_file is not None:
         code = asyncio.run(
