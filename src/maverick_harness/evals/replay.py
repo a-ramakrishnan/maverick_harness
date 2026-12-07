@@ -1,0 +1,281 @@
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+from pydantic_ai import Tool
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.evals.runner import EvalCase
+from maverick_harness.harness.events import HarnessEvent
+from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.sandbox.local import LocalSandbox
+
+MUTATING_TOOLS: frozenset[str] = frozenset({"run_bash", "write_file", "edit_file"})
+
+
+def classify_error_message(message: str) -> str:
+    """Single source of truth for classifying RunError messages across replay & Harbor."""
+    lower = message.lower()
+    if "cyber_policy" in lower or "cybersecurity risk" in lower:
+        return "policy_refusal"
+    if "max step limit" in lower:
+        return "max_steps_exceeded"
+    if "doom-loop" in lower:
+        return "doom_loop"
+    return "runtime_error"
+
+
+class TraceAnalysis(BaseModel):
+    """Structured diagnostic summary extracted from a JSONL trace file."""
+
+    prompt: str = ""
+    agent_name: str = ""
+    total_events: int
+    tool_calls: int
+    tool_counts: dict[str, int] = Field(default_factory=dict)
+    compactions: int = 0
+    errors: list[str] = Field(default_factory=list)
+    failure_kind: str = "ok"
+    final_reply: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    requests: int = 0
+
+
+def load_trace(path: Path) -> list[dict[str, Any]]:
+    """Load all JSONL event records from a trace file."""
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
+    """Summarize prompt, tool usage, compactions, tokens, and failure kind for a trace."""
+    prompt = ""
+    agent_name = ""
+    tool_counts: Counter[str] = Counter()
+    errors: list[str] = []
+    compactions = 0
+    final_reply = ""
+    in_tok = out_tok = cache_tok = reqs = 0
+
+    for ev in events:
+        et = ev.get("event_type")
+        if et == "TurnStarted" and not prompt:
+            prompt = str(ev.get("prompt", ""))
+            agent_name = str(ev.get("agent_name", ""))
+        elif et == "ToolCallStarted":
+            tool_counts[str(ev.get("tool_name", "unknown"))] += 1
+        elif et == "ContextCompacted":
+            compactions += 1
+        elif et in {"ToolCallFinished", "RunError", "AssistantReply"}:
+            in_tok = max(in_tok, int(ev.get("input_tokens", 0) or 0))
+            out_tok = max(out_tok, int(ev.get("output_tokens", 0) or 0))
+            cache_tok = max(cache_tok, int(ev.get("cache_read_tokens", 0) or 0))
+            reqs = max(reqs, int(ev.get("requests", 0) or 0))
+            if et == "RunError":
+                errors.append(str(ev.get("message", "")))
+            elif et == "AssistantReply":
+                final_reply = str(ev.get("text", ""))
+
+    if errors:
+        failure_kind = classify_error_message(errors[-1])
+    elif not final_reply:
+        failure_kind = "no_reply"
+    else:
+        failure_kind = "ok"
+
+    return TraceAnalysis(
+        prompt=prompt,
+        agent_name=agent_name,
+        total_events=len(events),
+        tool_calls=sum(tool_counts.values()),
+        tool_counts=dict(tool_counts),
+        compactions=compactions,
+        errors=errors,
+        failure_kind=failure_kind,
+        final_reply=final_reply,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cache_read_tokens=cache_tok,
+        requests=reqs,
+    )
+
+
+def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+    if raw_args is None or raw_args == "":
+        return {}
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"Recorded tool args are not valid JSON: {raw_args!r}"
+            ) from e
+        if not isinstance(parsed, dict):
+            raise TypeError(
+                f"Expected JSON object for tool args, got {type(parsed).__name__}: {raw_args!r}"
+            )
+        return parsed
+    raise TypeError(
+        f"Unsupported recorded tool args type {type(raw_args).__name__}: {raw_args!r}"
+    )
+
+
+def build_replay_model(
+    events: list[dict[str, Any]],
+    *,
+    final_text: str = "Replay completed.",
+) -> FunctionModel:
+    """Create a deterministic FunctionModel that replays every recorded ToolCallStarted."""
+    recorded_calls = [
+        (str(ev["tool_name"]), _parse_tool_args(ev.get("args", "{}")))
+        for ev in events
+        if ev.get("event_type") == "ToolCallStarted"
+    ]
+    step = 0
+
+    def replay_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        if step < len(recorded_calls):
+            tool_name, args = recorded_calls[step]
+            step += 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name=tool_name,
+                        args=args,
+                        tool_call_id=f"replay_{step}",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content=final_text)])
+
+    return FunctionModel(replay_fn)
+
+
+async def replay_trace(
+    trace_path: Path,
+    agent: CodingAgent,
+    *,
+    prompt: str | None = None,
+    allow_local_mutations: bool = False,
+    stub_delegation: bool = True,
+) -> list[HarnessEvent]:
+    """Replay a recorded JSONL trace's tool calls offline through HarnessRunner.
+
+    Safety & determinism guarantees:
+    - Fails fast if the trace invokes tools not registered on `agent`.
+    - Refuses to replay mutating tools (`run_bash`, `write_file`, `edit_file`) on
+      `LocalSandbox` unless `allow_local_mutations=True`. Use `DockerSandbox` for
+      container traces (which may reference absolute paths like `/app/...`); only
+      use `allow_local_mutations=True` for workspace-relative local traces.
+    - Stubs `delegate_task` with recorded outputs (preferring `full_output` over
+      `output_preview`) when `stub_delegation=True` so replays stay offline.
+    - Restores `agent._agent.model` and any stubbed tool in `finally:`.
+    """
+    events = load_trace(trace_path)
+    summary = analyze_trace(events)
+    recorded_tool_names = set(summary.tool_counts.keys())
+
+    tool_registry = agent._agent._function_toolset.tools
+    available_tools = set(tool_registry.keys())
+    if stub_delegation and "delegate_task" in recorded_tool_names:
+        available_tools.add("delegate_task")
+
+    missing = sorted(recorded_tool_names - available_tools)
+    if missing:
+        raise ValueError(
+            f"Cannot replay trace on agent '{agent.agent_name}': missing tools {missing}. "
+            "Use a matching agent profile (e.g. build agent instead of read_only)."
+        )
+
+    mutating_used = sorted(recorded_tool_names & MUTATING_TOOLS)
+    if (
+        mutating_used
+        and isinstance(agent.sandbox, LocalSandbox)
+        and not allow_local_mutations
+    ):
+        raise ValueError(
+            f"Refusing to replay mutating trace ({mutating_used}) on LocalSandbox. "
+            "Use DockerSandbox for container traces, or set allow_local_mutations=True "
+            "only for workspace-relative local traces."
+        )
+
+    replay_prompt = prompt or summary.prompt or "Replay recorded trajectory."
+
+    original_model = agent._agent.model
+    had_delegate_tool = "delegate_task" in tool_registry
+    original_delegate_tool = tool_registry.get("delegate_task")
+
+    if stub_delegation and "delegate_task" in recorded_tool_names:
+        recorded_delegate_outputs = [
+            str(ev.get("full_output") or ev.get("output_preview", ""))
+            for ev in events
+            if ev.get("event_type") == "ToolCallFinished"
+            and ev.get("tool_name") == "delegate_task"
+        ]
+        delegate_idx = 0
+
+        async def _stub_delegate(agent_name: str, task: str) -> str:
+            nonlocal delegate_idx
+            if delegate_idx < len(recorded_delegate_outputs):
+                out = recorded_delegate_outputs[delegate_idx]
+                delegate_idx += 1
+                return out
+            return f"[Replayed stubbed delegate_task({agent_name}): {task[:80]}]"
+
+        tool_registry["delegate_task"] = Tool(
+            _stub_delegate, name="delegate_task", takes_ctx=False
+        )
+
+    try:
+        agent._agent.model = build_replay_model(events)
+        runner = HarnessRunner(agent)
+        return [ev async for ev in runner.run_turn(replay_prompt)]
+    finally:
+        agent._agent.model = original_model
+        if stub_delegation and "delegate_task" in recorded_tool_names:
+            if had_delegate_tool and original_delegate_tool is not None:
+                tool_registry["delegate_task"] = original_delegate_tool
+            else:
+                tool_registry.pop("delegate_task", None)
+
+
+def trace_to_eval_case(
+    *,
+    case_id: str,
+    prompt: str | None = None,
+    trace_events: list[dict[str, Any]] | None = None,
+    agent_name: str | None = None,
+    must_contain: list[str] | None = None,
+    must_not_contain: list[str] | None = None,
+    expected_files: list[str] | None = None,
+    verify_command: str | None = None,
+) -> EvalCase:
+    """Promote a diagnosed failure into a reusable EvalCase for tasks/*.json."""
+    summary = analyze_trace(trace_events) if trace_events else None
+    resolved_prompt = prompt or (summary.prompt if summary else "")
+    if not resolved_prompt:
+        raise ValueError(
+            "Provide `prompt` or `trace_events` containing a TurnStarted event."
+        )
+    resolved_agent = agent_name or (summary.agent_name if summary else "") or "build"
+    return EvalCase(
+        id=case_id,
+        prompt=resolved_prompt,
+        agent_name=resolved_agent,
+        must_contain=must_contain or [],
+        must_not_contain=must_not_contain or [],
+        expected_files=expected_files or [],
+        verify_command=verify_command,
+    )

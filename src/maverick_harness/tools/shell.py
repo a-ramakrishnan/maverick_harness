@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from pathlib import Path
 
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
@@ -21,17 +20,6 @@ def _truncate_head_tail(text: str) -> str:
         + f"\n\n... [{omitted:,} chars omitted from middle] ...\n\n"
         + text[-TAIL_CHARS:]
     )
-
-
-def _resolve_workdir(workdir: str) -> Path | str:
-
-    root = Path.cwd().resolve()
-    target = (root / workdir).resolve()
-    if not target.is_relative_to(root):
-        return f"Error: workdir '{workdir}' escapes workspace root."
-    if not target.exists() or not target.is_dir():
-        return f"Error: workdir does not exist or is not a directory: '{workdir}'."
-    return target
 
 
 def make_bash_tool(sandbox: SandboxBackend) -> Callable[..., str]:

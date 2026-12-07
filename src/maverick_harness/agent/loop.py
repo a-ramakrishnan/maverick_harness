@@ -30,9 +30,13 @@ class CodingAgent:
         tools: list[Callable[..., Any]] | None = None,
         extra_tools: list[Callable[..., Any]] | None = None,
         system_prompt: str | None = None,
-        agent_name: str = "build",
+        agent_name: str | None = None,
     ) -> None:
-        self.agent_name = agent_name
+        self.agent_name = (
+            agent_name
+            if agent_name is not None
+            else ("explore" if read_only else "build")
+        )
         self.model_spec = model_spec
         self.max_steps = max_steps
         self.policy = policy or PermissionPolicy(auto_approve=False)

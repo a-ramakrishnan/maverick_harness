@@ -18,13 +18,6 @@ READ_ONLY_TOOL_NAMES = {
     "load_skill",
 }
 
-# DANGEROUS_BASH_PATTERNS = [
-#     (re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|~|\$HOME|\*)\b"), "destructive recursive rm"),
-#     (re.compile(r"\bsudo\b"), "privilege escalation via sudo"),
-#     (re.compile(r"\b(mkfs|dd\s+if=|shutdown|reboot)\b"), "destructive system command"),
-#     (re.compile(r"(curl|wget)\b.*\|\s*(sh|bash|zsh)\b"), "piping remote script directly into shell"),
-#     (re.compile(r":\(\)\s*\{\s*:\|:&\s*\};:"), "fork bomb"),
-# ]
 ALWAYS_DENY_BASH_PATTERNS = [
     (
         re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|~|\$HOME|\*)(?:\s|$)"),

@@ -1,6 +1,13 @@
 from pydantic import BaseModel
 
 
+class TurnStarted(BaseModel):
+    """Emitted at the beginning of a turn so traces capture the original prompt."""
+
+    prompt: str
+    agent_name: str = "build"
+
+
 class ToolCallStarted(BaseModel):
     tool_name: str
     args: str
@@ -9,6 +16,7 @@ class ToolCallStarted(BaseModel):
 class ToolCallFinished(BaseModel):
     tool_name: str
     output_preview: str
+    full_output: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -43,5 +51,10 @@ class RunError(BaseModel):
 
 
 HarnessEvent = (
-    ToolCallStarted | ToolCallFinished | AssistantReply | ContextCompacted | RunError
+    TurnStarted
+    | ToolCallStarted
+    | ToolCallFinished
+    | AssistantReply
+    | ContextCompacted
+    | RunError
 )

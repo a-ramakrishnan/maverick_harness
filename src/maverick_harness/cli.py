@@ -132,7 +132,9 @@ async def _run_swarm_cli(
     console.print(
         f"[dim]Summary: {report.succeeded}/{len(report.results)} succeeded • "
         f"total steps={report.total_requests} • "
-        f"tokens={report.total_input_tokens:,} in / {report.total_output_tokens:,} out[/dim]"
+        f"tokens={report.total_input_tokens:,} in "
+        f"({report.total_cache_read_tokens:,} cached) / "
+        f"{report.total_output_tokens:,} out[/dim]"
     )
 
     if swarm_output is not None:
@@ -209,7 +211,9 @@ async def _run_eval_cli(
         f"[bold]Pass rate:[/bold] {report.pass_rate * 100:.1f}% "
         f"({report.passed_count}/{report.total}) • "
         f"[bold]Mean score:[/bold] {report.mean_score:.2f} • "
-        f"[dim]tokens={report.total_input_tokens:,} in / {report.total_output_tokens:,} out[/dim]"
+        f"[dim]tokens={report.total_input_tokens:,} in "
+        f"({report.total_cache_read_tokens:,} cached) / "
+        f"{report.total_output_tokens:,} out[/dim]"
     )
 
     if eval_output is not None:
@@ -436,7 +440,13 @@ def main(
     runner = HarnessRunner(agent)
     try:
         asyncio.run(
-            run_tui(runner, read_only=read_only, trace_path=trace, console=console)
+            run_tui(
+                runner,
+                read_only=read_only,
+                max_steps_override=max_steps,
+                trace_path=trace,
+                console=console,
+            )
         )
     finally:
         agent.close()

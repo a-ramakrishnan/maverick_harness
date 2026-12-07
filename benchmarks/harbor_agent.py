@@ -9,6 +9,8 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
+from maverick_harness.evals.replay import classify_error_message
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINER_APP_DIR = "/opt/maverick"
 CONTAINER_BIN = f"{CONTAINER_APP_DIR}/.venv/bin/maverick-harness"
@@ -49,15 +51,7 @@ def extract_trace_summary(trace_path: Path) -> dict[str, Any] | None:
                 reqs = max(reqs, ev_reqs)
 
         if et == "RunError":
-            msg = str(ev.get("message", "")).lower()
-            if "cyber_policy" in msg or "cybersecurity risk" in msg:
-                error_kind = "policy_refusal"
-            elif "max step limit" in msg:
-                error_kind = "max_steps_exceeded"
-            elif "doom-loop" in msg:
-                error_kind = "doom_loop"
-            else:
-                error_kind = "runtime_error"
+            error_kind = classify_error_message(str(ev.get("message", "")))
 
     if not saw_usage and error_kind is None:
         return None

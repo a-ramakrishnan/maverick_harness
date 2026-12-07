@@ -1,7 +1,7 @@
 [project]
 name = "maverick-harness"
 version = "0.1.0"
-description = "Add your description here"
+description = "Maverick Harness — a domain-agnostic coding agent harness built from scratch."
 readme = "README.md"
 authors = [
     { name = "aramkris", email = "aramkris@live.com" }

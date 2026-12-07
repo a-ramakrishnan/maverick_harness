@@ -53,6 +53,7 @@ async def run_tui(
     runner: HarnessRunner,
     *,
     read_only: bool = False,
+    max_steps_override: int | None = None,
     trace_path: Path | None = None,
     console: Console | None = None,
 ) -> None:
@@ -119,14 +120,15 @@ async def run_tui(
                 new_name,
                 model_spec=runner.agent.model_spec,
                 read_only_override=read_only,
-                max_steps_override=runner.agent.max_steps,
+                max_steps_override=max_steps_override,
                 policy=runner.agent.policy,
                 approver=approver,
                 sandbox=runner.agent.sandbox,
                 autonomous=False,
             )
             console.print(
-                f"[cyan]Switched active agent to '{new_name}' (fresh context).[/cyan]"
+                f"[cyan]Switched active agent to '{new_name}' "
+                f"(max_steps={runner.agent.max_steps}, fresh context).[/cyan]"
             )
             continue
 

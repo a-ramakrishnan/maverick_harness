@@ -57,6 +57,7 @@ class SwarmTaskResult(BaseModel):
     requests: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
     duration_seconds: float = 0.0
     trace_path: str | None = None
 
@@ -85,6 +86,10 @@ class SwarmReport(BaseModel):
     @property
     def total_output_tokens(self) -> int:
         return sum(r.output_tokens for r in self.results)
+
+    @property
+    def total_cache_read_tokens(self) -> int:
+        return sum(r.cache_read_tokens for r in self.results)
 
 
 AgentFactory = Callable[[SwarmTask], CodingAgent]
@@ -175,7 +180,7 @@ class SwarmRunner:
 
                 reply: AssistantReply | None = None
                 errors: list[str] = []
-                err_in = err_out = err_req = 0
+                err_in = err_out = err_cache = err_req = 0
 
                 async for event in runner.run_turn(task.prompt):
                     if tracer is not None:
@@ -186,6 +191,7 @@ class SwarmRunner:
                         errors.append(event.message)
                         err_in = max(err_in, event.input_tokens)
                         err_out = max(err_out, event.output_tokens)
+                        err_cache = max(err_cache, event.cache_read_tokens)
                         err_req = max(err_req, event.requests)
 
                 elapsed = round(time.monotonic() - start, 3)
@@ -198,6 +204,7 @@ class SwarmRunner:
                         requests=err_req,
                         input_tokens=err_in,
                         output_tokens=err_out,
+                        cache_read_tokens=err_cache,
                         duration_seconds=elapsed,
                         trace_path=str(trace_file) if trace_file else None,
                     )
@@ -210,6 +217,7 @@ class SwarmRunner:
                     requests=reply.requests,
                     input_tokens=reply.input_tokens,
                     output_tokens=reply.output_tokens,
+                    cache_read_tokens=reply.cache_read_tokens,
                     duration_seconds=elapsed,
                     trace_path=str(trace_file) if trace_file else None,
                 )

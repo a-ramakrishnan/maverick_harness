@@ -24,6 +24,7 @@ from maverick_harness.harness.events import (
     RunError,
     ToolCallFinished,
     ToolCallStarted,
+    TurnStarted,
 )
 
 MAX_IDENTICAL_TOOL_CALLS = 3
@@ -58,6 +59,8 @@ class HarnessRunner:
             recent_calls: list[tuple[str, str]] = []
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
 
+            yield TurnStarted(prompt=user_prompt, agent_name=self.agent.agent_name)
+
             try:
                 async with self.agent._agent.iter(
                     user_prompt,
@@ -87,7 +90,7 @@ class HarnessRunner:
                                     if isinstance(event, FunctionToolCallEvent):
                                         sig = (
                                             event.part.tool_name,
-                                            str(event.part.args),
+                                            event.part.args_as_json_str(),
                                         )
                                         recent_calls.append(sig)
                                         if (
@@ -135,6 +138,12 @@ class HarnessRunner:
                                         yield ToolCallFinished(
                                             tool_name=event.part.tool_name,
                                             output_preview=preview,
+                                            full_output=(
+                                                content
+                                                if event.part.tool_name
+                                                == "delegate_task"
+                                                else None
+                                            ),
                                             input_tokens=in_t,
                                             output_tokens=out_t,
                                             cache_read_tokens=cache_t,

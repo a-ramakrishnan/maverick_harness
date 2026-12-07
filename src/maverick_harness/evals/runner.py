@@ -115,6 +115,10 @@ class EvalReport(BaseModel):
     def total_output_tokens(self) -> int:
         return sum(r.task_result.output_tokens for r in self.results)
 
+    @property
+    def total_cache_read_tokens(self) -> int:
+        return sum(r.task_result.cache_read_tokens for r in self.results)
+
 
 CustomGrader = Callable[[EvalCase, SwarmTaskResult], list[CheckResult]]
 
