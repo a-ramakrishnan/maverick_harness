@@ -41,11 +41,12 @@ class HarnessRunner:
         self._lock = asyncio.Lock()
         self.max_context_tokens = max_context_tokens
 
-    def _total_usage(self, run_usage: RunUsage) -> tuple[int, int, int]:
-        sub_in, sub_out, sub_req = self.agent.subagent_usage
+    def _total_usage(self, run_usage: RunUsage) -> tuple[int, int, int, int]:
+        sub_in, sub_out, sub_cache, sub_req = self.agent.subagent_usage
         return (
             (run_usage.input_tokens or 0) + sub_in,
             (run_usage.output_tokens or 0) + sub_out,
+            (run_usage.cache_read_tokens or 0) + sub_cache,
             (run_usage.requests or 0) + sub_req,
         )
 
@@ -55,7 +56,7 @@ class HarnessRunner:
             limits = UsageLimits(request_limit=self.agent.max_steps)
             run_usage = RunUsage()
             recent_calls: list[tuple[str, str]] = []
-            self.agent.subagent_usage[:] = [0, 0, 0]
+            self.agent.subagent_usage[:] = [0, 0, 0, 0]
 
             try:
                 async with self.agent._agent.iter(
@@ -101,8 +102,8 @@ class HarnessRunner:
                                             )
                                             == 1
                                         ):
-                                            in_t, out_t, reqs = self._total_usage(
-                                                run_usage
+                                            in_t, out_t, cache_t, reqs = (
+                                                self._total_usage(run_usage)
                                             )
                                             yield RunError(
                                                 message=(
@@ -112,6 +113,7 @@ class HarnessRunner:
                                                 ),
                                                 input_tokens=in_t,
                                                 output_tokens=out_t,
+                                                cache_read_tokens=cache_t,
                                                 requests=reqs,
                                             )
                                             return
@@ -127,35 +129,45 @@ class HarnessRunner:
                                             if len(content) > 200
                                             else content
                                         )
+                                        in_t, out_t, cache_t, reqs = self._total_usage(
+                                            run_usage
+                                        )
                                         yield ToolCallFinished(
                                             tool_name=event.part.tool_name,
                                             output_preview=preview,
+                                            input_tokens=in_t,
+                                            output_tokens=out_t,
+                                            cache_read_tokens=cache_t,
+                                            requests=reqs,
                                         )
 
                 if run.result is not None:
                     self.agent.message_history = run.result.all_messages()
-                    in_t, out_t, reqs = self._total_usage(run_usage)
+                    in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                     yield AssistantReply(
                         text=str(run.result.output),
                         input_tokens=in_t,
                         output_tokens=out_t,
+                        cache_read_tokens=cache_t,
                         requests=reqs,
                     )
 
             except UsageLimitExceeded:
-                in_t, out_t, reqs = self._total_usage(run_usage)
+                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                 yield RunError(
                     message=f"Reached max step limit ({self.agent.max_steps}).",
                     input_tokens=in_t,
                     output_tokens=out_t,
+                    cache_read_tokens=cache_t,
                     requests=reqs,
                 )
             except Exception as e:  # noqa: BLE001
-                in_t, out_t, reqs = self._total_usage(run_usage)
+                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                 yield RunError(
                     message=str(e),
                     input_tokens=in_t,
                     output_tokens=out_t,
+                    cache_read_tokens=cache_t,
                     requests=reqs,
                 )
 

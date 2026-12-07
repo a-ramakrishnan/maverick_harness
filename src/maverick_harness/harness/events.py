@@ -9,6 +9,10 @@ class ToolCallStarted(BaseModel):
 class ToolCallFinished(BaseModel):
     tool_name: str
     output_preview: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    requests: int = 0
 
 
 class AssistantReply(BaseModel):
@@ -17,6 +21,7 @@ class AssistantReply(BaseModel):
     text: str
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
     requests: int = 0
 
 
@@ -33,6 +38,7 @@ class RunError(BaseModel):
     message: str
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read_tokens: int = 0
     requests: int = 0
 
 

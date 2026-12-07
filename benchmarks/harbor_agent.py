@@ -1,6 +1,8 @@
+import json
 import os
 import shlex
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 from harbor.agents.base import BaseAgent
@@ -10,6 +12,63 @@ from harbor.models.agent.context import AgentContext
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINER_APP_DIR = "/opt/maverick"
 CONTAINER_BIN = f"{CONTAINER_APP_DIR}/.venv/bin/maverick-harness"
+
+
+def extract_trace_summary(trace_path: Path) -> dict[str, Any] | None:
+    """Extract usage & refusal metadata from a Maverick JSONL trace.
+
+    Returns None when the trace is missing or contains no usage metrics
+    (so Harbor leaves token fields as None/unknown instead of misleading 0).
+    """
+    if not trace_path.exists():
+        return None
+
+    in_tok = out_tok = cache_tok = reqs = 0
+    saw_usage = False
+    error_kind: str | None = None
+
+    for line in trace_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        et = ev.get("event_type")
+        if et in {"ToolCallFinished", "AssistantReply", "RunError"}:
+            ev_in = int(ev.get("input_tokens", 0) or 0)
+            ev_out = int(ev.get("output_tokens", 0) or 0)
+            ev_cache = int(ev.get("cache_read_tokens", 0) or 0)
+            ev_reqs = int(ev.get("requests", 0) or 0)
+            if ev_in or ev_out or ev_reqs:
+                saw_usage = True
+                in_tok = max(in_tok, ev_in)
+                out_tok = max(out_tok, ev_out)
+                cache_tok = max(cache_tok, ev_cache)
+                reqs = max(reqs, ev_reqs)
+
+        if et == "RunError":
+            msg = str(ev.get("message", "")).lower()
+            if "cyber_policy" in msg or "cybersecurity risk" in msg:
+                error_kind = "policy_refusal"
+            elif "max step limit" in msg:
+                error_kind = "max_steps_exceeded"
+            elif "doom-loop" in msg:
+                error_kind = "doom_loop"
+            else:
+                error_kind = "runtime_error"
+
+    if not saw_usage and error_kind is None:
+        return None
+
+    return {
+        "n_input_tokens": in_tok if saw_usage else None,
+        "n_output_tokens": out_tok if saw_usage else None,
+        "n_cache_tokens": cache_tok if saw_usage else None,
+        "requests": reqs if saw_usage else None,
+        "error_kind": error_kind,
+    }
 
 
 class MaverickHarborAgent(BaseAgent):
@@ -23,7 +82,7 @@ class MaverickHarborAgent(BaseAgent):
         return "0.1.0"
 
     def _resolve_model_spec(self) -> str:
-        """Convert Harbor's 'openai/gpt-6.1-terra' → 'openai:gpt-6.1-terra'."""
+        """Convert Harbor's 'openai/gpt-6.1-terra' into Maverick's 'openai:gpt-6.1-terra'."""
         if not self.model_name:
             return "openai:gpt-6.1-terra"
         if ":" in self.model_name:
@@ -87,15 +146,13 @@ class MaverickHarborAgent(BaseAgent):
         model_spec = self._resolve_model_spec()
         cmd = (
             f"{CONTAINER_BIN} "
-            f"--container-mode --auto-approve --max-steps 50 "
+            f"--container-mode --auto-approve --max-steps 80 "
             f"--model {shlex.quote(model_spec)} "
             f"--trace {shlex.quote(trace_file)} "
             f"--prompt {shlex.quote(instruction)}"
         )
 
-        res = await environment.exec(cmd, env=env_vars, timeout_sec=600)
-
-        # Persist raw stdout/stderr alongside Harbor's trial logs for easy debugging
+        res = await environment.exec(cmd, env=env_vars, timeout_sec=900)
         log_path = self.logs_dir / "maverick_run.log"
         log_path.write_text(
             f"return_code: {res.return_code}\n\n"
@@ -103,3 +160,21 @@ class MaverickHarborAgent(BaseAgent):
             f"--- STDERR ---\n{res.stderr or ''}\n",
             encoding="utf-8",
         )
+
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        """Populate Harbor's AgentContext after logs are synced back (local & cloud safe)."""
+        summary = extract_trace_summary(self.logs_dir / "maverick_trace.jsonl")
+        if summary is None:
+            return
+        context.n_input_tokens = summary["n_input_tokens"]
+        context.n_output_tokens = summary["n_output_tokens"]
+        context.n_cache_tokens = summary["n_cache_tokens"]
+        meta: dict[str, Any] = {
+            **(context.metadata or {}),
+            "model_spec": self._resolve_model_spec(),
+        }
+        if summary["requests"] is not None:
+            meta["requests"] = summary["requests"]
+        if summary["error_kind"] is not None:
+            meta["error_kind"] = summary["error_kind"]
+        context.metadata = meta

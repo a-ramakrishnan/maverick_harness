@@ -37,8 +37,8 @@ class CodingAgent:
         self.max_steps = max_steps
         self.policy = policy or PermissionPolicy(auto_approve=False)
         self.message_history: list[ModelMessage] = []
-        self.last_usage: tuple[int, int, int] = (0, 0, 0)
-        self.subagent_usage: list[int] = [0, 0, 0]
+        self.last_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.subagent_usage: list[int] = [0, 0, 0, 0]
         self.sandbox: SandboxBackend = sandbox or LocalSandbox()
 
         instructions = (
@@ -85,6 +85,7 @@ class CodingAgent:
             self.last_usage = (
                 run_usage.input_tokens or 0,
                 run_usage.output_tokens or 0,
+                run_usage.cache_read_tokens or 0,
                 run_usage.requests or 0,
             )
 
@@ -107,6 +108,7 @@ class CodingAgent:
             self.last_usage = (
                 run_usage.input_tokens or 0,
                 run_usage.output_tokens or 0,
+                run_usage.cache_read_tokens or 0,
                 run_usage.requests or 0,
             )
 

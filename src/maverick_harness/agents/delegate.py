@@ -23,7 +23,7 @@ def make_delegate_tool(
     sandbox: SandboxBackend | None = None,
     container_mode: bool = False,
     allow_mutating_subagents: bool = False,
-    on_usage: Callable[[int, int, int], None] | None = None,
+    on_usage: Callable[[int, int, int, int], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
     """Create an async `delegate_task(agent_name, task)` tool bound to a catalog & runtime config."""
 
@@ -120,12 +120,13 @@ def build_agent_from_spec(
         f"Role instructions ({spec.name}):\n{spec.role_instructions}",
     ]
 
-    sub_usage = [0, 0, 0]
+    sub_usage = [0, 0, 0, 0]
 
-    def _record_sub_usage(in_tok: int, out_tok: int, reqs: int) -> None:
+    def _record_sub_usage(in_tok: int, out_tok: int, cache_tok: int, reqs: int) -> None:
         sub_usage[0] += in_tok
         sub_usage[1] += out_tok
-        sub_usage[2] += reqs
+        sub_usage[2] += cache_tok
+        sub_usage[3] += reqs
 
     extra_tools: list[Callable[..., Any]] = []
     if spec.can_delegate and not effective_read_only:
