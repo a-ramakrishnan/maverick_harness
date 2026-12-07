@@ -80,7 +80,7 @@ def test_domain_agnostic_agent_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
 
     policy = PermissionPolicy(auto_approve=False, read_only_tools={"get_quote"})
     agent = CodingAgent(
-        model_spec="openai:gpt-5-mini",
+        model_spec="openai:gpt-6.1-terra",
         tools=[get_quote],
         system_prompt="You are a financial research assistant.",
         policy=policy,
@@ -91,7 +91,7 @@ def test_domain_agnostic_agent_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_harness_runner_exposes_core_methods(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
-    runner = HarnessRunner(CodingAgent(model_spec="openai:gpt-5-mini"))
+    runner = HarnessRunner(CodingAgent(model_spec="openai:gpt-6.1-terra"))
     assert callable(runner.run_turn)
     assert callable(runner.compact_now)
     assert callable(runner.reset)
@@ -129,7 +129,7 @@ def test_runner_mid_turn_compaction_end_to_end(
             )
         return ModelResponse(parts=[TextPart(content="Finished reading.")])
 
-    agent = CodingAgent(model_spec="openai:gpt-5-mini", read_only=True, max_steps=15)
+    agent = CodingAgent(model_spec="openai:gpt-6.1-terra", read_only=True, max_steps=15)
     agent._agent.model = FunctionModel(fake_model)
 
     runner = HarnessRunner(agent, max_context_tokens=800)

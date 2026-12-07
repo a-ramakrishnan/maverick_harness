@@ -2,6 +2,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from typing import Literal, cast
 
 import click
 from rich.console import Console
@@ -59,24 +60,47 @@ async def _run_swarm_cli(
     swarm_file: Path,
     model: str,
     concurrency: int,
+    read_only: bool,
+    max_steps: int | None,
     auto_approve: bool,
     container_mode: bool,
+    sandbox_type: Literal["local", "docker"],
+    docker_image: str,
     traces_dir: Path | None,
     swarm_output: Path | None,
     console: Console,
 ) -> int:
     """Run a batch of SwarmTasks concurrently and render a Rich summary table."""
-    tasks = load_swarm_tasks(swarm_file)
+
+    try:
+        tasks = load_swarm_tasks(swarm_file)
+    except (ValueError, TypeError, OSError) as e:
+        click.echo(f"[error] Invalid swarm file '{swarm_file}': {e}", err=True)
+        return 1
+
     console.print(
         f"[bold cyan]Starting Maverick Swarm:[/bold cyan] "
-        f"{len(tasks)} task(s) • concurrency={concurrency} • model={model}"
+        f"{len(tasks)} task(s) • concurrency={concurrency} • "
+        f"sandbox={sandbox_type} • model={model}"
     )
+
+    mutating_count = sum(1 for t in tasks if t.agent_name == "build")
+    if mutating_count > 1 and not read_only and concurrency > 1:
+        console.print(
+            "[yellow]Warning: multiple 'build' tasks share one workspace when concurrency > 1 "
+            "(including with --sandbox docker, which mounts the same workspace directory); "
+            "use --concurrency 1 or read-only agents to avoid file clashes.[/yellow]"
+        )
 
     swarm = SwarmRunner(
         default_model=model,
         max_concurrency=concurrency,
         auto_approve=auto_approve,
         container_mode=container_mode,
+        read_only=read_only,
+        max_steps_override=max_steps,
+        sandbox_type=sandbox_type,
+        docker_image=docker_image,
         traces_dir=traces_dir,
     )
     report = await swarm.run_all(tasks)
@@ -126,7 +150,7 @@ async def _run_swarm_cli(
     type=click.Choice(sorted(BUILTIN_AGENTS)),
     default="build",
     show_default=True,
-    help="Agent persona to run ('build', 'plan', 'explore', or 'reviewer').",
+    help="Agent persona to run ('build', 'plan', 'explore', or 'reviewer'). Ignored with --swarm-file (tasks default to 'explore').",
 )
 @click.option(
     "--model",
@@ -227,8 +251,12 @@ def main(
                 swarm_file=swarm_file,
                 model=model,
                 concurrency=concurrency,
+                read_only=read_only,
+                max_steps=max_steps,
                 auto_approve=auto_approve,
                 container_mode=container_mode,
+                sandbox_type=cast(Literal["local", "docker"], sandbox_type),
+                docker_image=docker_image,
                 traces_dir=trace,
                 swarm_output=swarm_output,
                 console=console,

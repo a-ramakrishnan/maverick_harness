@@ -23,7 +23,7 @@ class MaverickHarborAgent(BaseAgent):
         return "0.1.0"
 
     def _resolve_model_spec(self) -> str:
-        """Convert Harbor's 'openai/gpt-5-mini' into Maverick's 'openai:gpt-5-mini'."""
+        """Convert Harbor's 'openai/gpt-6.1-terra' → 'openai:gpt-6.1-terra'."""
         if not self.model_name:
             return "openai:gpt-6.1-terra"
         if ":" in self.model_name:

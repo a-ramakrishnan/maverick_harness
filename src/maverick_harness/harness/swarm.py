@@ -1,11 +1,12 @@
 import asyncio
 import json
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agent.loop import CodingAgent
@@ -14,6 +15,11 @@ from maverick_harness.harness.events import AssistantReply, RunError
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.sandbox.base import SandboxBackend
+from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
+from maverick_harness.sandbox.local import LocalSandbox
+
+SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class SwarmTask(BaseModel):
@@ -24,6 +30,20 @@ class SwarmTask(BaseModel):
     agent_name: str = "explore"
     model_spec: str | None = None
     max_steps: int | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        if (
+            not value
+            or value in {".", ".."}
+            or ".." in value
+            or not SAFE_TASK_ID_RE.match(value)
+        ):
+            raise ValueError(
+                f"Invalid task id '{value}': must match [A-Za-z0-9._-]+ and cannot contain '..' or path separators."
+            )
+        return value
 
 
 class SwarmTaskResult(BaseModel):
@@ -70,8 +90,20 @@ class SwarmReport(BaseModel):
 AgentFactory = Callable[[SwarmTask], CodingAgent]
 
 
+def _ensure_unique_ids(tasks: list[SwarmTask]) -> None:
+    seen: set[str] = set()
+    for task in tasks:
+        if task.id in seen:
+            raise ValueError(f"Duplicate swarm task id: '{task.id}'")
+        seen.add(task.id)
+
+
 class SwarmRunner:
-    """Runs multiple independent SwarmTasks concurrently with bounded parallelism."""
+    """Runs multiple independent SwarmTasks concurrently with bounded parallelism.
+
+    Note: Concurrent mutating tasks (e.g. multiple `build` workers) share the workspace;
+    use `explore`/`plan`/`reviewer` (read-only) or `max_concurrency=1` for writing tasks.
+    """
 
     def __init__(
         self,
@@ -80,6 +112,10 @@ class SwarmRunner:
         max_concurrency: int = 4,
         auto_approve: bool = False,
         container_mode: bool = False,
+        read_only: bool = False,
+        max_steps_override: int | None = None,
+        sandbox_type: Literal["local", "docker"] = "local",
+        docker_image: str = DEFAULT_DOCKER_IMAGE,
         traces_dir: Path | None = None,
         agent_factory: AgentFactory | None = None,
     ) -> None:
@@ -87,20 +123,34 @@ class SwarmRunner:
         self.max_concurrency = max(1, max_concurrency)
         self.auto_approve = auto_approve
         self.container_mode = container_mode
+        self.read_only = read_only
+        self.max_steps_override = max_steps_override
+        self.sandbox_type = sandbox_type
+        self.docker_image = docker_image
         self.traces_dir = traces_dir
         self._agent_factory = agent_factory or self._default_agent_factory
 
     def _default_agent_factory(self, task: SwarmTask) -> CodingAgent:
+        sandbox: SandboxBackend = (
+            DockerSandbox(image=self.docker_image)
+            if self.sandbox_type == "docker"
+            else LocalSandbox(allow_outside_workspace=self.container_mode)
+        )
         policy = PermissionPolicy(
             auto_approve=self.auto_approve,
             container_mode=self.container_mode,
         )
+        effective_steps = (
+            task.max_steps if task.max_steps is not None else self.max_steps_override
+        )
         return build_agent_from_spec(
             task.agent_name,
             model_spec=task.model_spec or self.default_model,
-            max_steps_override=task.max_steps,
+            read_only_override=self.read_only,
+            max_steps_override=effective_steps,
             policy=policy,
             approver=None,
+            sandbox=sandbox,
             autonomous=True,
         )
 
@@ -125,6 +175,7 @@ class SwarmRunner:
 
                 reply: AssistantReply | None = None
                 errors: list[str] = []
+                err_in = err_out = err_req = 0
 
                 async for event in runner.run_turn(task.prompt):
                     if tracer is not None:
@@ -133,6 +184,9 @@ class SwarmRunner:
                         reply = event
                     elif isinstance(event, RunError):
                         errors.append(event.message)
+                        err_in = max(err_in, event.input_tokens)
+                        err_out = max(err_out, event.output_tokens)
+                        err_req = max(err_req, event.requests)
 
                 elapsed = round(time.monotonic() - start, 3)
                 if errors or reply is None:
@@ -141,6 +195,9 @@ class SwarmRunner:
                         agent_name=task.agent_name,
                         status="error",
                         error="; ".join(errors) or "No reply produced.",
+                        requests=err_req,
+                        input_tokens=err_in,
+                        output_tokens=err_out,
                         duration_seconds=elapsed,
                         trace_path=str(trace_file) if trace_file else None,
                     )
@@ -172,6 +229,7 @@ class SwarmRunner:
 
     async def run_all(self, tasks: list[SwarmTask]) -> SwarmReport:
         """Execute all tasks concurrently (up to max_concurrency) and return a SwarmReport."""
+        _ensure_unique_ids(tasks)
         semaphore = asyncio.Semaphore(self.max_concurrency)
         results = await asyncio.gather(
             *(self._run_one(task, semaphore) for task in tasks)
@@ -180,10 +238,12 @@ class SwarmRunner:
 
 
 def load_swarm_tasks(path: Path) -> list[SwarmTask]:
-    """Load and validate a JSON array of SwarmTask objects from disk."""
+    """Load and validate a JSON array of SwarmTask objects (unique, safe IDs)."""
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         raise TypeError(
             f"Expected a JSON list of tasks in {path}, got {type(raw).__name__}."
         )
-    return [SwarmTask.model_validate(item) for item in raw]
+    tasks = [SwarmTask.model_validate(item) for item in raw]
+    _ensure_unique_ids(tasks)
+    return tasks

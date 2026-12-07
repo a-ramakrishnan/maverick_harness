@@ -8,6 +8,7 @@ from pydantic_ai import (
     UsageLimitExceeded,
     UsageLimits,
 )
+from pydantic_ai.usage import RunUsage
 
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.context.compaction import (
@@ -40,10 +41,19 @@ class HarnessRunner:
         self._lock = asyncio.Lock()
         self.max_context_tokens = max_context_tokens
 
+    def _total_usage(self, run_usage: RunUsage) -> tuple[int, int, int]:
+        sub_in, sub_out, sub_req = self.agent.subagent_usage
+        return (
+            (run_usage.input_tokens or 0) + sub_in,
+            (run_usage.output_tokens or 0) + sub_out,
+            (run_usage.requests or 0) + sub_req,
+        )
+
     async def run_turn(self, user_prompt: str) -> AsyncIterator[HarnessEvent]:
         """Run one user turn and yield live tool & reply events."""
         async with self._lock:
             limits = UsageLimits(request_limit=self.agent.max_steps)
+            run_usage = RunUsage()
             recent_calls: list[tuple[str, str]] = []
             self.agent.subagent_usage[:] = [0, 0, 0]
 
@@ -52,6 +62,7 @@ class HarnessRunner:
                     user_prompt,
                     message_history=self.agent.message_history,
                     usage_limits=limits,
+                    usage=run_usage,
                 ) as run:
                     async for node in run:
                         if Agent.is_model_request_node(node):
@@ -90,12 +101,18 @@ class HarnessRunner:
                                             )
                                             == 1
                                         ):
+                                            in_t, out_t, reqs = self._total_usage(
+                                                run_usage
+                                            )
                                             yield RunError(
                                                 message=(
                                                     f"Doom-loop detected: '{sig[0]}' was called "
                                                     f"{MAX_IDENTICAL_TOOL_CALLS} times in a row with "
                                                     "identical arguments."
-                                                )
+                                                ),
+                                                input_tokens=in_t,
+                                                output_tokens=out_t,
+                                                requests=reqs,
                                             )
                                             return
 
@@ -117,22 +134,30 @@ class HarnessRunner:
 
                 if run.result is not None:
                     self.agent.message_history = run.result.all_messages()
-                    usage = run.result.usage
-                    sub_in, sub_out, sub_req = self.agent.subagent_usage
+                    in_t, out_t, reqs = self._total_usage(run_usage)
                     yield AssistantReply(
                         text=str(run.result.output),
-                        input_tokens=(getattr(usage, "input_tokens", 0) or 0) + sub_in,
-                        output_tokens=(getattr(usage, "output_tokens", 0) or 0)
-                        + sub_out,
-                        requests=(getattr(usage, "requests", 0) or 0) + sub_req,
+                        input_tokens=in_t,
+                        output_tokens=out_t,
+                        requests=reqs,
                     )
 
             except UsageLimitExceeded:
+                in_t, out_t, reqs = self._total_usage(run_usage)
                 yield RunError(
-                    message=f"Reached max step limit ({self.agent.max_steps})."
+                    message=f"Reached max step limit ({self.agent.max_steps}).",
+                    input_tokens=in_t,
+                    output_tokens=out_t,
+                    requests=reqs,
                 )
             except Exception as e:  # noqa: BLE001
-                yield RunError(message=str(e))
+                in_t, out_t, reqs = self._total_usage(run_usage)
+                yield RunError(
+                    message=str(e),
+                    input_tokens=in_t,
+                    output_tokens=out_t,
+                    requests=reqs,
+                )
 
     def compact_now(self) -> tuple[int, int]:
         """Manually compact stored conversation history. Returns (before_tokens, after_tokens)."""

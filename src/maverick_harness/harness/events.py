@@ -31,6 +31,9 @@ class ContextCompacted(BaseModel):
 
 class RunError(BaseModel):
     message: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    requests: int = 0
 
 
 HarnessEvent = (

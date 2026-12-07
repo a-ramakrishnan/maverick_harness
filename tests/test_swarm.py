@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from maverick_harness.agent.loop import CodingAgent
@@ -138,3 +138,61 @@ def test_load_swarm_tasks_parses_and_validates_json(tmp_path: Path) -> None:
     bad.write_text('{"not": "a list"}', encoding="utf-8")
     with pytest.raises(TypeError, match="Expected a JSON list"):
         load_swarm_tasks(bad)
+
+
+def test_swarm_counts_usage_when_task_hits_step_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task hitting its 5-step limit must still report all 5 requests in SwarmReport."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    (tmp_path / "f.txt").write_text("hi\n", encoding="utf-8")
+
+    step = 0
+
+    def looping_model(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="read_file",
+                    args={"path": "f.txt", "start_line": 1, "end_line": step},
+                    tool_call_id=f"c_{step}",
+                )
+            ]
+        )
+
+    def make_agent(task: SwarmTask) -> CodingAgent:
+        agent = CodingAgent(
+            model_spec="openai:gpt-6.1-terra",
+            read_only=True,
+            max_steps=task.max_steps or 5,
+        )
+        agent._agent.model = FunctionModel(looping_model)
+        return agent
+
+    swarm = SwarmRunner(max_concurrency=1, agent_factory=make_agent)
+    report = asyncio.run(
+        swarm.run_all([SwarmTask(id="lim", prompt="loop", max_steps=5)])
+    )
+
+    assert report.failed == 1
+    assert report.results[0].status == "error"
+    assert report.results[0].requests == 5
+    assert report.total_requests == 5
+
+
+def test_swarm_rejects_duplicate_and_unsafe_task_ids(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Invalid task id"):
+        SwarmTask(id="../escape", prompt="bad")
+    with pytest.raises(ValueError, match="Invalid task id"):
+        SwarmTask(id="a/b", prompt="bad")
+
+    dup_file = tmp_path / "dup.json"
+    dup_file.write_text(
+        json.dumps([{"id": "dup", "prompt": "one"}, {"id": "dup", "prompt": "two"}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate swarm task id: 'dup'"):
+        load_swarm_tasks(dup_file)

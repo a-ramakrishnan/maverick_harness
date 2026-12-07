@@ -102,7 +102,7 @@ uv run maverick-harness --container-mode --auto-approve --max-steps 50 --prompt 
 
 3. **Agent, Context & Tool Registration (`agent/loop.py` -> `CodingAgent.__init__`)**
    - **Domain-agnostic hooks:** Accepts optional `tools: list[Callable]` and `system_prompt: str` overrides so any external domain harness can reuse the full engine directly.
-   - **Model routing (`agent/factory.py` -> `create_model`):** Loads `.env`, splits `provider:model_name`, validates `OPENAI_API_KEY` or `OPENROUTER_API_KEY`, and returns `OpenAIChatModel` or `OpenRouterModel`.
+   - **Model routing (`agent/factory.py` -> `create_model`):** Loads `.env`, splits `provider:model_name`, validates `OPENAI_API_KEY` or `OPENROUTER_API_KEY`, and returns `OpenAIResponsesModel` or `OpenRouterModel`.
    - **System prompt assembly (`agent/prompts.py` -> `build_system_prompt`):**
      1. `_build_env_snapshot(cwd)`: OS, Python version, available CLIs (`git`, `uv`, `pytest`, `ruff`, `gcc`, `rg`, `docker`), top-level entries.
      2. `load_project_memory(cwd)` (`context/memory.py`): Auto-discovers `MAVERICK.md`, `AGENTS.md`, `CLAUDE.md` (capped at `8,000` chars).

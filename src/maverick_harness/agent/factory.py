@@ -26,7 +26,7 @@ def create_model(model_spec: str = DEFAULT_MODEL) -> Model:
             raise RuntimeError("Missing OPENROUTER_API_KEY in .env or environment.")
         return OpenRouterModel(
             model_name,
-            provider=OpenRouterProvider(api_key=api_key, app_title="decode-agent"),
+            provider=OpenRouterProvider(api_key=api_key, app_title="maverick-agent"),
         )
     if provider_name == "openai":
         api_key = os.getenv("OPENAI_API_KEY")
