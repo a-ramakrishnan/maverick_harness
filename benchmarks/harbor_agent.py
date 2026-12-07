@@ -137,29 +137,31 @@ class MaverickHarborAgent(BaseAgent):
         """Invoke maverick-harness headlessly inside the container for one benchmark task."""
         load_dotenv(REPO_ROOT / ".env")
         env_vars = {
-            k: v
-            for k in ("OPENAI_API_KEY", "OPENROUTER_API_KEY")
-            if (v := os.getenv(k))
+            "PYTHONUNBUFFERED": "1",
+            **{
+                k: v
+                for k in ("OPENAI_API_KEY", "OPENROUTER_API_KEY")
+                if (v := os.getenv(k))
+            },
         }
 
         trace_file = f"{self.environment_logs_dir}/maverick_trace.jsonl"
+        run_log = f"{self.environment_logs_dir}/maverick_run.log"
         model_spec = self._resolve_model_spec()
-        cmd = (
+        inner_cmd = (
             f"{CONTAINER_BIN} "
             f"--container-mode --auto-approve --max-steps 80 "
             f"--model {shlex.quote(model_spec)} "
             f"--trace {shlex.quote(trace_file)} "
             f"--prompt {shlex.quote(instruction)}"
         )
-
-        res = await environment.exec(cmd, env=env_vars, timeout_sec=900)
-        log_path = self.logs_dir / "maverick_run.log"
-        log_path.write_text(
-            f"return_code: {res.return_code}\n\n"
-            f"--- STDOUT ---\n{res.stdout or ''}\n\n"
-            f"--- STDERR ---\n{res.stderr or ''}\n",
-            encoding="utf-8",
+        # Pure POSIX sh redirection: works on Alpine, preserves container PATH, survives timeouts
+        q_log = shlex.quote(run_log)
+        cmd = (
+            f"{inner_cmd} > {q_log} 2>&1; "
+            f'rc=$?; printf \'\\nexit=%s\\n\' "$rc" >> {q_log}; exit "$rc"'
         )
+        await environment.exec(cmd, env=env_vars, timeout_sec=900)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Populate Harbor's AgentContext after logs are synced back (local & cloud safe)."""
