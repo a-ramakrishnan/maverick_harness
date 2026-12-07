@@ -68,6 +68,15 @@ def extract_trace_summary(trace_path: Path) -> dict[str, Any] | None:
 class MaverickHarborAgent(BaseAgent):
     """Thin Harbor adapter that installs and runs maverick-harness inside Terminal-Bench containers."""
 
+    def __init__(
+        self,
+        *args: Any,
+        max_steps: int = 100,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.max_steps = int(max_steps)
+
     @staticmethod
     def name() -> str:
         return "maverick-harness"
@@ -97,6 +106,7 @@ class MaverickHarborAgent(BaseAgent):
         install_cmd = (
             "set -e; "
             'export PATH="$HOME/.local/bin:/root/.local/bin:$PATH"; '
+            "export UV_HTTP_TIMEOUT=120; "
             "if ! command -v uv >/dev/null 2>&1; then "
             "  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then "
             "    if command -v apt-get >/dev/null 2>&1; then "
@@ -112,10 +122,11 @@ class MaverickHarborAgent(BaseAgent):
             "  fi; "
             "fi; "
             'export PATH="$HOME/.local/bin:/root/.local/bin:$PATH"; '
-            f"uv venv {CONTAINER_APP_DIR}/.venv --python 3.12 && "
+            f"(uv venv {CONTAINER_APP_DIR}/.venv --python 3.12 "
+            f"|| uv venv {CONTAINER_APP_DIR}/.venv --python 3.12) && "
             f"uv pip install --python {CONTAINER_APP_DIR}/.venv/bin/python {CONTAINER_APP_DIR}"
         )
-        res = await environment.exec(install_cmd, timeout_sec=300)
+        res = await environment.exec(install_cmd, timeout_sec=420)
         if res.return_code != 0:
             raise RuntimeError(
                 f"Failed to install maverick-harness in container:\n"
@@ -144,7 +155,7 @@ class MaverickHarborAgent(BaseAgent):
         model_spec = self._resolve_model_spec()
         inner_cmd = (
             f"{CONTAINER_BIN} "
-            f"--container-mode --auto-approve --max-steps 80 "
+            f"--container-mode --auto-approve --max-steps {self.max_steps} "
             f"--model {shlex.quote(model_spec)} "
             f"--trace {shlex.quote(trace_file)} "
             f"--prompt {shlex.quote(instruction)}"
@@ -155,7 +166,8 @@ class MaverickHarborAgent(BaseAgent):
             f"{inner_cmd} > {q_log} 2>&1; "
             f'rc=$?; printf \'\\nexit=%s\\n\' "$rc" >> {q_log}; exit "$rc"'
         )
-        await environment.exec(cmd, env=env_vars, timeout_sec=900)
+        # Defer timeout enforcement to Harbor's per-task timeout & --timeout-multiplier
+        await environment.exec(cmd, env=env_vars, timeout_sec=None)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Populate Harbor's AgentContext after logs are synced back (local & cloud safe)."""
@@ -168,6 +180,7 @@ class MaverickHarborAgent(BaseAgent):
         meta: dict[str, Any] = {
             **(context.metadata or {}),
             "model_spec": self._resolve_model_spec(),
+            "max_steps": self.max_steps,
         }
         if summary["requests"] is not None:
             meta["requests"] = summary["requests"]
