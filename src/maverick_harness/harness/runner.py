@@ -59,7 +59,11 @@ class HarnessRunner:
             recent_calls: list[tuple[str, str]] = []
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
 
-            yield TurnStarted(prompt=user_prompt, agent_name=self.agent.agent_name)
+            yield TurnStarted(
+                prompt=user_prompt,
+                agent_name=self.agent.agent_name,
+                model_spec=self.agent.model_spec,
+            )
 
             try:
                 async with self.agent._agent.iter(
@@ -155,6 +159,7 @@ class HarnessRunner:
                     in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                     yield AssistantReply(
                         text=str(run.result.output),
+                        model_spec=self.agent.model_spec,
                         input_tokens=in_t,
                         output_tokens=out_t,
                         cache_read_tokens=cache_t,

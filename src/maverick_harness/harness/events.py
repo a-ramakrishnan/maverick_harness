@@ -6,6 +6,7 @@ class TurnStarted(BaseModel):
 
     prompt: str
     agent_name: str = "build"
+    model_spec: str = ""
 
 
 class ToolCallStarted(BaseModel):
@@ -27,6 +28,7 @@ class AssistantReply(BaseModel):
     """Emitted with the agent's final response and usage metrics for the turn."""
 
     text: str
+    model_spec: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0

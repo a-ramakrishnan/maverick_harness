@@ -5,11 +5,17 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
 
 from maverick_harness.sandbox.base import CommandResult
+
+RESTART_NOTICE = (
+    "[Note: persistent shell was restarted; previous cwd, env vars, "
+    "and background processes were reset]"
+)
 
 
 class LocalSandbox:
@@ -33,6 +39,8 @@ class LocalSandbox:
         self.allow_outside_workspace = allow_outside_workspace
         self.persistent = persistent
         self._proc: subprocess.Popen[bytes] | None = None
+        self._lock = threading.Lock()
+        self._was_restarted = False
 
     def _resolve_workdir(self, workdir: str) -> Path | str:
         target = (self.workspace_root / workdir).resolve()
@@ -59,9 +67,11 @@ class LocalSandbox:
         )
         return self._proc
 
-    def _kill_shell(self) -> None:
+    def _kill_shell(self, *, mark_restarted: bool = False) -> None:
         proc = self._proc
         self._proc = None
+        if mark_restarted:
+            self._was_restarted = True
         if proc is None:
             return
         try:
@@ -88,76 +98,71 @@ class LocalSandbox:
         workdir: str,
         timeout_seconds: int,
     ) -> CommandResult:
-        exec_cmd = command
-        if workdir != ".":
-            cwd = self._resolve_workdir(workdir)
-            if isinstance(cwd, str):
-                return CommandResult(exit_code=1, stderr=cwd)
-            exec_cmd = f"(cd {shlex.quote(str(cwd))} && {{\n{command}\n}})"
+        with self._lock:
+            exec_cmd = command
+            if workdir != ".":
+                cwd = self._resolve_workdir(workdir)
+                if isinstance(cwd, str):
+                    return CommandResult(exit_code=1, stderr=cwd)
+                exec_cmd = f"(cd {shlex.quote(str(cwd))} && {{\n{command}\n}})"
 
-        proc = self._ensure_shell()
-        assert proc.stdin is not None and proc.stdout is not None
+            restarted_prefix = ""
+            if self._was_restarted:
+                restarted_prefix = f"{RESTART_NOTICE}\n"
+                self._was_restarted = False
 
-        token = uuid.uuid4().hex
-        marker = f"__MAVERICK_RC_{token}__="
-        fd, err_path_str = tempfile.mkstemp(prefix="maverick_err_")
-        os.close(fd)
-        err_path = Path(err_path_str)
+            proc = self._ensure_shell()
+            assert proc.stdin is not None and proc.stdout is not None
 
-        script = (
-            f"exec 3>&2 2>{shlex.quote(err_path_str)}\n"
-            f"{exec_cmd}\n"
-            "__m_rc=$?\n"
-            "exec 2>&3 3>&-\n"
-            f'printf "\\n{marker}%d\\n" "$__m_rc"\n'
-        )
-        try:
-            proc.stdin.write(script.encode("utf-8"))
-            proc.stdin.flush()
+            token = uuid.uuid4().hex
+            marker = f"__MAVERICK_RC_{token}__="
+            cmd_fd, cmd_path_str = tempfile.mkstemp(
+                prefix="maverick_cmd_", suffix=".sh"
+            )
+            os.write(cmd_fd, f"{exec_cmd}\n".encode())
+            os.close(cmd_fd)
+            cmd_path = Path(cmd_path_str)
 
-            out_fd = proc.stdout.fileno()
-            buf = bytearray()
-            marker_bytes = marker.encode("utf-8")
-            deadline = time.monotonic() + timeout_seconds
+            err_fd, err_path_str = tempfile.mkstemp(prefix="maverick_err_")
+            os.close(err_fd)
+            err_path = Path(err_path_str)
 
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self._kill_shell()
-                    return CommandResult(
-                        exit_code=124,
-                        stdout=buf.decode("utf-8", errors="replace").strip(),
-                        stderr=f"Error: command timed out after {timeout_seconds}s: {command}",
-                        timed_out=True,
-                    )
-                ready, _, _ = select.select([out_fd], [], [], min(remaining, 0.2))
-                if not ready:
-                    continue
-                chunk = os.read(out_fd, 65536)
-                if not chunk:
-                    # Shell exited (e.g., command called `exit N`); clean up so next call respawns
-                    rc = proc.wait(timeout=2)
-                    self._kill_shell()
-                    stderr_text = (
-                        err_path.read_text(encoding="utf-8", errors="replace").strip()
-                        if err_path.exists()
-                        else ""
-                    )
-                    return CommandResult(
-                        exit_code=rc,
-                        stdout=buf.decode("utf-8", errors="replace").strip(),
-                        stderr=stderr_text,
-                    )
-                buf.extend(chunk)
-                idx = buf.rfind(marker_bytes)
-                if idx != -1:
-                    nl = buf.find(b"\n", idx + len(marker_bytes))
-                    if nl != -1:
-                        rc_bytes = buf[idx + len(marker_bytes) : nl]
-                        rc = int(rc_bytes.decode("utf-8", errors="replace").strip())
-                        stdout_text = (
-                            buf[:idx].decode("utf-8", errors="replace").strip()
+            script = (
+                f"exec 3>&2 2>{shlex.quote(err_path_str)}\n"
+                f". {shlex.quote(cmd_path_str)} </dev/null\n"
+                "__m_rc=$?\n"
+                "exec 2>&3 3>&-\n"
+                f'printf "\\n{marker}%d\\n" "$__m_rc"\n'
+            )
+            try:
+                proc.stdin.write(script.encode("utf-8"))
+                proc.stdin.flush()
+
+                out_fd = proc.stdout.fileno()
+                buf = bytearray()
+                marker_bytes = marker.encode("utf-8")
+                deadline = time.monotonic() + timeout_seconds
+
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._kill_shell(mark_restarted=True)
+                        return CommandResult(
+                            exit_code=124,
+                            stdout=buf.decode("utf-8", errors="replace").strip(),
+                            stderr=(
+                                f"{restarted_prefix}"
+                                f"Error: command timed out after {timeout_seconds}s: {command}"
+                            ).strip(),
+                            timed_out=True,
                         )
+                    ready, _, _ = select.select([out_fd], [], [], min(remaining, 0.2))
+                    if not ready:
+                        continue
+                    chunk = os.read(out_fd, 65536)
+                    if not chunk:
+                        rc = proc.wait(timeout=2)
+                        self._kill_shell(mark_restarted=True)
                         stderr_text = (
                             err_path.read_text(
                                 encoding="utf-8", errors="replace"
@@ -167,14 +172,40 @@ class LocalSandbox:
                         )
                         return CommandResult(
                             exit_code=rc,
-                            stdout=stdout_text,
-                            stderr=stderr_text,
+                            stdout=buf.decode("utf-8", errors="replace").strip(),
+                            stderr=f"{restarted_prefix}{stderr_text}".strip(),
                         )
-        except (OSError, ValueError) as e:
-            self._kill_shell()
-            return CommandResult(exit_code=1, stderr=f"Error executing command: {e}")
-        finally:
-            err_path.unlink(missing_ok=True)
+                    buf.extend(chunk)
+                    idx = buf.rfind(marker_bytes)
+                    if idx != -1:
+                        nl = buf.find(b"\n", idx + len(marker_bytes))
+                        if nl != -1:
+                            rc_bytes = buf[idx + len(marker_bytes) : nl]
+                            rc = int(rc_bytes.decode("utf-8", errors="replace").strip())
+                            stdout_text = (
+                                buf[:idx].decode("utf-8", errors="replace").strip()
+                            )
+                            stderr_text = (
+                                err_path.read_text(
+                                    encoding="utf-8", errors="replace"
+                                ).strip()
+                                if err_path.exists()
+                                else ""
+                            )
+                            return CommandResult(
+                                exit_code=rc,
+                                stdout=stdout_text,
+                                stderr=f"{restarted_prefix}{stderr_text}".strip(),
+                            )
+            except (OSError, ValueError) as e:
+                self._kill_shell(mark_restarted=True)
+                return CommandResult(
+                    exit_code=1,
+                    stderr=f"{restarted_prefix}Error executing command: {e}".strip(),
+                )
+            finally:
+                cmd_path.unlink(missing_ok=True)
+                err_path.unlink(missing_ok=True)
 
     def run(
         self,
@@ -215,4 +246,5 @@ class LocalSandbox:
 
     def close(self) -> None:
         """Terminate the persistent shell process group if active."""
-        self._kill_shell()
+        with self._lock:
+            self._kill_shell(mark_restarted=False)

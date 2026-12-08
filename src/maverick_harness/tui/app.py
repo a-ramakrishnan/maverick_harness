@@ -74,7 +74,7 @@ async def run_tui(
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
             f"[dim]Approvals:[/dim] {approval_label}\n"
             f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
-            f"[dim]Commands:[/dim] /agent <name>, /compact, /clear, /exit   "
+            f"[dim]Commands:[/dim] /model <spec>, /agent <name>, /compact, /clear, /exit   "
             f"[dim]Pin:[/dim] !PIN -> <rule>",
             border_style="cyan",
         )
@@ -100,6 +100,27 @@ async def run_tui(
             before, after = runner.compact_now()
             console.print(
                 f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens.[/magenta]"
+            )
+            continue
+        if user_input.startswith("/model"):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                console.print(
+                    f"[yellow]Current model: {runner.agent.model_spec}  "
+                    "(usage: /model <provider:model>, e.g. /model ollama:qwen3-coder)[/yellow]"
+                )
+                continue
+            new_spec = parts[1].strip()
+            try:
+                stripped = runner.agent.switch_model(new_spec)
+            except (ValueError, RuntimeError) as e:
+                console.print(f"[bold red]Cannot switch model:[/bold red] {e}")
+                continue
+            note = (
+                f" (sanitized {stripped} provider-specific part(s))" if stripped else ""
+            )
+            console.print(
+                f"[cyan]Switched model to '{new_spec}' — history preserved{note}.[/cyan]"
             )
             continue
         if user_input.startswith("/agent"):
@@ -150,7 +171,7 @@ async def run_tui(
                 )
             elif isinstance(event, AssistantReply):
                 subtitle = (
-                    f"[dim]steps: {event.requests} • "
+                    f"[dim]{event.model_spec} • steps: {event.requests} • "
                     f"tokens: {event.input_tokens:,} in / {event.output_tokens:,} out[/dim]"
                 )
                 console.print(

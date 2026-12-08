@@ -18,7 +18,7 @@ MAX_DELEGATE_OUTPUT_CHARS = 6_000
 
 def make_delegate_tool(
     *,
-    default_model: str = DEFAULT_MODEL,
+    default_model: str | Callable[[], str] = DEFAULT_MODEL,
     catalog: dict[str, AgentSpec] | None = None,
     sandbox: SandboxBackend | None = None,
     container_mode: bool = False,
@@ -54,6 +54,7 @@ def make_delegate_tool(
                 "without explicit allow_mutating_subagents=True."
             )
 
+        resolved_default = default_model() if callable(default_model) else default_model
         base_prompt = build_system_prompt(read_only=spec.read_only, autonomous=True)
         sub_prompt = f"{base_prompt}\nRole instructions ({spec.name}):\n{spec.role_instructions}\n"
 
@@ -62,7 +63,7 @@ def make_delegate_tool(
             container_mode=container_mode,
         )
         subagent = CodingAgent(
-            model_spec=spec.model_override or default_model,
+            model_spec=spec.model_override or resolved_default,
             read_only=spec.read_only,
             max_steps=spec.max_steps,
             policy=sub_policy,
@@ -121,12 +122,16 @@ def build_agent_from_spec(
     ]
 
     sub_usage = [0, 0, 0, 0]
+    parent_ref: list[CodingAgent] = []
 
     def _record_sub_usage(in_tok: int, out_tok: int, cache_tok: int, reqs: int) -> None:
         sub_usage[0] += in_tok
         sub_usage[1] += out_tok
         sub_usage[2] += cache_tok
         sub_usage[3] += reqs
+
+    def _current_parent_model() -> str:
+        return parent_ref[0].model_spec if parent_ref else effective_model
 
     extra_tools: list[Callable[..., Any]] = []
     if spec.can_delegate and not effective_read_only:
@@ -135,7 +140,7 @@ def build_agent_from_spec(
             prompt_parts.append(sub_catalog)
         extra_tools.append(
             make_delegate_tool(
-                default_model=effective_model,
+                default_model=_current_parent_model,
                 catalog=catalog,
                 sandbox=sandbox,
                 container_mode=effective_policy.container_mode,
@@ -155,5 +160,6 @@ def build_agent_from_spec(
         system_prompt="\n\n".join(prompt_parts) + "\n",
         agent_name=spec.name,
     )
+    parent_ref.append(agent)
     agent.subagent_usage = sub_usage
     return agent

@@ -5,8 +5,13 @@ from pydantic_ai import Agent, UsageLimitExceeded, UsageLimits
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.usage import RunUsage
 
-from maverick_harness.agent.factory import DEFAULT_MODEL, create_model
+from maverick_harness.agent.factory import (
+    DEFAULT_MODEL,
+    create_model,
+    parse_model_spec,
+)
 from maverick_harness.agent.prompts import build_system_prompt
+from maverick_harness.context.portable import sanitize_history_for_model_switch
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
@@ -32,12 +37,13 @@ class CodingAgent:
         system_prompt: str | None = None,
         agent_name: str | None = None,
     ) -> None:
+        provider_name, model_name = parse_model_spec(model_spec)
         self.agent_name = (
             agent_name
             if agent_name is not None
             else ("explore" if read_only else "build")
         )
-        self.model_spec = model_spec
+        self.model_spec = f"{provider_name}:{model_name}"
         self.max_steps = max_steps
         self.policy = policy or PermissionPolicy(auto_approve=False)
         self.message_history: list[ModelMessage] = []
@@ -51,7 +57,7 @@ class CodingAgent:
             else build_system_prompt(read_only=read_only, autonomous=autonomous)
         )
         self._agent = Agent(
-            model=create_model(model_spec),
+            model=create_model(self.model_spec),
             instructions=instructions,
         )
 
@@ -115,6 +121,26 @@ class CodingAgent:
                 run_usage.cache_read_tokens or 0,
                 run_usage.requests or 0,
             )
+
+    def switch_model(self, new_model_spec: str) -> int:
+        """Hot-swap the active LLM mid-session without losing conversation history.
+
+        Validates and creates the new model before mutating state so invalid specs
+        or missing keys leave the current session intact. Sanitizes provider-specific
+        metadata on any model change (including same-provider or OpenRouter vendor
+        switches). Returns the number of stripped ThinkingPart blocks.
+        """
+        provider_name, model_name = parse_model_spec(new_model_spec)
+        normalized = f"{provider_name}:{model_name}"
+        new_model = create_model(normalized)
+        stripped = 0
+        if self.message_history and normalized != self.model_spec:
+            self.message_history, stripped = sanitize_history_for_model_switch(
+                self.message_history
+            )
+        self._agent.model = new_model
+        self.model_spec = normalized
+        return stripped
 
     def reset(self) -> None:
         """Clear conversation history to start a fresh session."""
