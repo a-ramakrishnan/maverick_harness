@@ -331,7 +331,7 @@ class MaverickHarborAgent(BaseAgent):
             f'rc=$?; printf \'\\nexit=%s\\n\' "$rc" >> {q_log}; exit "$rc"'
         )
         # Cap exec at 30 min so a dropped Modal gRPC stream never hangs a batch indefinitely
-        await environment.exec(cmd, env=env_vars, timeout_sec=1800)
+        await environment.exec(cmd, env=env_vars, timeout_sec=1500)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Populate Harbor's AgentContext and write ATIF trajectory.json (local & cloud safe)."""
