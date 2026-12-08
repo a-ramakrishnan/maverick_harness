@@ -23,7 +23,7 @@ from harbor.models.trajectories import (
 from maverick_harness.evals.replay import classify_error_message
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-CONTAINER_APP_DIR = "/opt/maverick"
+CONTAINER_APP_DIR = "/tmp/maverick"
 CONTAINER_BIN = f"{CONTAINER_APP_DIR}/.venv/bin/maverick-harness"
 
 
@@ -330,8 +330,8 @@ class MaverickHarborAgent(BaseAgent):
             f"{inner_cmd} > {q_log} 2>&1; "
             f'rc=$?; printf \'\\nexit=%s\\n\' "$rc" >> {q_log}; exit "$rc"'
         )
-        # Defer timeout enforcement to Harbor's per-task timeout & --timeout-multiplier
-        await environment.exec(cmd, env=env_vars, timeout_sec=None)
+        # Cap exec at 30 min so a dropped Modal gRPC stream never hangs a batch indefinitely
+        await environment.exec(cmd, env=env_vars, timeout_sec=1800)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
         """Populate Harbor's AgentContext and write ATIF trajectory.json (local & cloud safe)."""
