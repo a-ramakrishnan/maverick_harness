@@ -1,6 +1,7 @@
 import os
 
 from dotenv import load_dotenv
+from openai import AsyncOpenAI
 from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.models.openrouter import OpenRouterModel
@@ -9,6 +10,7 @@ from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 # Default model to be used
 DEFAULT_MODEL = "openai:gpt-6.1-terra"
+OPENAI_MAX_RETRIES = 8
 
 
 def create_model(model_spec: str = DEFAULT_MODEL) -> Model:
@@ -34,7 +36,12 @@ def create_model(model_spec: str = DEFAULT_MODEL) -> Model:
             raise RuntimeError("Missing OPENAI_API_KEY in .env or environment.")
         return OpenAIResponsesModel(
             model_name,
-            provider=OpenAIProvider(api_key=api_key),
+            provider=OpenAIProvider(
+                openai_client=AsyncOpenAI(
+                    api_key=api_key,
+                    max_retries=OPENAI_MAX_RETRIES,
+                )
+            ),
         )
     raise ValueError(
         f"Unsupported provider '{provider_name}'. Supported: 'openrouter', 'openai'."
