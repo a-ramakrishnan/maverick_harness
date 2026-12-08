@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from harbor.models.agent.context import AgentContext
+from harbor.models.trajectories import Trajectory
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -11,7 +12,6 @@ from benchmarks.harbor_agent import MaverickHarborAgent, extract_trace_summary
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.harness.events import ToolCallFinished
 from maverick_harness.harness.runner import HarnessRunner
-from harbor.models.trajectories import Trajectory
 
 
 def test_extract_trace_summary_returns_none_for_missing_trace(tmp_path: Path) -> None:

@@ -404,7 +404,10 @@ def main(
     sandbox: SandboxBackend = (
         DockerSandbox(image=docker_image, daemon_approver=daemon_approver)
         if sandbox_type == "docker"
-        else LocalSandbox(allow_outside_workspace=container_mode)
+        else LocalSandbox(
+            allow_outside_workspace=container_mode,
+            persistent=container_mode,
+        )
     )
     policy = PermissionPolicy(auto_approve=auto_approve, container_mode=container_mode)
 
