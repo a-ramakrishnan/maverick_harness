@@ -319,6 +319,31 @@ async def _run_eval_cli(
     default=None,
     help="Optional path to save the full EvalReport JSON.",
 )
+@click.option(
+    "--serve",
+    is_flag=True,
+    default=False,
+    help="Start the local HTTP/SSE Control Plane API server for the web UI.",
+)
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    help="Host interface to bind when using --serve (loopback only; non-localhost Host headers are rejected).",
+)
+@click.option(
+    "--port",
+    default=8420,
+    show_default=True,
+    type=int,
+    help="Port to bind when using --serve.",
+)
+@click.option(
+    "--allow-api-auto-approve",
+    is_flag=True,
+    default=False,
+    help="Allow auto_approve, allow_session, and eval verify_command over --serve API.",
+)
 def main(
     agent_name: str,
     model: str,
@@ -335,6 +360,10 @@ def main(
     swarm_output: Path | None,
     eval_file: Path | None,
     eval_output: Path | None,
+    serve: bool,
+    host: str,
+    port: int,
+    allow_api_auto_approve: bool,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
@@ -344,6 +373,7 @@ def main(
             ("--prompt", prompt),
             ("--swarm-file", swarm_file),
             ("--eval-file", eval_file),
+            ("--serve", True if serve else None),
         )
         if val is not None
     ]
@@ -353,6 +383,22 @@ def main(
         )
 
     console = Console()
+
+    if serve:
+        import uvicorn
+
+        from maverick_harness.server.app import create_app
+
+        app = create_app(
+            traces_dir=trace,
+            allow_api_auto_approve=allow_api_auto_approve,
+        )
+        console.print(
+            f"[bold cyan]Maverick Control Plane API:[/bold cyan] http://{host}:{port}\n"
+            f"[bold yellow]Bearer Token:[/bold yellow] {app.state.api_token}"
+        )
+        uvicorn.run(app, host=host, port=port)
+        return
 
     if eval_file is not None:
         code = asyncio.run(

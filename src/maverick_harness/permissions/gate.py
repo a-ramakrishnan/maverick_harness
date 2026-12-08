@@ -1,14 +1,15 @@
+import asyncio
 import inspect
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import Any
 
 from maverick_harness.permissions.policy import Decision, PermissionPolicy
 
-Approver = Callable[[str, dict[str, Any]], bool]
+Approver = Callable[[str, dict[str, Any]], bool | Awaitable[bool]]
 
 
-def _check_permission(
+def _check_permission_sync(
     tool_name: str,
     kwargs: dict[str, Any],
     policy: PermissionPolicy,
@@ -26,7 +27,42 @@ def _check_permission(
                 f"Permission denied for '{tool_name}': approval required "
                 "but running non-interactively without --auto-approve."
             )
-        if not approver(tool_name, kwargs):
+        approved = approver(tool_name, kwargs)
+        if inspect.isawaitable(approved):
+            raise TypeError(
+                "Async approver cannot be used in a synchronous tool wrapper."
+            )
+        if not approved:
+            return (
+                f"Permission denied: user rejected '{tool_name}'. "
+                "Ask the user how they would like to proceed or choose a safer approach."
+            )
+
+    return None
+
+
+async def _check_permission_async(
+    tool_name: str,
+    kwargs: dict[str, Any],
+    policy: PermissionPolicy,
+    approver: Approver | None,
+) -> str | None:
+    """Async version of _check_permission supporting both sync and async approvers."""
+    decision, reason = policy.evaluate(tool_name, kwargs)
+
+    if decision is Decision.DENY:
+        return f"Permission denied for '{tool_name}': {reason}"
+
+    if decision is Decision.ASK:
+        if approver is None:
+            return (
+                f"Permission denied for '{tool_name}': approval required "
+                "but running non-interactively without --auto-approve."
+            )
+        approved = approver(tool_name, kwargs)
+        if inspect.isawaitable(approved):
+            approved = await approved
+        if not approved:
             return (
                 f"Permission denied: user rejected '{tool_name}'. "
                 "Ask the user how they would like to proceed or choose a safer approach."
@@ -41,20 +77,29 @@ def wrap_tool_with_permission(
     approver: Approver | None = None,
 ) -> Callable[..., Any]:
     """Wrap a sync or async tool function so every call passes through PermissionPolicy first."""
-    if inspect.iscoroutinefunction(tool_fn):
+    is_async_tool = inspect.iscoroutinefunction(tool_fn)
+    is_async_approver = approver is not None and inspect.iscoroutinefunction(approver)
+
+    if is_async_tool or is_async_approver:
 
         @wraps(tool_fn)
         async def gated_async_tool(*args: Any, **kwargs: Any) -> Any:
-            denied = _check_permission(tool_fn.__name__, kwargs, policy, approver)
+            denied = await _check_permission_async(
+                tool_fn.__name__, kwargs, policy, approver
+            )
             if denied is not None:
                 return denied
-            return await tool_fn(*args, **kwargs)
+            if is_async_tool:
+                return await tool_fn(*args, **kwargs)
+            return await asyncio.to_thread(tool_fn, *args, **kwargs)
 
         return gated_async_tool
 
     @wraps(tool_fn)
     def gated_tool(*args: Any, **kwargs: Any) -> Any:
-        denied = _check_permission(tool_fn.__name__, kwargs, policy, approver)
+        denied = _check_permission_sync(
+            tool_name=tool_fn.__name__, kwargs=kwargs, policy=policy, approver=approver
+        )
         if denied is not None:
             return denied
         return tool_fn(*args, **kwargs)

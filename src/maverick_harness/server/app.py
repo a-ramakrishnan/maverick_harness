@@ -1,0 +1,559 @@
+import asyncio
+import json
+import os
+import secrets
+import uuid
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+from maverick_harness.agent.factory import DEFAULT_MODEL, SUPPORTED_PROVIDERS
+from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.agents.catalog import BUILTIN_AGENTS
+from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.evals.replay import analyze_trace, load_trace
+from maverick_harness.evals.runner import EvalRunner, load_eval_suite
+from maverick_harness.harness.events import AssistantReply, RunError
+from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
+from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.sandbox.base import SandboxBackend
+from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
+from maverick_harness.sandbox.local import LocalSandbox
+
+ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _extract_hostname(host_header: str) -> str:
+    """Extract lowercase hostname from an HTTP Host header (handles IPv6 brackets & ports)."""
+    raw = host_header.strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end != -1 else raw
+    return raw.split(":", 1)[0]
+
+
+class CreateSessionRequest(BaseModel):
+    title: str = "New session"
+    agent_name: str = "build"
+    model_spec: str = DEFAULT_MODEL
+    sandbox: Literal["local", "docker"] = "local"
+    auto_approve: bool = False
+    max_steps: int | None = None
+
+
+class UpdateSessionRequest(BaseModel):
+    title: str | None = None
+    agent_name: str | None = None
+    model_spec: str | None = None
+    auto_approve: bool | None = None
+
+
+class TurnRequest(BaseModel):
+    prompt: str
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: Literal["allow", "allow_session", "deny"]
+
+
+class SwarmRunRequest(BaseModel):
+    tasks: list[SwarmTask]
+    model_spec: str = DEFAULT_MODEL
+    concurrency: int = 4
+    sandbox: Literal["local", "docker"] = "local"
+    auto_approve: bool = False
+    read_only: bool = False
+
+
+class EvalRunRequest(BaseModel):
+    eval_file: str = "tasks/maverick_evals.json"
+    model_spec: str = DEFAULT_MODEL
+    concurrency: int = 4
+    read_only: bool = False
+
+
+class SessionInfo(BaseModel):
+    session_id: str
+    title: str
+    agent_name: str
+    model_spec: str
+    sandbox: Literal["local", "docker"]
+    auto_approve: bool
+    status: Literal["idle", "running", "awaiting_approval", "error"]
+    turns: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    requests: int = 0
+    stripped_parts: int = 0
+
+
+@dataclass
+class _ManagedSession:
+    session_id: str
+    title: str
+    sandbox_type: Literal["local", "docker"]
+    max_steps_override: int | None
+    runner: HarnessRunner
+    status: Literal["idle", "running", "awaiting_approval", "error"] = "idle"
+    active_turn: bool = False
+    turns: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    requests: int = 0
+    pending_approvals: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
+    event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+
+    def to_info(self, *, stripped_parts: int = 0) -> SessionInfo:
+        return SessionInfo(
+            session_id=self.session_id,
+            title=self.title,
+            agent_name=self.runner.agent.agent_name,
+            model_spec=self.runner.agent.model_spec,
+            sandbox=self.sandbox_type,
+            auto_approve=self.runner.agent.policy.auto_approve,
+            status=self.status,
+            turns=self.turns,
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            cache_read_tokens=self.cache_read_tokens,
+            requests=self.requests,
+            stripped_parts=stripped_parts,
+        )
+
+
+AgentBuilder = Callable[..., CodingAgent]
+
+
+def create_app(
+    *,
+    traces_dir: Path | None = None,
+    agent_builder: AgentBuilder | None = None,
+    api_token: str | None = None,
+    allowed_origins: list[str] | None = None,
+    allow_api_auto_approve: bool = False,
+) -> FastAPI:
+    """Create the local Maverick Control Plane FastAPI app.
+
+    Security defaults:
+    - Generates a per-launch Bearer token (`app.state.api_token`) required on all `/api/*`
+      requests (except CORS `OPTIONS` preflight).
+    - Rejects non-loopback `Host` headers to prevent DNS rebinding.
+    - Allows only exact configured CORS origins (no wildcards, `allow_credentials=False`).
+    - Refuses `auto_approve=True`, `allow_session`, and host `verify_command` unless
+      `allow_api_auto_approve=True` is explicitly enabled at launch.
+    """
+    app = FastAPI(
+        title="Maverick Harness Control Plane",
+        version="0.2.0",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    token = api_token or os.getenv("MAVERICK_API_TOKEN") or secrets.token_urlsafe(32)
+    app.state.api_token = token
+
+    if allowed_origins is not None:
+        origins = [o.strip() for o in allowed_origins if o.strip()]
+    else:
+        cors_raw = os.getenv(
+            "MAVERICK_CORS_ORIGINS",
+            "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080,http://localhost:3000,http://127.0.0.1:3000",
+        )
+        origins = [o.strip() for o in cors_raw.split(",") if o.strip()]
+
+    @app.middleware("http")
+    async def _security_middleware(request: Request, call_next: Any) -> Any:
+        # 1. Prevent DNS rebinding: only allow loopback Host headers
+        host = _extract_hostname(request.headers.get("host", ""))
+        if host not in ALLOWED_HOSTS:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": f"Forbidden Host header: '{host}'."},
+            )
+
+        # 2. Require Bearer token on all /api/* routes (allow CORS preflight OPTIONS)
+        if request.url.path.startswith("/api/") and request.method != "OPTIONS":
+            auth = request.headers.get("authorization", "")
+            scheme, _, provided = auth.partition(" ")
+            if scheme.lower() != "bearer" or not secrets.compare_digest(
+                provided, token
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Missing or invalid Bearer token."},
+                )
+
+        return await call_next(request)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
+    sessions: dict[str, _ManagedSession] = {}
+    traces_root = (traces_dir or Path("traces")).resolve()
+    builder = agent_builder or build_agent_from_spec
+
+    def _make_sandbox(sandbox_type: Literal["local", "docker"]) -> SandboxBackend:
+        return (
+            DockerSandbox(image=DEFAULT_DOCKER_IMAGE)
+            if sandbox_type == "docker"
+            else LocalSandbox()
+        )
+
+    def _make_async_approver(
+        session_ref: list[_ManagedSession],
+    ) -> Callable[[str, dict[str, Any]], Any]:
+        async def approve(tool_name: str, args: dict[str, Any]) -> bool:
+            if not session_ref:
+                return False
+            sess = session_ref[0]
+            call_id = f"appr_{uuid.uuid4().hex[:10]}"
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[bool] = loop.create_future()
+            sess.pending_approvals[call_id] = fut
+            sess.status = "awaiting_approval"
+            if sess.event_queue is not None:
+                await sess.event_queue.put(
+                    {
+                        "event_type": "ApprovalRequired",
+                        "ts": _utc_now(),
+                        "call_id": call_id,
+                        "tool_name": tool_name,
+                        "args": args,
+                        "reason": f"Tool '{tool_name}' requires user approval.",
+                    }
+                )
+            try:
+                return await fut
+            finally:
+                sess.pending_approvals.pop(call_id, None)
+                if sess.status == "awaiting_approval":
+                    sess.status = "running"
+
+        return approve
+
+    def _get_session(session_id: str) -> _ManagedSession:
+        sess = sessions.get(session_id)
+        if sess is None:
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found."
+            )
+        return sess
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "agents": sorted(BUILTIN_AGENTS),
+            "providers": list(SUPPORTED_PROVIDERS),
+            "default_model": DEFAULT_MODEL,
+            "allow_api_auto_approve": allow_api_auto_approve,
+        }
+
+    @app.get("/api/sessions", response_model=list[SessionInfo])
+    async def list_sessions() -> list[SessionInfo]:
+        return [s.to_info() for s in sessions.values()]
+
+    @app.post("/api/sessions", response_model=SessionInfo)
+    async def create_session(req: CreateSessionRequest) -> SessionInfo:
+        if req.auto_approve and not allow_api_auto_approve:
+            raise HTTPException(
+                status_code=403,
+                detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
+            )
+        if req.agent_name not in BUILTIN_AGENTS:
+            raise HTTPException(
+                status_code=400, detail=f"Unknown agent '{req.agent_name}'."
+            )
+        session_id = f"sess-{uuid.uuid4().hex[:8]}"
+        session_ref: list[_ManagedSession] = []
+        policy = PermissionPolicy(auto_approve=req.auto_approve)
+        sandbox = _make_sandbox(req.sandbox)
+        try:
+            agent = builder(
+                req.agent_name,
+                model_spec=req.model_spec,
+                max_steps_override=req.max_steps,
+                policy=policy,
+                approver=_make_async_approver(session_ref),
+                sandbox=sandbox,
+                autonomous=False,
+            )
+        except (ValueError, RuntimeError) as e:
+            sandbox.close()
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        sess = _ManagedSession(
+            session_id=session_id,
+            title=req.title.strip() or "New session",
+            sandbox_type=req.sandbox,
+            max_steps_override=req.max_steps,
+            runner=HarnessRunner(agent),
+        )
+        session_ref.append(sess)
+        sessions[session_id] = sess
+        return sess.to_info()
+
+    @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
+    async def update_session(session_id: str, req: UpdateSessionRequest) -> SessionInfo:
+        sess = _get_session(session_id)
+        stripped = 0
+        if req.auto_approve is True and not allow_api_auto_approve:
+            raise HTTPException(
+                status_code=403,
+                detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
+            )
+        if req.title is not None:
+            sess.title = req.title.strip() or sess.title
+        if req.auto_approve is not None:
+            sess.runner.agent.policy.auto_approve = req.auto_approve
+        if (
+            req.model_spec is not None
+            and req.model_spec != sess.runner.agent.model_spec
+        ):
+            if sess.active_turn:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot switch model while a turn is running.",
+                )
+            try:
+                stripped = sess.runner.agent.switch_model(req.model_spec)
+            except (ValueError, RuntimeError) as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+        if (
+            req.agent_name is not None
+            and req.agent_name != sess.runner.agent.agent_name
+        ):
+            if sess.active_turn:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot switch agent while a turn is running.",
+                )
+            if req.agent_name not in BUILTIN_AGENTS:
+                raise HTTPException(
+                    status_code=400, detail=f"Unknown agent '{req.agent_name}'."
+                )
+            session_ref = [sess]
+            old_agent = sess.runner.agent
+            new_sandbox = _make_sandbox(sess.sandbox_type)
+            try:
+                new_agent = builder(
+                    req.agent_name,
+                    model_spec=old_agent.model_spec,
+                    max_steps_override=sess.max_steps_override,
+                    policy=old_agent.policy,
+                    approver=_make_async_approver(session_ref),
+                    sandbox=new_sandbox,
+                    autonomous=False,
+                )
+            except (ValueError, RuntimeError) as e:
+                new_sandbox.close()
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            sess.runner.agent = new_agent
+            old_agent.close()
+        return sess.to_info(stripped_parts=stripped)
+
+    @app.delete("/api/sessions/{session_id}")
+    async def delete_session(session_id: str) -> dict[str, str]:
+        sess = _get_session(session_id)
+        for fut in sess.pending_approvals.values():
+            if not fut.done():
+                fut.set_result(False)
+        sess.runner.agent.close()
+        del sessions[session_id]
+        return {"deleted": session_id}
+
+    @app.post("/api/sessions/{session_id}/compact")
+    async def compact_session(session_id: str) -> dict[str, int]:
+        sess = _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409, detail="Cannot compact while a turn is running."
+            )
+        before, after = sess.runner.compact_now()
+        return {"tokens_before": before, "tokens_after": after}
+
+    @app.post("/api/sessions/{session_id}/reset")
+    async def reset_session(session_id: str) -> SessionInfo:
+        sess = _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409, detail="Cannot reset while a turn is running."
+            )
+        sess.runner.reset()
+        sess.turns = 0
+        return sess.to_info()
+
+    @app.post("/api/sessions/{session_id}/approvals/{call_id}")
+    async def resolve_approval(
+        session_id: str, call_id: str, req: ApprovalDecisionRequest
+    ) -> dict[str, Any]:
+        sess = _get_session(session_id)
+        if req.decision == "allow_session" and not allow_api_auto_approve:
+            raise HTTPException(
+                status_code=403,
+                detail="Session-wide allow_session is disabled unless --allow-api-auto-approve is enabled.",
+            )
+        fut = sess.pending_approvals.get(call_id)
+        if fut is None or fut.done():
+            raise HTTPException(
+                status_code=404, detail=f"No pending approval '{call_id}'."
+            )
+        if req.decision == "allow_session":
+            sess.runner.agent.policy.auto_approve = True
+        allowed = req.decision in {"allow", "allow_session"}
+        fut.set_result(allowed)
+        return {"call_id": call_id, "approved": allowed}
+
+    @app.post("/api/sessions/{session_id}/turns")
+    async def stream_turn(session_id: str, req: TurnRequest) -> StreamingResponse:
+        sess = _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A turn is already running for session '{session_id}'.",
+            )
+        if sess.turns == 0 and sess.title == "New session" and req.prompt.strip():
+            sess.title = req.prompt.strip().splitlines()[0][:80]
+
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        sess.active_turn = True
+        sess.event_queue = queue
+        sess.status = "running"
+
+        async def _producer() -> None:
+            had_error = False
+            try:
+                async for event in sess.runner.run_turn(req.prompt):
+                    if isinstance(event, AssistantReply):
+                        sess.turns += 1
+                        sess.input_tokens += event.input_tokens
+                        sess.output_tokens += event.output_tokens
+                        sess.cache_read_tokens += event.cache_read_tokens
+                        sess.requests += event.requests
+                    elif isinstance(event, RunError):
+                        had_error = True
+                        sess.input_tokens += event.input_tokens
+                        sess.output_tokens += event.output_tokens
+                        sess.cache_read_tokens += event.cache_read_tokens
+                        sess.requests += event.requests
+                    await queue.put(
+                        {
+                            "ts": _utc_now(),
+                            "event_type": type(event).__name__,
+                            **event.model_dump(),
+                        }
+                    )
+            finally:
+                for fut in sess.pending_approvals.values():
+                    if not fut.done():
+                        fut.set_result(False)
+                sess.event_queue = None
+                sess.active_turn = False
+                sess.status = "error" if had_error else "idle"
+                await queue.put(None)
+
+        async def _event_stream() -> AsyncIterator[str]:
+            task = asyncio.create_task(_producer())
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            finally:
+                if not task.done():
+                    task.cancel()
+
+        return StreamingResponse(_event_stream(), media_type="text/event-stream")
+
+    @app.post("/api/swarm/run")
+    async def run_swarm(req: SwarmRunRequest) -> dict[str, Any]:
+        if req.auto_approve and not allow_api_auto_approve:
+            raise HTTPException(
+                status_code=403,
+                detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
+            )
+        swarm = SwarmRunner(
+            default_model=req.model_spec,
+            max_concurrency=req.concurrency,
+            auto_approve=req.auto_approve,
+            read_only=req.read_only,
+            sandbox_type=req.sandbox,
+        )
+        report = await swarm.run_all(req.tasks)
+        return report.model_dump()
+
+    @app.post("/api/evals/run")
+    async def run_evals(req: EvalRunRequest) -> dict[str, Any]:
+        eval_path = Path(req.eval_file).resolve()
+        if not eval_path.is_relative_to(Path.cwd().resolve()) or not eval_path.exists():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Eval file not found in workspace: {req.eval_file}",
+            )
+        cases = load_eval_suite(eval_path)
+        if not allow_api_auto_approve and any(c.verify_command for c in cases):
+            raise HTTPException(
+                status_code=403,
+                detail="Eval suites with shell verify_command require --allow-api-auto-approve.",
+            )
+        runner = EvalRunner(
+            suite_name=eval_path.stem,
+            default_model=req.model_spec,
+            max_concurrency=req.concurrency,
+            read_only=req.read_only,
+        )
+        report = await runner.run(cases)
+        return report.model_dump()
+
+    @app.get("/api/traces")
+    async def list_traces() -> list[dict[str, Any]]:
+        if not traces_root.exists():
+            return []
+        files = sorted(
+            traces_root.glob("*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        return [
+            {
+                "name": p.name,
+                "size_bytes": p.stat().st_size,
+                "modified_at": datetime.fromtimestamp(
+                    p.stat().st_mtime, tz=UTC
+                ).isoformat(),
+            }
+            for p in files
+        ]
+
+    @app.get("/api/traces/{trace_name}/analyze")
+    async def inspect_trace(trace_name: str) -> dict[str, Any]:
+        target = (traces_root / trace_name).resolve()
+        if not target.is_relative_to(traces_root) or not target.exists():
+            raise HTTPException(
+                status_code=404, detail=f"Trace '{trace_name}' not found."
+            )
+        events = load_trace(target)
+        analysis = analyze_trace(events)
+        return {"analysis": analysis.model_dump(), "events": events}
+
+    return app
