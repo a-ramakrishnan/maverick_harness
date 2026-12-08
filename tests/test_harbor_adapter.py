@@ -11,6 +11,7 @@ from benchmarks.harbor_agent import MaverickHarborAgent, extract_trace_summary
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.harness.events import ToolCallFinished
 from maverick_harness.harness.runner import HarnessRunner
+from harbor.models.trajectories import Trajectory
 
 
 def test_extract_trace_summary_returns_none_for_missing_trace(tmp_path: Path) -> None:
@@ -132,3 +133,75 @@ def test_tool_call_finished_emits_running_usage_counts(
     assert finished[0].requests >= 1
     assert finished[0].input_tokens > 0
     agent.close()
+
+
+def test_populate_context_post_run_writes_valid_atif_trajectory(tmp_path: Path) -> None:
+
+    logs_dir = tmp_path / "trial-123" / "agent"
+    logs_dir.mkdir(parents=True)
+    trace = logs_dir / "maverick_trace.jsonl"
+    long_delegate = "Subagent report: " + ("a" * 260)
+    events = [
+        {
+            "ts": "2026-12-08T00:00:00+00:00",
+            "event_type": "TurnStarted",
+            "prompt": "Fix the bug in app.py",
+            "agent_name": "build",
+        },
+        {
+            "ts": "2026-12-08T00:00:01+00:00",
+            "event_type": "ToolCallStarted",
+            "tool_name": "delegate_task",
+            "args": json.dumps({"agent_name": "explore", "task": "Find app.py"}),
+        },
+        {
+            "ts": "2026-12-08T00:00:02+00:00",
+            "event_type": "ToolCallFinished",
+            "tool_name": "delegate_task",
+            "output_preview": long_delegate[:200] + "...",
+            "full_output": long_delegate,
+            "input_tokens": 12_000,
+            "output_tokens": 500,
+            "cache_read_tokens": 9_000,
+            "requests": 2,
+        },
+        {
+            "ts": "2026-12-08T00:00:03+00:00",
+            "event_type": "ContextCompacted",
+            "before_messages": 20,
+            "after_messages": 8,
+            "tokens_before": 125_000,
+            "tokens_after": 15_000,
+        },
+        {
+            "ts": "2026-12-08T00:00:04+00:00",
+            "event_type": "AssistantReply",
+            "text": "Fixed app.py and verified tests pass.",
+            "input_tokens": 15_000,
+            "output_tokens": 800,
+            "cache_read_tokens": 11_000,
+            "requests": 3,
+        },
+    ]
+    trace.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+
+    adapter = MaverickHarborAgent(logs_dir=logs_dir, model_name="openai/gpt-6.1-terra")
+    ctx = AgentContext()
+    adapter.populate_context_post_run(ctx)
+
+    traj_file = logs_dir / "trajectory.json"
+    assert traj_file.exists()
+    traj = Trajectory.model_validate_json(traj_file.read_text(encoding="utf-8"))
+    assert traj.session_id == "trial-123"
+    assert traj.agent.name == "maverick-harness"
+    assert len(traj.steps) == 4
+    assert traj.steps[0].source == "user"
+    assert traj.steps[1].tool_calls is not None
+    assert traj.steps[1].tool_calls[0].function_name == "delegate_task"
+    assert traj.steps[1].observation is not None
+    assert traj.steps[1].observation.results[0].content == long_delegate
+    assert traj.steps[2].source == "system"
+    assert traj.steps[3].message == "Fixed app.py and verified tests pass."
+    assert traj.final_metrics is not None
+    assert traj.final_metrics.total_prompt_tokens == 15_000
+    assert traj.final_metrics.total_cached_tokens == 11_000

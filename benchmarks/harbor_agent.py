@@ -8,6 +8,17 @@ from dotenv import load_dotenv
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+from harbor.models.trajectories import (
+    Agent as AtifAgent,
+)
+from harbor.models.trajectories import (
+    FinalMetrics,
+    Observation,
+    ObservationResult,
+    Step,
+    ToolCall,
+    Trajectory,
+)
 
 from maverick_harness.evals.replay import classify_error_message
 
@@ -65,13 +76,166 @@ def extract_trace_summary(trace_path: Path) -> dict[str, Any] | None:
     }
 
 
+def _safe_args_dict(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        return {"raw_args": raw_args}
+    return {}
+
+
+def build_atif_trajectory(
+    trace_path: Path,
+    *,
+    session_id: str,
+    agent_name: str,
+    agent_version: str,
+    model_name: str,
+) -> Trajectory | None:
+    """Convert a Maverick JSONL trace into a validated Harbor ATIF Trajectory."""
+    if not trace_path.exists():
+        return None
+
+    events: list[dict[str, Any]] = []
+    for line in trace_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+
+    if not events:
+        return None
+
+    steps: list[Step] = []
+    pending_calls: list[tuple[int, str, str]] = []  # (step_index, call_id, tool_name)
+    call_counter = 0
+
+    for ev in events:
+        et = ev.get("event_type")
+        ts = ev.get("ts")
+
+        if et == "TurnStarted":
+            steps.append(
+                Step(
+                    step_id=len(steps) + 1,
+                    timestamp=ts,
+                    source="user",
+                    message=str(ev.get("prompt", "")),
+                )
+            )
+        elif et == "ToolCallStarted":
+            call_counter += 1
+            call_id = f"call_{call_counter}"
+            tool_name = str(ev.get("tool_name", "unknown"))
+            args_dict = _safe_args_dict(ev.get("args"))
+            step_idx = len(steps)
+            steps.append(
+                Step(
+                    step_id=step_idx + 1,
+                    timestamp=ts,
+                    source="agent",
+                    model_name=model_name,
+                    message="",
+                    tool_calls=[
+                        ToolCall(
+                            tool_call_id=call_id,
+                            function_name=tool_name,
+                            arguments=args_dict,
+                        )
+                    ],
+                )
+            )
+            pending_calls.append((step_idx, call_id, tool_name))
+        elif et == "ToolCallFinished":
+            tool_name = str(ev.get("tool_name", "unknown"))
+            content = str(ev.get("full_output") or ev.get("output_preview", ""))
+            matched_pos = next(
+                (
+                    i
+                    for i, (_, _, name) in enumerate(pending_calls)
+                    if name == tool_name
+                ),
+                None,
+            )
+            if matched_pos is not None:
+                step_idx, call_id, _ = pending_calls.pop(matched_pos)
+                steps[step_idx].observation = Observation(
+                    results=[ObservationResult(source_call_id=call_id, content=content)]
+                )
+        elif et == "ContextCompacted":
+            steps.append(
+                Step(
+                    step_id=len(steps) + 1,
+                    timestamp=ts,
+                    source="system",
+                    message=(
+                        f"Context compacted: {ev.get('before_messages', 0)} -> "
+                        f"{ev.get('after_messages', 0)} messages "
+                        f"(~{ev.get('tokens_before', 0)} -> ~{ev.get('tokens_after', 0)} tokens)"
+                    ),
+                )
+            )
+        elif et == "AssistantReply":
+            steps.append(
+                Step(
+                    step_id=len(steps) + 1,
+                    timestamp=ts,
+                    source="agent",
+                    model_name=model_name,
+                    message=str(ev.get("text", "")),
+                )
+            )
+        elif et == "RunError":
+            msg = str(ev.get("message", ""))
+            steps.append(
+                Step(
+                    step_id=len(steps) + 1,
+                    timestamp=ts,
+                    source="agent",
+                    model_name=model_name,
+                    message=f"[RunError] {msg}",
+                    extra={"error_kind": classify_error_message(msg)},
+                )
+            )
+
+    if not steps:
+        return None
+
+    summary = extract_trace_summary(trace_path)
+    final_metrics = FinalMetrics(
+        total_prompt_tokens=summary["n_input_tokens"] if summary else None,
+        total_completion_tokens=summary["n_output_tokens"] if summary else None,
+        total_cached_tokens=summary["n_cache_tokens"] if summary else None,
+        total_steps=len(steps),
+    )
+
+    return Trajectory(
+        session_id=session_id,
+        agent=AtifAgent(
+            name=agent_name,
+            version=agent_version,
+            model_name=model_name,
+        ),
+        steps=steps,
+        final_metrics=final_metrics,
+    )
+
+
 class MaverickHarborAgent(BaseAgent):
     """Thin Harbor adapter that installs and runs maverick-harness inside Terminal-Bench containers."""
 
     def __init__(
         self,
         *args: Any,
-        max_steps: int = 100,
+        max_steps: int = 120,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -170,8 +334,23 @@ class MaverickHarborAgent(BaseAgent):
         await environment.exec(cmd, env=env_vars, timeout_sec=None)
 
     def populate_context_post_run(self, context: AgentContext) -> None:
-        """Populate Harbor's AgentContext after logs are synced back (local & cloud safe)."""
-        summary = extract_trace_summary(self.logs_dir / "maverick_trace.jsonl")
+        """Populate Harbor's AgentContext and write ATIF trajectory.json (local & cloud safe)."""
+        trace_path = self.logs_dir / "maverick_trace.jsonl"
+        model_spec = self._resolve_model_spec()
+
+        trajectory = build_atif_trajectory(
+            trace_path,
+            session_id=self.logs_dir.parent.name or "maverick-session",
+            agent_name=self.name(),
+            agent_version=self.version() or "0.1.0",
+            model_name=model_spec,
+        )
+        if trajectory is not None:
+            (self.logs_dir / "trajectory.json").write_text(
+                trajectory.model_dump_json(indent=2), encoding="utf-8"
+            )
+
+        summary = extract_trace_summary(trace_path)
         if summary is None:
             return
         context.n_input_tokens = summary["n_input_tokens"]
@@ -179,7 +358,7 @@ class MaverickHarborAgent(BaseAgent):
         context.n_cache_tokens = summary["n_cache_tokens"]
         meta: dict[str, Any] = {
             **(context.metadata or {}),
-            "model_spec": self._resolve_model_spec(),
+            "model_spec": model_spec,
             "max_steps": self.max_steps,
         }
         if summary["requests"] is not None:
