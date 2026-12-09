@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Maverick Harness — Model-Switchable Coding Agent Harness</title>
+    <meta
+      name="description"
+      content="A domain-agnostic coding agent harness with live mid-session model switching, secured local Control Plane API, React workspace UI, and verified Terminal-Bench results."
+    />
+    <style>
+      :root {
+        --bg: #0b0e14;
+        --surface: #121722;
+        --surface-2: #171d2b;
+        --border: #232b3d;
+        --text: #e6edf7;
+        --muted: #93a1b7;
+        --accent: #38bdf8;
+        --accent-2: #34d399;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background: radial-gradient(1200px 600px at 50% -10%, rgba(56, 189, 248, 0.12), transparent),
+          var(--bg);
+        color: var(--text);
+        font-family: var(--sans);
+        line-height: 1.6;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+
+      .container {
+        max-width: 1040px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+
+      header {
+        border-bottom: 1px solid var(--border);
+        background: rgba(11, 14, 20, 0.8);
+        backdrop-filter: blur(10px);
+        position: sticky;
+        top: 0;
+        z-index: 10;
+      }
+
+      .nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        height: 60px;
+      }
+
+      .brand {
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        font-size: 1rem;
+        color: var(--text);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--accent-2);
+        box-shadow: 0 0 0 4px rgba(52, 211, 153, 0.16);
+      }
+
+      .nav-links {
+        display: flex;
+        gap: 20px;
+        font-size: 0.875rem;
+      }
+      .nav-links a {
+        color: var(--muted);
+      }
+      .nav-links a:hover {
+        color: var(--text);
+        text-decoration: none;
+      }
+
+      .hero {
+        padding: 72px 0 56px;
+        text-align: center;
+      }
+
+      .pill {
+        display: inline-block;
+        font-family: var(--mono);
+        font-size: 0.75rem;
+        color: var(--accent);
+        background: rgba(56, 189, 248, 0.1);
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        padding: 4px 12px;
+        border-radius: 999px;
+        margin-bottom: 20px;
+      }
+
+      h1 {
+        font-size: clamp(2.1rem, 4.8vw, 3.3rem);
+        line-height: 1.12;
+        letter-spacing: -0.03em;
+        margin: 0 auto 18px;
+        max-width: 780px;
+      }
+
+      .lead {
+        color: var(--muted);
+        font-size: 1.08rem;
+        max-width: 680px;
+        margin: 0 auto 30px;
+      }
+
+      .actions {
+        display: flex;
+        justify-content: center;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 18px;
+        border-radius: 8px;
+        font-weight: 600;
+        font-size: 0.9rem;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        transition: border-color 0.15s ease, transform 0.15s ease;
+      }
+      .btn:hover {
+        border-color: var(--accent);
+        text-decoration: none;
+        transform: translateY(-1px);
+      }
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #06101b;
+      }
+
+      section {
+        padding: 40px 0;
+      }
+
+      h2 {
+        font-size: 1.45rem;
+        letter-spacing: -0.02em;
+        margin: 0 0 18px;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+        gap: 16px;
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 20px;
+      }
+
+      .card h3 {
+        margin: 0 0 8px;
+        font-size: 1rem;
+      }
+
+      .card p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+
+      .metric {
+        font-family: var(--mono);
+        font-size: 2rem;
+        font-weight: 700;
+        color: var(--accent-2);
+        line-height: 1.1;
+        margin-bottom: 6px;
+      }
+
+      .metric-label {
+        font-size: 0.85rem;
+        color: var(--text);
+        font-weight: 600;
+      }
+
+      .metric-sub {
+        font-size: 0.8rem;
+        color: var(--muted);
+        margin-top: 4px;
+      }
+
+      pre {
+        background: #080b10;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 16px 18px;
+        overflow-x: auto;
+        font-family: var(--mono);
+        font-size: 0.84rem;
+        line-height: 1.55;
+        margin: 0;
+      }
+
+      code {
+        font-family: var(--mono);
+        font-size: 0.86em;
+      }
+
+      .roadmap {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: grid;
+        gap: 10px;
+      }
+
+      .roadmap li {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 14px 16px;
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        font-size: 0.92rem;
+      }
+
+      .tag {
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        padding: 2px 8px;
+        border-radius: 999px;
+        white-space: nowrap;
+      }
+      .tag-done {
+        background: rgba(52, 211, 153, 0.14);
+        color: var(--accent-2);
+        border: 1px solid rgba(52, 211, 153, 0.35);
+      }
+      .tag-next {
+        background: rgba(56, 189, 248, 0.14);
+        color: var(--accent);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+      }
+      .tag-planned {
+        background: rgba(147, 161, 183, 0.12);
+        color: var(--muted);
+        border: 1px solid var(--border);
+      }
+
+      footer {
+        border-top: 1px solid var(--border);
+        margin-top: 48px;
+        padding: 28px 0 40px;
+        color: var(--muted);
+        font-size: 0.85rem;
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="container nav">
+        <div class="brand"><span class="dot"></span> Maverick Harness</div>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#features">Features</a>
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="#quickstart">Quickstart</a>
+          <a href="#roadmap">Roadmap</a>
+          <a href="https://github.com/a-ramakrishnan/maverick_harness">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="hero">
+        <div class="pill">v2.0-ui · Python 3.12 + React Control Plane</div>
+        <h1>A transparent, model-switchable coding agent harness.</h1>
+        <p class="lead">
+          Built from scratch on <code>pydantic-ai</code> with live mid-session provider switching,
+          hardened sandboxes, non-blocking tool approvals, offline trace replay, and a secured local
+          Control Plane UI.
+        </p>
+        <div class="actions">
+          <a
+            class="btn btn-primary"
+            href="https://github.com/a-ramakrishnan/maverick_harness"
+            >View on GitHub</a
+          >
+          <a class="btn" href="#quickstart">Quickstart Guide</a>
+          <a class="btn" href="#benchmarks">Terminal-Bench Results</a>
+        </div>
+      </section>
+
+      <section id="benchmarks">
+        <h2>Verified Terminal-Bench Results</h2>
+        <div class="grid">
+          <div class="card">
+            <div class="metric">80.0%</div>
+            <div class="metric-label">Terminal-Bench 2.0 (4/5)</div>
+            <div class="metric-sub">
+              <code>openai/gpt-6.1-terra</code> · Docker · 100% of non-refused tasks
+            </div>
+          </div>
+          <div class="card">
+            <div class="metric">55.6%</div>
+            <div class="metric-label">Terminal-Bench 4.1 (5/9)</div>
+            <div class="metric-sub">
+              <code>openai/gpt-6.2-sol</code> · Modal · H100 GPU <code>fp8-rmsnorm-gemm</code> passed in 28 steps
+            </div>
+          </div>
+          <div class="card">
+            <div class="metric">97.2%</div>
+            <div class="metric-label">Prompt Cache Hit Rate</div>
+            <div class="metric-sub">
+              10/10 valid <code>ATIF-v1.8</code> Harbor trajectories exported automatically
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="features">
+        <h2>Core Architecture</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>Live Mid-Session Model Switching</h3>
+            <p>
+              Switch between <code>openai:</code>, <code>openrouter:</code>, <code>ollama:</code>,
+              and <code>lmstudio:</code> mid-conversation. Provider-specific reasoning items are
+              sanitized automatically while preserving retried tool outcomes.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Secured Control Plane API &amp; UI</h3>
+            <p>
+              Per-launch Bearer token auth, loopback-only Host guard, exact CORS origins, SSE turn
+              streaming, session history replay, and a React 19 + TanStack Start workspace.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Sandboxed Tools &amp; Approvals</h3>
+            <p>
+              Local and Docker sandboxes, persistent container shell with script-file isolation, and
+              async permission gates that offload synchronous tools without blocking the server.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Swarm, Evals &amp; Offline Replay</h3>
+            <p>
+              Parallel multi-agent <code>SwarmRunner</code>, declarative <code>EvalRunner</code>,
+              compaction with <code>!PIN</code> rules, and JSONL trace inspection &amp; failure
+              classification.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="quickstart">
+        <h2>Quickstart</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>1. Terminal UI (TUI)</h3>
+            <pre><code>git clone https://github.com/a-ramakrishnan/maverick_harness.git
+cd maverick_harness
+uv sync
+
+# Run interactive coding session
+uv run maverick-harness --model openai:gpt-6.1-terra
+
+# Switch models live mid-conversation
+/model ollama:qwen3-coder</code></pre>
+          </div>
+          <div class="card">
+            <h3>2. Control Plane API + Web UI</h3>
+            <pre><code># Terminal 1: start secured local engine (:8420)
+uv run maverick-harness --serve
+
+# Terminal 2: start React Control Plane (:5173)
+cd ui && npm install
+echo "VITE_USE_MOCK=false" &gt; .env.local
+npm run dev</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="roadmap">
+        <h2>Maverick 2.0 Roadmap</h2>
+        <ul class="roadmap">
+          <li>
+            <span class="tag tag-done">Done</span>
+            <span><strong>v1.0-terminal-bench:</strong> ReAct loop, sandboxes, compaction + <code>!PIN</code>, skills, subagents, Swarm, Evals, offline replay, Harbor <code>ATIF-v1.8</code>.</span>
+          </li>
+          <li>
+            <span class="tag tag-done">Done</span>
+            <span><strong>Track 0 &amp; v2.0-ui:</strong> Live mid-session model switching, portable history sanitizer, hardened persistent shell, secured <code>--serve</code> API, and React Control Plane UI.</span>
+          </li>
+          <li>
+            <span class="tag tag-next">Next</span>
+            <span><strong>Track 2 (T3 Code):</strong> Provider Keys UI + <code>anthropic:</code> support, isolated <code>git worktree</code> per session/worker, per-turn checkpoints, Diff &amp; Rollback panel, and UI screenshots.</span>
+          </li>
+          <li>
+            <span class="tag tag-planned">Planned</span>
+            <span><strong>Track 1 (OpenWorker):</strong> Durable session persistence, MCP client (<code>.maverick/mcp.json</code>), declarative workers (<code>.maverick/workers/*.toml</code>), and trace redaction.</span>
+          </li>
+        </ul>
+      </section>
+    </main>
+
+    <footer class="container">
+      <span>Maverick Harness · Domain-agnostic coding agent harness</span>
+      <a href="https://github.com/a-ramakrishnan/maverick_harness">github.com/a-ramakrishnan/maverick_harness</a>
+    </footer>
+  </body>
+</html>

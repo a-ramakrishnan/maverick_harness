@@ -1,0 +1,159 @@
+# Maverick Harness
+
+[![CI](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/ci.yml/badge.svg)](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/ci.yml)
+[![Pages](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/pages.yml/badge.svg)](https://a-ramakrishnan.github.io/maverick_harness/)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+
+**Maverick Harness** is a transparent, domain-agnostic coding agent harness built from scratch in Python on top of `pydantic-ai`, paired with a secured local Control Plane API (`--serve`) and a React/Vite web workspace (`ui/`).
+
+Designed to be **model-switchable mid-conversation** across cloud and local providers, benchmarked end-to-end on **Terminal-Bench 2.0 & 4.1**, and architected with clean boundaries between the agent loop, sandboxes, permission gates, observability, and UI.
+
+> **Project Showcase:** [a-ramakrishnan.github.io/maverick_harness](https://a-ramakrishnan.github.io/maverick_harness/)
+
+---
+
+## Core Capabilities
+
+- **Live Mid-Session Model Switching (`Track 0`):** Hot-swap between `openai:`, `openrouter:`, `ollama:`, and `lmstudio:` mid-conversation without losing context. `context/portable.py` strips vendor-specific reasoning metadata (OpenAI Responses IDs, thinking signatures) while preserving retried tool outcomes, and subagents inherit the parent's active model at call time.
+- **Secured Local Control Plane API (`--serve`) + Web UI (`ui/`):** Per-launch Bearer token auth, loopback-only `Host` header DNS-rebinding protection, exact CORS origins, non-blocking async tool approvals (`asyncio.to_thread`), SSE turn streaming, session history replay, and a live React 19 / TanStack Start Control Plane with Chat, Swarm, Evals, and Trace Analyzer views.
+- **Sandboxed Execution & Permission Gates:** Local or Docker sandbox backends, hardened persistent container shell (`LocalSandbox(persistent=True)` with script-file isolation, stdin cutoff, thread lock, and restart notices), and interactive approval prompts (`allow` / `allow_session` / `deny`) with read-only tools auto-allowed.
+- **Context Engineering:** Automatic `AGENTS.md` / instruction-file discovery, progressive-disclosure skills, automatic context compaction at 120k tokens with `!PIN -> <rule>` preservation, and doom-loop detection.
+- **Multi-Agent Swarm, Evals & Offline Replay:** Concurrent `SwarmRunner`, declarative `EvalRunner`, JSONL trace logging + failure classification (`ok`, `no_reply`, `doom_loop`, `max_steps_exceeded`, `policy_refusal`, `runtime_error`), offline trace replay, and Harbor `ATIF-v1.8` trajectory export.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["Control Plane UI\n(ui/ · React + Vite)"] <-->|Bearer Auth + SSE| API["FastAPI Control Plane\n(maverick-harness --serve)"]
+    TUI["Interactive TUI\n(Rich + prompt-toolkit)"] --> Runner["HarnessRunner\n(Events · Compaction · Traces)"]
+    API --> Runner
+    Runner --> Agent["CodingAgent\n(switch_model · portable history)"]
+    Agent --> Factory["Multi-Provider Factory\n(openai · openrouter · ollama · lmstudio)"]
+    Agent --> Gate["Async Permission Gate\n(allow / deny / policy)"]
+    Gate --> Tools["Tools & Subagents\n(file · grep · glob · bash · delegate_task)"]
+    Tools --> Sandbox["Sandbox Backend\n(LocalSandbox · DockerSandbox)"]
+```
+
+---
+
+## Verified Benchmark Results (Terminal-Bench)
+
+Evaluated on `v1.0-terminal-bench` using [Harbor](https://github.com/laude-institute/harbor) with `ATIF-v1.8` trajectory validation:
+
+| Benchmark | Model | Environment | Score | Highlights |
+|---|---|---|---:|---|
+| **Terminal-Bench 2.0** | `openai/gpt-6.1-terra` | Docker | **80.0%** (4/5) | 100% of non-refused tasks |
+| **Terminal-Bench 4.1** | `openai/gpt-6.1-terra` | Modal | **25.0%** (3/12) | Baseline run |
+| **Terminal-Bench 4.1** | `openai/gpt-6.2-sol` | Modal | **55.6%** (5/9) | 97.2% prompt cache hit · 10/10 valid `ATIF-v1.8` · H100 GPU `fp8-rmsnorm-gemm` passed in 28 steps |
+
+---
+
+## Quickstart
+
+### Prerequisites
+- Python **3.12+** and [`uv`](https://docs.astral.sh/uv/)
+- Node.js **22+** (only required for the web Control Plane UI)
+- At least one provider key in `.env` (or a local Ollama / LM Studio server):
+
+```bash
+cp .env.example .env   # or create .env with:
+# OPENAI_API_KEY=sk-...
+# OPENROUTER_API_KEY=sk-or-...
+# OLLAMA_BASE_URL=http://localhost:11434/v1
+# LMSTUDIO_BASE_URL=http://localhost:1234/v1
+```
+
+### Install
+
+```bash
+git clone https://github.com/a-ramakrishnan/maverick_harness.git
+cd maverick_harness
+uv sync
+```
+
+---
+
+## Usability Guide
+
+### 1. Interactive Terminal UI (TUI)
+
+Start a coding session in the current workspace:
+
+```bash
+uv run maverick-harness --model openai:gpt-6.1-terra
+```
+
+Useful CLI flags:
+- `--agent build|plan|explore|reviewer` — select the agent role (default: `build`).
+- `--sandbox local|docker` — run shell commands locally or inside Docker.
+- `--model <provider:model>` — e.g. `openai:gpt-6.2-sol`, `openrouter:anthropic/claude-sonnet-4.5`, `ollama:qwen3-coder`, `lmstudio:qwen2.5-coder`.
+- `--trace traces/` — write JSONL session traces for later analysis/replay.
+- `--auto-approve` — skip interactive tool confirmation prompts in trusted environments.
+
+In-session slash commands:
+- `/model <provider:model>` — hot-swap the active model mid-conversation while preserving history.
+- `!PIN -> <rule>` — pin a constraint inside any prompt so it survives context compaction.
+- `/compact` — manually compact conversation history.
+- `/reset` — clear conversation history and counters.
+
+### 2. Local Control Plane API + Web UI
+
+Start the secured local API server (binds to `127.0.0.1:8420` and prints a per-launch Bearer token):
+
+```bash
+uv run maverick-harness --serve
+```
+
+In a second terminal, launch the Control Plane UI:
+
+```bash
+cd ui
+npm install
+echo "VITE_USE_MOCK=false" > .env.local
+npm run dev
+```
+
+Open `http://localhost:5173`, paste the printed Bearer token into the sidebar token field, and press **Enter**.
+
+> **Security defaults:** `--serve` enforces loopback-only `Host` headers, exact CORS origins, Bearer authentication on all `/api/*` routes, and disables API-driven `auto_approve` / `allow_session` / shell eval `verify_command` unless you explicitly pass `--allow-api-auto-approve`.
+
+> **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
+
+### 3. Swarm, Evals & Trace Analysis
+
+- **Swarm:** Run multiple specialized workers concurrently via the **Swarm** tab in the UI or `POST /api/swarm/run`.
+- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab or `EvalRunner`.
+- **Traces:** Inspect token usage, cache hit rates, tool frequency, compactions, and failure classifications in the **Traces** tab or via `maverick_harness.evals.replay`.
+
+---
+
+## Development & Verification
+
+Run the full backend and UI test suites:
+
+```bash
+# Backend (Python)
+uv run ruff format --check src tests benchmarks
+uv run ruff check src tests benchmarks
+PYTHONPATH=. uv run pytest -q
+
+# Control Plane UI (TypeScript / React)
+cd ui
+npx tsc --noEmit
+npx eslint .
+npm test
+npm run build
+```
+
+---
+
+## Roadmap (Maverick 2.0)
+
+- [x] **Baseline (`v1.0-terminal-bench`):** ReAct loop, sandboxes, compaction + `!PIN`, skills, subagents, Swarm, Evals, offline replay, Harbor `ATIF-v1.8`.
+- [x] **Track 0:** Live mid-session model switching, multi-provider factory, portable history sanitizer, hardened persistent shell.
+- [x] **Control Plane (`v2.0-ui`):** Secured `--serve` FastAPI API + live React/TanStack Control Plane UI.
+- [ ] **Track 2 (T3 Code):** Provider Keys management from UI + `anthropic:` provider, isolated `git worktree` per session/worker, per-turn checkpoints, Diff & Rollback UI panel.
+- [ ] **Track 1 (OpenWorker):** Durable SQLite/JSONL `SessionStore`, MCP client (`.maverick/mcp.json`), declarative worker profiles (`.maverick/workers/*.toml`), trace redaction & pluggable policy evaluators.
+- [ ] **Track 3:** Domain-specific harness extensions built cleanly on top of the domain-agnostic core.
