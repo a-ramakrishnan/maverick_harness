@@ -77,3 +77,9 @@ Thumbs.db
 
 traces/
 jobs/
+
+# Frontend (ui/)
+ui/node_modules/
+ui/.output/
+ui/dist/
+ui/.env.local

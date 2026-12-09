@@ -1,0 +1,234 @@
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+
+import * as api from "@/api/client";
+import type { AgentName, ApprovalDecision, HarnessEvent, Sandbox, SessionInfo } from "@/api/client";
+import * as mock from "@/api/mock/engine";
+import { DEFAULT_MODEL } from "@/lib/harness/models";
+import { applyEvent } from "@/lib/harness/session";
+import { pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
+
+export interface HarnessState {
+  sessions: SessionInfo[];
+  events: Record<string, TimelineEntry[]>;
+  sandbox: Sandbox;
+  autoApprove: boolean;
+}
+
+const now = () => new Date().toISOString();
+
+function initialState(): HarnessState {
+  return {
+    // Mock sessions are seeded synchronously so the first paint already shows them.
+    sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
+    events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
+    sandbox: "local",
+    autoApprove: false,
+  };
+}
+
+export class HarnessStore {
+  private state = initialState();
+  private listeners = new Set<() => void>();
+  private controllers = new Map<string, AbortController>();
+  private started = false;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  getState = () => this.state;
+
+  private set(update: (state: HarnessState) => HarnessState) {
+    this.state = update(this.state);
+    this.listeners.forEach((l) => l());
+  }
+
+  private updateInfo(id: string, update: (info: SessionInfo) => SessionInfo) {
+    this.set((s) => ({
+      ...s,
+      sessions: s.sessions.map((info) => (info.session_id === id ? update(info) : info)),
+    }));
+  }
+
+  private append(id: string, ev: TimelineEntry) {
+    this.set((s) => ({
+      ...s,
+      sessions: s.sessions.map((info) => (info.session_id === id ? applyEvent(info, ev) : info)),
+      events: { ...s.events, [id]: [...(s.events[id] ?? []), ev] },
+    }));
+  }
+
+  private info(id: string) {
+    return this.state.sessions.find((s) => s.session_id === id);
+  }
+
+  /** Runs once in the browser: picks up live sessions (mock) or loads them (real engine). */
+  start() {
+    if (this.started) return;
+    this.started = true;
+    if (api.USE_MOCK_DATA) {
+      for (const info of this.state.sessions) {
+        const controller = new AbortController();
+        const stream = mock.resumeSeedSession(info.session_id, controller.signal);
+        if (stream) void this.consume(info.session_id, stream, controller);
+      }
+    } else {
+      void api.listSessions().then((sessions) => this.set((s) => ({ ...s, sessions })));
+    }
+  }
+
+  private async consume(
+    id: string,
+    stream: AsyncGenerator<HarnessEvent>,
+    controller: AbortController,
+  ) {
+    this.controllers.set(id, controller);
+    try {
+      for await (const ev of stream) this.append(id, ev);
+    } catch (error) {
+      if (controller.signal.aborted) {
+        this.append(id, { event_type: "TurnStopped", ts: now() });
+      } else {
+        this.append(id, {
+          event_type: "RunError",
+          ts: now(),
+          message: `runtime_error: ${error instanceof Error ? error.message : "stream failed"}`,
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_tokens: 0,
+          requests: 0,
+        });
+      }
+    } finally {
+      if (this.controllers.get(id) === controller) this.controllers.delete(id);
+    }
+  }
+
+  isBusy(id: string) {
+    return this.controllers.has(id);
+  }
+
+  async createSession(): Promise<SessionInfo> {
+    const info = await api.createSession({
+      agent_name: "build",
+      model_spec: DEFAULT_MODEL,
+      sandbox: this.state.sandbox,
+      auto_approve: this.state.autoApprove,
+    });
+    this.set((s) => ({
+      ...s,
+      sessions: [info, ...s.sessions],
+      events: { ...s.events, [info.session_id]: [] },
+    }));
+    return info;
+  }
+
+  sendPrompt(id: string, prompt: string) {
+    const info = this.info(id);
+    const text = prompt.trim();
+    if (!info || !text || this.isBusy(id)) return;
+    if (info.turns === 0) {
+      const title = text.split("\n").find((l) => l.trim() && !l.trim().startsWith("!PIN")) ?? text;
+      this.updateInfo(id, (i) => ({ ...i, title: title.trim().slice(0, 60) }));
+    }
+    const controller = new AbortController();
+    void this.consume(id, api.streamTurn(id, text, controller.signal), controller);
+  }
+
+  stop(id: string) {
+    this.controllers.get(id)?.abort();
+  }
+
+  async decide(id: string, decision: ApprovalDecision) {
+    const pending = pendingApproval(this.state.events[id] ?? []);
+    if (!pending) return;
+    this.append(id, {
+      event_type: "ApprovalResolved",
+      ts: now(),
+      call_id: pending.call_id,
+      decision,
+    });
+    await api.submitApproval(id, pending.call_id, decision);
+  }
+
+  async setAgent(id: string, agent_name: AgentName) {
+    this.updateInfo(id, (i) => ({ ...i, agent_name }));
+    await api.patchSession(id, { agent_name });
+  }
+
+  async setModel(id: string, model_spec: string) {
+    const info = this.info(id);
+    if (!info || info.model_spec === model_spec) return;
+    this.append(id, { event_type: "ModelSwitched", ts: now(), model_spec });
+    await api.patchSession(id, { model_spec });
+  }
+
+  async setAutoApprove(autoApprove: boolean) {
+    this.set((s) => ({
+      ...s,
+      autoApprove,
+      sessions: s.sessions.map((i) => ({ ...i, auto_approve: autoApprove })),
+    }));
+    await Promise.all(
+      this.state.sessions.map((i) => api.patchSession(i.session_id, { auto_approve: autoApprove })),
+    );
+  }
+
+  setSandbox(sandbox: Sandbox) {
+    this.set((s) => ({ ...s, sandbox }));
+  }
+
+  async compact(id: string) {
+    this.append(id, await api.compactSession(id));
+  }
+
+  async clear(id: string) {
+    this.stop(id);
+    await api.resetSession(id);
+    this.set((s) => ({
+      ...s,
+      events: { ...s.events, [id]: [] },
+      sessions: s.sessions.map((i) =>
+        i.session_id === id
+          ? {
+              ...i,
+              status: "idle",
+              turns: 0,
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              requests: 0,
+            }
+          : i,
+      ),
+    }));
+  }
+}
+
+const HarnessContext = createContext<HarnessStore | null>(null);
+
+export function HarnessProvider({ children }: { children: ReactNode }) {
+  // One store per app instance, so server renders never share session state.
+  const [store] = useState(() => new HarnessStore());
+  useEffect(() => store.start(), [store]);
+  return <HarnessContext.Provider value={store}>{children}</HarnessContext.Provider>;
+}
+
+export function useHarnessStore(): HarnessStore {
+  const store = useContext(HarnessContext);
+  if (!store) throw new Error("useHarnessStore must be used inside HarnessProvider");
+  return store;
+}
+
+export function useHarnessState(): HarnessState {
+  const store = useHarnessStore();
+  return useSyncExternalStore(store.subscribe, store.getState, store.getState);
+}

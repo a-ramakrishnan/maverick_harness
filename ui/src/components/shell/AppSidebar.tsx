@@ -1,0 +1,238 @@
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
+import {
+  Activity,
+  FlaskConical,
+  MessageSquare,
+  Network,
+  PanelLeft,
+  Plus,
+  Terminal,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+
+import { getApiToken, setApiToken, USE_MOCK_DATA, type Sandbox } from "@/api/client";
+import { AgentTag, StatusDot, Tag } from "@/components/common/Tag";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
+import { shortModel } from "@/lib/harness/models";
+import { cn } from "@/lib/utils";
+import { useHarnessState, useHarnessStore } from "@/store/harness-store";
+import { Logo } from "./Logo";
+import { ThemeToggle } from "./ThemeToggle";
+
+const VIEWS = [
+  { to: "/", label: "Chat", icon: MessageSquare },
+  { to: "/swarm", label: "Swarm", icon: Network },
+  { to: "/evals", label: "Evals", icon: FlaskConical },
+  { to: "/traces", label: "Traces", icon: Activity },
+] as const;
+
+const SANDBOXES: Sandbox[] = ["local", "docker"];
+
+export function AppSidebar() {
+  const store = useHarnessStore();
+  const { sessions, sandbox, autoApprove } = useHarnessState();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [collapsed, setCollapsed] = useState(false);
+
+  // Start collapsed on narrow screens so the chat keeps its room.
+  useEffect(() => {
+    if (window.innerWidth < 900) setCollapsed(true);
+  }, []);
+
+  const onChat = location.pathname === "/";
+  const activeSession = onChat
+    ? ((location.search as { session?: string }).session ?? sessions[0]?.session_id)
+    : undefined;
+
+  return (
+    <aside
+      aria-label="Primary"
+      className={cn(
+        "flex h-full shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-200 motion-reduce:transition-none",
+        collapsed ? "w-14" : "w-56",
+      )}
+    >
+      <div className={cn("flex items-center gap-2.5 px-4 py-4", collapsed && "flex-col px-3 py-4")}>
+        <Logo className="size-7 shrink-0" />
+        {!collapsed && (
+          <div className="min-w-0">
+            <span className="text-sm font-bold tracking-tight">Maverick</span>
+            <p className="mt-0.5 font-mono text-[9px] tracking-wide text-muted-foreground uppercase">
+              Coding workspace
+            </p>
+          </div>
+        )}
+        <Button
+          variant="ghost"
+          size="icon"
+          type="button"
+          onClick={() => setCollapsed((c) => !c)}
+          aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+          className={cn(
+            "size-7 shrink-0 rounded-lg text-muted-foreground hover:text-foreground",
+            !collapsed && "ml-auto",
+          )}
+        >
+          <PanelLeft className="size-4" />
+        </Button>
+      </div>
+
+      {!collapsed && (
+        <div className="mx-3 flex items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-2 font-mono text-[10px] shadow-xs">
+          <span className="size-1.5 rounded-full bg-success shadow-[0_0_0_3px] shadow-success/10" />
+          <span className="truncate text-muted-foreground">
+            <span className="font-medium text-success">Engine ready</span> · :8420
+          </span>
+          {USE_MOCK_DATA && <Tag className="ml-auto">mock</Tag>}
+        </div>
+      )}
+
+      {!collapsed && !USE_MOCK_DATA && (
+        <div className="mx-3 mt-2">
+          <input
+            type="password"
+            defaultValue={getApiToken()}
+            placeholder="Paste Bearer token…"
+            aria-label="API Bearer Token"
+            onBlur={(e) => setApiToken(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") setApiToken(e.currentTarget.value);
+            }}
+            className="w-full rounded-md border border-border/70 bg-card px-2.5 py-1.5 font-mono text-[10px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+          />
+        </div>
+      )}
+
+      {!collapsed && (
+        <p className="mt-6 px-4 text-[10px] font-medium text-muted-foreground uppercase">
+          Workspace
+        </p>
+      )}
+      <nav className={cn("mt-2 space-y-1 px-3", collapsed && "mt-5")} aria-label="Views">
+        {VIEWS.map(({ to, label, icon: Icon }) => (
+          <Link
+            key={to}
+            to={to}
+            activeOptions={{ exact: true, includeSearch: false }}
+            title={label}
+            className={cn(
+              "flex items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium text-muted-foreground transition-all hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+              collapsed && "justify-center px-0",
+            )}
+            activeProps={{
+              className:
+                "border border-border bg-card text-foreground shadow-xs hover:bg-card hover:text-foreground",
+            }}
+          >
+            <Icon className="size-4 shrink-0" />
+            {!collapsed && label}
+          </Link>
+        ))}
+      </nav>
+
+      <div className="mt-6 flex min-h-0 flex-1 flex-col">
+        {onChat && !collapsed && (
+          <>
+            <div className="flex items-center justify-between px-4 pb-2">
+              <span className="font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+                Sessions
+              </span>
+              <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                {sessions.length}
+              </span>
+            </div>
+            <div className="px-3">
+              <Button
+                variant="outline"
+                type="button"
+                onClick={async () => {
+                  const info = await store.createSession();
+                  void navigate({ to: "/", search: { session: info.session_id } });
+                }}
+                className="mt-2 h-9 w-full justify-start gap-2 border-dashed bg-transparent px-3 text-xs text-muted-foreground hover:border-primary/50 hover:bg-primary/5 hover:text-primary"
+              >
+                <Plus className="size-3.5" /> New Session
+              </Button>
+            </div>
+            <ul className="mt-4 min-h-0 flex-1 space-y-1.5 overflow-y-auto px-3 pb-3">
+              {sessions.map((s) => (
+                <li key={s.session_id}>
+                  <Link
+                    to="/"
+                    search={{ session: s.session_id }}
+                    aria-current={s.session_id === activeSession ? "page" : undefined}
+                    className={cn(
+                      "block rounded-lg border border-transparent px-3 py-2.5 transition-all hover:bg-sidebar-accent/70",
+                      s.session_id === activeSession && "border-border/80 bg-card shadow-xs",
+                    )}
+                  >
+                    <span className="flex items-center gap-2">
+                      <StatusDot status={s.status} />
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium">{s.title}</span>
+                      <span className="font-mono text-[10px] text-muted-foreground" title="Turns">
+                        {s.turns}t
+                      </span>
+                    </span>
+                    <span className="mt-2 flex items-center gap-1 pl-4">
+                      <AgentTag agent={s.agent_name} />
+                      <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
+                        {shortModel(s.model_spec)}
+                      </Tag>
+                    </span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+
+      {collapsed ? (
+        <div className="flex justify-center border-t border-sidebar-border py-4">
+          <ThemeToggle collapsed />
+        </div>
+      ) : (
+        <div className="space-y-3 border-t border-sidebar-border px-4 py-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+              <Terminal className="size-3" /> Sandbox
+            </span>
+            <div role="group" aria-label="Sandbox" className="flex rounded-lg bg-muted p-0.5">
+              {SANDBOXES.map((value) => (
+                <Button
+                  variant="ghost"
+                  key={value}
+                  type="button"
+                  aria-pressed={sandbox === value}
+                  onClick={() => store.setSandbox(value)}
+                  className={cn(
+                    "h-6 rounded-md px-2.5 py-0.5 font-mono text-[10px] capitalize",
+                    sandbox === value
+                      ? "bg-card text-foreground shadow-xs hover:bg-card"
+                      : "text-muted-foreground hover:bg-transparent hover:text-foreground",
+                  )}
+                >
+                  {value}
+                </Button>
+              ))}
+            </div>
+          </div>
+          <label className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-muted-foreground">Auto-Approve</span>
+            <Switch
+              checked={autoApprove}
+              onCheckedChange={(v) => void store.setAutoApprove(v)}
+              aria-label="Auto-Approve"
+            />
+          </label>
+          <div>
+            <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
+            <ThemeToggle />
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+}

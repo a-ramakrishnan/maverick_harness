@@ -1,0 +1,149 @@
+import { describe, expect, it } from "vitest";
+
+import type { HarnessEvent } from "@/api/client";
+import { needsApproval } from "@/lib/harness/approval";
+import { collectPins } from "@/lib/harness/pins";
+import { buildTimeline, pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
+import { analyzeTrace, parseJsonl } from "@/lib/harness/trace";
+import { cachedPct } from "@/lib/harness/usage";
+
+const zero = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, requests: 0 };
+const ts = "2026-12-08T09:00:00.000Z";
+const turn = (prompt: string): HarnessEvent => ({
+  event_type: "TurnStarted",
+  ts,
+  prompt,
+  agent_name: "build",
+});
+const error = (message: string): HarnessEvent => ({ event_type: "RunError", ts, message, ...zero });
+
+describe("approval policy", () => {
+  const off = { autoApprove: false, sessionAllowed: [] };
+
+  it("asks for approval for run_bash, write_file and edit_file when Auto-Approve is off", () => {
+    for (const tool of ["run_bash", "write_file", "edit_file"]) {
+      expect(needsApproval(tool, off)).toBe(true);
+    }
+  });
+
+  it("never asks for read-only tools", () => {
+    for (const tool of ["read_file", "glob_files", "grep_search", "load_skill", "delegate_task"]) {
+      expect(needsApproval(tool, off)).toBe(false);
+    }
+  });
+
+  it("asks for nothing when Auto-Approve is on", () => {
+    expect(needsApproval("run_bash", { autoApprove: true, sessionAllowed: [] })).toBe(false);
+  });
+
+  it("Always Allow (Session) skips later prompts for that tool only", () => {
+    const opts = { autoApprove: false, sessionAllowed: new Set(["run_bash"]) };
+    expect(needsApproval("run_bash", opts)).toBe(false);
+    expect(needsApproval("edit_file", opts)).toBe(true);
+  });
+});
+
+describe("pinned rules", () => {
+  it("survive context compaction", () => {
+    const events: TimelineEntry[] = [
+      turn("Fix the test\n!PIN -> Never modify files under migrations/"),
+      {
+        event_type: "ContextCompacted",
+        ts,
+        before_messages: 24,
+        after_messages: 8,
+        tokens_before: 124000,
+        tokens_after: 18000,
+      },
+      turn("Now add a regression test\n!PIN ->Run pytest -q first"),
+    ];
+    expect(collectPins(events)).toEqual([
+      "Never modify files under migrations/",
+      "Run pytest -q first",
+    ]);
+  });
+});
+
+describe("usage", () => {
+  it("reports the cached share of input tokens as a whole percent", () => {
+    expect(cachedPct(48200, 45308)).toBe(94);
+    expect(cachedPct(0, 0)).toBe(0);
+  });
+});
+
+describe("trace analysis", () => {
+  it("classifies each failure kind from the run error", () => {
+    const kind = (message: string) =>
+      analyzeTrace("t.jsonl", [turn("x"), error(message)]).failure_kind;
+    expect(kind("doom_loop: identical grep_search call repeated 3 times")).toBe("doom_loop");
+    expect(kind("max_steps_exceeded: stopped after 40 steps")).toBe("max_steps_exceeded");
+    expect(kind("policy_refusal: user denied run_bash")).toBe("policy_refusal");
+    expect(kind("provider returned 502")).toBe("runtime_error");
+    expect(analyzeTrace("t.jsonl", [turn("x")]).failure_kind).toBe("ok");
+  });
+
+  it("reads a JSONL trace and counts tool calls, skipping junk lines", () => {
+    const text = [
+      JSON.stringify(turn("x")),
+      "not json",
+      "",
+      JSON.stringify({ event_type: "ToolCallStarted", ts, tool_name: "read_file", args: "{}" }),
+      JSON.stringify({ event_type: "ToolCallStarted", ts, tool_name: "read_file", args: "{}" }),
+      JSON.stringify({ something: "else" }),
+    ].join("\n");
+    const events = parseJsonl(text);
+    expect(events).toHaveLength(3);
+    expect(analyzeTrace("t.jsonl", events).tool_frequency).toEqual([
+      { tool_name: "read_file", count: 2 },
+    ]);
+  });
+});
+
+describe("timeline", () => {
+  it("pairs a finished tool call with its start and turns delegate_task into a delegation", () => {
+    const events: TimelineEntry[] = [
+      turn("x"),
+      {
+        event_type: "ToolCallStarted",
+        ts,
+        tool_name: "delegate_task",
+        args: JSON.stringify({ agent: "explore", task: "find it" }),
+      },
+      {
+        event_type: "ToolCallFinished",
+        ts,
+        tool_name: "delegate_task",
+        output_preview: "found",
+        ...zero,
+      },
+      { event_type: "ToolCallStarted", ts, tool_name: "run_bash", args: "{}" },
+    ];
+    const items = buildTimeline(events);
+    expect(items[1]).toMatchObject({
+      kind: "delegation",
+      agent: "explore",
+      status: "ok",
+      summary: "found",
+    });
+    expect(items[2]).toMatchObject({ kind: "tool", tool_name: "run_bash", status: "running" });
+  });
+
+  it("stops waiting on an approval once it is resolved", () => {
+    const ask: TimelineEntry = {
+      event_type: "ApprovalRequired",
+      ts,
+      call_id: "c1",
+      tool_name: "run_bash",
+      args: {},
+      reason: "r",
+    };
+    expect(pendingApproval([turn("x"), ask])?.call_id).toBe("c1");
+    expect(
+      pendingApproval([
+        turn("x"),
+        ask,
+        { event_type: "ApprovalResolved", ts, call_id: "c1", decision: "allow" },
+      ]),
+    ).toBeNull();
+  });
+});

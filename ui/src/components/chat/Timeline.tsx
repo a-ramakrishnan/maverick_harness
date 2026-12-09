@@ -1,0 +1,296 @@
+import {
+  AlertOctagon,
+  Bot,
+  Check,
+  ChevronRight,
+  CircleSlash,
+  Loader2,
+  Package,
+  Workflow,
+  X,
+} from "lucide-react";
+import { useState, type ReactNode } from "react";
+
+import { Markdown } from "@/components/common/Markdown";
+import { AgentTag, FailureTag, Tag } from "@/components/common/Tag";
+import { Button } from "@/components/ui/button";
+import { formatTime, formatTokens, prettyJson, summarizeArgs } from "@/lib/harness/format";
+import { shortModel } from "@/lib/harness/models";
+import { pinRule } from "@/lib/harness/pins";
+import type { TimelineItem, ToolStatus } from "@/lib/harness/timeline";
+import { cn } from "@/lib/utils";
+
+function StatusIcon({ status }: { status: ToolStatus }) {
+  if (status === "running") {
+    return <Loader2 className="size-3.5 shrink-0 animate-spin text-info" aria-label="Running" />;
+  }
+  if (status === "ok")
+    return <Check className="size-3.5 shrink-0 text-success" aria-label="Succeeded" />;
+  if (status === "error")
+    return <X className="size-3.5 shrink-0 text-destructive" aria-label="Failed" />;
+  return <CircleSlash className="size-3.5 shrink-0 text-muted-foreground" aria-label="Stopped" />;
+}
+
+const DIAGNOSTICS = "⚠️ Diagnostics:";
+
+/** Monospace tool output; anything from a diagnostics marker on is shown as a warning. */
+export function ToolOutput({ output }: { output: string }) {
+  const at = output.indexOf(DIAGNOSTICS);
+  const body = at === -1 ? output : output.slice(0, at).trimEnd();
+  return (
+    <div className="overflow-hidden rounded-md border border-border bg-background font-mono text-[11.5px] leading-relaxed">
+      {body && <pre className="overflow-x-auto px-3 py-2 whitespace-pre-wrap">{body}</pre>}
+      {at !== -1 && (
+        <pre className="overflow-x-auto border-t border-warning/30 bg-warning/10 px-3 py-2 whitespace-pre-wrap text-warning">
+          {output.slice(at)}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function Section({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div>
+      <p className="mb-1 text-[10.5px] font-medium tracking-wide text-muted-foreground uppercase">
+        {label}
+      </p>
+      {children}
+    </div>
+  );
+}
+
+function Collapsible({
+  header,
+  children,
+  className,
+  defaultOpen = false,
+}: {
+  header: ReactNode;
+  children: ReactNode;
+  className?: string;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className={cn("overflow-hidden rounded-lg border bg-card shadow-xs", className)}>
+      <Button
+        variant="ghost"
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className="h-auto min-h-10 w-full justify-start gap-2 rounded-none px-3 py-2 text-left font-normal whitespace-normal hover:bg-accent/50"
+      >
+        {header}
+        <ChevronRight
+          className={cn(
+            "ml-auto size-3.5 shrink-0 text-muted-foreground transition-transform",
+            open && "rotate-90",
+          )}
+        />
+      </Button>
+      {open && <div className="space-y-3 border-t border-inherit px-3 py-3">{children}</div>}
+    </div>
+  );
+}
+
+function UserCard({ item }: { item: Extract<TimelineItem, { kind: "user" }> }) {
+  return (
+    <div className="ml-auto w-[96%] rounded-lg border border-border bg-muted/60 px-4 py-3">
+      <div className="mb-1.5 flex items-center gap-2 text-[11px] text-muted-foreground">
+        <span className="font-medium text-foreground">You</span>
+        <span aria-hidden>→</span>
+        <AgentTag agent={item.agent_name} />
+        <span className="ml-auto font-mono">{formatTime(item.ts)}</span>
+      </div>
+      <div className="space-y-1 text-sm leading-relaxed">
+        {item.prompt.split("\n").map((line, i) => {
+          const rule = pinRule(line);
+          return rule ? (
+            <p
+              key={i}
+              className="flex items-start gap-2 rounded-md border border-pinned/30 bg-pinned/10 px-2 py-1"
+            >
+              <Tag tone="pinned" className="mt-0.5">
+                PINNED
+              </Tag>
+              <span className="min-w-0 font-mono text-[12px] text-pinned">{rule}</span>
+            </p>
+          ) : (
+            <p key={i} className="whitespace-pre-wrap">
+              {line}
+            </p>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function ToolCard({ item }: { item: Extract<TimelineItem, { kind: "tool" }> }) {
+  const hasDiagnostics = item.output?.includes(DIAGNOSTICS) ?? false;
+  return (
+    <Collapsible
+      className="border-border"
+      header={
+        <>
+          <StatusIcon status={item.status} />
+          <span className="shrink-0 font-mono text-[12px] font-medium">{item.tool_name}</span>
+          <span className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground">
+            {summarizeArgs(item.args)}
+          </span>
+          {hasDiagnostics && <Tag tone="warning">diagnostics</Tag>}
+        </>
+      }
+    >
+      <Section label="Arguments">
+        <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11.5px] leading-relaxed">
+          {prettyJson(item.args)}
+        </pre>
+      </Section>
+      <Section label="Output">
+        {item.output === null ? (
+          <p className="font-mono text-[11.5px] text-muted-foreground">
+            {item.status === "running" ? "Running…" : "No output: the call was stopped."}
+          </p>
+        ) : (
+          <ToolOutput output={item.output} />
+        )}
+      </Section>
+    </Collapsible>
+  );
+}
+
+function DelegationCard({ item }: { item: Extract<TimelineItem, { kind: "delegation" }> }) {
+  return (
+    <Collapsible
+      defaultOpen
+      className="border-delegate/25 bg-card"
+      header={
+        <>
+          <Workflow className="size-3.5 shrink-0 text-delegate" />
+          <span className="shrink-0 font-mono text-[12px] font-medium text-delegate">
+            delegate_task
+          </span>
+          <span aria-hidden className="text-muted-foreground">
+            →
+          </span>
+          <AgentTag agent={item.agent} />
+          <span className="min-w-0 truncate text-[12px] text-muted-foreground">{item.task}</span>
+          <StatusIcon status={item.status} />
+        </>
+      }
+    >
+      <Section label="Delegated task">
+        <p className="text-[13px] leading-relaxed">{item.task}</p>
+      </Section>
+      <Section label="Returned summary">
+        {item.summary === null ? (
+          <p className="text-[12px] text-muted-foreground">
+            {item.status === "running"
+              ? "Subagent is working…"
+              : "Stopped before the subagent returned."}
+          </p>
+        ) : (
+          <Markdown>{item.summary}</Markdown>
+        )}
+      </Section>
+    </Collapsible>
+  );
+}
+
+function Pill({ className, children }: { className: string; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-3">
+      <span className="h-px flex-1 bg-border" />
+      <span
+        className={cn(
+          "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 font-mono text-[11px] shadow-xs",
+          className,
+        )}
+      >
+        {children}
+      </span>
+      <span className="h-px flex-1 bg-border" />
+    </div>
+  );
+}
+
+function AssistantCard({ item }: { item: Extract<TimelineItem, { kind: "assistant" }> }) {
+  return (
+    <div className="border-l-2 border-primary/20 pl-4 py-2">
+      <div className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
+        <Bot className="size-3.5 text-primary" />
+        <span className="font-medium text-foreground">Maverick</span>
+        <span className="ml-auto font-mono">{formatTime(item.ts)}</span>
+      </div>
+      <div className="py-3">
+        <Markdown>{item.text}</Markdown>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2 border-t border-border/60 pt-2 font-mono text-[10px] text-muted-foreground">
+        {item.model_spec && <span>{shortModel(item.model_spec)}</span>}
+        <span aria-hidden>·</span>
+        <span>
+          {item.steps} step{item.steps === 1 ? "" : "s"}
+        </span>
+        <span aria-hidden>·</span>
+        <span>
+          {formatTokens(item.input_tokens)} in / {formatTokens(item.output_tokens)} out
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function ErrorCard({ item }: { item: Extract<TimelineItem, { kind: "error" }> }) {
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3.5 shadow-xs"
+    >
+      <div className="flex items-center gap-2">
+        <AlertOctagon className="size-4 text-destructive" />
+        <span className="text-sm font-medium text-destructive">Run failed</span>
+        <FailureTag kind={item.failure} />
+        <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+          {formatTime(item.ts)}
+        </span>
+      </div>
+      <p className="mt-1.5 font-mono text-[12px] leading-relaxed text-foreground/90">
+        {item.message}
+      </p>
+    </div>
+  );
+}
+
+export function TimelineCard({ item }: { item: TimelineItem }) {
+  switch (item.kind) {
+    case "user":
+      return <UserCard item={item} />;
+    case "tool":
+      return <ToolCard item={item} />;
+    case "delegation":
+      return <DelegationCard item={item} />;
+    case "assistant":
+      return <AssistantCard item={item} />;
+    case "error":
+      return <ErrorCard item={item} />;
+    case "compaction":
+      return (
+        <Pill className="border-compact/40 bg-compact/10 text-compact">
+          <Package className="size-3" />
+          Context compacted: {item.before_messages} → {item.after_messages} msgs (~
+          {formatTokens(item.tokens_before)} → ~{formatTokens(item.tokens_after)} tokens) · Pinned
+          rules preserved
+        </Pill>
+      );
+    case "model_switch":
+      return (
+        <Pill className="border-border bg-card text-muted-foreground">
+          Model switched → <span className="text-foreground">{item.model_spec}</span>
+        </Pill>
+      );
+    case "stopped":
+      return <Pill className="border-border bg-card text-muted-foreground">Stopped by you</Pill>;
+  }
+}

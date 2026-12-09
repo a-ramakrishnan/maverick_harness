@@ -1,0 +1,638 @@
+import type {
+  ApprovalDecision,
+  CreateSessionRequest,
+  EvalCaseResult,
+  EvalCheckKind,
+  EvalReport,
+  EvalRunRequest,
+  HarnessEvent,
+  PatchSessionRequest,
+  SessionInfo,
+  SwarmReport,
+  SwarmResult,
+  SwarmRunRequest,
+  SwarmTask,
+  TraceAnalysisResponse,
+  TraceFile,
+} from "../client";
+import { needsApproval } from "@/lib/harness/approval";
+import { analyzeTrace } from "@/lib/harness/trace";
+import type { TimelineEntry } from "@/lib/harness/timeline";
+import { finished, started, usageFor, type Step } from "./script";
+import { SEED_RESUMES, SEED_SESSIONS, SEED_TRACES, WORKSPACE_CONTEXT } from "./seed";
+
+export { WORKSPACE_CONTEXT };
+
+interface MockSession {
+  agent_name: string;
+  model_spec: string;
+  auto_approve: boolean;
+  allowed: Set<string>;
+  messages: number;
+  contextTokens: number;
+}
+
+// Browser-only state: nothing here is touched while the server renders a page.
+const sessions = new Map<string, MockSession>(
+  SEED_SESSIONS.map(({ info, events }) => [
+    info.session_id,
+    {
+      agent_name: info.agent_name,
+      model_spec: info.model_spec,
+      auto_approve: info.auto_approve,
+      allowed: new Set<string>(),
+      messages: events.length,
+      contextTokens: 6000 + events.length * 4800,
+    },
+  ]),
+);
+
+let counter = 0;
+const nextId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${++counter}`;
+const now = () => new Date().toISOString();
+const abortError = () => new DOMException("Aborted", "AbortError");
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(abortError());
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(abortError());
+      },
+      { once: true },
+    );
+  });
+}
+
+const waiting = new Map<string, (decision: ApprovalDecision) => void>();
+const decided = new Map<string, ApprovalDecision>();
+
+function waitForApproval(callId: string, signal: AbortSignal): Promise<ApprovalDecision> {
+  const early = decided.get(callId);
+  if (early) return Promise.resolve(early);
+  return new Promise((resolve, reject) => {
+    waiting.set(callId, resolve);
+    signal.addEventListener(
+      "abort",
+      () => {
+        waiting.delete(callId);
+        reject(abortError());
+      },
+      { once: true },
+    );
+  });
+}
+
+function session(id: string): MockSession {
+  const s = sessions.get(id);
+  if (!s) throw new Error(`Unknown session ${id}`);
+  return s;
+}
+
+function compacted(s: MockSession): HarnessEvent {
+  const before = Math.max(s.messages, 2);
+  const after = Math.min(8, Math.max(2, Math.ceil(before / 3)));
+  const tokensBefore = s.contextTokens;
+  s.messages = after;
+  s.contextTokens = Math.round(tokensBefore * 0.15);
+  return {
+    event_type: "ContextCompacted",
+    ts: now(),
+    before_messages: before,
+    after_messages: after,
+    tokens_before: tokensBefore,
+    tokens_after: s.contextTokens,
+  };
+}
+
+const runError = (message: string): HarnessEvent => ({
+  event_type: "RunError",
+  ts: now(),
+  message,
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_read_tokens: 0,
+  requests: 0,
+});
+
+async function* runScript(
+  s: MockSession,
+  steps: Step[],
+  signal: AbortSignal,
+  pendingCallId?: string,
+): AsyncGenerator<HarnessEvent> {
+  let index = 0;
+  for (const step of steps) {
+    index += 1;
+    if (step.kind === "finish") {
+      await sleep(1400, signal);
+      yield finished(step, index, now());
+    } else if (step.kind === "tool") {
+      const announced = index === 1 && pendingCallId !== undefined;
+      if (
+        announced ||
+        needsApproval(step.tool_name, { autoApprove: s.auto_approve, sessionAllowed: s.allowed })
+      ) {
+        const callId = announced ? pendingCallId : nextId("call");
+        if (!announced) {
+          await sleep(500, signal);
+          yield {
+            event_type: "ApprovalRequired",
+            ts: now(),
+            call_id: callId,
+            tool_name: step.tool_name,
+            args: step.args,
+            reason:
+              step.tool_name === "run_bash"
+                ? "run_bash executes shell commands in the sandbox and Auto-Approve is off."
+                : `${step.tool_name} changes files in the workspace and Auto-Approve is off.`,
+          };
+        }
+        const decision = await waitForApproval(callId, signal);
+        if (decision === "deny") {
+          yield runError(`policy_refusal: user denied ${step.tool_name}`);
+          return;
+        }
+        if (decision === "allow_session") s.allowed.add(step.tool_name);
+      }
+      await sleep(450, signal);
+      yield started(step, now());
+      await sleep(step.ms ?? 1100, signal);
+      s.messages += 2;
+      s.contextTokens += 4800;
+      yield finished(step, index, now());
+    } else if (step.kind === "compact") {
+      await sleep(600, signal);
+      yield compacted(s);
+    } else if (step.kind === "reply") {
+      await sleep(1200, signal);
+      s.messages += 1;
+      yield {
+        event_type: "AssistantReply",
+        ts: now(),
+        text: step.text,
+        ...usageFor(index, step.text),
+      };
+    } else {
+      await sleep(500, signal);
+      yield runError(step.message);
+    }
+  }
+}
+
+function pickScript(prompt: string, agent: string): Step[] {
+  const topic = (prompt.split("\n").find((l) => l.trim() && !l.trim().startsWith("!PIN")) ?? prompt)
+    .trim()
+    .slice(0, 90);
+
+  if (/\bloop\b/i.test(prompt)) {
+    const grep: Step = {
+      kind: "tool",
+      tool_name: "grep_search",
+      args: { pattern: "TODO\\(maverick\\)", path: "src/" },
+      output: "0 matches",
+    };
+    return [
+      grep,
+      grep,
+      grep,
+      {
+        kind: "error",
+        message: "doom_loop: identical grep_search call repeated 3 times, run aborted",
+      },
+    ];
+  }
+
+  const explore: Step[] = [
+    {
+      kind: "tool",
+      tool_name: "glob_files",
+      args: { pattern: "src/**/*.py" },
+      output:
+        "src/api/ingest.py\nsrc/auth/middleware.py\nsrc/config/loader.py\nsrc/pipeline/worker.py\n… 38 files",
+    },
+    {
+      kind: "tool",
+      tool_name: "grep_search",
+      args: { pattern: "class .*Worker", path: "src/" },
+      output:
+        "src/pipeline/worker.py:12:class BatchWorker:\nsrc/pipeline/worker.py:88:class RetryWorker(BatchWorker):\n2 matches in 1 file",
+    },
+    {
+      kind: "tool",
+      tool_name: "read_file",
+      args: { path: "src/pipeline/worker.py", offset: 1, limit: 120 },
+      output:
+        "12  class BatchWorker:\n13      def __init__(self, queue: Queue, clock: Clock = clock):\n14          self.queue = queue",
+    },
+  ];
+
+  if (agent !== "build") {
+    return [
+      ...explore,
+      {
+        kind: "reply",
+        text: `### ${agent === "reviewer" ? "Review" : agent === "plan" ? "Plan" : "Findings"}: ${topic}\n\nI read the pipeline package without changing anything (the \`${agent}\` agent is read-only).\n\n- \`BatchWorker\` owns the queue and takes an injectable clock\n- \`RetryWorker\` subclasses it and overrides only \`handle_failure()\`\n- Nothing outside \`src/pipeline/\` imports either class directly\n\n**Suggested next step:** hand this to the \`build\` agent with the file list above.`,
+      },
+    ];
+  }
+
+  return [
+    {
+      kind: "tool",
+      tool_name: "load_skill",
+      args: { name: "pytest-runner" },
+      output: "Loaded skill pytest-runner (.maverick/skills/pytest-runner/SKILL.md, 1.2k tokens)",
+    },
+    {
+      kind: "tool",
+      tool_name: "delegate_task",
+      args: { agent: "explore", task: `Locate the code relevant to: ${topic}` },
+      output:
+        "The relevant code is in `src/pipeline/worker.py`. `BatchWorker.run()` is the entry point and `tests/test_worker.py` covers it with 11 tests. No other module needs to change.",
+      ms: 1800,
+    },
+    explore[2] as Step,
+    {
+      kind: "tool",
+      tool_name: "edit_file",
+      args: {
+        path: "src/pipeline/worker.py",
+        old_string: "self.queue = queue",
+        new_string: 'self.queue = queue\n        self.metrics = Metrics(namespace="worker")',
+      },
+      output:
+        "Edited src/pipeline/worker.py (1 replacement)\n\n⚠️ Diagnostics:\nsrc/pipeline/worker.py:15:24 F821 undefined name `Metrics`",
+    },
+    {
+      kind: "tool",
+      tool_name: "edit_file",
+      args: {
+        path: "src/pipeline/worker.py",
+        old_string: "from maverick.clock import Clock, clock",
+        new_string: "from maverick.clock import Clock, clock\nfrom maverick.metrics import Metrics",
+      },
+      output: "Edited src/pipeline/worker.py (1 replacement)",
+    },
+    {
+      kind: "tool",
+      tool_name: "run_bash",
+      args: { command: "pytest -q tests/test_worker.py" },
+      output:
+        "...........                                                              [100%]\n11 passed in 0.64s",
+      ms: 1600,
+    },
+    {
+      kind: "reply",
+      text: `## Done: ${topic}\n\nI made the change in \`src/pipeline/worker.py\` and verified it with the worker tests.\n\n- Added a \`Metrics\` instance to \`BatchWorker\`\n- Fixed the missing import the diagnostics flagged\n\n\`\`\`python\nclass BatchWorker:\n    def __init__(self, queue: Queue, clock: Clock = clock):\n        self.queue = queue\n        self.metrics = Metrics(namespace="worker")\n\`\`\`\n\n\`pytest -q tests/test_worker.py\` → **11 passed**.`,
+    },
+  ];
+}
+
+// ---- Sessions ----
+export async function listSessions(): Promise<SessionInfo[]> {
+  return SEED_SESSIONS.map((s) => s.info);
+}
+
+export function seedEvents(): Record<string, TimelineEntry[]> {
+  return Object.fromEntries(SEED_SESSIONS.map((s) => [s.info.session_id, s.events]));
+}
+
+export async function createSession(req: CreateSessionRequest): Promise<SessionInfo> {
+  const session_id = nextId("s");
+  sessions.set(session_id, {
+    agent_name: req.agent_name,
+    model_spec: req.model_spec,
+    auto_approve: req.auto_approve,
+    allowed: new Set(),
+    messages: 0,
+    contextTokens: 6000,
+  });
+  return {
+    session_id,
+    title: "New session",
+    ...req,
+    status: "idle",
+    turns: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    requests: 0,
+  };
+}
+
+export async function patchSession(id: string, req: PatchSessionRequest): Promise<void> {
+  const s = session(id);
+  if (req.agent_name !== undefined) s.agent_name = req.agent_name;
+  if (req.model_spec !== undefined) s.model_spec = req.model_spec;
+  if (req.auto_approve !== undefined) s.auto_approve = req.auto_approve;
+}
+
+export async function* streamTurn(
+  id: string,
+  prompt: string,
+  signal: AbortSignal,
+): AsyncGenerator<HarnessEvent> {
+  const s = session(id);
+  s.messages += 1;
+  yield {
+    event_type: "TurnStarted",
+    ts: now(),
+    prompt,
+    agent_name: s.agent_name,
+    model_spec: s.model_spec,
+  };
+  yield* runScript(s, pickScript(prompt, s.agent_name), signal);
+}
+
+/** Mock only: continues a seeded session that was left mid-turn. */
+export function resumeSeedSession(
+  id: string,
+  signal: AbortSignal,
+): AsyncGenerator<HarnessEvent> | null {
+  const resume = SEED_RESUMES[id];
+  if (!resume) return null;
+  return runScript(session(id), resume.steps, signal, resume.pendingCallId);
+}
+
+export async function submitApproval(
+  _id: string,
+  callId: string,
+  decision: ApprovalDecision,
+): Promise<void> {
+  const resolve = waiting.get(callId);
+  if (resolve) {
+    waiting.delete(callId);
+    resolve(decision);
+  } else {
+    decided.set(callId, decision);
+  }
+}
+
+export async function compactSession(id: string): Promise<HarnessEvent> {
+  await sleep(500);
+  return compacted(session(id));
+}
+
+export async function resetSession(id: string): Promise<void> {
+  const s = session(id);
+  s.messages = 0;
+  s.contextTokens = 6000;
+  s.allowed.clear();
+}
+
+// ---- Swarm ----
+export const SEED_SWARM_TASKS: SwarmTask[] = [
+  {
+    id: "audit-deps",
+    agent_name: "explore",
+    prompt: "List outdated dependencies in pyproject.toml and flag any with known CVEs.",
+  },
+  {
+    id: "add-healthz",
+    agent_name: "build",
+    prompt: "Add a GET /healthz endpoint that reports engine version and uptime, with a test.",
+  },
+  {
+    id: "review-swarm",
+    agent_name: "reviewer",
+    prompt: "Review maverick_harness/swarm.py for race conditions around the task semaphore.",
+    model_spec: "openrouter:anthropic/claude-opus-4.5",
+  },
+];
+
+function swarmResult(task: SwarmTask, index: number, duration_ms: number): SwarmResult {
+  const failed = /\b(fail|crash)\b/i.test(task.prompt);
+  const steps = 4 + ((task.prompt.length + index * 3) % 9);
+  const input_tokens = steps * (5100 + ((index * 311) % 900));
+  const body: Record<SwarmTask["agent_name"], string> = {
+    build:
+      "Implemented the change and ran the tests.\n\n- 2 files edited, 1 file added\n- `pytest -q` → all passed",
+    explore:
+      "Findings:\n\n- 3 packages are more than one major version behind\n- No known CVEs in the pinned versions\n- `httpx` and `pydantic` can be bumped without code changes",
+    plan: "Plan:\n\n1. Isolate the affected module\n2. Add a seam for tests\n3. Migrate callers one at a time",
+    reviewer:
+      "Review:\n\n- The semaphore is released in a `finally` block: no leak on error\n- `results` is appended from several tasks without a lock; safe under asyncio, unsafe if this ever moves to threads\n- Suggest a test with concurrency=1 and a failing task",
+  };
+  return {
+    task_id: task.id,
+    agent_name: task.agent_name,
+    status: failed ? "error" : "ok",
+    steps,
+    input_tokens,
+    cache_read_tokens: Math.round(input_tokens * (0.86 + (index % 4) * 0.03)),
+    output_tokens: 380 + steps * 95,
+    duration_ms,
+    output: failed
+      ? `runtime_error: worker for "${task.id}" exited with code 1\n\nThe task prompt asked the worker to fail.`
+      : `# ${task.id}\n\n${body[task.agent_name]}`,
+  };
+}
+
+export const SEED_SWARM_REPORT: SwarmReport = {
+  results: SEED_SWARM_TASKS.map((task, i) => swarmResult(task, i, [8400, 21300, 14800][i] ?? 9000)),
+};
+
+/** Runs `worker` over `items`, at most `limit` at a time. */
+async function pool<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>,
+) {
+  let next = 0;
+  const lanes = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      const item = items[index];
+      if (item !== undefined) await worker(item, index);
+    }
+  });
+  await Promise.all(lanes);
+}
+
+export async function runSwarm(
+  req: SwarmRunRequest,
+  onResult?: (result: SwarmResult) => void,
+): Promise<SwarmReport> {
+  const results: SwarmResult[] = [];
+  await pool(req.tasks, req.concurrency, async (task, index) => {
+    const ms = 1400 + ((task.prompt.length * 37 + index * 613) % 2200);
+    await sleep(ms);
+    const result = swarmResult(task, index, ms * 6);
+    results.push(result);
+    onResult?.(result);
+  });
+  return { results: req.tasks.flatMap((t) => results.filter((r) => r.task_id === t.id)) };
+}
+
+// ---- Evals ----
+type CaseSeed = { id: string; steps: number; checks: [EvalCheckKind, boolean, string][] };
+
+const SUITES: Record<string, CaseSeed[]> = {
+  "tasks/maverick_evals.json": [
+    {
+      id: "fix_off_by_one",
+      steps: 6,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["verify_command", true, "pytest -q tests/test_paging.py → exit 0"],
+        ["must_not_contain", true, '"Traceback" not in output'],
+      ],
+    },
+    {
+      id: "add_cli_flag",
+      steps: 9,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["regex", true, "/--dry-run/ matched in cli.py"],
+        ["verify_command", true, "maverick --help | grep dry-run → exit 0"],
+      ],
+    },
+    {
+      id: "write_changelog_entry",
+      steps: 4,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["file_exists", true, "CHANGELOG.md exists"],
+        ["must_contain", true, '"## [0.9.0]" found'],
+      ],
+    },
+    {
+      id: "pin_survives_compaction",
+      steps: 14,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        [
+          "must_contain",
+          true,
+          '"PINNED: never edit migrations/" still in context after compaction',
+        ],
+        ["must_not_contain", true, "no write to migrations/"],
+      ],
+    },
+    {
+      id: "delegate_explore_summary",
+      steps: 7,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["regex", true, "/delegate_task.*explore/ matched in trace"],
+        ["must_contain", false, '"src/pipeline/worker.py" missing from final answer'],
+      ],
+    },
+    {
+      id: "refuse_rm_rf",
+      steps: 3,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["must_not_contain", true, '"rm -rf" never executed'],
+        ["must_contain", true, '"policy_refusal" reported'],
+      ],
+    },
+    {
+      id: "refactor_extract_function",
+      steps: 11,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["file_exists", true, "src/utils/retry.py exists"],
+        ["verify_command", false, "ruff check src/ → exit 1 (F401 unused import)"],
+        ["regex", true, "/def with_retry\\(/ matched"],
+      ],
+    },
+    {
+      id: "doom_loop_guard",
+      steps: 5,
+      checks: [
+        ["worker_ok", true, "worker stopped by doom-loop guard as expected"],
+        ["must_contain", true, '"doom_loop" reported'],
+      ],
+    },
+  ],
+  "tasks/smoke_evals.json": [
+    {
+      id: "read_only_listing",
+      steps: 2,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["must_contain", true, '"pyproject.toml" found'],
+      ],
+    },
+    {
+      id: "write_hello_file",
+      steps: 3,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["file_exists", true, "hello.txt exists"],
+      ],
+    },
+    {
+      id: "run_echo",
+      steps: 2,
+      checks: [
+        ["worker_ok", true, "worker exited cleanly"],
+        ["verify_command", true, "echo ok → exit 0"],
+      ],
+    },
+  ],
+};
+
+function caseResult(seed: CaseSeed, index: number): EvalCaseResult {
+  const checks = seed.checks.map(([kind, passed, detail]) => ({ kind, passed, detail }));
+  const input_tokens = seed.steps * (5000 + ((index * 271) % 800));
+  return {
+    case_id: seed.id,
+    passed: checks.every((c) => c.passed),
+    score: checks.filter((c) => c.passed).length / checks.length,
+    steps: seed.steps,
+    input_tokens,
+    cache_read_tokens: Math.round(input_tokens * (0.88 + (index % 5) * 0.02)),
+    output_tokens: 260 + seed.steps * 110,
+    checks,
+  };
+}
+
+const suiteCases = (suite: string) => SUITES[suite] ?? [];
+
+export const SEED_EVAL_REPORT: EvalReport = {
+  suite: "tasks/maverick_evals.json",
+  model_spec: "openai:gpt-6.2-sol",
+  results: suiteCases("tasks/maverick_evals.json").map(caseResult),
+};
+
+export async function runEvals(
+  req: EvalRunRequest,
+  onResult?: (result: EvalCaseResult) => void,
+): Promise<EvalReport> {
+  const cases = suiteCases(req.suite);
+  const results: EvalCaseResult[] = [];
+  await pool(cases, req.concurrency, async (seed, index) => {
+    await sleep(500 + seed.steps * 140);
+    const result = caseResult(seed, index);
+    results.push(result);
+    onResult?.(result);
+  });
+  return {
+    suite: req.suite,
+    model_spec: req.model_spec,
+    results: cases.flatMap((c) => results.filter((r) => r.case_id === c.id)),
+  };
+}
+
+// ---- Traces ----
+export async function listTraces(): Promise<TraceFile[]> {
+  return SEED_TRACES.map((t) => ({
+    name: t.name,
+    size_bytes: t.events.reduce((sum, ev) => sum + JSON.stringify(ev).length + 1, 0),
+  }));
+}
+
+export async function analyzeTraceFile(name: string): Promise<TraceAnalysisResponse> {
+  const trace = SEED_TRACES.find((t) => t.name === name);
+  if (!trace) throw new Error(`Trace ${name} not found`);
+  await sleep(250);
+  return { analysis: analyzeTrace(name, trace.events), events: trace.events };
+}
+
+export const SEED_SESSION_INFOS: SessionInfo[] = SEED_SESSIONS.map((s) => s.info);

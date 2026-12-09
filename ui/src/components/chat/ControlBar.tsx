@@ -1,0 +1,110 @@
+import { Eraser, Package, PanelRight } from "lucide-react";
+
+import type { AgentName, SessionInfo } from "@/api/client";
+import { ModelSelect, MonoSelect } from "@/components/common/MonoSelect";
+import { StatusDot, Tag } from "@/components/common/Tag";
+import { Button } from "@/components/ui/button";
+import { formatTokens } from "@/lib/harness/format";
+import { AGENTS } from "@/lib/harness/models";
+import { cachedPct, type Usage } from "@/lib/harness/usage";
+import { useHarnessStore } from "@/store/harness-store";
+
+const AGENT_OPTIONS = AGENTS.map((a) => ({ value: a.name, description: a.description }));
+
+export function ControlBar({
+  session,
+  usage,
+  hasEvents,
+  inspectorOpen,
+  onToggleInspector,
+}: {
+  session: SessionInfo;
+  usage: Usage;
+  hasEvents: boolean;
+  inspectorOpen: boolean;
+  onToggleInspector: () => void;
+}) {
+  const store = useHarnessStore();
+  const id = session.session_id;
+  return (
+    <header className="shrink-0 border-b border-border/80 bg-card">
+      <div className="flex items-start gap-3 px-5 pt-5 pb-4 sm:px-7">
+        <div className="min-w-0 flex-1">
+          <p className="mb-2 text-[11px] font-medium text-muted-foreground">
+            Workspace <span className="text-muted-foreground">/ Chat</span>
+          </p>
+          <h1 className="truncate text-lg leading-snug font-semibold sm:text-xl">
+            {session.title}
+          </h1>
+          <div className="mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
+            <StatusDot status={session.status} />
+            <span className="capitalize">{session.status.replaceAll("_", " ")}</span>
+            <span aria-hidden>·</span>
+            <span>{session.turns} turns</span>
+          </div>
+        </div>
+        <Button
+          variant="outline"
+          size="icon"
+          type="button"
+          onClick={onToggleInspector}
+          aria-label={inspectorOpen ? "Hide inspector" : "Show inspector"}
+          title={inspectorOpen ? "Hide inspector" : "Show inspector"}
+          aria-pressed={inspectorOpen}
+          className="hidden size-9 text-muted-foreground lg:flex"
+        >
+          <PanelRight className="size-4" />
+        </Button>
+      </div>
+      <div className="grid grid-cols-[4.25rem_minmax(0,1fr)_2rem_2rem] items-center gap-2 border-t border-border/60 bg-card px-5 py-2.5 sm:flex sm:flex-wrap sm:px-7">
+        <MonoSelect
+          label="Agent persona"
+          value={session.agent_name}
+          options={AGENT_OPTIONS}
+          onChange={(v) => void store.setAgent(id, v as AgentName)}
+          className="w-full sm:w-32"
+        />
+        <ModelSelect
+          value={session.model_spec}
+          onChange={(v) => void store.setModel(id, v)}
+          className="w-full min-w-0 sm:w-60"
+        />
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-8 w-8 px-0 text-muted-foreground"
+          aria-label="Compact"
+          title="Compact context"
+          disabled={!hasEvents}
+          onClick={() => void store.compact(id)}
+        >
+          <Package className="size-3.5" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-8 w-8 px-0 text-muted-foreground"
+          aria-label="Clear"
+          title="Clear timeline"
+          disabled={!hasEvents}
+          onClick={() => void store.clear(id)}
+        >
+          <Eraser className="size-3.5" />
+        </Button>
+        <div
+          aria-label="Live usage"
+          className="col-span-4 ml-auto flex flex-wrap items-center gap-1.5 py-1 font-mono text-[10px] text-muted-foreground"
+        >
+          <span className="font-medium text-foreground">{formatTokens(usage.input_tokens)}</span> in
+          ·{" "}
+          <span className="text-success">
+            {cachedPct(usage.input_tokens, usage.cache_read_tokens)}%
+          </span>{" "}
+          cached ·{" "}
+          <span className="font-medium text-foreground">{formatTokens(usage.output_tokens)}</span>{" "}
+          out · <Tag>{usage.requests} steps</Tag>
+        </div>
+      </div>
+    </header>
+  );
+}

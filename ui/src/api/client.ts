@@ -1,0 +1,522 @@
+/**
+ * Typed client for `maverick-harness --serve`.
+ *
+ * Set VITE_USE_MOCK=false (in ui/.env.local) to talk to the live local engine at BASE_URL.
+ * Supply the per-launch Bearer token via VITE_MAVERICK_TOKEN or the sidebar Token input.
+ */
+import * as mock from "./mock/engine";
+
+const envMock = import.meta.env.VITE_USE_MOCK;
+export const USE_MOCK_DATA = envMock !== undefined ? envMock !== "false" : true;
+export const BASE_URL = (import.meta.env.VITE_API_URL as string | undefined) || "http://127.0.0.1:8420";
+
+const TOKEN_STORAGE_KEY = "maverick_api_token";
+
+export function getApiToken(): string {
+  if (typeof window !== "undefined") {
+    const saved = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    if (saved) return saved;
+  }
+  return (import.meta.env.VITE_MAVERICK_TOKEN as string | undefined) ?? "";
+}
+
+export function setApiToken(token: string): void {
+  if (typeof window === "undefined") return;
+  const trimmed = token.trim();
+  if (trimmed) window.sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+  else window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+}
+
+export type AgentName = "build" | "plan" | "explore" | "reviewer";
+
+export interface SessionInfo {
+  session_id: string;
+  title: string;
+  agent_name: AgentName;
+  model_spec: string;
+  sandbox: "local" | "docker";
+  auto_approve: boolean;
+  status: "idle" | "running" | "awaiting_approval" | "error";
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  requests: number;
+}
+
+/** Token fields on events are treated as the usage of that step, not running totals. */
+export type HarnessEvent =
+  | {
+      event_type: "TurnStarted";
+      ts: string;
+      prompt: string;
+      agent_name: string;
+      model_spec?: string;
+    }
+  | { event_type: "ToolCallStarted"; ts: string; tool_name: string; args: string }
+  | {
+      event_type: "ToolCallFinished";
+      ts: string;
+      tool_name: string;
+      output_preview: string;
+      full_output?: string | null;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      requests: number;
+    }
+  | {
+      event_type: "ApprovalRequired";
+      ts: string;
+      call_id: string;
+      tool_name: string;
+      args: Record<string, unknown>;
+      reason: string;
+    }
+  | {
+      event_type: "ContextCompacted";
+      ts: string;
+      before_messages: number;
+      after_messages: number;
+      tokens_before: number;
+      tokens_after: number;
+    }
+  | {
+      event_type: "AssistantReply";
+      ts: string;
+      text: string;
+      model_spec?: string;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      requests: number;
+    }
+  | {
+      event_type: "RunError";
+      ts: string;
+      message: string;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      requests: number;
+    };
+
+export type Sandbox = SessionInfo["sandbox"];
+export type ApprovalDecision = "allow" | "allow_session" | "deny";
+export type FailureKind =
+  | "ok"
+  | "doom_loop"
+  | "max_steps_exceeded"
+  | "policy_refusal"
+  | "runtime_error";
+
+export interface CreateSessionRequest {
+  agent_name: AgentName;
+  model_spec: string;
+  sandbox: Sandbox;
+  auto_approve: boolean;
+}
+
+export interface PatchSessionRequest {
+  agent_name?: AgentName;
+  model_spec?: string;
+  auto_approve?: boolean;
+}
+
+// ---- Swarm ----
+export interface SwarmTask {
+  id: string;
+  agent_name: AgentName;
+  prompt: string;
+  model_spec?: string;
+}
+
+export interface SwarmRunRequest {
+  tasks: SwarmTask[];
+  concurrency: number;
+  sandbox: Sandbox;
+  model_spec: string;
+}
+
+export interface SwarmResult {
+  task_id: string;
+  agent_name: AgentName;
+  status: "ok" | "error";
+  steps: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  duration_ms: number;
+  output: string;
+}
+
+export interface SwarmReport {
+  results: SwarmResult[];
+}
+
+// ---- Evals ----
+export type EvalCheckKind =
+  | "worker_ok"
+  | "must_contain"
+  | "must_not_contain"
+  | "regex"
+  | "file_exists"
+  | "verify_command";
+
+export interface EvalCheckSpec {
+  kind: EvalCheckKind;
+  value?: string;
+}
+
+export interface EvalCase {
+  id: string;
+  agent_name: AgentName;
+  prompt: string;
+  model_spec?: string;
+  checks: EvalCheckSpec[];
+}
+
+export interface EvalCheckResult {
+  kind: EvalCheckKind;
+  passed: boolean;
+  detail: string;
+}
+
+export interface EvalCaseResult {
+  case_id: string;
+  passed: boolean;
+  score: number;
+  steps: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  checks: EvalCheckResult[];
+}
+
+export interface EvalRunRequest {
+  suite: string;
+  model_spec: string;
+  concurrency: number;
+}
+
+export interface EvalReport {
+  suite: string;
+  model_spec: string;
+  results: EvalCaseResult[];
+}
+
+// ---- Traces ----
+export interface TraceFile {
+  name: string;
+  size_bytes: number;
+}
+
+export interface TraceAnalysis {
+  name: string;
+  failure_kind: FailureKind;
+  total_tool_calls: number;
+  compactions: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  tool_frequency: { tool_name: string; count: number }[];
+}
+
+export interface TraceAnalysisResponse {
+  analysis: TraceAnalysis;
+  events: HarnessEvent[];
+}
+
+export interface WorkspaceContext {
+  workspace: string;
+  instruction_files: { name: string; detected: boolean }[];
+  skills: string[];
+}
+
+// ---- HTTP helpers ----
+function authHeaders(extra?: HeadersInit): Record<string, string> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = getApiToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (extra) {
+    new Headers(extra).forEach((v, k) => {
+      headers[k] = v;
+    });
+  }
+  return headers;
+}
+
+async function http<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    ...init,
+    headers: authHeaders(init?.headers),
+  });
+  if (!res.ok) {
+    let detail = `${res.status}`;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = `${res.status}: ${body.detail}`;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new Error(`${init?.method ?? "GET"} ${path} failed (${detail})`);
+  }
+  return (await res.json()) as T;
+}
+
+const post = <T>(path: string, body?: unknown, signal?: AbortSignal) =>
+  http<T>(path, {
+    method: "POST",
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(signal ? { signal } : {}),
+  });
+
+async function* sse(
+  path: string,
+  body: unknown,
+  signal: AbortSignal,
+): AsyncGenerator<HarnessEvent> {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: "POST",
+    headers: authHeaders({ Accept: "text/event-stream" }),
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`POST ${path} failed with ${res.status}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  // HarnessRunner emits cumulative turn totals on ToolCallFinished / AssistantReply / RunError;
+  // convert to per-step deltas so UI accumulators never double-count.
+  let prevIn = 0;
+  let prevOut = 0;
+  let prevCache = 0;
+  let prevReqs = 0;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() ?? "";
+    for (const frame of frames) {
+      const data = frame
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim())
+        .join("\n");
+      if (!data) continue;
+      const ev = JSON.parse(data) as HarnessEvent;
+      if (ev.event_type === "TurnStarted") {
+        prevIn = prevOut = prevCache = prevReqs = 0;
+        yield ev;
+      } else if (
+        ev.event_type === "ToolCallFinished" ||
+        ev.event_type === "AssistantReply" ||
+        ev.event_type === "RunError"
+      ) {
+        const dIn = Math.max(0, (ev.input_tokens ?? 0) - prevIn);
+        const dOut = Math.max(0, (ev.output_tokens ?? 0) - prevOut);
+        const dCache = Math.max(0, (ev.cache_read_tokens ?? 0) - prevCache);
+        const dReqs = Math.max(0, (ev.requests ?? 0) - prevReqs);
+        prevIn = Math.max(prevIn, ev.input_tokens ?? 0);
+        prevOut = Math.max(prevOut, ev.output_tokens ?? 0);
+        prevCache = Math.max(prevCache, ev.cache_read_tokens ?? 0);
+        prevReqs = Math.max(prevReqs, ev.requests ?? 0);
+        yield {
+          ...ev,
+          input_tokens: dIn,
+          output_tokens: dOut,
+          cache_read_tokens: dCache,
+          requests: dReqs,
+        };
+      } else {
+        yield ev;
+      }
+    }
+  }
+}
+
+// ---- Sessions ----
+export const listSessions = (): Promise<SessionInfo[]> =>
+  USE_MOCK_DATA ? mock.listSessions() : http("/api/sessions");
+
+export const createSession = (req: CreateSessionRequest): Promise<SessionInfo> =>
+  USE_MOCK_DATA ? mock.createSession(req) : post("/api/sessions", req);
+
+export const patchSession = (id: string, req: PatchSessionRequest): Promise<void> =>
+  USE_MOCK_DATA
+    ? mock.patchSession(id, req)
+    : http<unknown>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify(req) }).then(
+        () => undefined,
+      );
+
+export const streamTurn = (
+  id: string,
+  prompt: string,
+  signal: AbortSignal,
+): AsyncGenerator<HarnessEvent> =>
+  USE_MOCK_DATA
+    ? mock.streamTurn(id, prompt, signal)
+    : sse(`/api/sessions/${id}/turns`, { prompt }, signal);
+
+export const submitApproval = (
+  id: string,
+  callId: string,
+  decision: ApprovalDecision,
+): Promise<void> =>
+  USE_MOCK_DATA
+    ? mock.submitApproval(id, callId, decision)
+    : post<unknown>(`/api/sessions/${id}/approvals/${callId}`, { decision }).then(() => undefined);
+
+export const compactSession = (id: string): Promise<HarnessEvent> =>
+  USE_MOCK_DATA ? mock.compactSession(id) : post(`/api/sessions/${id}/compact`);
+
+export const resetSession = (id: string): Promise<void> =>
+  USE_MOCK_DATA
+    ? mock.resetSession(id)
+    : post<unknown>(`/api/sessions/${id}/reset`).then(() => undefined);
+
+export const getWorkspaceContext = (): Promise<WorkspaceContext> =>
+  USE_MOCK_DATA ? Promise.resolve(mock.WORKSPACE_CONTEXT) : http("/api/workspace");
+
+// ---- Swarm ----
+interface RawSwarmTaskResult {
+  task_id: string;
+  agent_name: AgentName;
+  status: "ok" | "error";
+  output: string;
+  error: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  duration_seconds: number;
+}
+
+export async function runSwarm(
+  req: SwarmRunRequest,
+  onResult?: (result: SwarmResult) => void,
+): Promise<SwarmReport> {
+  if (USE_MOCK_DATA) return mock.runSwarm(req, onResult);
+  const raw = await post<{ results: RawSwarmTaskResult[] }>("/api/swarm/run", req);
+  const results: SwarmResult[] = raw.results.map((r) => ({
+    task_id: r.task_id,
+    agent_name: r.agent_name,
+    status: r.status,
+    steps: r.requests,
+    input_tokens: r.input_tokens,
+    cache_read_tokens: r.cache_read_tokens ?? 0,
+    output_tokens: r.output_tokens,
+    duration_ms: Math.round(r.duration_seconds * 1000),
+    output: r.output || r.error,
+  }));
+  results.forEach((r) => onResult?.(r));
+  return { results };
+}
+
+// ---- Evals ----
+export const EVAL_SUITES = ["tasks/maverick_evals.json"] as const;
+
+interface RawEvalReport {
+  suite_name: string;
+  model_spec: string;
+  results: {
+    case_id: string;
+    passed: boolean;
+    score: number;
+    checks: { name: string; passed: boolean; detail: string }[];
+    task_result: RawSwarmTaskResult;
+  }[];
+}
+
+function mapCheckKind(name: string): EvalCheckKind {
+  const prefix = name.split(":", 1)[0];
+  if (
+    prefix === "worker_ok" ||
+    prefix === "must_contain" ||
+    prefix === "must_not_contain" ||
+    prefix === "regex" ||
+    prefix === "file_exists" ||
+    prefix === "verify_command"
+  ) {
+    return prefix;
+  }
+  return "worker_ok";
+}
+
+export async function runEvals(
+  req: EvalRunRequest,
+  onResult?: (result: EvalCaseResult) => void,
+): Promise<EvalReport> {
+  if (USE_MOCK_DATA) return mock.runEvals(req, onResult);
+  const raw = await post<RawEvalReport>("/api/evals/run", {
+    eval_file: req.suite,
+    model_spec: req.model_spec,
+    concurrency: req.concurrency,
+  });
+  const results: EvalCaseResult[] = raw.results.map((r) => ({
+    case_id: r.case_id,
+    passed: r.passed,
+    score: r.score,
+    steps: r.task_result.requests,
+    input_tokens: r.task_result.input_tokens,
+    cache_read_tokens: r.task_result.cache_read_tokens ?? 0,
+    output_tokens: r.task_result.output_tokens,
+    checks: r.checks.map((c) => ({
+      kind: mapCheckKind(c.name),
+      passed: c.passed,
+      detail: c.detail || c.name,
+    })),
+  }));
+  results.forEach((r) => onResult?.(r));
+  return { suite: raw.suite_name, model_spec: raw.model_spec, results };
+}
+
+// ---- Traces ----
+export const listTraces = (): Promise<TraceFile[]> =>
+  USE_MOCK_DATA ? mock.listTraces() : http("/api/traces");
+
+interface RawTraceAnalysis {
+  tool_calls: number;
+  tool_counts: Record<string, number>;
+  compactions: number;
+  failure_kind: FailureKind;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+}
+
+export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse> {
+  if (USE_MOCK_DATA) return mock.analyzeTraceFile(name);
+  const raw = await http<{ analysis: RawTraceAnalysis; events: HarnessEvent[] }>(
+    `/api/traces/${encodeURIComponent(name)}/analyze`,
+  );
+  const a = raw.analysis;
+  return {
+    analysis: {
+      name,
+      failure_kind: a.failure_kind,
+      total_tool_calls: a.tool_calls,
+      compactions: a.compactions,
+      input_tokens: a.input_tokens,
+      cache_read_tokens: a.cache_read_tokens,
+      output_tokens: a.output_tokens,
+      tool_frequency: Object.entries(a.tool_counts)
+        .map(([tool_name, count]) => ({ tool_name, count }))
+        .sort((x, y) => y.count - x.count),
+    },
+    events: raw.events,
+  };
+}
+
+// ---- Mock-only starting data ----
+export const initialSwarmReport: SwarmReport | null = USE_MOCK_DATA ? mock.SEED_SWARM_REPORT : null;
+export const initialSwarmTasks: SwarmTask[] = USE_MOCK_DATA ? mock.SEED_SWARM_TASKS : [];
+export const initialEvalReport: EvalReport | null = USE_MOCK_DATA ? mock.SEED_EVAL_REPORT : null;
+export const workspaceContext: WorkspaceContext | null = USE_MOCK_DATA
+  ? mock.WORKSPACE_CONTEXT
+  : null;

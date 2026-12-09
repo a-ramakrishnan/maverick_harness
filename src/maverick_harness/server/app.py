@@ -18,6 +18,8 @@ from maverick_harness.agent.factory import DEFAULT_MODEL, SUPPORTED_PROVIDERS
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
+from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.replay import analyze_trace, load_trace
 from maverick_harness.evals.runner import EvalRunner, load_eval_suite
 from maverick_harness.harness.events import AssistantReply, RunError
@@ -78,10 +80,14 @@ class SwarmRunRequest(BaseModel):
 
 
 class EvalRunRequest(BaseModel):
-    eval_file: str = "tasks/maverick_evals.json"
+    eval_file: str | None = None
+    suite: str | None = None
     model_spec: str = DEFAULT_MODEL
     concurrency: int = 4
     read_only: bool = False
+
+    def resolved_eval_file(self) -> str:
+        return self.eval_file or self.suite or "tasks/maverick_evals.json"
 
 
 class SessionInfo(BaseModel):
@@ -146,16 +152,7 @@ def create_app(
     allowed_origins: list[str] | None = None,
     allow_api_auto_approve: bool = False,
 ) -> FastAPI:
-    """Create the local Maverick Control Plane FastAPI app.
-
-    Security defaults:
-    - Generates a per-launch Bearer token (`app.state.api_token`) required on all `/api/*`
-      requests (except CORS `OPTIONS` preflight).
-    - Rejects non-loopback `Host` headers to prevent DNS rebinding.
-    - Allows only exact configured CORS origins (no wildcards, `allow_credentials=False`).
-    - Refuses `auto_approve=True`, `allow_session`, and host `verify_command` unless
-      `allow_api_auto_approve=True` is explicitly enabled at launch.
-    """
+    """Create the local Maverick Control Plane FastAPI app."""
     app = FastAPI(
         title="Maverick Harness Control Plane",
         version="0.2.0",
@@ -177,7 +174,6 @@ def create_app(
 
     @app.middleware("http")
     async def _security_middleware(request: Request, call_next: Any) -> Any:
-        # 1. Prevent DNS rebinding: only allow loopback Host headers
         host = _extract_hostname(request.headers.get("host", ""))
         if host not in ALLOWED_HOSTS:
             return JSONResponse(
@@ -185,7 +181,6 @@ def create_app(
                 content={"detail": f"Forbidden Host header: '{host}'."},
             )
 
-        # 2. Require Bearer token on all /api/* routes (allow CORS preflight OPTIONS)
         if request.url.path.startswith("/api/") and request.method != "OPTIONS":
             auth = request.headers.get("authorization", "")
             scheme, _, provided = auth.partition(" ")
@@ -266,6 +261,18 @@ def create_app(
             "providers": list(SUPPORTED_PROVIDERS),
             "default_model": DEFAULT_MODEL,
             "allow_api_auto_approve": allow_api_auto_approve,
+        }
+
+    @app.get("/api/workspace")
+    async def workspace_context() -> dict[str, Any]:
+        root = Path.cwd().resolve()
+        return {
+            "workspace": str(root),
+            "instruction_files": [
+                {"name": name, "detected": (root / name).is_file()}
+                for name in DEFAULT_MEMORY_FILENAMES
+            ],
+            "skills": sorted(discover_skills(root)),
         }
 
     @app.get("/api/sessions", response_model=list[SessionInfo])
@@ -382,14 +389,23 @@ def create_app(
         return {"deleted": session_id}
 
     @app.post("/api/sessions/{session_id}/compact")
-    async def compact_session(session_id: str) -> dict[str, int]:
+    async def compact_session(session_id: str) -> dict[str, Any]:
         sess = _get_session(session_id)
         if sess.active_turn:
             raise HTTPException(
                 status_code=409, detail="Cannot compact while a turn is running."
             )
+        before_messages = len(sess.runner.agent.message_history)
         before, after = sess.runner.compact_now()
-        return {"tokens_before": before, "tokens_after": after}
+        after_messages = len(sess.runner.agent.message_history)
+        return {
+            "ts": _utc_now(),
+            "event_type": "ContextCompacted",
+            "before_messages": before_messages,
+            "after_messages": after_messages,
+            "tokens_before": before,
+            "tokens_after": after,
+        }
 
     @app.post("/api/sessions/{session_id}/reset")
     async def reset_session(session_id: str) -> SessionInfo:
@@ -504,11 +520,12 @@ def create_app(
 
     @app.post("/api/evals/run")
     async def run_evals(req: EvalRunRequest) -> dict[str, Any]:
-        eval_path = Path(req.eval_file).resolve()
+        target_name = req.resolved_eval_file()
+        eval_path = Path(target_name).resolve()
         if not eval_path.is_relative_to(Path.cwd().resolve()) or not eval_path.exists():
             raise HTTPException(
                 status_code=400,
-                detail=f"Eval file not found in workspace: {req.eval_file}",
+                detail=f"Eval file not found in workspace: {target_name}",
             )
         cases = load_eval_suite(eval_path)
         if not allow_api_auto_approve and any(c.verify_command for c in cases):

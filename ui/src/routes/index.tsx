@@ -1,0 +1,160 @@
+import { createFileRoute } from "@tanstack/react-router";
+import { Terminal } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { useEffect, useMemo, useRef, useState } from "react";
+
+import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
+import { Composer } from "@/components/chat/Composer";
+import { ControlBar } from "@/components/chat/ControlBar";
+import { Inspector } from "@/components/chat/Inspector";
+import { TimelineCard } from "@/components/chat/Timeline";
+import { collectPins } from "@/lib/harness/pins";
+import { buildTimeline, pendingApproval } from "@/lib/harness/timeline";
+import { sumUsage } from "@/lib/harness/usage";
+import { useHarnessState, useHarnessStore } from "@/store/harness-store";
+
+// The home route ships no og:image, so serve-time hosting can inject the
+// project's social preview (explicit og:image or latest screenshot).
+export const Route = createFileRoute("/")({
+  validateSearch: (search: Record<string, unknown>): { session?: string } => {
+    const session = search["session"];
+    return typeof session === "string" ? { session } : {};
+  },
+  head: () => ({
+    meta: [
+      { title: "Chat · Maverick Harness" },
+      {
+        name: "description",
+        content: "Run the Maverick coding agent: tool calls, subagents, approvals and compaction.",
+      },
+      { property: "og:title", content: "Chat · Maverick Harness" },
+      {
+        property: "og:description",
+        content: "Run the Maverick coding agent: tool calls, subagents, approvals and compaction.",
+      },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary_large_image" },
+    ],
+  }),
+  component: ChatView,
+});
+
+const SUGGESTIONS = [
+  "Add request metrics to the batch worker and run its tests",
+  "Explain how the pipeline package is structured",
+  "Search for leftover TODOs in a loop until none remain",
+];
+
+const NO_EVENTS: never[] = [];
+
+function ChatView() {
+  const store = useHarnessStore();
+  const state = useHarnessState();
+  const { session: sessionId } = Route.useSearch();
+  const session = state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0];
+  const events = (session && state.events[session.session_id]) ?? NO_EVENTS;
+
+  const items = useMemo(() => buildTimeline(events), [events]);
+  const usage = useMemo(() => sumUsage(events), [events]);
+  const pins = useMemo(() => collectPins(events), [events]);
+  const approval = useMemo(() => pendingApproval(events), [events]);
+
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+
+  // Keep the newest card in view as the turn streams in.
+  const endRef = useRef<HTMLDivElement>(null);
+  const activeId = session?.session_id;
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ block: "end" });
+  }, [events.length, activeId, approval]);
+
+  if (!session) {
+    return (
+      <div className="flex flex-1 items-center justify-center p-8 text-center">
+        <div>
+          <p className="text-sm font-medium">No sessions yet</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Create one with New Session in the sidebar.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const id = session.session_id;
+  const draft = drafts[id] ?? "";
+  const setDraft = (value: string) => setDrafts((d) => ({ ...d, [id]: value }));
+  const busy = session.status === "running" || session.status === "awaiting_approval";
+
+  const send = () => {
+    store.sendPrompt(id, draft);
+    setDraft("");
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <ControlBar
+        session={session}
+        usage={usage}
+        hasEvents={events.length > 0}
+        inspectorOpen={inspectorOpen}
+        onToggleInspector={() => setInspectorOpen((o) => !o)}
+      />
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div
+            className="workspace-timeline min-h-0 flex-1 overflow-y-auto"
+            aria-label="Turn timeline"
+            role="log"
+          >
+            <div className="mx-auto flex max-w-4xl flex-col gap-3 px-4 py-5 sm:px-7 sm:py-6">
+              {items.length === 0 ? (
+                <div className="py-16 text-center">
+                  <Terminal className="mx-auto size-8 text-muted-foreground" />
+                  <p className="mt-3 text-sm font-medium">Start a turn</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Ask the <span className="font-mono">{session.agent_name}</span> agent to
+                    inspect, edit or test the workspace.
+                  </p>
+                  <div className="mt-5 flex flex-col items-center gap-2">
+                    {SUGGESTIONS.map((s) => (
+                      <Button
+                        variant="outline"
+                        key={s}
+                        type="button"
+                        onClick={() => setDraft(s)}
+                        className="h-auto rounded-lg border border-border bg-card px-4 py-2.5 whitespace-normal text-xs text-muted-foreground shadow-xs transition-all hover:border-primary/40 hover:text-foreground hover:shadow-panel"
+                      >
+                        {s}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                items.map((item) => <TimelineCard key={`${id}-${item.id}`} item={item} />)
+              )}
+              <div ref={endRef} />
+            </div>
+          </div>
+          <div className="bg-card">
+            <div className="mx-auto max-w-4xl space-y-3 px-4 pt-3 pb-4 sm:px-7 sm:pb-5">
+              {approval && (
+                <ApprovalBanner approval={approval} onDecide={(d) => void store.decide(id, d)} />
+              )}
+              <Composer
+                value={draft}
+                onChange={setDraft}
+                onSend={send}
+                onStop={() => store.stop(id)}
+                busy={busy}
+                model={session.model_spec}
+              />
+            </div>
+          </div>
+        </div>
+        {inspectorOpen && <Inspector pins={pins} usage={usage} />}
+      </div>
+    </div>
+  );
+}
