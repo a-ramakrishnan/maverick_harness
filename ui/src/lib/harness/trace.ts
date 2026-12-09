@@ -1,0 +1,142 @@
+import type {
+  AgentName,
+  EvalCase,
+  EvalCaseResult,
+  EvalCheckSpec,
+  FailureKind,
+  HarnessEvent,
+  TraceAnalysis,
+} from "@/api/client";
+import { argString } from "./format";
+
+const EVENT_TYPES = [
+  "TurnStarted",
+  "ToolCallStarted",
+  "ToolCallFinished",
+  "ApprovalRequired",
+  "ContextCompacted",
+  "AssistantReply",
+  "RunError",
+];
+
+/** Reads a .jsonl trace, skipping blank lines and lines that are not harness events. */
+export function parseJsonl(text: string): HarnessEvent[] {
+  const events: HarnessEvent[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        EVENT_TYPES.includes((parsed as { event_type?: unknown }).event_type as string)
+      ) {
+        events.push(parsed as HarnessEvent);
+      }
+    } catch {
+      // not JSON: skip the line
+    }
+  }
+  return events;
+}
+
+export function classifyFailure(message: string): Exclude<FailureKind, "ok"> {
+  const m = message.toLowerCase();
+  if (m.includes("doom_loop") || m.includes("doom loop")) return "doom_loop";
+  if (m.includes("max_steps") || m.includes("max steps") || m.includes("step limit")) {
+    return "max_steps_exceeded";
+  }
+  if (m.includes("policy") || m.includes("denied") || m.includes("refus")) return "policy_refusal";
+  return "runtime_error";
+}
+
+export function analyzeTrace(name: string, events: readonly HarnessEvent[]): TraceAnalysis {
+  const counts = new Map<string, number>();
+  const analysis: TraceAnalysis = {
+    name,
+    failure_kind: "ok",
+    total_tool_calls: 0,
+    compactions: 0,
+    input_tokens: 0,
+    cache_read_tokens: 0,
+    output_tokens: 0,
+    tool_frequency: [],
+  };
+  for (const ev of events) {
+    if (ev.event_type === "ToolCallStarted") {
+      analysis.total_tool_calls += 1;
+      counts.set(ev.tool_name, (counts.get(ev.tool_name) ?? 0) + 1);
+    } else if (ev.event_type === "ContextCompacted") {
+      analysis.compactions += 1;
+    } else if (
+      ev.event_type === "ToolCallFinished" ||
+      ev.event_type === "AssistantReply" ||
+      ev.event_type === "RunError"
+    ) {
+      analysis.input_tokens += ev.input_tokens;
+      analysis.cache_read_tokens += ev.cache_read_tokens;
+      analysis.output_tokens += ev.output_tokens;
+      // A later successful reply does not undo a failure: the run still failed once.
+      if (ev.event_type === "RunError") analysis.failure_kind = classifyFailure(ev.message);
+    }
+  }
+  analysis.tool_frequency = [...counts]
+    .map(([tool_name, count]) => ({ tool_name, count }))
+    .sort((a, b) => b.count - a.count);
+  return analysis;
+}
+
+const AGENT_NAMES: readonly string[] = ["build", "plan", "explore", "reviewer"];
+
+/** Drafts an eval case that would catch this trace's run going wrong again. */
+export function evalCaseFromTrace(name: string, events: readonly HarnessEvent[]): EvalCase {
+  const turn = events.find((ev) => ev.event_type === "TurnStarted");
+  const checks: EvalCheckSpec[] = [{ kind: "worker_ok" }];
+  const files = new Set<string>();
+  let lastCommand: string | null = null;
+  for (const ev of events) {
+    if (ev.event_type !== "ToolCallStarted") continue;
+    if (ev.tool_name === "write_file" || ev.tool_name === "edit_file") {
+      const path = argString(ev.args, "path");
+      if (path) files.add(path);
+    } else if (ev.tool_name === "run_bash") {
+      lastCommand = argString(ev.args, "command") ?? lastCommand;
+    }
+  }
+  for (const path of files) checks.push({ kind: "file_exists", value: path });
+  if (lastCommand) checks.push({ kind: "verify_command", value: lastCommand });
+  checks.push({ kind: "must_not_contain", value: "Traceback (most recent call last)" });
+
+  const agent = turn?.event_type === "TurnStarted" ? turn.agent_name : "build";
+  const model = turn?.event_type === "TurnStarted" ? turn.model_spec : undefined;
+  return {
+    id: name
+      .replace(/\.jsonl$/i, "")
+      .replace(/[^a-zA-Z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .toLowerCase(),
+    agent_name: (AGENT_NAMES.includes(agent) ? agent : "build") as AgentName,
+    prompt: turn?.event_type === "TurnStarted" ? turn.prompt : "",
+    ...(model ? { model_spec: model } : {}),
+    checks,
+  };
+}
+
+export interface EvalKpis {
+  passRate: number;
+  meanScore: number;
+  totalSteps: number;
+  cacheHit: number;
+}
+
+export function evalKpis(results: readonly EvalCaseResult[]): EvalKpis {
+  const n = results.length;
+  const input = results.reduce((sum, r) => sum + r.input_tokens, 0);
+  const cached = results.reduce((sum, r) => sum + r.cache_read_tokens, 0);
+  return {
+    passRate: n ? Math.round((results.filter((r) => r.passed).length / n) * 100) : 0,
+    meanScore: n ? results.reduce((sum, r) => sum + r.score, 0) / n : 0,
+    totalSteps: results.reduce((sum, r) => sum + r.steps, 0),
+    cacheHit: input > 0 ? Math.round((cached / input) * 100) : 0,
+  };
+}
