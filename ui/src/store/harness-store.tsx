@@ -6,6 +6,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
+import { toast } from "sonner";
 
 import * as api from "@/api/client";
 import type { AgentName, ApprovalDecision, HarnessEvent, Sandbox, SessionInfo } from "@/api/client";
@@ -19,17 +20,20 @@ export interface HarnessState {
   events: Record<string, TimelineEntry[]>;
   sandbox: Sandbox;
   autoApprove: boolean;
+  allowApiAutoApprove: boolean;
+  connectionError: string | null;
 }
 
 const now = () => new Date().toISOString();
 
 function initialState(): HarnessState {
   return {
-    // Mock sessions are seeded synchronously so the first paint already shows them.
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
     sandbox: "local",
     autoApprove: false,
+    allowApiAutoApprove: api.USE_MOCK_DATA,
+    connectionError: null,
   };
 }
 
@@ -37,6 +41,7 @@ export class HarnessStore {
   private state = initialState();
   private listeners = new Set<() => void>();
   private controllers = new Map<string, AbortController>();
+  private activeStreams = new Map<string, Promise<void>>();
   private started = false;
 
   subscribe = (listener: () => void) => {
@@ -70,7 +75,7 @@ export class HarnessStore {
     return this.state.sessions.find((s) => s.session_id === id);
   }
 
-  /** Runs once in the browser: picks up live sessions (mock) or loads them (real engine). */
+  /** Runs once in the browser: picks up live sessions (mock) or loads health + sessions + history. */
   start() {
     if (this.started) return;
     this.started = true;
@@ -81,7 +86,32 @@ export class HarnessStore {
         if (stream) void this.consume(info.session_id, stream, controller);
       }
     } else {
-      void api.listSessions().then((sessions) => this.set((s) => ({ ...s, sessions })));
+      void this.refresh();
+    }
+  }
+
+  async refresh() {
+    if (api.USE_MOCK_DATA) return;
+    try {
+      const [health, sessions] = await Promise.all([api.getHealth(), api.listSessions()]);
+      const historyEntries = await Promise.all(
+        sessions.map(
+          async (s) => [s.session_id, await api.getSessionEvents(s.session_id)] as const,
+        ),
+      );
+      const eventsMap: Record<string, TimelineEntry[]> = {};
+      for (const [sid, evs] of historyEntries) eventsMap[sid] = evs;
+      this.set((s) => ({
+        ...s,
+        sessions,
+        events: { ...s.events, ...eventsMap },
+        allowApiAutoApprove: health.allow_api_auto_approve,
+        autoApprove: health.allow_api_auto_approve ? s.autoApprove : false,
+        connectionError: null,
+      }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unable to reach engine";
+      this.set((s) => ({ ...s, connectionError: msg }));
     }
   }
 
@@ -91,24 +121,32 @@ export class HarnessStore {
     controller: AbortController,
   ) {
     this.controllers.set(id, controller);
-    try {
-      for await (const ev of stream) this.append(id, ev);
-    } catch (error) {
-      if (controller.signal.aborted) {
-        this.append(id, { event_type: "TurnStopped", ts: now() });
-      } else {
-        this.append(id, {
-          event_type: "RunError",
-          ts: now(),
-          message: `runtime_error: ${error instanceof Error ? error.message : "stream failed"}`,
-          input_tokens: 0,
-          output_tokens: 0,
-          cache_read_tokens: 0,
-          requests: 0,
-        });
+    const run = (async () => {
+      try {
+        for await (const ev of stream) this.append(id, ev);
+      } catch (error) {
+        if (controller.signal.aborted) {
+          this.append(id, { event_type: "TurnStopped", ts: now() });
+        } else {
+          this.append(id, {
+            event_type: "RunError",
+            ts: now(),
+            message: `runtime_error: ${error instanceof Error ? error.message : "stream failed"}`,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            requests: 0,
+          });
+        }
+      } finally {
+        if (this.controllers.get(id) === controller) this.controllers.delete(id);
       }
+    })();
+    this.activeStreams.set(id, run);
+    try {
+      await run;
     } finally {
-      if (this.controllers.get(id) === controller) this.controllers.delete(id);
+      if (this.activeStreams.get(id) === run) this.activeStreams.delete(id);
     }
   }
 
@@ -116,19 +154,26 @@ export class HarnessStore {
     return this.controllers.has(id);
   }
 
-  async createSession(): Promise<SessionInfo> {
-    const info = await api.createSession({
-      agent_name: "build",
-      model_spec: DEFAULT_MODEL,
-      sandbox: this.state.sandbox,
-      auto_approve: this.state.autoApprove,
-    });
-    this.set((s) => ({
-      ...s,
-      sessions: [info, ...s.sessions],
-      events: { ...s.events, [info.session_id]: [] },
-    }));
-    return info;
+  async createSession(): Promise<SessionInfo | null> {
+    try {
+      const info = await api.createSession({
+        agent_name: "build",
+        model_spec: DEFAULT_MODEL,
+        sandbox: this.state.sandbox,
+        auto_approve: this.state.allowApiAutoApprove ? this.state.autoApprove : false,
+      });
+      this.set((s) => ({
+        ...s,
+        connectionError: null,
+        sessions: [info, ...s.sessions],
+        events: { ...s.events, [info.session_id]: [] },
+      }));
+      return info;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to create session";
+      toast.error(msg);
+      return null;
+    }
   }
 
   sendPrompt(id: string, prompt: string) {
@@ -150,36 +195,62 @@ export class HarnessStore {
   async decide(id: string, decision: ApprovalDecision) {
     const pending = pendingApproval(this.state.events[id] ?? []);
     if (!pending) return;
-    this.append(id, {
-      event_type: "ApprovalResolved",
-      ts: now(),
-      call_id: pending.call_id,
-      decision,
-    });
-    await api.submitApproval(id, pending.call_id, decision);
+    try {
+      await api.submitApproval(id, pending.call_id, decision);
+      this.append(id, {
+        event_type: "ApprovalResolved",
+        ts: now(),
+        call_id: pending.call_id,
+        decision,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Approval failed";
+      toast.error(msg);
+    }
   }
 
   async setAgent(id: string, agent_name: AgentName) {
-    this.updateInfo(id, (i) => ({ ...i, agent_name }));
-    await api.patchSession(id, { agent_name });
+    try {
+      await api.patchSession(id, { agent_name });
+      this.updateInfo(id, (i) => ({ ...i, agent_name }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Cannot switch agent";
+      toast.error(msg);
+    }
   }
 
   async setModel(id: string, model_spec: string) {
     const info = this.info(id);
     if (!info || info.model_spec === model_spec) return;
-    this.append(id, { event_type: "ModelSwitched", ts: now(), model_spec });
-    await api.patchSession(id, { model_spec });
+    try {
+      await api.patchSession(id, { model_spec });
+      this.append(id, { event_type: "ModelSwitched", ts: now(), model_spec });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Cannot switch model";
+      toast.error(msg);
+    }
   }
 
   async setAutoApprove(autoApprove: boolean) {
-    this.set((s) => ({
-      ...s,
-      autoApprove,
-      sessions: s.sessions.map((i) => ({ ...i, auto_approve: autoApprove })),
-    }));
-    await Promise.all(
-      this.state.sessions.map((i) => api.patchSession(i.session_id, { auto_approve: autoApprove })),
-    );
+    if (autoApprove && !this.state.allowApiAutoApprove) {
+      toast.error("Auto-Approve is disabled by the server (start with --allow-api-auto-approve).");
+      return;
+    }
+    try {
+      await Promise.all(
+        this.state.sessions.map((i) =>
+          api.patchSession(i.session_id, { auto_approve: autoApprove }),
+        ),
+      );
+      this.set((s) => ({
+        ...s,
+        autoApprove,
+        sessions: s.sessions.map((i) => ({ ...i, auto_approve: autoApprove })),
+      }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Cannot change Auto-Approve";
+      toast.error(msg);
+    }
   }
 
   setSandbox(sandbox: Sandbox) {
@@ -187,36 +258,49 @@ export class HarnessStore {
   }
 
   async compact(id: string) {
-    this.append(id, await api.compactSession(id));
+    try {
+      this.append(id, await api.compactSession(id));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Compaction failed";
+      toast.error(msg);
+    }
   }
 
   async clear(id: string) {
     this.stop(id);
-    await api.resetSession(id);
-    this.set((s) => ({
-      ...s,
-      events: { ...s.events, [id]: [] },
-      sessions: s.sessions.map((i) =>
-        i.session_id === id
-          ? {
-              ...i,
-              status: "idle",
-              turns: 0,
-              input_tokens: 0,
-              output_tokens: 0,
-              cache_read_tokens: 0,
-              requests: 0,
-            }
-          : i,
-      ),
-    }));
+    const inflight = this.activeStreams.get(id);
+    if (inflight) {
+      await inflight.catch(() => undefined);
+    }
+    try {
+      await api.resetSession(id);
+      this.set((s) => ({
+        ...s,
+        events: { ...s.events, [id]: [] },
+        sessions: s.sessions.map((i) =>
+          i.session_id === id
+            ? {
+                ...i,
+                status: "idle",
+                turns: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                requests: 0,
+              }
+            : i,
+        ),
+      }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Reset failed";
+      toast.error(msg);
+    }
   }
 }
 
 const HarnessContext = createContext<HarnessStore | null>(null);
 
 export function HarnessProvider({ children }: { children: ReactNode }) {
-  // One store per app instance, so server renders never share session state.
   const [store] = useState(() => new HarnessStore());
   useEffect(() => store.start(), [store]);
   return <HarnessContext.Provider value={store}>{children}</HarnessContext.Provider>;

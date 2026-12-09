@@ -1,0 +1,78 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { getApiToken, setApiToken } from "@/api/client";
+import { AppSidebar } from "@/components/shell/AppSidebar";
+import type { HarnessState } from "@/store/harness-store";
+
+const mockRefresh = vi.fn().mockResolvedValue(undefined);
+let mockState: HarnessState = {
+  sessions: [],
+  events: {},
+  sandbox: "local",
+  autoApprove: false,
+  allowApiAutoApprove: false,
+  connectionError: null,
+};
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ children, to }: { children: ReactNode; to?: string }) => <a href={to}>{children}</a>,
+  useLocation: () => ({ pathname: "/", search: {} }),
+  useNavigate: () => vi.fn(),
+}));
+
+vi.mock("@/api/client", async () => {
+  const actual = await vi.importActual<typeof import("@/api/client")>("@/api/client");
+  return { ...actual, USE_MOCK_DATA: false };
+});
+
+vi.mock("@/store/harness-store", () => ({
+  useHarnessStore: () => ({
+    refresh: mockRefresh,
+    createSession: vi.fn(),
+    setSandbox: vi.fn(),
+    setAutoApprove: vi.fn(),
+  }),
+  useHarnessState: () => mockState,
+}));
+
+describe("AppSidebar live connection & token", () => {
+  beforeEach(() => {
+    window.sessionStorage.clear();
+    mockRefresh.mockClear();
+    mockState = {
+      sessions: [],
+      events: {},
+      sandbox: "local",
+      autoApprove: false,
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+  });
+
+  it("refreshes when a new token is entered and skips refresh when unchanged", () => {
+    render(<AppSidebar />);
+    const input = screen.getByLabelText("API Bearer Token");
+
+    fireEvent.blur(input, { target: { value: "" } });
+    expect(mockRefresh).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "tok-123" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(getApiToken()).toBe("tok-123");
+    expect(mockRefresh).toHaveBeenCalledTimes(1);
+
+    fireEvent.blur(input, { target: { value: "tok-123" } });
+    expect(mockRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("displays Disconnected status and alert when connectionError is set", () => {
+    setApiToken("bad-token");
+    mockState = { ...mockState, connectionError: "401 Unauthorized" };
+    render(<AppSidebar />);
+
+    expect(screen.getByText("Disconnected")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("401 Unauthorized");
+  });
+});

@@ -31,7 +31,8 @@ const SANDBOXES: Sandbox[] = ["local", "docker"];
 
 export function AppSidebar() {
   const store = useHarnessStore();
-  const { sessions, sandbox, autoApprove } = useHarnessState();
+  const { sessions, sandbox, autoApprove, allowApiAutoApprove, connectionError } =
+    useHarnessState();
   const location = useLocation();
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(false);
@@ -45,6 +46,13 @@ export function AppSidebar() {
   const activeSession = onChat
     ? ((location.search as { session?: string }).session ?? sessions[0]?.session_id)
     : undefined;
+
+  const applyToken = (value: string) => {
+    const trimmed = value.trim();
+    if (trimmed === getApiToken()) return;
+    setApiToken(trimmed);
+    void store.refresh();
+  };
 
   return (
     <aside
@@ -81,27 +89,47 @@ export function AppSidebar() {
 
       {!collapsed && (
         <div className="mx-3 flex items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-2 font-mono text-[10px] shadow-xs">
-          <span className="size-1.5 rounded-full bg-success shadow-[0_0_0_3px] shadow-success/10" />
+          <span
+            className={cn(
+              "size-1.5 rounded-full shadow-[0_0_0_3px]",
+              connectionError
+                ? "bg-destructive shadow-destructive/15"
+                : "bg-success shadow-success/10",
+            )}
+          />
           <span className="truncate text-muted-foreground">
-            <span className="font-medium text-success">Engine ready</span> · :8420
+            <span
+              className={cn("font-medium", connectionError ? "text-destructive" : "text-success")}
+            >
+              {connectionError ? "Disconnected" : "Engine ready"}
+            </span>{" "}
+            · :8420
           </span>
           {USE_MOCK_DATA && <Tag className="ml-auto">mock</Tag>}
         </div>
       )}
 
       {!collapsed && !USE_MOCK_DATA && (
-        <div className="mx-3 mt-2">
+        <div className="mx-3 mt-2 space-y-1.5">
           <input
             type="password"
             defaultValue={getApiToken()}
             placeholder="Paste Bearer token…"
             aria-label="API Bearer Token"
-            onBlur={(e) => setApiToken(e.target.value)}
+            onBlur={(e) => applyToken(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") setApiToken(e.currentTarget.value);
+              if (e.key === "Enter") applyToken(e.currentTarget.value);
             }}
             className="w-full rounded-md border border-border/70 bg-card px-2.5 py-1.5 font-mono text-[10px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
           />
+          {connectionError && (
+            <p
+              role="alert"
+              className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 font-mono text-[10px] leading-snug text-destructive"
+            >
+              {connectionError}
+            </p>
+          )}
         </div>
       )}
 
@@ -149,7 +177,7 @@ export function AppSidebar() {
                 type="button"
                 onClick={async () => {
                   const info = await store.createSession();
-                  void navigate({ to: "/", search: { session: info.session_id } });
+                  if (info) void navigate({ to: "/", search: { session: info.session_id } });
                 }}
                 className="mt-2 h-9 w-full justify-start gap-2 border-dashed bg-transparent px-3 text-xs text-muted-foreground hover:border-primary/50 hover:bg-primary/5 hover:text-primary"
               >
@@ -219,14 +247,16 @@ export function AppSidebar() {
               ))}
             </div>
           </div>
-          <label className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-muted-foreground">Auto-Approve</span>
-            <Switch
-              checked={autoApprove}
-              onCheckedChange={(v) => void store.setAutoApprove(v)}
-              aria-label="Auto-Approve"
-            />
-          </label>
+          {allowApiAutoApprove && (
+            <label className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">Auto-Approve</span>
+              <Switch
+                checked={autoApprove}
+                onCheckedChange={(v) => void store.setAutoApprove(v)}
+                aria-label="Auto-Approve"
+              />
+            </label>
+          )}
           <div>
             <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
             <ThemeToggle />

@@ -6,9 +6,11 @@ import { Button } from "@/components/ui/button";
 export function ApprovalBanner({
   approval,
   onDecide,
+  allowSession = true,
 }: {
   approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
   onDecide: (decision: ApprovalDecision) => void;
+  allowSession?: boolean;
 }) {
   return (
     <section

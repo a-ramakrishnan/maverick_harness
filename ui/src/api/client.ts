@@ -6,9 +6,10 @@
  */
 import * as mock from "./mock/engine";
 
-const envMock = import.meta.env.VITE_USE_MOCK;
+const envMock = import.meta.env["VITE_USE_MOCK"] as string | undefined;
 export const USE_MOCK_DATA = envMock !== undefined ? envMock !== "false" : true;
-export const BASE_URL = (import.meta.env.VITE_API_URL as string | undefined) || "http://127.0.0.1:8420";
+export const BASE_URL =
+  (import.meta.env["VITE_API_URL"] as string | undefined) || "http://127.0.0.1:8420";
 
 const TOKEN_STORAGE_KEY = "maverick_api_token";
 
@@ -17,7 +18,7 @@ export function getApiToken(): string {
     const saved = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
     if (saved) return saved;
   }
-  return (import.meta.env.VITE_MAVERICK_TOKEN as string | undefined) ?? "";
+  return (import.meta.env["VITE_MAVERICK_TOKEN"] as string | undefined) ?? "";
 }
 
 export function setApiToken(token: string): void {
@@ -28,6 +29,14 @@ export function setApiToken(token: string): void {
 }
 
 export type AgentName = "build" | "plan" | "explore" | "reviewer";
+
+export interface HealthInfo {
+  status: string;
+  agents: AgentName[];
+  providers: string[];
+  default_model: string;
+  allow_api_auto_approve: boolean;
+}
 
 export interface SessionInfo {
   session_id: string;
@@ -104,11 +113,7 @@ export type HarnessEvent =
 export type Sandbox = SessionInfo["sandbox"];
 export type ApprovalDecision = "allow" | "allow_session" | "deny";
 export type FailureKind =
-  | "ok"
-  | "doom_loop"
-  | "max_steps_exceeded"
-  | "policy_refusal"
-  | "runtime_error";
+  "ok" | "no_reply" | "doom_loop" | "max_steps_exceeded" | "policy_refusal" | "runtime_error";
 
 export interface CreateSessionRequest {
   agent_name: AgentName;
@@ -156,12 +161,7 @@ export interface SwarmReport {
 
 // ---- Evals ----
 export type EvalCheckKind =
-  | "worker_ok"
-  | "must_contain"
-  | "must_not_contain"
-  | "regex"
-  | "file_exists"
-  | "verify_command";
+  "worker_ok" | "must_contain" | "must_not_contain" | "regex" | "file_exists" | "verify_command";
 
 export interface EvalCheckSpec {
   kind: EvalCheckKind;
@@ -237,7 +237,7 @@ export interface WorkspaceContext {
 function authHeaders(extra?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   const token = getApiToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (token) headers["Authorization"] = `Bearer ${token}`;
   if (extra) {
     new Headers(extra).forEach((v, k) => {
       headers[k] = v;
@@ -271,6 +271,41 @@ const post = <T>(path: string, body?: unknown, signal?: AbortSignal) =>
     ...(signal ? { signal } : {}),
   });
 
+function makeDeltaConverter() {
+  let prevIn = 0;
+  let prevOut = 0;
+  let prevCache = 0;
+  let prevReqs = 0;
+  return (ev: HarnessEvent): HarnessEvent => {
+    if (ev.event_type === "TurnStarted") {
+      prevIn = prevOut = prevCache = prevReqs = 0;
+      return ev;
+    }
+    if (
+      ev.event_type === "ToolCallFinished" ||
+      ev.event_type === "AssistantReply" ||
+      ev.event_type === "RunError"
+    ) {
+      const dIn = Math.max(0, (ev.input_tokens ?? 0) - prevIn);
+      const dOut = Math.max(0, (ev.output_tokens ?? 0) - prevOut);
+      const dCache = Math.max(0, (ev.cache_read_tokens ?? 0) - prevCache);
+      const dReqs = Math.max(0, (ev.requests ?? 0) - prevReqs);
+      prevIn = Math.max(prevIn, ev.input_tokens ?? 0);
+      prevOut = Math.max(prevOut, ev.output_tokens ?? 0);
+      prevCache = Math.max(prevCache, ev.cache_read_tokens ?? 0);
+      prevReqs = Math.max(prevReqs, ev.requests ?? 0);
+      return {
+        ...ev,
+        input_tokens: dIn,
+        output_tokens: dOut,
+        cache_read_tokens: dCache,
+        requests: dReqs,
+      };
+    }
+    return ev;
+  };
+}
+
 async function* sse(
   path: string,
   body: unknown,
@@ -288,13 +323,7 @@ async function* sse(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-
-  // HarnessRunner emits cumulative turn totals on ToolCallFinished / AssistantReply / RunError;
-  // convert to per-step deltas so UI accumulators never double-count.
-  let prevIn = 0;
-  let prevOut = 0;
-  let prevCache = 0;
-  let prevReqs = 0;
+  const toDelta = makeDeltaConverter();
 
   for (;;) {
     const { done, value } = await reader.read();
@@ -309,40 +338,32 @@ async function* sse(
         .map((line) => line.slice(5).trim())
         .join("\n");
       if (!data) continue;
-      const ev = JSON.parse(data) as HarnessEvent;
-      if (ev.event_type === "TurnStarted") {
-        prevIn = prevOut = prevCache = prevReqs = 0;
-        yield ev;
-      } else if (
-        ev.event_type === "ToolCallFinished" ||
-        ev.event_type === "AssistantReply" ||
-        ev.event_type === "RunError"
-      ) {
-        const dIn = Math.max(0, (ev.input_tokens ?? 0) - prevIn);
-        const dOut = Math.max(0, (ev.output_tokens ?? 0) - prevOut);
-        const dCache = Math.max(0, (ev.cache_read_tokens ?? 0) - prevCache);
-        const dReqs = Math.max(0, (ev.requests ?? 0) - prevReqs);
-        prevIn = Math.max(prevIn, ev.input_tokens ?? 0);
-        prevOut = Math.max(prevOut, ev.output_tokens ?? 0);
-        prevCache = Math.max(prevCache, ev.cache_read_tokens ?? 0);
-        prevReqs = Math.max(prevReqs, ev.requests ?? 0);
-        yield {
-          ...ev,
-          input_tokens: dIn,
-          output_tokens: dOut,
-          cache_read_tokens: dCache,
-          requests: dReqs,
-        };
-      } else {
-        yield ev;
-      }
+      yield toDelta(JSON.parse(data) as HarnessEvent);
     }
   }
 }
 
-// ---- Sessions ----
+// ---- Health & Sessions ----
+export const getHealth = (): Promise<HealthInfo> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        status: "ok",
+        agents: ["build", "plan", "explore", "reviewer"],
+        providers: ["openai", "openrouter", "ollama", "lmstudio"],
+        default_model: "openai:gpt-6.2-sol",
+        allow_api_auto_approve: true,
+      })
+    : http("/api/health");
+
 export const listSessions = (): Promise<SessionInfo[]> =>
   USE_MOCK_DATA ? mock.listSessions() : http("/api/sessions");
+
+export async function getSessionEvents(id: string): Promise<HarnessEvent[]> {
+  if (USE_MOCK_DATA) return [];
+  const raw = await http<HarnessEvent[]>(`/api/sessions/${id}/events`);
+  const toDelta = makeDeltaConverter();
+  return raw.map(toDelta);
+}
 
 export const createSession = (req: CreateSessionRequest): Promise<SessionInfo> =>
   USE_MOCK_DATA ? mock.createSession(req) : post("/api/sessions", req);

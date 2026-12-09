@@ -31,6 +31,7 @@ from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
 
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+MAX_SESSION_EVENTS = 500
 
 
 def _utc_now() -> str:
@@ -120,8 +121,14 @@ class _ManagedSession:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     requests: int = 0
+    events: list[dict[str, Any]] = field(default_factory=list)
     pending_approvals: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+
+    def record_event(self, event: dict[str, Any]) -> None:
+        self.events.append(event)
+        if len(self.events) > MAX_SESSION_EVENTS:
+            del self.events[: len(self.events) - MAX_SESSION_EVENTS]
 
     def to_info(self, *, stripped_parts: int = 0) -> SessionInfo:
         return SessionInfo(
@@ -225,21 +232,30 @@ def create_app(
             fut: asyncio.Future[bool] = loop.create_future()
             sess.pending_approvals[call_id] = fut
             sess.status = "awaiting_approval"
+            record = {
+                "event_type": "ApprovalRequired",
+                "ts": _utc_now(),
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "args": args,
+                "reason": f"Tool '{tool_name}' requires user approval.",
+            }
+            sess.record_event(record)
             if sess.event_queue is not None:
-                await sess.event_queue.put(
-                    {
-                        "event_type": "ApprovalRequired",
-                        "ts": _utc_now(),
-                        "call_id": call_id,
-                        "tool_name": tool_name,
-                        "args": args,
-                        "reason": f"Tool '{tool_name}' requires user approval.",
-                    }
-                )
+                await sess.event_queue.put(record)
             try:
                 return await fut
             finally:
                 sess.pending_approvals.pop(call_id, None)
+                if not fut.done() or fut.cancelled():
+                    sess.record_event(
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "ApprovalResolved",
+                            "call_id": call_id,
+                            "decision": "deny",
+                        }
+                    )
                 if sess.status == "awaiting_approval":
                     sess.status = "running"
 
@@ -278,6 +294,11 @@ def create_app(
     @app.get("/api/sessions", response_model=list[SessionInfo])
     async def list_sessions() -> list[SessionInfo]:
         return [s.to_info() for s in sessions.values()]
+
+    @app.get("/api/sessions/{session_id}/events")
+    async def get_session_events(session_id: str) -> list[dict[str, Any]]:
+        sess = _get_session(session_id)
+        return list(sess.events)
 
     @app.post("/api/sessions", response_model=SessionInfo)
     async def create_session(req: CreateSessionRequest) -> SessionInfo:
@@ -345,6 +366,13 @@ def create_app(
                 stripped = sess.runner.agent.switch_model(req.model_spec)
             except (ValueError, RuntimeError) as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
+            sess.record_event(
+                {
+                    "ts": _utc_now(),
+                    "event_type": "ModelSwitched",
+                    "model_spec": sess.runner.agent.model_spec,
+                }
+            )
         if (
             req.agent_name is not None
             and req.agent_name != sess.runner.agent.agent_name
@@ -398,7 +426,7 @@ def create_app(
         before_messages = len(sess.runner.agent.message_history)
         before, after = sess.runner.compact_now()
         after_messages = len(sess.runner.agent.message_history)
-        return {
+        record = {
             "ts": _utc_now(),
             "event_type": "ContextCompacted",
             "before_messages": before_messages,
@@ -406,6 +434,8 @@ def create_app(
             "tokens_before": before,
             "tokens_after": after,
         }
+        sess.record_event(record)
+        return record
 
     @app.post("/api/sessions/{session_id}/reset")
     async def reset_session(session_id: str) -> SessionInfo:
@@ -415,7 +445,13 @@ def create_app(
                 status_code=409, detail="Cannot reset while a turn is running."
             )
         sess.runner.reset()
+        sess.events.clear()
         sess.turns = 0
+        sess.input_tokens = 0
+        sess.output_tokens = 0
+        sess.cache_read_tokens = 0
+        sess.requests = 0
+        sess.status = "idle"
         return sess.to_info()
 
     @app.post("/api/sessions/{session_id}/approvals/{call_id}")
@@ -437,6 +473,14 @@ def create_app(
             sess.runner.agent.policy.auto_approve = True
         allowed = req.decision in {"allow", "allow_session"}
         fut.set_result(allowed)
+        sess.record_event(
+            {
+                "ts": _utc_now(),
+                "event_type": "ApprovalResolved",
+                "call_id": call_id,
+                "decision": req.decision,
+            }
+        )
         return {"call_id": call_id, "approved": allowed}
 
     @app.post("/api/sessions/{session_id}/turns")
@@ -457,6 +501,7 @@ def create_app(
 
         async def _producer() -> None:
             had_error = False
+            cancelled = False
             try:
                 async for event in sess.runner.run_turn(req.prompt):
                     if isinstance(event, AssistantReply):
@@ -471,17 +516,20 @@ def create_app(
                         sess.output_tokens += event.output_tokens
                         sess.cache_read_tokens += event.cache_read_tokens
                         sess.requests += event.requests
-                    await queue.put(
-                        {
-                            "ts": _utc_now(),
-                            "event_type": type(event).__name__,
-                            **event.model_dump(),
-                        }
-                    )
+                    record = {
+                        "ts": _utc_now(),
+                        "event_type": type(event).__name__,
+                        **event.model_dump(),
+                    }
+                    sess.record_event(record)
+                    await queue.put(record)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
             finally:
-                for fut in sess.pending_approvals.values():
-                    if not fut.done():
-                        fut.set_result(False)
+                if cancelled:
+                    sess.record_event({"ts": _utc_now(), "event_type": "TurnStopped"})
                 sess.event_queue = None
                 sess.active_turn = False
                 sess.status = "error" if had_error else "idle"

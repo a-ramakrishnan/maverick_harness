@@ -1,11 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "@/api/client";
 import type { HarnessEvent } from "@/api/client";
 import { needsApproval } from "@/lib/harness/approval";
 import { collectPins } from "@/lib/harness/pins";
 import { buildTimeline, pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
 import { analyzeTrace, parseJsonl } from "@/lib/harness/trace";
 import { cachedPct } from "@/lib/harness/usage";
+import { HarnessStore } from "@/store/harness-store";
 
 const zero = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, requests: 0 };
 const ts = "2026-12-08T09:00:00.000Z";
@@ -16,6 +18,22 @@ const turn = (prompt: string): HarnessEvent => ({
   agent_name: "build",
 });
 const error = (message: string): HarnessEvent => ({ event_type: "RunError", ts, message, ...zero });
+
+const sampleSession = (overrides: Partial<api.SessionInfo> = {}): api.SessionInfo => ({
+  session_id: "sess-test-1",
+  title: "Test session",
+  agent_name: "build",
+  model_spec: "openai:gpt-6.1-terra",
+  sandbox: "local",
+  auto_approve: false,
+  status: "idle",
+  turns: 0,
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_read_tokens: 0,
+  requests: 0,
+  ...overrides,
+});
 
 describe("approval policy", () => {
   const off = { autoApprove: false, sessionAllowed: [] };
@@ -138,6 +156,8 @@ describe("timeline", () => {
       reason: "r",
     };
     expect(pendingApproval([turn("x"), ask])?.call_id).toBe("c1");
+    expect(pendingApproval([turn("x"), ask], "awaiting_approval")?.call_id).toBe("c1");
+    expect(pendingApproval([turn("x"), ask], "idle")).toBeNull();
     expect(
       pendingApproval([
         turn("x"),
@@ -145,5 +165,60 @@ describe("timeline", () => {
         { event_type: "ApprovalResolved", ts, call_id: "c1", decision: "allow" },
       ]),
     ).toBeNull();
+  });
+});
+
+describe("HarnessStore server-first behavior", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("keeps state unchanged when patchSession rejects a model switch", async () => {
+    vi.spyOn(api, "createSession").mockResolvedValueOnce(sampleSession());
+    vi.spyOn(api, "patchSession").mockRejectedValueOnce(new Error("409 Conflict"));
+
+    const store = new HarnessStore();
+    const created = await store.createSession();
+    expect(created).not.toBeNull();
+    const sid = created!.session_id;
+
+    await store.setModel(sid, "ollama:qwen3-coder");
+
+    expect(store.getState().sessions.find((s) => s.session_id === sid)!.model_spec).toBe(
+      "openai:gpt-6.1-terra",
+    );
+  });
+
+  it("refuses setAutoApprove when server disallows api auto-approve", async () => {
+    const store = new HarnessStore();
+    (store as unknown as { state: { allowApiAutoApprove: boolean } }).state.allowApiAutoApprove =
+      false;
+    const spy = vi.spyOn(api, "patchSession");
+    await store.setAutoApprove(true);
+    expect(spy).not.toHaveBeenCalled();
+    expect(store.getState().autoApprove).toBe(false);
+  });
+
+  it("loads health flag, sessions, and event history on refresh", async () => {
+    const sess = sampleSession({ turns: 1 });
+    vi.spyOn(api, "getHealth").mockResolvedValueOnce({
+      status: "ok",
+      agents: ["build", "plan", "explore", "reviewer"],
+      providers: ["openai", "openrouter", "ollama", "lmstudio"],
+      default_model: "openai:gpt-6.1-terra",
+      allow_api_auto_approve: false,
+    });
+    vi.spyOn(api, "listSessions").mockResolvedValueOnce([sess]);
+    vi.spyOn(api, "getSessionEvents").mockResolvedValueOnce([turn("hello from reload")]);
+
+    const store = new HarnessStore();
+    await store.refresh();
+
+    if (!api.USE_MOCK_DATA) {
+      expect(store.getState().allowApiAutoApprove).toBe(false);
+      expect(store.getState().sessions).toHaveLength(1);
+      expect(store.getState().events[sess.session_id]).toHaveLength(1);
+      expect(store.getState().connectionError).toBeNull();
+    }
   });
 });

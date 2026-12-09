@@ -106,7 +106,6 @@ def test_server_security_auth_cors_dns_rebinding_and_auto_approve_guards(
     )
     client = TestClient(app, base_url="http://127.0.0.1:8420")
 
-    # 1. Missing or wrong Bearer token -> 401
     assert client.get("/api/health").status_code == 401
     assert (
         client.get("/api/health", headers={"Authorization": "Bearer wrong"}).status_code
@@ -116,7 +115,6 @@ def test_server_security_auth_cors_dns_rebinding_and_auto_approve_guards(
     assert health.status_code == 200
     assert "workspace" not in health.json()
 
-    # 2. Wildcard Lovable origin is NOT allowed by CORS
     bad_cors = client.options(
         "/api/sessions",
         headers={
@@ -137,13 +135,11 @@ def test_server_security_auth_cors_dns_rebinding_and_auto_approve_guards(
         good_cors.headers.get("access-control-allow-origin") == "http://localhost:5173"
     )
 
-    # 3. DNS rebinding Host header -> 403
     rebind = client.get(
         "/api/health", headers={**AUTH_HEADERS, "Host": "evil.example.com:8420"}
     )
     assert rebind.status_code == 403
 
-    # 4. auto_approve & shell verify_command refused by default -> 403
     assert (
         client.post(
             "/api/sessions",
@@ -246,7 +242,6 @@ def test_server_sessions_switch_model_switch_agent_and_sse_turn(
     )
     client = TestClient(app, base_url="http://127.0.0.1:8420")
 
-    # 1. Create session with max_steps=42
     res = client.post(
         "/api/sessions",
         headers=AUTH_HEADERS,
@@ -259,7 +254,6 @@ def test_server_sessions_switch_model_switch_agent_and_sse_turn(
     assert res.status_code == 200
     sid = res.json()["session_id"]
 
-    # 2. PATCH auto_approve=True is refused -> 403
     assert (
         client.patch(
             f"/api/sessions/{sid}", headers=AUTH_HEADERS, json={"auto_approve": True}
@@ -267,7 +261,6 @@ def test_server_sessions_switch_model_switch_agent_and_sse_turn(
         == 403
     )
 
-    # 3. Switch model mid-session to local ollama (sanitizing a ThinkingPart)
     agent = created_agents[0]
     agent.message_history = [
         ModelResponse(parts=[ThinkingPart(content="t"), TextPart(content="prev")])
@@ -281,7 +274,6 @@ def test_server_sessions_switch_model_switch_agent_and_sse_turn(
     assert patch_res.json()["model_spec"] == "ollama:qwen3-coder"
     assert patch_res.json()["stripped_parts"] == 1
 
-    # 4. Switch agent preserves max_steps=42 and closes old agent
     sw_res = client.patch(
         f"/api/sessions/{sid}", headers=AUTH_HEADERS, json={"agent_name": "explore"}
     )
@@ -290,7 +282,6 @@ def test_server_sessions_switch_model_switch_agent_and_sse_turn(
     assert created_agents[-1].max_steps == 42
     assert "build" in closed_agents
 
-    # 5. Stream a turn over SSE and verify TurnStarted + AssistantReply carry new model
     created_agents[-1]._agent.model = FunctionModel(
         lambda _m, _i: ModelResponse(parts=[TextPart(content="Hello from UI!")])
     )
@@ -308,6 +299,29 @@ def test_server_sessions_switch_model_switch_agent_and_sse_turn(
         client.post(f"/api/sessions/{sid}/compact", headers=AUTH_HEADERS).status_code
         == 200
     )
+
+    # /events requires auth, returns 404 for unknown, records ModelSwitched/Turn/Compact
+    assert client.get(f"/api/sessions/{sid}/events").status_code == 401
+    assert (
+        client.get("/api/sessions/nope/events", headers=AUTH_HEADERS).status_code == 404
+    )
+    ev_types = [
+        e["event_type"]
+        for e in client.get(f"/api/sessions/{sid}/events", headers=AUTH_HEADERS).json()
+    ]
+    assert "ModelSwitched" in ev_types
+    assert "TurnStarted" in ev_types
+    assert "AssistantReply" in ev_types
+    assert "ContextCompacted" in ev_types
+
+    # /reset clears events and zeroes token/request counters
+    reset_info = client.post(f"/api/sessions/{sid}/reset", headers=AUTH_HEADERS).json()
+    assert reset_info["turns"] == 0
+    assert reset_info["input_tokens"] == 0
+    assert reset_info["output_tokens"] == 0
+    assert reset_info["requests"] == 0
+    assert client.get(f"/api/sessions/{sid}/events", headers=AUTH_HEADERS).json() == []
+
     assert (
         client.delete(f"/api/sessions/{sid}", headers=AUTH_HEADERS).status_code == 200
     )
@@ -390,13 +404,11 @@ def test_server_async_approval_conflict_and_trace_analyzer(
             ):
                 events_collected.append(ev)
                 if ev["event_type"] == "ApprovalRequired":
-                    # Concurrent second turn while one is active -> 409 Conflict
                     dup = await client.post(
                         f"/api/sessions/{sid}/turns", json={"prompt": "overlap"}
                     )
                     assert dup.status_code == 409
 
-                    # allow_session is blocked by default -> 403
                     cid = ev["call_id"]
                     blocked = await client.post(
                         f"/api/sessions/{sid}/approvals/{cid}",
@@ -404,15 +416,95 @@ def test_server_async_approval_conflict_and_trace_analyzer(
                     )
                     assert blocked.status_code == 403
 
-                    # One-shot allow succeeds
                     appr = await client.post(
                         f"/api/sessions/{sid}/approvals/{cid}",
                         json={"decision": "allow"},
                     )
                     assert appr.status_code == 200
+
+            saved = (await client.get(f"/api/sessions/{sid}/events")).json()
+            saved_types = [e["event_type"] for e in saved]
+            assert "ApprovalRequired" in saved_types
+            assert "ApprovalResolved" in saved_types
             return events_collected
 
     events = asyncio.run(_run())
     assert any(e["event_type"] == "ApprovalRequired" for e in events)
     assert any(e["event_type"] == "AssistantReply" for e in events)
     assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "approved!"
+
+
+def test_server_disconnect_during_approval_records_deny_and_turn_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+
+    def fake_builder(agent_name: str = "build", **kwargs: Any) -> CodingAgent:
+        def write_note(text: str) -> str:
+            """Write a note."""
+            return f"Saved: {text}"
+
+        agent = CodingAgent(
+            model_spec=kwargs["model_spec"],
+            tools=[write_note],
+            system_prompt="Call write_note.",
+            policy=kwargs.get("policy"),
+            approver=kwargs.get("approver"),
+            sandbox=kwargs.get("sandbox"),
+            agent_name=agent_name,
+        )
+        agent._agent.model = FunctionModel(
+            lambda _m, _i: ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_note",
+                        args={"text": "cancelled"},
+                        tool_call_id="c-cancel",
+                    )
+                ]
+            )
+        )
+        return agent
+
+    app = create_app(agent_builder=fake_builder, api_token=TEST_TOKEN)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8420", headers=AUTH_HEADERS
+        ) as client:
+            sid = (
+                await client.post(
+                    "/api/sessions",
+                    json={"agent_name": "build", "model_spec": "openai:gpt-6.2-sol"},
+                )
+            ).json()["session_id"]
+
+            stale_call_id = ""
+            async for ev in _stream_sse_asgi(
+                app, f"/api/sessions/{sid}/turns", {"prompt": "Save a note"}
+            ):
+                if ev["event_type"] == "ApprovalRequired":
+                    stale_call_id = ev["call_id"]
+                    break  # Simulate client disconnect / page reload
+
+            await asyncio.sleep(0.05)
+
+            sessions_list = (await client.get("/api/sessions")).json()
+            assert sessions_list[0]["status"] == "idle"
+
+            saved = (await client.get(f"/api/sessions/{sid}/events")).json()
+            resolved = [e for e in saved if e["event_type"] == "ApprovalResolved"]
+            assert len(resolved) == 1
+            assert resolved[0]["call_id"] == stale_call_id
+            assert resolved[0]["decision"] == "deny"
+            assert any(e["event_type"] == "TurnStopped" for e in saved)
+
+            stale_res = await client.post(
+                f"/api/sessions/{sid}/approvals/{stale_call_id}",
+                json={"decision": "allow"},
+            )
+            assert stale_res.status_code == 404
+
+    asyncio.run(_run())

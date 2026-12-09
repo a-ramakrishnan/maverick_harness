@@ -13,8 +13,6 @@ import { buildTimeline, pendingApproval } from "@/lib/harness/timeline";
 import { sumUsage } from "@/lib/harness/usage";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
-// The home route ships no og:image, so serve-time hosting can inject the
-// project's social preview (explicit og:image or latest screenshot).
 export const Route = createFileRoute("/")({
   validateSearch: (search: Record<string, unknown>): { session?: string } => {
     const session = search["session"];
@@ -53,29 +51,39 @@ function ChatView() {
   const { session: sessionId } = Route.useSearch();
   const session = state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0];
   const events = (session && state.events[session.session_id]) ?? NO_EVENTS;
-
-  const items = useMemo(() => buildTimeline(events), [events]);
-  const usage = useMemo(() => sumUsage(events), [events]);
-  const pins = useMemo(() => collectPins(events), [events]);
-  const approval = useMemo(() => pendingApproval(events), [events]);
+  const activeId = session?.session_id;
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [inspectorOpen, setInspectorOpen] = useState(true);
-
-  // Keep the newest card in view as the turn streams in.
   const endRef = useRef<HTMLDivElement>(null);
-  const activeId = session?.session_id;
+
+  const items = useMemo(() => buildTimeline(events), [events]);
+  const approval = useMemo(
+    () => (session ? pendingApproval(events, session.status) : null),
+    [events, session],
+  );
+  const pins = useMemo(() => collectPins(events), [events]);
+  const usage = useMemo(() => sumUsage(events), [events]);
+
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: "end" });
+    if (window.innerWidth < 1100) setInspectorOpen(false);
+  }, []);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [events.length, activeId, approval]);
 
   if (!session) {
     return (
       <div className="flex flex-1 items-center justify-center p-8 text-center">
         <div>
-          <p className="text-sm font-medium">No sessions yet</p>
+          <p className="text-sm font-medium">
+            {state.connectionError ? "Unable to connect to Maverick engine" : "No sessions yet"}
+          </p>
           <p className="mt-1 text-xs text-muted-foreground">
-            Create one with New Session in the sidebar.
+            {state.connectionError
+              ? state.connectionError
+              : "Create one with New Session in the sidebar."}
           </p>
         </div>
       </div>
@@ -140,7 +148,11 @@ function ChatView() {
           <div className="bg-card">
             <div className="mx-auto max-w-4xl space-y-3 px-4 pt-3 pb-4 sm:px-7 sm:pb-5">
               {approval && (
-                <ApprovalBanner approval={approval} onDecide={(d) => void store.decide(id, d)} />
+                <ApprovalBanner
+                  approval={approval}
+                  allowSession={state.allowApiAutoApprove}
+                  onDecide={(d) => void store.decide(id, d)}
+                />
               )}
               <Composer
                 value={draft}
