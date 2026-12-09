@@ -31,8 +31,8 @@ import { AGENTS, DEFAULT_MODEL, MODELS } from "@/lib/harness/models";
 import { cachedPct } from "@/lib/harness/usage";
 import { useHarnessState } from "@/store/harness-store";
 
-const TITLE = "Swarm · Maverick Harness";
-const DESCRIPTION = "Run several Maverick agents in parallel and compare their results.";
+const TITLE = "Swarm · Mel Harness";
+const DESCRIPTION = "Run several Mel agents in parallel and compare their results.";
 
 export const Route = createFileRoute("/swarm")({
   head: () => ({

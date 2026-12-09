@@ -50,7 +50,7 @@ export function Composer({
           }
         }}
         aria-label="Prompt"
-        placeholder="Ask Maverick to inspect, edit, or test..."
+        placeholder="Ask Mel to inspect, edit, or test..."
         className="block min-h-16 w-full resize-none bg-transparent px-5 pt-4 pb-2 text-sm leading-relaxed outline-hidden placeholder:text-muted-foreground/80"
       />
       <div className="flex items-center gap-2 border-t border-border/50 px-3 py-2.5">

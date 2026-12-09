@@ -83,15 +83,15 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "Maverick Harness" },
+      { title: "Mel Harness" },
       {
         name: "description",
-        content: "Local-first control plane for the Maverick coding agent harness.",
+        content: "Local-first control plane for the Mel coding agent harness.",
       },
-      { property: "og:title", content: "Maverick Harness" },
+      { property: "og:title", content: "Mel Harness" },
       {
         property: "og:description",
-        content: "Local-first control plane for the Maverick coding agent harness.",
+        content: "Local-first control plane for the Mel coding agent harness.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },

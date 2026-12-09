@@ -20,15 +20,15 @@ export const Route = createFileRoute("/")({
   },
   head: () => ({
     meta: [
-      { title: "Chat · Maverick Harness" },
+      { title: "Chat · Mel Harness" },
       {
         name: "description",
-        content: "Run the Maverick coding agent: tool calls, subagents, approvals and compaction.",
+        content: "Run the Mel coding agent: tool calls, subagents, approvals and compaction.",
       },
-      { property: "og:title", content: "Chat · Maverick Harness" },
+      { property: "og:title", content: "Chat · Mel Harness" },
       {
         property: "og:description",
-        content: "Run the Maverick coding agent: tool calls, subagents, approvals and compaction.",
+        content: "Run the Mel coding agent: tool calls, subagents, approvals and compaction.",
       },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
@@ -78,7 +78,7 @@ function ChatView() {
       <div className="flex flex-1 items-center justify-center p-8 text-center">
         <div>
           <p className="text-sm font-medium">
-            {state.connectionError ? "Unable to connect to Maverick engine" : "No sessions yet"}
+            {state.connectionError ? "Unable to connect to Mel engine" : "No sessions yet"}
           </p>
           <p className="mt-1 text-xs text-muted-foreground">
             {state.connectionError

@@ -66,7 +66,7 @@ export function AppSidebar() {
         <Logo className="size-7 shrink-0" />
         {!collapsed && (
           <div className="min-w-0">
-            <span className="text-sm font-bold tracking-tight">Maverick</span>
+            <span className="text-sm font-bold tracking-tight">Mel</span>
             <p className="mt-0.5 font-mono text-[9px] tracking-wide text-muted-foreground uppercase">
               Coding workspace
             </p>

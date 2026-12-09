@@ -23,7 +23,7 @@ import { analyzeTrace, evalCaseFromTrace, parseJsonl } from "@/lib/harness/trace
 import { cachedPct } from "@/lib/harness/usage";
 import { cn } from "@/lib/utils";
 
-const TITLE = "Traces · Maverick Harness";
+const TITLE = "Traces · Mel Harness";
 const DESCRIPTION = "Inspect saved JSONL traces: failures, tool usage, compactions and tokens.";
 
 const FILTERS = ["all", "tools", "errors", "compactions"] as const;

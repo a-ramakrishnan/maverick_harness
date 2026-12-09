@@ -22,8 +22,8 @@ import { DEFAULT_MODEL } from "@/lib/harness/models";
 import { evalKpis } from "@/lib/harness/trace";
 import { cn } from "@/lib/utils";
 
-const TITLE = "Evals · Maverick Harness";
-const DESCRIPTION = "Run graded eval suites against the Maverick agent and read the scorecard.";
+const TITLE = "Evals · Mel Harness";
+const DESCRIPTION = "Run graded eval suites against the Mel agent and read the scorecard.";
 
 export const Route = createFileRoute("/evals")({
   head: () => ({

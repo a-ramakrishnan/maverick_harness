@@ -1,10 +1,10 @@
-# Maverick Harness
+# Mel Harness
 
 [![CI](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/ci.yml/badge.svg)](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/ci.yml)
 [![Pages](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/pages.yml/badge.svg)](https://a-ramakrishnan.github.io/maverick_harness/)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 
-**Maverick Harness** is a transparent, domain-agnostic coding agent harness built from scratch in Python on top of `pydantic-ai`, paired with a secured local Control Plane API (`--serve`) and a React/Vite web workspace (`ui/`).
+**Mel Harness** is a transparent, domain-agnostic coding agent harness built from scratch in Python on top of `pydantic-ai`, paired with a secured local Control Plane API (`--serve`) and a React/Vite web workspace (`ui/`).
 
 Designed to be **model-switchable mid-conversation** across cloud and local providers, benchmarked end-to-end on **Terminal-Bench 2.0 & 4.1**, and architected with clean boundaries between the agent loop, sandboxes, permission gates, observability, and UI.
 
@@ -149,7 +149,7 @@ npm run build
 
 ---
 
-## Roadmap (Maverick 2.0)
+## Roadmap (Mel 2.0)
 
 - [x] **Baseline (`v1.0-terminal-bench`):** ReAct loop, sandboxes, compaction + `!PIN`, skills, subagents, Swarm, Evals, offline replay, Harbor `ATIF-v1.8`.
 - [x] **Track 0:** Live mid-session model switching, multi-provider factory, portable history sanitizer, hardened persistent shell.
