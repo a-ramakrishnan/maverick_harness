@@ -56,6 +56,7 @@ class CreateSessionRequest(BaseModel):
     max_steps: int | None = None
     context_window: int | None = None
     max_context_tokens: int | None = None
+    compaction_target_tokens: int | None = None
 
 
 class UpdateSessionRequest(BaseModel):
@@ -118,6 +119,7 @@ class _ManagedSession:
     runner: HarnessRunner
     context_window: int | None = None
     max_context_tokens: int | None = None
+    compaction_target_tokens: int | None = None
     status: Literal["idle", "running", "awaiting_approval", "error"] = "idle"
     active_turn: bool = False
     turns: int = 0
@@ -163,6 +165,7 @@ def create_app(
     allowed_origins: list[str] | None = None,
     allow_api_auto_approve: bool = False,
     default_context_window: int | None = None,
+    default_compaction_target: int | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     app = FastAPI(
@@ -339,6 +342,11 @@ def create_app(
             if req.context_window is not None
             else default_context_window
         )
+        effective_target = (
+            req.compaction_target_tokens
+            if req.compaction_target_tokens is not None
+            else default_compaction_target
+        )
         sess = _ManagedSession(
             session_id=session_id,
             title=req.title.strip() or "New session",
@@ -346,10 +354,12 @@ def create_app(
             max_steps_override=req.max_steps,
             context_window=effective_window,
             max_context_tokens=req.max_context_tokens,
+            compaction_target_tokens=effective_target,
             runner=HarnessRunner(
                 agent,
                 max_context_tokens=req.max_context_tokens,
                 context_window=effective_window,
+                compaction_target_tokens=effective_target,
             ),
         )
         session_ref.append(sess)
@@ -438,6 +448,7 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(e)) from e
             new_agent.context_window = sess.context_window
             new_agent.max_context_tokens = sess.max_context_tokens
+            new_agent.compaction_target_tokens = sess.compaction_target_tokens
             sess.runner.agent = new_agent
             old_agent.close()
         return sess.to_info(stripped_parts=stripped)

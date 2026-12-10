@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.transcript import (
     TextItem,
     ToolCallItem,
@@ -16,6 +17,8 @@ CHARS_PER_TOKEN = 4
 DEFAULT_MAX_TOKENS = 120_000
 DEFAULT_OVERHEAD_TOKENS = 4_000  # Reserve for system prompt + tool schemas
 DEFAULT_COMPACTION_RATIO = 0.75
+DEFAULT_COMPACTION_TARGET_RATIO = 0.45
+DEFAULT_EXPLICIT_TARGET_RATIO = 0.60
 DEFAULT_KEEP_RECENT = 8
 MAX_DIGEST_CHARS = 6_000
 MAX_EARLIER_REQUEST_CHARS = 1_000
@@ -48,7 +51,9 @@ SECTION_EARLIER = "## Earlier user requests"
 SECTION_STATE = "## Working state"
 SECTION_HISTORY = "## History summary"
 
-READ_ONLY_TOOLS = frozenset({"read_file", "glob_files", "grep_search", "load_skill"})
+READ_ONLY_TOOLS = frozenset(
+    {"read_file", "glob_files", "grep_search", "load_skill", "recall_output"}
+)
 FILE_MUTATION_TOOLS = frozenset({"write_file", "edit_file"})
 CHECK_TOOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pytest", re.compile(r"\bpytest\b", re.IGNORECASE)),
@@ -507,12 +512,19 @@ def render_summary_block(sections: SummarySections) -> str:
 # ---------------------------------------------------------------------------
 
 
-def shorten_text_head_tail(text: str, max_chars: int) -> str:
+def shorten_text_head_tail(
+    text: str,
+    max_chars: int,
+    *,
+    call_id: str | None = None,
+    total_lines: int | None = None,
+) -> str:
     """Shorten oversized text to head + tail lines with an explicit cut note."""
     if len(text) <= max_chars:
         return text
 
     lines = text.splitlines()
+    reported_total = total_lines if total_lines is not None else len(lines)
     keep_budget = max(200, max_chars - 120)
     head_budget = keep_budget // 2
     tail_budget = keep_budget - head_budget
@@ -536,20 +548,29 @@ def shorten_text_head_tail(text: str, max_chars: int) -> str:
 
     if not head_lines and not tail_lines:
         cut_chars = len(text) - keep_budget
-        return (
-            text[:head_budget]
-            + f"\n... [{cut_chars:,} characters cut; rerun the command to see them] ...\n"
-            + text[-tail_budget:]
-        )
+        if call_id:
+            mid = (
+                f"\n... [{cut_chars:,} characters cut; "
+                f"use recall_output('{call_id}', start_line, end_line)] ...\n"
+            )
+        else:
+            mid = f"\n... [{cut_chars:,} characters cut; rerun the command to see them] ...\n"
+        return text[:head_budget] + mid + text[-tail_budget:]
 
     kept_lines = len(head_lines) + len(tail_lines)
-    cut_lines = max(0, len(lines) - kept_lines)
+    cut_lines = max(0, reported_total - kept_lines)
     kept_chars = sum(len(x) for x in head_lines) + sum(len(x) for x in tail_lines)
     cut_chars = max(0, len(text) - kept_chars)
-    note = (
-        f"... [{cut_lines:,} lines / {cut_chars:,} characters cut; "
-        "rerun the command to see them] ..."
-    )
+    if call_id:
+        note = (
+            f"... [{cut_lines:,} of {reported_total:,} lines cut; "
+            f"use recall_output('{call_id}', start_line, end_line)] ..."
+        )
+    else:
+        note = (
+            f"... [{cut_lines:,} lines / {cut_chars:,} characters cut; "
+            "rerun the command to see them] ..."
+        )
     return "\n".join([*head_lines, note, *tail_lines])
 
 
@@ -561,9 +582,12 @@ def shorten_tool_outputs(
     older_limit_chars: int = OLDER_TOOL_RESULT_MAX_CHARS,
     latest_limit_chars: int = LATEST_TOOL_RESULT_MAX_CHARS,
     force: bool = False,
+    store: OutputStore | None = None,
 ) -> list[TranscriptMessage]:
     """Shorten oversized ToolResultItems (oldest & largest first), preserving call IDs.
 
+    When store is provided, saves the original full output under part.tool_call_id
+    before shortening and references recall_output() in the cut note.
     When force=True (explicit /compact), applies per-result caps even if total history fits.
     """
     positions: list[tuple[int, int, int]] = []
@@ -603,7 +627,20 @@ def shorten_tool_outputs(
         if not isinstance(part, ToolResultItem):
             continue
         limit = latest_limit_chars if (mi, pi) == latest_pos else older_limit_chars
-        shortened = shorten_text_head_tail(str(part.content), limit)
+        full_text = str(part.content)
+        stored = False
+        orig_lines: int | None = None
+        if store is not None:
+            store.put(part.tool_call_id, full_text)
+            stored = part.tool_call_id in store
+            if stored:
+                orig_lines = store.line_count(part.tool_call_id)
+        shortened = shorten_text_head_tail(
+            full_text,
+            limit,
+            call_id=part.tool_call_id if stored else None,
+            total_lines=orig_lines,
+        )
         new_part = dataclasses.replace(part, content=shortened)
         new_parts = list(msg.parts)
         new_parts[pi] = new_part
@@ -876,11 +913,13 @@ def maybe_compact_with_report(
     messages: list[TranscriptMessage],
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    target_tokens: int | None = None,
     keep_recent: int = DEFAULT_KEEP_RECENT,
     overhead_tokens: int = DEFAULT_OVERHEAD_TOKENS,
     actual_input_tokens: int | None = None,
+    store: OutputStore | None = None,
 ) -> tuple[list[TranscriptMessage], CompactionReport]:
-    """Shorten oversized tool outputs and compact history if over max_tokens, returning stage stats."""
+    """Shorten oversized tool outputs and compact history if over max_tokens, aiming for target_tokens."""
     raw_est = estimate_tokens(messages, overhead_tokens=overhead_tokens)
     scale = compute_token_scale(
         messages,
@@ -921,16 +960,24 @@ def maybe_compact_with_report(
             tokens_after=effective_before,
         )
 
+    # Cutting goal: clamp target_tokens to max_tokens; defaults to max_tokens when None
+    goal_tokens = (
+        min(target_tokens, max_tokens)
+        if target_tokens is not None and target_tokens > 0
+        else max_tokens
+    )
+
     stages: list[dict[str, Any]] = []
     candidate = messages
 
-    # Step A: Shorten oversized tool outputs first (using unscaled message budget)
+    # Step A: Shorten oversized tool outputs first (using unscaled message budget toward goal)
     before_shorten = _scaled(candidate)
-    msg_budget = max(1, int(max(1, max_tokens - overhead_tokens) / active_scale))
+    msg_budget = max(1, int(max(1, goal_tokens - overhead_tokens) / active_scale))
     shortened = shorten_tool_outputs(
         candidate,
         max_tokens=msg_budget + overhead_tokens,
         overhead_tokens=overhead_tokens,
+        store=store,
     )
     after_shorten = _scaled(shortened)
     if after_shorten < before_shorten:
@@ -942,8 +989,8 @@ def maybe_compact_with_report(
         )
         candidate = shortened
 
-    # Step B: If still over limit, progressively reduce keep_recent (e.g. 8 -> 4 -> 2)
-    if _scaled(candidate) > max_tokens:
+    # Step B: If still over goal_tokens, progressively reduce keep_recent (e.g. 8 -> 4 -> 2)
+    if _scaled(candidate) > goal_tokens:
         steps = [k for k in (keep_recent, 4, 2) if k <= keep_recent]
         if not steps:
             steps = [keep_recent]
@@ -959,7 +1006,7 @@ def maybe_compact_with_report(
                     }
                 )
                 candidate = compacted
-            if _scaled(candidate) <= max_tokens:
+            if _scaled(candidate) <= goal_tokens:
                 break
 
     effective_after = _scaled(candidate)
@@ -996,16 +1043,20 @@ def maybe_compact(
     messages: list[TranscriptMessage],
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    target_tokens: int | None = None,
     keep_recent: int = DEFAULT_KEEP_RECENT,
     overhead_tokens: int = DEFAULT_OVERHEAD_TOKENS,
     actual_input_tokens: int | None = None,
+    store: OutputStore | None = None,
 ) -> tuple[list[TranscriptMessage], bool]:
     """Shorten oversized tool outputs and compact history if over max_tokens."""
     result, report = maybe_compact_with_report(
         messages,
         max_tokens=max_tokens,
+        target_tokens=target_tokens,
         keep_recent=keep_recent,
         overhead_tokens=overhead_tokens,
         actual_input_tokens=actual_input_tokens,
+        store=store,
     )
     return result, report.did_compact

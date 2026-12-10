@@ -69,6 +69,7 @@ class HarnessRunner:
         agent: CodingAgent,
         max_context_tokens: int | None = None,
         context_window: int | None = None,
+        compaction_target_tokens: int | None = None,
     ) -> None:
         self._agent = agent
         self._lock = asyncio.Lock()
@@ -76,6 +77,8 @@ class HarnessRunner:
             self._agent.context_window = context_window
         if max_context_tokens is not None:
             self._agent.max_context_tokens = max_context_tokens
+        if compaction_target_tokens is not None:
+            self._agent.compaction_target_tokens = compaction_target_tokens
         self._last_request_input_tokens = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
@@ -131,13 +134,16 @@ class HarnessRunner:
             self._last_request_input_tokens = 0
             self._last_request_message_count = 0
         limit = self._effective_max_tokens()
+        target = self.agent.effective_compaction_target_tokens()
         hard_limit = self._hard_context_limit()
         overhead = self._overhead_tokens()
         compacted, report = maybe_compact_with_report(
             transcript,
             max_tokens=limit,
+            target_tokens=target,
             overhead_tokens=overhead,
             actual_input_tokens=self._last_request_input_tokens,
+            store=self.agent.output_store,
         )
         event: ContextCompacted | None = None
         if report.did_compact:
@@ -367,16 +373,17 @@ class HarnessRunner:
     def compact_now(self) -> tuple[int, int]:
         """Manually shorten oversized tool outputs and compact history. Returns (before, after)."""
         overhead = self._overhead_tokens()
-        limit = self._effective_max_tokens()
+        target = self.agent.effective_compaction_target_tokens()
         transcript = from_pydantic_messages(self.agent.message_history)
         before = estimate_tokens(transcript, overhead_tokens=overhead)
         stages: list[dict[str, Any]] = []
 
         shortened = shorten_tool_outputs(
             transcript,
-            max_tokens=limit,
+            max_tokens=target,
             overhead_tokens=overhead,
             force=True,
+            store=self.agent.output_store,
         )
         after_shorten = estimate_tokens(shortened, overhead_tokens=overhead)
         if after_shorten < before:
@@ -387,15 +394,25 @@ class HarnessRunner:
                 }
             )
 
-        compacted = compact_messages(shortened, keep_recent=DEFAULT_KEEP_RECENT)
-        after = estimate_tokens(compacted, overhead_tokens=overhead)
-        if after < after_shorten:
-            stages.append(
-                {
-                    "stage": f"compact_keep_{DEFAULT_KEEP_RECENT}",
-                    "tokens_saved": after_shorten - after,
-                }
-            )
+        current = shortened
+        prev_est = after_shorten
+        for keep in (DEFAULT_KEEP_RECENT, 4, 2):
+            candidate = compact_messages(current, keep_recent=keep)
+            cand_est = estimate_tokens(candidate, overhead_tokens=overhead)
+            if cand_est < prev_est:
+                stages.append(
+                    {
+                        "stage": f"compact_keep_{keep}",
+                        "tokens_saved": prev_est - cand_est,
+                    }
+                )
+            current = candidate
+            prev_est = cand_est
+            if cand_est <= target:
+                break
+
+        compacted = current
+        after = prev_est
 
         summary_sha256 = ""
         summary_chars = 0
@@ -413,6 +430,8 @@ class HarnessRunner:
             did_compact=bool(stages),
             decision_tokens=before,
             decision_source="estimate",
+            tokens_before=before,
+            tokens_after=after,
             stages=stages,
             summary_sha256=summary_sha256,
             summary_chars=summary_chars,

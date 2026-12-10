@@ -17,6 +17,7 @@ READ_ONLY_TOOL_NAMES = {
     "glob_files",
     "grep_search",
     "load_skill",
+    "recall_output",
 }
 
 # Defense-in-depth denylist only. Pattern matching cannot stop every dangerous

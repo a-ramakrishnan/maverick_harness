@@ -64,6 +64,7 @@ async def _run_swarm_cli(
     read_only: bool,
     max_steps: int | None,
     context_window: int | None,
+    compaction_target: int | None,
     auto_approve: bool,
     container_mode: bool,
     sandbox_type: Literal["local", "docker"],
@@ -101,6 +102,7 @@ async def _run_swarm_cli(
         read_only=read_only,
         max_steps_override=max_steps,
         context_window_override=context_window,
+        compaction_target_override=compaction_target,
         sandbox_type=sandbox_type,
         docker_image=docker_image,
         traces_dir=traces_dir,
@@ -155,6 +157,7 @@ async def _run_eval_cli(
     read_only: bool,
     max_steps: int | None,
     context_window: int | None,
+    compaction_target: int | None,
     auto_approve: bool,
     container_mode: bool,
     sandbox_type: Literal["local", "docker"],
@@ -184,6 +187,7 @@ async def _run_eval_cli(
         read_only=read_only,
         max_steps_override=max_steps,
         context_window_override=context_window,
+        compaction_target_override=compaction_target,
         sandbox_type=sandbox_type,
         docker_image=docker_image,
         traces_dir=traces_dir,
@@ -349,6 +353,12 @@ async def _run_eval_cli(
     help="Override the model's context window size in tokens (used for compaction thresholds).",
 )
 @click.option(
+    "--compaction-target",
+    type=int,
+    default=None,
+    help="Target token budget to shrink down to when compaction runs (defaults to 45% of window).",
+)
+@click.option(
     "--allow-api-auto-approve",
     is_flag=True,
     default=False,
@@ -360,6 +370,7 @@ def main(
     read_only: bool,
     max_steps: int | None,
     context_window: int | None,
+    compaction_target: int | None,
     auto_approve: bool,
     prompt: str | None,
     trace: Path | None,
@@ -404,6 +415,7 @@ def main(
             traces_dir=trace,
             allow_api_auto_approve=allow_api_auto_approve,
             default_context_window=context_window,
+            default_compaction_target=compaction_target,
         )
         console.print(
             f"[bold cyan]Maverick Control Plane API:[/bold cyan] http://{host}:{port}\n"
@@ -421,6 +433,7 @@ def main(
                 read_only=read_only,
                 max_steps=max_steps,
                 context_window=context_window,
+                compaction_target=compaction_target,
                 auto_approve=auto_approve,
                 container_mode=container_mode,
                 sandbox_type=cast(Literal["local", "docker"], sandbox_type),
@@ -441,6 +454,7 @@ def main(
                 read_only=read_only,
                 max_steps=max_steps,
                 context_window=context_window,
+                compaction_target=compaction_target,
                 auto_approve=auto_approve,
                 container_mode=container_mode,
                 sandbox_type=cast(Literal["local", "docker"], sandbox_type),
@@ -482,6 +496,7 @@ def main(
             sandbox=sandbox,
             autonomous=True,
             context_window=context_window,
+            compaction_target_tokens=compaction_target,
         )
         runner = HarnessRunner(agent)
         try:
@@ -501,6 +516,7 @@ def main(
         sandbox=sandbox,
         autonomous=False,
         context_window=context_window,
+        compaction_target_tokens=compaction_target,
     )
     runner = HarnessRunner(agent)
     try:

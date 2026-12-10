@@ -32,6 +32,7 @@ class EvalCase(BaseModel):
     max_steps: int | None = None
     context_window: int | None = None
     max_context_tokens: int | None = None
+    compaction_target_tokens: int | None = None
     must_contain: list[str] = Field(default_factory=list)
     must_not_contain: list[str] = Field(default_factory=list)
     regex_match: list[str] = Field(default_factory=list)
@@ -267,6 +268,7 @@ class EvalRunner:
         read_only: bool = False,
         max_steps_override: int | None = None,
         context_window_override: int | None = None,
+        compaction_target_override: int | None = None,
         sandbox_type: Literal["local", "docker"] = "local",
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         traces_dir: Path | None = None,
@@ -286,6 +288,7 @@ class EvalRunner:
             read_only=read_only,
             max_steps_override=max_steps_override,
             context_window_override=context_window_override,
+            compaction_target_override=compaction_target_override,
             sandbox_type=sandbox_type,
             docker_image=docker_image,
             traces_dir=traces_dir,
@@ -303,6 +306,7 @@ class EvalRunner:
                 max_steps=c.max_steps,
                 context_window=c.context_window,
                 max_context_tokens=c.max_context_tokens,
+                compaction_target_tokens=c.compaction_target_tokens,
             )
             for c in cases
         ]

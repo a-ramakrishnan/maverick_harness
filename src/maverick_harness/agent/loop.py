@@ -18,12 +18,15 @@ from maverick_harness.agent.pydantic_adapter import (
 )
 from maverick_harness.context.compaction import (
     DEFAULT_COMPACTION_RATIO,
+    DEFAULT_COMPACTION_TARGET_RATIO,
+    DEFAULT_EXPLICIT_TARGET_RATIO,
     DEFAULT_OVERHEAD_TOKENS,
     CompactionReport,
     context_window_for_model,
     estimate_tokens,
     maybe_compact_with_report,
 )
+from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.portable import sanitize_history_for_model_switch
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy
@@ -51,6 +54,7 @@ class CodingAgent:
         agent_name: str | None = None,
         context_window: int | None = None,
         max_context_tokens: int | None = None,
+        compaction_target_tokens: int | None = None,
     ) -> None:
         provider_name, model_name = parse_model_spec(model_spec)
         self.agent_name = (
@@ -62,12 +66,14 @@ class CodingAgent:
         self.max_steps = max_steps
         self.context_window = context_window
         self.max_context_tokens = max_context_tokens
+        self.compaction_target_tokens = compaction_target_tokens
         self.policy = policy or PermissionPolicy(auto_approve=False)
         self.message_history: list[ModelMessage] = []
         self.last_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
         self.last_compaction: tuple[int, int, int, int] | None = None
         self.last_compaction_report: CompactionReport | None = None
         self.subagent_usage: list[int] = [0, 0, 0, 0]
+        self.output_store = OutputStore()
         self.sandbox: SandboxBackend = sandbox or LocalSandbox()
         self._history_processor: (
             Callable[[list[ModelMessage]], list[ModelMessage]] | None
@@ -91,6 +97,7 @@ class CodingAgent:
                 read_only=read_only,
                 sandbox=self.sandbox,
                 container_mode=self.policy.container_mode,
+                store=self.output_store,
             )
         )
         if extra_tools:
@@ -166,6 +173,17 @@ class CodingAgent:
             return self.max_context_tokens
         return int(self.effective_context_window(model_spec) * DEFAULT_COMPACTION_RATIO)
 
+    def effective_compaction_target_tokens(self, model_spec: str | None = None) -> int:
+        """Resolve post-compaction target size (45% of window, or 60% of explicit limit)."""
+        trigger = self.effective_max_context_tokens(model_spec)
+        if self.compaction_target_tokens is not None:
+            return min(self.compaction_target_tokens, trigger)
+        if self.max_context_tokens is not None:
+            return int(self.max_context_tokens * DEFAULT_EXPLICIT_TARGET_RATIO)
+        return int(
+            self.effective_context_window(model_spec) * DEFAULT_COMPACTION_TARGET_RATIO
+        )
+
     def switch_model(self, new_model_spec: str) -> int:
         """Hot-swap the active LLM mid-session without losing conversation history.
 
@@ -189,7 +207,9 @@ class CodingAgent:
             compacted, report = maybe_compact_with_report(
                 sanitized,
                 max_tokens=self.effective_max_context_tokens(normalized),
+                target_tokens=self.effective_compaction_target_tokens(normalized),
                 overhead_tokens=overhead,
+                store=self.output_store,
             )
             if report.did_compact:
                 after_tok = estimate_tokens(compacted, overhead_tokens=overhead)
@@ -208,9 +228,11 @@ class CodingAgent:
         return stripped
 
     def reset(self) -> None:
-        """Clear conversation history to start a fresh session."""
+        """Clear conversation history and stored outputs to start a fresh session."""
         self.message_history = []
+        self.output_store.clear()
 
     def close(self) -> None:
-        """Release any sandbox resources (e.g. Docker container)."""
+        """Release any sandbox and stored-output resources."""
+        self.output_store.clear()
         self.sandbox.close()

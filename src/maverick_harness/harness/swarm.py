@@ -32,6 +32,7 @@ class SwarmTask(BaseModel):
     max_steps: int | None = None
     context_window: int | None = None
     max_context_tokens: int | None = None
+    compaction_target_tokens: int | None = None
 
     @field_validator("id")
     @classmethod
@@ -122,6 +123,7 @@ class SwarmRunner:
         read_only: bool = False,
         max_steps_override: int | None = None,
         context_window_override: int | None = None,
+        compaction_target_override: int | None = None,
         sandbox_type: Literal["local", "docker"] = "local",
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         traces_dir: Path | None = None,
@@ -134,6 +136,7 @@ class SwarmRunner:
         self.read_only = read_only
         self.max_steps_override = max_steps_override
         self.context_window_override = context_window_override
+        self.compaction_target_override = compaction_target_override
         self.sandbox_type = sandbox_type
         self.docker_image = docker_image
         self.traces_dir = traces_dir
@@ -185,10 +188,16 @@ class SwarmRunner:
                     if task.context_window is not None
                     else self.context_window_override
                 )
+                effective_target = (
+                    task.compaction_target_tokens
+                    if task.compaction_target_tokens is not None
+                    else self.compaction_target_override
+                )
                 runner = HarnessRunner(
                     agent,
                     max_context_tokens=task.max_context_tokens,
                     context_window=effective_window,
+                    compaction_target_tokens=effective_target,
                 )
 
                 reply: AssistantReply | None = None

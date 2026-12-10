@@ -39,12 +39,14 @@ class TraceAnalysis(BaseModel):
     tool_counts: dict[str, int] = Field(default_factory=dict)
     compactions: int = 0
     compaction_stages: dict[str, int] = Field(default_factory=dict)
+    requests_between_compactions: list[int] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     failure_kind: str = "ok"
     final_reply: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_read_ratio: float = 0.0
     requests: int = 0
 
 
@@ -65,30 +67,50 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     compaction_stages: Counter[str] = Counter()
     errors: list[str] = []
     compactions = 0
+    compaction_request_points: list[int] = []
     final_reply = ""
-    in_tok = out_tok = cache_tok = reqs = 0
+    total_in = total_out = total_cache = total_reqs = 0
+    turn_in = turn_out = turn_cache = turn_reqs = 0
 
     for ev in events:
         et = ev.get("event_type")
-        if et == "TurnStarted" and not prompt:
-            prompt = str(ev.get("prompt", ""))
-            agent_name = str(ev.get("agent_name", ""))
+        if et == "TurnStarted":
+            total_in += turn_in
+            total_out += turn_out
+            total_cache += turn_cache
+            total_reqs += turn_reqs
+            turn_in = turn_out = turn_cache = turn_reqs = 0
+            if not prompt:
+                prompt = str(ev.get("prompt", ""))
+                agent_name = str(ev.get("agent_name", ""))
         elif et == "ToolCallStarted":
             tool_counts[str(ev.get("tool_name", "unknown"))] += 1
         elif et == "ContextCompacted":
             compactions += 1
+            compaction_request_points.append(total_reqs + turn_reqs)
             for stage_entry in ev.get("stages") or []:
                 if isinstance(stage_entry, dict) and stage_entry.get("stage"):
                     compaction_stages[str(stage_entry["stage"])] += 1
         elif et in {"ToolCallFinished", "RunError", "AssistantReply"}:
-            in_tok = max(in_tok, int(ev.get("input_tokens", 0) or 0))
-            out_tok = max(out_tok, int(ev.get("output_tokens", 0) or 0))
-            cache_tok = max(cache_tok, int(ev.get("cache_read_tokens", 0) or 0))
-            reqs = max(reqs, int(ev.get("requests", 0) or 0))
+            turn_in = max(turn_in, int(ev.get("input_tokens", 0) or 0))
+            turn_out = max(turn_out, int(ev.get("output_tokens", 0) or 0))
+            turn_cache = max(turn_cache, int(ev.get("cache_read_tokens", 0) or 0))
+            turn_reqs = max(turn_reqs, int(ev.get("requests", 0) or 0))
             if et == "RunError":
                 errors.append(str(ev.get("message", "")))
             elif et == "AssistantReply":
                 final_reply = str(ev.get("text", ""))
+
+    total_in += turn_in
+    total_out += turn_out
+    total_cache += turn_cache
+    total_reqs += turn_reqs
+
+    requests_between_compactions = [
+        compaction_request_points[i] - compaction_request_points[i - 1]
+        for i in range(1, len(compaction_request_points))
+    ]
+    cache_read_ratio = round(total_cache / total_in, 4) if total_in > 0 else 0.0
 
     if errors:
         failure_kind = classify_error_message(errors[-1])
@@ -105,13 +127,15 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         tool_counts=dict(tool_counts),
         compactions=compactions,
         compaction_stages=dict(compaction_stages),
+        requests_between_compactions=requests_between_compactions,
         errors=errors,
         failure_kind=failure_kind,
         final_reply=final_reply,
-        input_tokens=in_tok,
-        output_tokens=out_tok,
-        cache_read_tokens=cache_tok,
-        requests=reqs,
+        input_tokens=total_in,
+        output_tokens=total_out,
+        cache_read_tokens=total_cache,
+        cache_read_ratio=cache_read_ratio,
+        requests=total_reqs,
     )
 
 
