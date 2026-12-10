@@ -54,6 +54,7 @@ class ContextCompacted(BaseModel):
     stages: list[dict[str, Any]] = Field(default_factory=list)
     decision_tokens: int = 0
     decision_source: str = "estimate"
+    estimated_tokens: int = 0
     summary_sha256: str = ""
     summary_chars: int = 0
     agent_name: str = ""

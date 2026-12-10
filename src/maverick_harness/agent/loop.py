@@ -20,11 +20,12 @@ from maverick_harness.context.compaction import (
     DEFAULT_COMPACTION_RATIO,
     DEFAULT_COMPACTION_TARGET_RATIO,
     DEFAULT_EXPLICIT_TARGET_RATIO,
-    DEFAULT_OVERHEAD_TOKENS,
     CompactionReport,
     context_window_for_model,
     estimate_tokens,
     maybe_compact_with_report,
+    measure_overhead_tokens,
+    parse_git_status_porcelain,
 )
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.portable import sanitize_history_for_model_switch
@@ -63,6 +64,7 @@ class CodingAgent:
             else ("explore" if read_only else "build")
         )
         self.model_spec = f"{provider_name}:{model_name}"
+        self.read_only = read_only
         self.max_steps = max_steps
         self.context_window = context_window
         self.max_context_tokens = max_context_tokens
@@ -85,6 +87,7 @@ class CodingAgent:
             if system_prompt is not None
             else build_system_prompt(read_only=read_only, autonomous=autonomous)
         )
+        self._instructions = instructions
         self._agent = Agent(
             model=create_model(self.model_spec),
             instructions=instructions,
@@ -161,6 +164,43 @@ class CodingAgent:
             return self._history_processor(messages)
         return messages
 
+    def measured_overhead_tokens(self) -> int:
+        """Measure token overhead from actual system instructions + registered tool schemas."""
+        if self.max_context_tokens is not None:
+            return 0
+        schemas: list[dict[str, Any]] = []
+        toolset = getattr(self._agent, "_function_toolset", None)
+        tools_map = getattr(toolset, "tools", None)
+        if isinstance(tools_map, dict):
+            for name, tool in tools_map.items():
+                fn_schema = getattr(tool, "function_schema", None)
+                json_schema = getattr(fn_schema, "json_schema", None)
+                schemas.append(
+                    {
+                        "name": name,
+                        "description": getattr(tool, "description", "") or "",
+                        "parameters": json_schema
+                        if isinstance(json_schema, dict)
+                        else {},
+                    }
+                )
+        return measure_overhead_tokens(self._instructions, schemas)
+
+    def detect_git_changed_files(self) -> list[str] | None:
+        """Query `git --no-optional-locks status --porcelain` via sandbox, or None."""
+        if self.read_only:
+            return None
+        try:
+            res = self.sandbox.run(
+                "git --no-optional-locks status --porcelain --untracked-files=normal",
+                timeout_seconds=2,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        if res.exit_code != 0:
+            return None
+        return parse_git_status_porcelain(res.stdout)
+
     def effective_context_window(self, model_spec: str | None = None) -> int:
         """Resolve context window using explicit override, OLLAMA_NUM_CTX, or model table."""
         return context_window_for_model(
@@ -202,7 +242,7 @@ class CodingAgent:
         if self.message_history and normalized != self.model_spec:
             transcript = from_pydantic_messages(self.message_history)
             sanitized, stripped = sanitize_history_for_model_switch(transcript)
-            overhead = DEFAULT_OVERHEAD_TOKENS if self.max_context_tokens is None else 0
+            overhead = self.measured_overhead_tokens()
             before_msgs = len(sanitized)
             before_tok = estimate_tokens(sanitized, overhead_tokens=overhead)
             compacted, report = maybe_compact_with_report(
@@ -211,6 +251,7 @@ class CodingAgent:
                 target_tokens=self.effective_compaction_target_tokens(normalized),
                 overhead_tokens=overhead,
                 store=self.output_store,
+                git_changed_files=self.detect_git_changed_files,
             )
             if report.did_compact:
                 after_tok = estimate_tokens(compacted, overhead_tokens=overhead)

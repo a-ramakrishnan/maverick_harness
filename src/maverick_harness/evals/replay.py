@@ -1,4 +1,5 @@
 import json
+import statistics
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,9 @@ class TraceAnalysis(BaseModel):
     subagent_compactions: int = 0
     compaction_stages: dict[str, int] = Field(default_factory=dict)
     requests_between_compactions: list[int] = Field(default_factory=list)
+    estimate_accuracy_min: float | None = None
+    estimate_accuracy_median: float | None = None
+    estimate_accuracy_max: float | None = None
     errors: list[str] = Field(default_factory=list)
     failure_kind: str = "ok"
     final_reply: str = ""
@@ -70,6 +74,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     compactions = 0
     subagent_compactions = 0
     compaction_request_points: list[int] = []
+    estimate_ratios: list[float] = []
     final_reply = ""
     total_in = total_out = total_cache = total_reqs = 0
     turn_in = turn_out = turn_cache = turn_reqs = 0
@@ -95,6 +100,11 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
             else:
                 compactions += 1
                 compaction_request_points.append(total_reqs + turn_reqs)
+                if ev.get("decision_source") == "real":
+                    dec = int(ev.get("decision_tokens", 0) or 0)
+                    est = int(ev.get("estimated_tokens", 0) or 0)
+                    if dec > 0 and est > 0:
+                        estimate_ratios.append(round(dec / est, 4))
                 for stage_entry in ev.get("stages") or []:
                     if isinstance(stage_entry, dict) and stage_entry.get("stage"):
                         compaction_stages[str(stage_entry["stage"])] += 1
@@ -136,6 +146,11 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         subagent_compactions=subagent_compactions,
         compaction_stages=dict(compaction_stages),
         requests_between_compactions=requests_between_compactions,
+        estimate_accuracy_min=min(estimate_ratios) if estimate_ratios else None,
+        estimate_accuracy_median=(
+            round(statistics.median(estimate_ratios), 4) if estimate_ratios else None
+        ),
+        estimate_accuracy_max=max(estimate_ratios) if estimate_ratios else None,
         errors=errors,
         failure_kind=failure_kind,
         final_reply=final_reply,

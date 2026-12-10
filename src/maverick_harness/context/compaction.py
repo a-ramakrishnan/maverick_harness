@@ -1,7 +1,10 @@
 import dataclasses
 import hashlib
+import json
 import os
 import re
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +24,7 @@ DEFAULT_COMPACTION_TARGET_RATIO = 0.45
 DEFAULT_EXPLICIT_TARGET_RATIO = 0.60
 DEFAULT_KEEP_RECENT = 8
 MAX_DIGEST_CHARS = 6_000
+MAX_FILES_CHANGED_DISPLAY = 50
 MAX_EARLIER_REQUEST_CHARS = 1_000
 MAX_EARLIER_REQUESTS_TOTAL_CHARS = 4_000
 
@@ -113,6 +117,7 @@ class SummarySections:
     current_task: str = ""
     earlier_requests: list[str] = field(default_factory=list)
     files_changed: list[str] = field(default_factory=list)
+    files_changed_source: str = "tools"
     commands_run: list[str] = field(default_factory=list)
     check_results: dict[str, str] = field(default_factory=dict)
     open_errors: list[str] = field(default_factory=list)
@@ -124,6 +129,86 @@ class SummarySections:
         return "; ".join(f"{k}: {v}" for k, v in self.check_results.items())
 
 
+_GIT_PORCELAIN_RE = re.compile(r"^[ MADRCU?!]{1,2}\s+(.+)$")
+
+TokenCounter = Callable[[str], int]
+
+_CUSTOM_MODEL_WINDOWS: dict[str, int] = {}
+_ACTIVE_TOKEN_COUNTER: TokenCounter | None = None
+
+
+def chars_per_token_counter(text: str) -> int:
+    """Fast default stdlib heuristic (~4 chars/token)."""
+    return len(text) // CHARS_PER_TOKEN
+
+
+def make_tiktoken_counter(encoding_name: str = "o200k_base") -> TokenCounter | None:
+    """Return a hash-keyed LRU-cached tiktoken counter if available, else None."""
+    try:
+        import tiktoken
+
+        enc = tiktoken.get_encoding(encoding_name)
+    except Exception:  # noqa: BLE001
+        return None
+
+    cache: OrderedDict[tuple[int, bytes], int] = OrderedDict()
+    max_entries = 2048
+
+    def _count(text: str) -> int:
+        key = (
+            len(text),
+            hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest(),
+        )
+        cached = cache.get(key)
+        if cached is not None:
+            cache.move_to_end(key)
+            return cached
+        val = len(enc.encode(text, disallowed_special=()))
+        cache[key] = val
+        if len(cache) > max_entries:
+            cache.popitem(last=False)
+        return val
+
+    return _count
+
+
+def set_token_counter(counter: TokenCounter | None) -> None:
+    """Swap the active token counter (pass None to restore the default chars // 4 counter)."""
+    global _ACTIVE_TOKEN_COUNTER
+    _ACTIVE_TOKEN_COUNTER = counter
+
+
+def get_token_counter() -> TokenCounter:
+    """Return the currently active token counter."""
+    return _ACTIVE_TOKEN_COUNTER or chars_per_token_counter
+
+
+def register_model_context_window(model_spec: str, tokens: int) -> None:
+    """Register or update a dynamically discovered context window (e.g. from OpenRouter/Ollama)."""
+    if tokens > 0:
+        _CUSTOM_MODEL_WINDOWS[model_spec.strip().lower()] = tokens
+
+
+def parse_git_status_porcelain(output: str) -> list[str]:
+    """Parse `git status --porcelain` stdout into deduplicated relative file paths."""
+    paths: list[str] = []
+    for raw_line in output.splitlines():
+        m = _GIT_PORCELAIN_RE.match(raw_line)
+        if not m:
+            continue
+        path_part = m.group(1).strip()
+        if not path_part:
+            continue
+        # Handle renames/copies: "old/path -> new/path"
+        if " -> " in path_part:
+            path_part = path_part.rsplit(" -> ", 1)[1].strip()
+        if len(path_part) >= 2 and path_part[0] == '"' and path_part[-1] == '"':
+            path_part = path_part[1:-1]
+        if path_part and path_part not in paths:
+            paths.append(path_part)
+    return paths
+
+
 def context_window_for_model(
     model_spec: str,
     *,
@@ -131,8 +216,8 @@ def context_window_for_model(
 ) -> int:
     """Return a conservative context window (tokens) for a 'provider:model' spec.
 
-    Honors an explicit `context_window_override` first, then `OLLAMA_NUM_CTX` for
-    `ollama:` models, then the built-in provider table.
+    Priority: explicit `context_window_override` -> provider env (`OLLAMA_NUM_CTX` /
+    `LMSTUDIO_CONTEXT_LENGTH`) -> dynamically registered model windows -> built-in table.
     """
     if context_window_override is not None and context_window_override > 0:
         return context_window_override
@@ -149,15 +234,33 @@ def context_window_for_model(
                     return parsed
             except ValueError:
                 pass
-        return 32_000
-    if provider == "lmstudio":
+    elif provider == "lmstudio":
+        raw_ctx = os.getenv("LMSTUDIO_CONTEXT_LENGTH", "").strip()
+        if raw_ctx:
+            try:
+                parsed = int(raw_ctx)
+                if parsed > 0:
+                    return parsed
+            except ValueError:
+                pass
+
+    if spec in _CUSTOM_MODEL_WINDOWS:
+        return _CUSTOM_MODEL_WINDOWS[spec]
+
+    if provider in {"ollama", "lmstudio"}:
         return 32_000
     if provider == "anthropic" or model_name.startswith("anthropic/"):
         return 200_000
     if model_name.startswith("google/") or "gemini" in model_name:
         return 256_000
     if provider == "openai" or model_name.startswith("openai/"):
-        if "gpt-4o" in model_name or "o3-mini" in model_name:
+        if "gpt-4.1" in model_name:
+            return 1_000_000
+        if (
+            "gpt-4o" in model_name
+            or "o3-mini" in model_name
+            or "gpt-4-turbo" in model_name
+        ):
             return 128_000
         return 200_000
     return 128_000
@@ -178,23 +281,65 @@ def compaction_threshold_for_model(
     )
 
 
+def estimate_text_tokens(
+    text: str,
+    *,
+    token_counter: TokenCounter | None = None,
+) -> int:
+    """Count tokens using the provided or active swappable token counter."""
+    if not text:
+        return 0
+    counter = token_counter or get_token_counter()
+    return counter(text)
+
+
+def measure_overhead_tokens(
+    instructions: str,
+    tool_schemas: list[dict[str, Any]] | None = None,
+    *,
+    token_counter: TokenCounter | None = None,
+) -> int:
+    """Measure system-prompt + tool-schema token overhead instead of guessing 4k."""
+    if not instructions and not tool_schemas:
+        return DEFAULT_OVERHEAD_TOKENS
+    total = estimate_text_tokens(instructions, token_counter=token_counter)
+    if tool_schemas:
+        serialized = json.dumps(tool_schemas, sort_keys=True, separators=(",", ":"))
+        total += estimate_text_tokens(serialized, token_counter=token_counter)
+    return max(200, total)
+
+
 def estimate_tokens(
     messages: list[TranscriptMessage],
     *,
     overhead_tokens: int = 0,
+    token_counter: TokenCounter | None = None,
 ) -> int:
-    """Heuristic token estimate (~4 chars/token) across message parts plus optional overhead."""
-    total_chars = 0
+    """Estimate tokens across message parts using the active counter plus optional overhead."""
+    counter = token_counter or get_token_counter()
+    if counter is chars_per_token_counter:
+        total_chars = 0
+        for msg in messages:
+            for part in msg.parts:
+                if isinstance(part, TextItem):
+                    total_chars += len(str(part.content))
+                elif isinstance(part, ToolCallItem):
+                    total_chars += len(part.tool_name) + len(str(part.args))
+                elif isinstance(part, ToolResultItem):
+                    total_chars += len(part.tool_name) + len(str(part.content))
+        base = total_chars // CHARS_PER_TOKEN
+        return base + (overhead_tokens if messages else 0)
+
+    total = 0
     for msg in messages:
         for part in msg.parts:
             if isinstance(part, TextItem):
-                total_chars += len(str(part.content))
+                total += counter(str(part.content))
             elif isinstance(part, ToolCallItem):
-                total_chars += len(part.tool_name) + len(str(part.args))
+                total += counter(part.tool_name) + counter(str(part.args))
             elif isinstance(part, ToolResultItem):
-                total_chars += len(part.tool_name) + len(str(part.content))
-    base = total_chars // CHARS_PER_TOKEN
-    return base + (overhead_tokens if messages else 0)
+                total += counter(part.tool_name) + counter(str(part.content))
+    return total + (overhead_tokens if messages else 0)
 
 
 # ---------------------------------------------------------------------------
@@ -289,11 +434,14 @@ def parse_summary_block(text: str) -> SummarySections | None:
                         continue
                     if ln.startswith("### "):
                         sub = ln[4:].strip().lower()
+                        if sub.startswith("files changed") and "git" in sub:
+                            sections.files_changed_source = "git"
                         continue
                     if ln.startswith("- "):
                         val = ln[2:].strip()
                         if sub.startswith("files changed"):
-                            sections.files_changed.append(val)
+                            if not val.startswith("... (+"):
+                                sections.files_changed.append(val)
                         elif sub.startswith("commands run"):
                             sections.commands_run.append(val)
                         elif sub.startswith(
@@ -478,10 +626,17 @@ def render_summary_block(sections: SummarySections) -> str:
 
     state_blocks: list[str] = []
     if sections.files_changed:
-        state_blocks.append(
-            "### Files changed (by editing tools)\n"
-            + "\n".join(f"- {p}" for p in sections.files_changed[-20:])
+        files_heading = (
+            "### Files changed (editing tools + git)"
+            if sections.files_changed_source == "git"
+            else "### Files changed (by editing tools)"
         )
+        shown_files = sections.files_changed[:MAX_FILES_CHANGED_DISPLAY]
+        file_lines = [f"- {p}" for p in shown_files]
+        extra_count = len(sections.files_changed) - len(shown_files)
+        if extra_count > 0:
+            file_lines.append(f"- ... (+{extra_count} more)")
+        state_blocks.append(f"{files_heading}\n" + "\n".join(file_lines))
     if sections.commands_run:
         state_blocks.append(
             "### Commands run\n"
@@ -699,6 +854,7 @@ def compact_messages(
     messages: list[TranscriptMessage],
     *,
     keep_recent: int = DEFAULT_KEEP_RECENT,
+    git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
 ) -> list[TranscriptMessage]:
     """Compact older turns into a structured summary block while preserving rules, goals, and recent pairs."""
     if not messages:
@@ -733,6 +889,7 @@ def compact_messages(
             current_task=prev_summary.current_task,
             earlier_requests=list(prev_summary.earlier_requests),
             files_changed=list(prev_summary.files_changed),
+            files_changed_source=prev_summary.files_changed_source,
             commands_run=list(prev_summary.commands_run),
             check_results=dict(prev_summary.check_results),
             open_errors=list(prev_summary.open_errors),
@@ -770,6 +927,22 @@ def compact_messages(
 
     # 4. Update Working State (files changed, commands + exit codes, tests, errors)
     _update_working_state(sections, middle)
+    resolved_git = (
+        git_changed_files() if callable(git_changed_files) else git_changed_files
+    )
+    if resolved_git is not None:
+        # Keep editing-tool paths first; refresh git-only paths so committed/reverted files clear
+        tool_paths = [p for p in sections.files_changed if not p.endswith(" (git)")]
+        seen = set(tool_paths)
+        merged = list(tool_paths)
+        has_git_only = False
+        for path in resolved_git:
+            if path and path not in seen:
+                merged.append(f"{path} (git)")
+                seen.add(path)
+                has_git_only = True
+        sections.files_changed = merged
+        sections.files_changed_source = "git" if has_git_only else "tools"
 
     # 5. Append newly compacted tool/assistant steps to history_entries (Item 1)
     sections.history_entries.extend(_summarize_step_entries(middle))
@@ -910,6 +1083,7 @@ class CompactionReport:
     did_compact: bool = False
     decision_tokens: int = 0
     decision_source: str = "estimate"
+    estimated_tokens: int = 0
     tokens_before: int = 0
     tokens_after: int = 0
     stages: list[dict[str, Any]] = field(default_factory=list)
@@ -926,6 +1100,7 @@ def maybe_compact_with_report(
     overhead_tokens: int = DEFAULT_OVERHEAD_TOKENS,
     actual_input_tokens: int | None = None,
     store: OutputStore | None = None,
+    git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
 ) -> tuple[list[TranscriptMessage], CompactionReport]:
     """Shorten oversized tool outputs and compact history if over max_tokens, aiming for target_tokens."""
     raw_est = estimate_tokens(messages, overhead_tokens=overhead_tokens)
@@ -964,6 +1139,7 @@ def maybe_compact_with_report(
             did_compact=False,
             decision_tokens=decision_tokens,
             decision_source=decision_source,
+            estimated_tokens=raw_est,
             tokens_before=effective_before,
             tokens_after=effective_before,
         )
@@ -999,12 +1175,28 @@ def maybe_compact_with_report(
 
     # Step B: If still over goal_tokens, progressively reduce keep_recent (e.g. 8 -> 4 -> 2)
     if _scaled(candidate) > goal_tokens:
+        cached_git: list[str] | None = None
+        git_fetched = False
+
+        def _lazy_git() -> list[str] | None:
+            nonlocal cached_git, git_fetched
+            if not git_fetched:
+                cached_git = (
+                    git_changed_files()
+                    if callable(git_changed_files)
+                    else git_changed_files
+                )
+                git_fetched = True
+            return cached_git
+
         steps = [k for k in (keep_recent, 4, 2) if k <= keep_recent]
         if not steps:
             steps = [keep_recent]
         for k in steps:
             before_step = _scaled(candidate)
-            compacted = compact_messages(candidate, keep_recent=k)
+            compacted = compact_messages(
+                candidate, keep_recent=k, git_changed_files=_lazy_git
+            )
             after_step = _scaled(compacted)
             if after_step < before_step:
                 stages.append(
@@ -1038,6 +1230,7 @@ def maybe_compact_with_report(
         did_compact=did_compact,
         decision_tokens=decision_tokens,
         decision_source=decision_source,
+        estimated_tokens=raw_est,
         tokens_before=effective_before,
         tokens_after=effective_after if did_compact else effective_before,
         stages=stages if did_compact else [],
@@ -1056,6 +1249,7 @@ def maybe_compact(
     overhead_tokens: int = DEFAULT_OVERHEAD_TOKENS,
     actual_input_tokens: int | None = None,
     store: OutputStore | None = None,
+    git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
 ) -> tuple[list[TranscriptMessage], bool]:
     """Shorten oversized tool outputs and compact history if over max_tokens."""
     result, report = maybe_compact_with_report(
@@ -1066,5 +1260,6 @@ def maybe_compact(
         overhead_tokens=overhead_tokens,
         actual_input_tokens=actual_input_tokens,
         store=store,
+        git_changed_files=git_changed_files,
     )
     return result, report.did_compact

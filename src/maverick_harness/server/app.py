@@ -413,6 +413,7 @@ def create_app(
                         "stages": rep.stages if rep else [],
                         "decision_tokens": rep.decision_tokens if rep else before_t,
                         "decision_source": rep.decision_source if rep else "estimate",
+                        "estimated_tokens": rep.estimated_tokens if rep else before_t,
                         "summary_sha256": rep.summary_sha256 if rep else "",
                         "summary_chars": rep.summary_chars if rep else 0,
                     }
@@ -484,6 +485,7 @@ def create_app(
             "stages": rep.stages if rep else [],
             "decision_tokens": rep.decision_tokens if rep else before,
             "decision_source": rep.decision_source if rep else "estimate",
+            "estimated_tokens": rep.estimated_tokens if rep else before,
             "summary_sha256": rep.summary_sha256 if rep else "",
             "summary_chars": rep.summary_chars if rep else 0,
         }

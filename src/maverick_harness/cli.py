@@ -11,6 +11,10 @@ from rich.table import Table
 from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.context.compaction import (
+    make_tiktoken_counter,
+    set_token_counter,
+)
 from maverick_harness.evals.runner import EvalRunner, load_eval_suite
 from maverick_harness.harness.events import (
     AssistantReply,
@@ -359,6 +363,13 @@ async def _run_eval_cli(
     help="Target token budget to shrink down to when compaction runs (defaults to 45% of window).",
 )
 @click.option(
+    "--token-counter",
+    type=click.Choice(["chars", "tiktoken"]),
+    default="chars",
+    show_default=True,
+    help="Token estimator for compaction ('chars' fast heuristic or cached 'tiktoken').",
+)
+@click.option(
     "--allow-api-auto-approve",
     is_flag=True,
     default=False,
@@ -371,6 +382,7 @@ def main(
     max_steps: int | None,
     context_window: int | None,
     compaction_target: int | None,
+    token_counter: str,
     auto_approve: bool,
     prompt: str | None,
     trace: Path | None,
@@ -389,6 +401,18 @@ def main(
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
+    if token_counter == "tiktoken":
+        tik = make_tiktoken_counter()
+        if tik is not None:
+            set_token_counter(tik)
+        else:
+            click.echo(
+                "[warning] tiktoken counter unavailable; falling back to chars/4 heuristic.",
+                err=True,
+            )
+            set_token_counter(None)
+    else:
+        set_token_counter(None)
     active_modes = [
         name
         for name, val in (

@@ -21,7 +21,6 @@ from maverick_harness.agent.pydantic_adapter import (
 from maverick_harness.context.compaction import (
     CHARS_PER_TOKEN,
     DEFAULT_KEEP_RECENT,
-    DEFAULT_OVERHEAD_TOKENS,
     LATEST_TOOL_RESULT_MAX_CHARS,
     MAX_PINNED_RULES,
     CompactionReport,
@@ -113,7 +112,7 @@ class HarnessRunner:
         return self.agent.effective_context_window()
 
     def _overhead_tokens(self) -> int:
-        return DEFAULT_OVERHEAD_TOKENS if self.agent.max_context_tokens is None else 0
+        return self.agent.measured_overhead_tokens()
 
     def _total_usage(self, run_usage: RunUsage) -> tuple[int, int, int, int]:
         sub_in, sub_out, sub_cache, sub_req = self.agent.subagent_usage
@@ -144,6 +143,7 @@ class HarnessRunner:
             overhead_tokens=overhead,
             actual_input_tokens=self._last_request_input_tokens,
             store=self.agent.output_store,
+            git_changed_files=self.agent.detect_git_changed_files,
         )
         event: ContextCompacted | None = None
         if report.did_compact:
@@ -158,6 +158,7 @@ class HarnessRunner:
                 stages=report.stages,
                 decision_tokens=report.decision_tokens,
                 decision_source=report.decision_source,
+                estimated_tokens=report.estimated_tokens,
                 summary_sha256=report.summary_sha256,
                 summary_chars=report.summary_chars,
                 agent_name=self.agent.agent_name,
@@ -404,8 +405,20 @@ class HarnessRunner:
 
         current = shortened
         prev_est = after_shorten
+        cached_git: list[str] | None = None
+        git_fetched = False
+
+        def _lazy_git() -> list[str] | None:
+            nonlocal cached_git, git_fetched
+            if not git_fetched:
+                cached_git = self.agent.detect_git_changed_files()
+                git_fetched = True
+            return cached_git
+
         for keep in (DEFAULT_KEEP_RECENT, 4, 2):
-            candidate = compact_messages(current, keep_recent=keep)
+            candidate = compact_messages(
+                current, keep_recent=keep, git_changed_files=_lazy_git
+            )
             cand_est = estimate_tokens(candidate, overhead_tokens=overhead)
             if cand_est < prev_est:
                 stages.append(
@@ -438,6 +451,7 @@ class HarnessRunner:
             did_compact=bool(stages),
             decision_tokens=before,
             decision_source="estimate",
+            estimated_tokens=before,
             tokens_before=before,
             tokens_after=after,
             stages=stages,
