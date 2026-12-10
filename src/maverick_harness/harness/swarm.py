@@ -6,12 +6,18 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.delegate import build_agent_from_spec
-from maverick_harness.harness.events import AssistantReply, RunError
+from maverick_harness.harness.events import (
+    AssistantReply,
+    ContextCompacted,
+    RunError,
+    ToolCallFinished,
+    ToolCallStarted,
+)
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.permissions.policy import PermissionPolicy
@@ -27,6 +33,7 @@ class SwarmTask(BaseModel):
 
     id: str
     prompt: str
+    turns: list[str] = Field(default_factory=list)
     agent_name: str = "explore"
     model_spec: str | None = None
     max_steps: int | None = None
@@ -58,6 +65,8 @@ class SwarmTaskResult(BaseModel):
     output: str = ""
     error: str = ""
     requests: int = 0
+    compactions: int = 0
+    tool_calls: list[str] = Field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -202,19 +211,49 @@ class SwarmRunner:
 
                 reply: AssistantReply | None = None
                 errors: list[str] = []
-                err_in = err_out = err_cache = err_req = 0
+                compactions = 0
+                tool_calls: list[str] = []
+                total_in = total_out = total_cache = total_req = 0
 
-                async for event in runner.run_turn(task.prompt):
-                    if tracer is not None:
-                        tracer.log_event(event)
-                    if isinstance(event, AssistantReply):
-                        reply = event
-                    elif isinstance(event, RunError):
-                        errors.append(event.message)
-                        err_in = max(err_in, event.input_tokens)
-                        err_out = max(err_out, event.output_tokens)
-                        err_cache = max(err_cache, event.cache_read_tokens)
-                        err_req = max(err_req, event.requests)
+                prompts = [p for p in [task.prompt, *task.turns] if p]
+                for turn_prompt in prompts:
+                    turn_in = turn_out = turn_cache = turn_req = 0
+                    turn_errored = False
+                    async for event in runner.run_turn(turn_prompt):
+                        if tracer is not None:
+                            tracer.log_event(event)
+                        if isinstance(event, ToolCallStarted):
+                            tool_calls.append(event.tool_name)
+                        elif isinstance(event, ContextCompacted):
+                            if (
+                                not event.agent_name
+                                or event.agent_name == agent.agent_name
+                            ):
+                                compactions += 1
+                        elif isinstance(event, ToolCallFinished):
+                            turn_in = max(turn_in, event.input_tokens)
+                            turn_out = max(turn_out, event.output_tokens)
+                            turn_cache = max(turn_cache, event.cache_read_tokens)
+                            turn_req = max(turn_req, event.requests)
+                        elif isinstance(event, AssistantReply):
+                            reply = event
+                            turn_in = max(turn_in, event.input_tokens)
+                            turn_out = max(turn_out, event.output_tokens)
+                            turn_cache = max(turn_cache, event.cache_read_tokens)
+                            turn_req = max(turn_req, event.requests)
+                        elif isinstance(event, RunError):
+                            errors.append(event.message)
+                            turn_in = max(turn_in, event.input_tokens)
+                            turn_out = max(turn_out, event.output_tokens)
+                            turn_cache = max(turn_cache, event.cache_read_tokens)
+                            turn_req = max(turn_req, event.requests)
+                            turn_errored = True
+                    total_in += turn_in
+                    total_out += turn_out
+                    total_cache += turn_cache
+                    total_req += turn_req
+                    if turn_errored:
+                        break
 
                 elapsed = round(time.monotonic() - start, 3)
                 if errors or reply is None:
@@ -223,10 +262,12 @@ class SwarmRunner:
                         agent_name=task.agent_name,
                         status="error",
                         error="; ".join(errors) or "No reply produced.",
-                        requests=err_req,
-                        input_tokens=err_in,
-                        output_tokens=err_out,
-                        cache_read_tokens=err_cache,
+                        requests=total_req,
+                        compactions=compactions,
+                        tool_calls=tool_calls,
+                        input_tokens=total_in,
+                        output_tokens=total_out,
+                        cache_read_tokens=total_cache,
                         duration_seconds=elapsed,
                         trace_path=str(trace_file) if trace_file else None,
                     )
@@ -236,10 +277,12 @@ class SwarmRunner:
                     agent_name=task.agent_name,
                     status="ok",
                     output=reply.text,
-                    requests=reply.requests,
-                    input_tokens=reply.input_tokens,
-                    output_tokens=reply.output_tokens,
-                    cache_read_tokens=reply.cache_read_tokens,
+                    requests=total_req,
+                    compactions=compactions,
+                    tool_calls=tool_calls,
+                    input_tokens=total_in,
+                    output_tokens=total_out,
+                    cache_read_tokens=total_cache,
                     duration_seconds=elapsed,
                     trace_path=str(trace_file) if trace_file else None,
                 )

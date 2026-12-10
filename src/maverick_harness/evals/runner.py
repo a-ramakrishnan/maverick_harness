@@ -27,12 +27,16 @@ class EvalCase(BaseModel):
 
     id: str
     prompt: str
+    turns: list[str] = Field(default_factory=list)
     agent_name: str = "explore"
     model_spec: str | None = None
     max_steps: int | None = None
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
+    min_compactions: int = 0
+    must_call_tools: list[str] = Field(default_factory=list)
+    must_not_call_tools: list[str] = Field(default_factory=list)
     must_contain: list[str] = Field(default_factory=list)
     must_not_contain: list[str] = Field(default_factory=list)
     regex_match: list[str] = Field(default_factory=list)
@@ -221,6 +225,40 @@ def grade_case(
             detail = f"verify_command failed: {e}"
         checks.append(CheckResult(name="verify_command", passed=ok, detail=detail))
 
+    if case.min_compactions > 0:
+        ok = result.compactions >= case.min_compactions
+        checks.append(
+            CheckResult(
+                name=f"min_compactions:{case.min_compactions}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else f"Expected at least {case.min_compactions} compaction(s), got {result.compactions}"
+                ),
+            )
+        )
+
+    for tool in case.must_call_tools:
+        ok = tool in result.tool_calls
+        checks.append(
+            CheckResult(
+                name=f"must_call_tool:{tool}",
+                passed=ok,
+                detail="" if ok else f"Expected tool '{tool}' to be called",
+            )
+        )
+
+    for tool in case.must_not_call_tools:
+        ok = tool not in result.tool_calls
+        checks.append(
+            CheckResult(
+                name=f"must_not_call_tool:{tool}",
+                passed=ok,
+                detail="" if ok else f"Forbidden tool '{tool}' was called",
+            )
+        )
+
     if custom_grader is not None:
         checks.extend(custom_grader(case, result))
 
@@ -301,6 +339,7 @@ class EvalRunner:
             SwarmTask(
                 id=c.id,
                 prompt=c.prompt,
+                turns=c.turns,
                 agent_name=c.agent_name,
                 model_spec=c.model_spec,
                 max_steps=c.max_steps,

@@ -665,7 +665,15 @@ def _summarize_step_entries(messages: list[TranscriptMessage]) -> list[str]:
             elif isinstance(part, ToolResultItem):
                 raw = str(part.content).strip()
                 first_line = raw.splitlines()[0][:140] if raw else ""
-                lines.append(f"  -> [result:{part.tool_name}] {first_line}")
+                m_recall = re.search(r"use recall_output\('([^']+)'", raw)
+                recall_hint = (
+                    f" (full output: recall_output('{m_recall.group(1)}'))"
+                    if m_recall
+                    else ""
+                )
+                lines.append(
+                    f"  -> [result:{part.tool_name}] {first_line}{recall_hint}"
+                )
             elif isinstance(part, TextItem) and msg.role == "response":
                 raw = part.content.strip()
                 snippet = raw.splitlines()[0][:160] if raw else ""

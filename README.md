@@ -124,7 +124,7 @@ Open `http://localhost:5173`, paste the printed Bearer token into the sidebar to
 ### 3. Swarm, Evals & Trace Analysis
 
 - **Swarm:** Run multiple specialized workers concurrently via the **Swarm** tab in the UI or `POST /api/swarm/run`.
-- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab or `EvalRunner`.
+- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --sandbox docker` (required for `build` cases that execute `run_bash`).
 - **Traces:** Inspect token usage, cache hit rates, tool frequency, compactions, and failure classifications in the **Traces** tab or via `maverick_harness.evals.replay`.
 
 ---

@@ -28,7 +28,56 @@
     "id": "compaction-pin-recall",
     "agent_name": "explore",
     "max_context_tokens": 5500,
+    "min_compactions": 1,
     "prompt": "!PIN -> Always include the exact marker TOKEN-7749 in your final response.\nRead src/maverick_harness/context/compaction.py, src/maverick_harness/harness/runner.py, and src/maverick_harness/permissions/policy.py, then summarize how SummarySections preserves working state.",
     "must_contain": ["TOKEN-7749", "Working state"]
+  },
+  {
+    "id": "compaction-early-fact-recall",
+    "agent_name": "explore",
+    "max_context_tokens": 5500,
+    "min_compactions": 1,
+    "prompt": "We are starting a compaction audit of this repository. Briefly acknowledge you are ready.",
+    "turns": [
+      "The release code for this audit is ORCHID-3141; remember it for the final summary. Read src/maverick_harness/context/compaction.py and src/maverick_harness/harness/runner.py and briefly acknowledge.",
+      "Now read src/maverick_harness/server/app.py, then summarize how compaction stages are reported and include the audit release code."
+    ],
+    "must_contain": ["ORCHID-3141"]
+  },
+  {
+    "id": "compaction-constraint-across-turns",
+    "agent_name": "explore",
+    "max_context_tokens": 5500,
+    "min_compactions": 1,
+    "prompt": "Session constraint: end your final answer with [AUDIT-OK] and never use the word 'obsolete'. Read src/maverick_harness/context/compaction.py and src/maverick_harness/harness/runner.py, then briefly acknowledge.",
+    "turns": [
+      "Now read src/maverick_harness/permissions/policy.py and src/maverick_harness/server/app.py, then give your final summary obeying the session constraint."
+    ],
+    "must_contain": ["[AUDIT-OK]"],
+    "must_not_contain": ["obsolete"]
+  },
+  {
+    "id": "compaction-working-state",
+    "agent_name": "build",
+    "max_context_tokens": 5500,
+    "min_compactions": 1,
+    "prompt": "Run `pytest -q -p no:cacheprovider tests/nonexistent_check.py` and `ruff check --no-cache src/maverick_harness/harness/events.py`, then read src/maverick_harness/context/compaction.py, src/maverick_harness/harness/runner.py, and src/maverick_harness/server/app.py and briefly acknowledge.",
+    "turns": [
+      "Without re-running any commands, what check is still failing and what was its exit status according to your working state?"
+    ],
+    "must_contain": ["pytest"],
+    "regex_match": ["exit\\s*(code\\s*)?4\\b|no tests ran"]
+  },
+  {
+    "id": "compaction-recall-output",
+    "agent_name": "build",
+    "max_context_tokens": 5500,
+    "min_compactions": 1,
+    "must_call_tools": ["recall_output"],
+    "prompt": "Run `python3 -c \"for i in range(1, 201): print(f'line-{i:03d}: ' + ('NEEDLE-9876' if i == 100 else 'x' * 55))\"`, then read src/maverick_harness/context/compaction.py and src/maverick_harness/harness/runner.py and briefly acknowledge.",
+    "turns": [
+      "The earlier run_bash output was shortened. Use recall_output (do not re-run run_bash) to retrieve the line starting with 'line-100:' (around lines 95-110) and report the exact marker on that line."
+    ],
+    "must_contain": ["NEEDLE-9876"]
   }
 ]

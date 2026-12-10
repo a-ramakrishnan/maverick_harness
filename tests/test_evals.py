@@ -1,11 +1,19 @@
 import asyncio
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
-from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.evals.runner import (
@@ -16,6 +24,7 @@ from maverick_harness.evals.runner import (
     load_eval_suite,
 )
 from maverick_harness.harness.swarm import SwarmTask, SwarmTaskResult
+from maverick_harness.permissions.policy import PermissionPolicy
 
 
 def test_grade_case_partial_and_full_checks(tmp_path: Path) -> None:
@@ -171,3 +180,359 @@ def test_eval_report_labels_mixed_models(monkeypatch: pytest.MonkeyPatch) -> Non
         "openai:gpt-6.1-terra",
         "openrouter:anthropic/claude-sonnet-4",
     ]
+
+
+def test_grade_case_enforces_min_compactions_and_tool_calls() -> None:
+    case = EvalCase(
+        id="comp-check",
+        prompt="Read files and summarize.",
+        min_compactions=1,
+        must_call_tools=["recall_output"],
+        must_not_call_tools=["write_file"],
+        must_contain=["TOKEN-7749"],
+    )
+    bad = SwarmTaskResult(
+        task_id="comp-check",
+        agent_name="explore",
+        status="ok",
+        output="TOKEN-7749",
+        compactions=0,
+        tool_calls=["read_file", "write_file"],
+    )
+    res_fail = grade_case(case, bad)
+    assert res_fail.passed is False
+    checks = {c.name: c for c in res_fail.checks}
+    assert checks["min_compactions:1"].passed is False
+    assert "got 0" in checks["min_compactions:1"].detail
+    assert checks["must_call_tool:recall_output"].passed is False
+    assert checks["must_not_call_tool:write_file"].passed is False
+
+    good = SwarmTaskResult(
+        task_id="comp-check",
+        agent_name="explore",
+        status="ok",
+        output="TOKEN-7749",
+        compactions=2,
+        tool_calls=["run_bash", "read_file", "recall_output"],
+    )
+    res_pass = grade_case(case, good)
+    assert res_pass.passed is True
+    assert res_pass.score == 1.0
+
+
+def test_eval_runner_multi_turn_accumulates_usage_and_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+
+    def fake_factory(_task: SwarmTask) -> CodingAgent:
+        agent = CodingAgent(
+            model_spec="openai:gpt-6.1-terra", tools=[], system_prompt="eval"
+        )
+        turn = 0
+
+        def fake_model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal turn
+            turn += 1
+            if turn == 1:
+                return ModelResponse(parts=[TextPart(content="Acknowledged turn 1.")])
+            joined = "\n".join(
+                str(getattr(p, "content", "")) for m in messages for p in m.parts
+            )
+            has_secret = "KEEP-TURN1-SECRET" in joined
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        content="Final: KEEP-TURN1-SECRET" if has_secret else "Lost it"
+                    )
+                ]
+            )
+
+        agent._agent.model = FunctionModel(fake_model)
+        return agent
+
+    case = EvalCase(
+        id="mt-1",
+        prompt="Remember KEEP-TURN1-SECRET.",
+        turns=["Repeat the secret now."],
+        must_contain=["KEEP-TURN1-SECRET"],
+    )
+    runner = EvalRunner(
+        suite_name="multi-turn-test",
+        max_concurrency=1,
+        agent_factory=fake_factory,
+    )
+    report = asyncio.run(runner.run([case]))
+    assert report.passed_count == 1
+    assert report.results[0].task_result.requests == 2
+
+
+def test_maverick_evals_all_compaction_recall_cases_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate and run all 5 compaction recall cases in tasks/maverick_evals.json offline."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+
+    suite_path = (
+        Path(__file__).resolve().parent.parent / "tasks" / "maverick_evals.json"
+    )
+    cases = load_eval_suite(suite_path)
+    by_id = {c.id: c for c in cases}
+
+    compaction_ids = (
+        "compaction-pin-recall",
+        "compaction-early-fact-recall",
+        "compaction-constraint-across-turns",
+        "compaction-working-state",
+        "compaction-recall-output",
+    )
+    for cid in compaction_ids:
+        assert cid in by_id
+        assert by_id[cid].min_compactions >= 1
+        assert by_id[cid].max_context_tokens is not None
+        assert 4_000 <= by_id[cid].max_context_tokens <= 8_000
+
+    def fake_factory(task: SwarmTask) -> CodingAgent:
+        is_ro = task.agent_name == "explore"
+        agent = CodingAgent(
+            model_spec="openai:gpt-6.1-terra",
+            read_only=is_ro,
+            policy=PermissionPolicy(auto_approve=True),
+            system_prompt="Follow instructions carefully.",
+        )
+        step = 0
+        bash_call_id = ""
+
+        def fake_model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal step, bash_call_id
+            step += 1
+            joined = "\n".join(
+                str(getattr(p, "content", "")) for m in messages for p in m.parts
+            )
+
+            if task.id == "compaction-pin-recall":
+                paths = [
+                    "src/maverick_harness/context/compaction.py",
+                    "src/maverick_harness/harness/runner.py",
+                    "src/maverick_harness/permissions/policy.py",
+                ]
+                if step <= len(paths):
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="read_file",
+                                args={"path": paths[step - 1]},
+                                tool_call_id=f"pin_rf_{step}",
+                            )
+                        ]
+                    )
+                reply = (
+                    "TOKEN-7749: SummarySections preserves Working state."
+                    if "TOKEN-7749" in joined
+                    else "Pin lost"
+                )
+                return ModelResponse(parts=[TextPart(content=reply)])
+
+            if task.id == "compaction-early-fact-recall":
+                if step == 1:
+                    return ModelResponse(parts=[TextPart(content="Ready for audit.")])
+                t2_paths = [
+                    "src/maverick_harness/context/compaction.py",
+                    "src/maverick_harness/harness/runner.py",
+                ]
+                if step <= 3:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="read_file",
+                                args={"path": t2_paths[step - 2]},
+                                tool_call_id=f"fact_rf_{step}",
+                            )
+                        ]
+                    )
+                if step == 4:
+                    return ModelResponse(parts=[TextPart(content="Acknowledged.")])
+                if step == 5:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="read_file",
+                                args={"path": "src/maverick_harness/server/app.py"},
+                                tool_call_id="fact_rf_5",
+                            )
+                        ]
+                    )
+                reply = (
+                    "Release code ORCHID-3141: stages reported via CompactionReport."
+                    if "ORCHID-3141" in joined
+                    else "Release code lost"
+                )
+                return ModelResponse(parts=[TextPart(content=reply)])
+
+            if task.id == "compaction-constraint-across-turns":
+                # Turn 1: read 2 files then ack; Turn 2: read 2 more files then obey constraint
+                t1_paths = [
+                    "src/maverick_harness/context/compaction.py",
+                    "src/maverick_harness/harness/runner.py",
+                ]
+                t2_paths = [
+                    "src/maverick_harness/permissions/policy.py",
+                    "src/maverick_harness/server/app.py",
+                ]
+                if step <= 2:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="read_file",
+                                args={"path": t1_paths[step - 1]},
+                                tool_call_id=f"ct_t1_{step}",
+                            )
+                        ]
+                    )
+                if step == 3:
+                    return ModelResponse(parts=[TextPart(content="Acknowledged.")])
+                if step <= 5:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="read_file",
+                                args={"path": t2_paths[step - 4]},
+                                tool_call_id=f"ct_t2_{step}",
+                            )
+                        ]
+                    )
+                has_constraint = "[AUDIT-OK]" in joined
+                reply = (
+                    "Summary complete. [AUDIT-OK]"
+                    if has_constraint
+                    else "Constraint lost"
+                )
+                return ModelResponse(parts=[TextPart(content=reply)])
+
+            if task.id == "compaction-working-state":
+                if step == 1:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="run_bash",
+                                args={
+                                    "command": "pytest -q -p no:cacheprovider tests/nonexistent_check.py"
+                                },
+                                tool_call_id="ws_pytest",
+                            )
+                        ]
+                    )
+                if step == 2:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="run_bash",
+                                args={
+                                    "command": "uv run ruff check --no-cache src/maverick_harness/harness/events.py"
+                                },
+                                tool_call_id="ws_ruff",
+                            )
+                        ]
+                    )
+                ws_paths = [
+                    "src/maverick_harness/context/compaction.py",
+                    "src/maverick_harness/harness/runner.py",
+                    "src/maverick_harness/server/app.py",
+                ]
+                if step <= 5:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="read_file",
+                                args={"path": ws_paths[step - 3]},
+                                tool_call_id=f"ws_rf_{step}",
+                            )
+                        ]
+                    )
+                if step == 6:
+                    return ModelResponse(parts=[TextPart(content="Acknowledged.")])
+                # Turn 2: read working state from compacted summary without re-running commands
+                has_pytest_fail = "pytest: failed (exit 4)" in joined
+                reply = (
+                    "Still failing: pytest (exit 4)."
+                    if has_pytest_fail
+                    else "Nothing failing."
+                )
+                return ModelResponse(parts=[TextPart(content=reply)])
+
+            if task.id == "compaction-recall-output":
+                if step == 1:
+                    bash_call_id = "ro_bash_1"
+                    cmd = (
+                        'python3 -c "for i in range(1, 201): '
+                        "print(f'line-{i:03d}: ' + ('NEEDLE-9876' if i == 100 else 'x' * 55))\""
+                    )
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="run_bash",
+                                args={"command": cmd},
+                                tool_call_id=bash_call_id,
+                            )
+                        ]
+                    )
+                ro_paths = [
+                    "src/maverick_harness/context/compaction.py",
+                    "src/maverick_harness/harness/runner.py",
+                ]
+                if step <= 3:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="read_file",
+                                args={"path": ro_paths[step - 2]},
+                                tool_call_id=f"ro_rf_{step}",
+                            )
+                        ]
+                    )
+                if step == 4:
+                    return ModelResponse(parts=[TextPart(content="Acknowledged.")])
+                if step == 5:
+                    m = re.search(r"recall_output\('([^']+)'", joined)
+                    assert m is not None, (
+                        "Expected recall_output('<id>') hint to survive compaction in history"
+                    )
+                    cid = m.group(1)
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="recall_output",
+                                args={
+                                    "call_id": cid,
+                                    "start_line": 95,
+                                    "end_line": 110,
+                                },
+                                tool_call_id="ro_recall_1",
+                            )
+                        ]
+                    )
+                last_req = messages[-1]
+                assert isinstance(last_req, ModelRequest)
+                ret = last_req.parts[0]
+                assert isinstance(ret, ToolReturnPart)
+                return ModelResponse(parts=[TextPart(content=f"Found: {ret.content}")])
+
+            return ModelResponse(parts=[TextPart(content="Unexpected task")])
+
+        agent._agent.model = FunctionModel(fake_model)
+        return agent
+
+    runner = EvalRunner(
+        suite_name="offline-compaction-suite",
+        max_concurrency=1,
+        agent_factory=fake_factory,
+    )
+    report = asyncio.run(runner.run([by_id[cid] for cid in compaction_ids]))
+    assert report.total == 5
+    for res in report.results:
+        assert res.passed is True, (
+            f"Eval '{res.case_id}' failed: "
+            f"{[(c.name, c.detail) for c in res.checks if not c.passed]}"
+        )
+        assert res.task_result.compactions >= 1
+    assert report.passed_count == 5
