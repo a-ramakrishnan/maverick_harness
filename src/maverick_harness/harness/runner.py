@@ -160,6 +160,7 @@ class HarnessRunner:
                 decision_source=report.decision_source,
                 summary_sha256=report.summary_sha256,
                 summary_chars=report.summary_chars,
+                agent_name=self.agent.agent_name,
             )
             result_msgs = to_pydantic_messages(compacted)
         else:
@@ -178,6 +179,7 @@ class HarnessRunner:
             recent_calls: list[tuple[str, str]] = []
             pending_compactions: list[ContextCompacted] = []
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
+            self.agent.subagent_compactions.clear()
 
             if self._last_request_model_spec != self.agent.model_spec:
                 self._last_request_input_tokens = 0
@@ -246,6 +248,8 @@ class HarnessRunner:
                     async for node in run:
                         while pending_compactions:
                             yield pending_compactions.pop(0)
+                        while self.agent.subagent_compactions:
+                            yield self.agent.subagent_compactions.pop(0)
                         if Agent.is_call_tools_node(node):
                             async with node.stream(run.ctx) as stream:
                                 async for event in stream:
@@ -314,6 +318,8 @@ class HarnessRunner:
 
                 while pending_compactions:
                     yield pending_compactions.pop(0)
+                while self.agent.subagent_compactions:
+                    yield self.agent.subagent_compactions.pop(0)
 
                 cur_cumulative = run_usage.input_tokens or 0
                 if cur_cumulative > prev_cumulative_input:
@@ -341,6 +347,8 @@ class HarnessRunner:
             except _ContextLimitExceeded as e:
                 while pending_compactions:
                     yield pending_compactions.pop(0)
+                while self.agent.subagent_compactions:
+                    yield self.agent.subagent_compactions.pop(0)
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                 yield RunError(
                     message=str(e),

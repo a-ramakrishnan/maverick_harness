@@ -38,6 +38,7 @@ class TraceAnalysis(BaseModel):
     tool_calls: int
     tool_counts: dict[str, int] = Field(default_factory=dict)
     compactions: int = 0
+    subagent_compactions: int = 0
     compaction_stages: dict[str, int] = Field(default_factory=dict)
     requests_between_compactions: list[int] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
@@ -67,6 +68,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     compaction_stages: Counter[str] = Counter()
     errors: list[str] = []
     compactions = 0
+    subagent_compactions = 0
     compaction_request_points: list[int] = []
     final_reply = ""
     total_in = total_out = total_cache = total_reqs = 0
@@ -86,11 +88,16 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         elif et == "ToolCallStarted":
             tool_counts[str(ev.get("tool_name", "unknown"))] += 1
         elif et == "ContextCompacted":
-            compactions += 1
-            compaction_request_points.append(total_reqs + turn_reqs)
-            for stage_entry in ev.get("stages") or []:
-                if isinstance(stage_entry, dict) and stage_entry.get("stage"):
-                    compaction_stages[str(stage_entry["stage"])] += 1
+            ev_agent = str(ev.get("agent_name", "") or "")
+            is_subagent = bool(ev_agent and agent_name and ev_agent != agent_name)
+            if is_subagent:
+                subagent_compactions += 1
+            else:
+                compactions += 1
+                compaction_request_points.append(total_reqs + turn_reqs)
+                for stage_entry in ev.get("stages") or []:
+                    if isinstance(stage_entry, dict) and stage_entry.get("stage"):
+                        compaction_stages[str(stage_entry["stage"])] += 1
         elif et in {"ToolCallFinished", "RunError", "AssistantReply"}:
             turn_in = max(turn_in, int(ev.get("input_tokens", 0) or 0))
             turn_out = max(turn_out, int(ev.get("output_tokens", 0) or 0))
@@ -126,6 +133,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         tool_calls=sum(tool_counts.values()),
         tool_counts=dict(tool_counts),
         compactions=compactions,
+        subagent_compactions=subagent_compactions,
         compaction_stages=dict(compaction_stages),
         requests_between_compactions=requests_between_compactions,
         errors=errors,

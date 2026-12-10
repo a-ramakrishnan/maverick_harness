@@ -9,6 +9,13 @@ from maverick_harness.agents.catalog import (
     format_subagent_catalog,
     get_agent_spec,
 )
+from maverick_harness.harness.events import (
+    AssistantReply,
+    ContextCompacted,
+    RunError,
+    ToolCallFinished,
+)
+from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
@@ -23,9 +30,16 @@ def make_delegate_tool(
     sandbox: SandboxBackend | None = None,
     container_mode: bool = False,
     allow_mutating_subagents: bool = False,
+    context_window: int | Callable[[], int | None] | None = None,
+    max_context_tokens: int | Callable[[], int | None] | None = None,
+    compaction_target_tokens: int | Callable[[], int | None] | None = None,
     on_usage: Callable[[int, int, int, int], None] | None = None,
+    on_compaction: Callable[[ContextCompacted], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
     """Create an async `delegate_task(agent_name, task)` tool bound to a catalog & runtime config."""
+
+    def _resolve_opt_int(val: int | Callable[[], int | None] | None) -> int | None:
+        return val() if callable(val) else val
 
     async def delegate_task(agent_name: str, task: str) -> str:
         """Delegate a focused subtask to a specialized subagent in an isolated context window.
@@ -72,17 +86,50 @@ def make_delegate_tool(
             autonomous=True,
             system_prompt=sub_prompt,
             agent_name=spec.name,
+            context_window=_resolve_opt_int(context_window),
+            max_context_tokens=_resolve_opt_int(max_context_tokens),
+            compaction_target_tokens=_resolve_opt_int(compaction_target_tokens),
         )
+        sub_runner = HarnessRunner(subagent)
+        in_tok = out_tok = cache_tok = reqs = 0
+        reply_text: str | None = None
+        error_msg: str | None = None
         try:
-            output = await subagent.run_turn_async(task)
+            async for event in sub_runner.run_turn(task):
+                if isinstance(event, ContextCompacted):
+                    if on_compaction is not None:
+                        on_compaction(event)
+                elif isinstance(event, ToolCallFinished):
+                    in_tok = max(in_tok, event.input_tokens)
+                    out_tok = max(out_tok, event.output_tokens)
+                    cache_tok = max(cache_tok, event.cache_read_tokens)
+                    reqs = max(reqs, event.requests)
+                elif isinstance(event, AssistantReply):
+                    in_tok = max(in_tok, event.input_tokens)
+                    out_tok = max(out_tok, event.output_tokens)
+                    cache_tok = max(cache_tok, event.cache_read_tokens)
+                    reqs = max(reqs, event.requests)
+                    reply_text = event.text
+                elif isinstance(event, RunError):
+                    in_tok = max(in_tok, event.input_tokens)
+                    out_tok = max(out_tok, event.output_tokens)
+                    cache_tok = max(cache_tok, event.cache_read_tokens)
+                    reqs = max(reqs, event.requests)
+                    error_msg = event.message
         except Exception as e:  # noqa: BLE001
             return f"Error: subagent '{agent_name}' failed: {e}"
         finally:
+            subagent.last_usage = (in_tok, out_tok, cache_tok, reqs)
             if on_usage is not None:
-                on_usage(*subagent.last_usage)
+                on_usage(in_tok, out_tok, cache_tok, reqs)
+            subagent.output_store.clear()
             if sandbox is None:
                 subagent.close()
 
+        if error_msg is not None and reply_text is None:
+            return f"Error: subagent '{agent_name}' failed: {error_msg}"
+
+        output = reply_text or ""
         if len(output) > MAX_DELEGATE_OUTPUT_CHARS:
             return (
                 output[:MAX_DELEGATE_OUTPUT_CHARS] + "\n... [subagent output truncated]"
@@ -125,6 +172,7 @@ def build_agent_from_spec(
     ]
 
     sub_usage = [0, 0, 0, 0]
+    sub_compactions: list[ContextCompacted] = []
     parent_ref: list[CodingAgent] = []
 
     def _record_sub_usage(in_tok: int, out_tok: int, cache_tok: int, reqs: int) -> None:
@@ -133,8 +181,24 @@ def build_agent_from_spec(
         sub_usage[2] += cache_tok
         sub_usage[3] += reqs
 
+    def _record_sub_compaction(ev: ContextCompacted) -> None:
+        sub_compactions.append(ev)
+
     def _current_parent_model() -> str:
         return parent_ref[0].model_spec if parent_ref else effective_model
+
+    def _current_context_window() -> int | None:
+        return parent_ref[0].context_window if parent_ref else context_window
+
+    def _current_max_context_tokens() -> int | None:
+        return parent_ref[0].max_context_tokens if parent_ref else max_context_tokens
+
+    def _current_compaction_target() -> int | None:
+        return (
+            parent_ref[0].compaction_target_tokens
+            if parent_ref
+            else compaction_target_tokens
+        )
 
     extra_tools: list[Callable[..., Any]] = []
     if spec.can_delegate and not effective_read_only:
@@ -147,7 +211,11 @@ def build_agent_from_spec(
                 catalog=catalog,
                 sandbox=sandbox,
                 container_mode=effective_policy.container_mode,
+                context_window=_current_context_window,
+                max_context_tokens=_current_max_context_tokens,
+                compaction_target_tokens=_current_compaction_target,
                 on_usage=_record_sub_usage,
+                on_compaction=_record_sub_compaction,
             )
         )
 
@@ -168,4 +236,5 @@ def build_agent_from_spec(
     )
     parent_ref.append(agent)
     agent.subagent_usage = sub_usage
+    agent.subagent_compactions = sub_compactions
     return agent

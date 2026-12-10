@@ -73,6 +73,7 @@ class CodingAgent:
         self.last_compaction: tuple[int, int, int, int] | None = None
         self.last_compaction_report: CompactionReport | None = None
         self.subagent_usage: list[int] = [0, 0, 0, 0]
+        self.subagent_compactions: list[Any] = []
         self.output_store = OutputStore()
         self.sandbox: SandboxBackend = sandbox or LocalSandbox()
         self._history_processor: (

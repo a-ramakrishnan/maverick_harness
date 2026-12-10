@@ -56,6 +56,7 @@ class ContextCompacted(BaseModel):
     decision_source: str = "estimate"
     summary_sha256: str = ""
     summary_chars: int = 0
+    agent_name: str = ""
 
 
 class RunError(BaseModel):

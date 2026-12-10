@@ -86,11 +86,12 @@ function summarize(ev: HarnessEvent): string {
     case "ApprovalRequired":
       return `${ev.tool_name}  ${ev.reason}`;
     case "ContextCompacted": {
+      const who = ev.agent_name ? `[${ev.agent_name}] ` : "";
       const stages =
         ev.stages && ev.stages.length > 0
           ? ` [${ev.stages.map((s) => `${s.stage}: -${formatTokens(s.tokens_saved)}`).join(", ")}]`
           : "";
-      return `${ev.before_messages} → ${ev.after_messages} msgs (~${formatTokens(ev.tokens_before)} → ~${formatTokens(ev.tokens_after)} tokens)${stages}`;
+      return `${who}${ev.before_messages} → ${ev.after_messages} msgs (~${formatTokens(ev.tokens_before)} → ~${formatTokens(ev.tokens_after)} tokens)${stages}`;
     }
     case "AssistantReply":
       return ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? "";

@@ -42,6 +42,7 @@ export type TimelineItem =
       tokens_after: number;
       stages?: Array<{ stage: string; tokens_saved: number }>;
       decision_source?: string;
+      agent_name?: string;
     }
   | {
       kind: "assistant";
@@ -139,6 +140,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           tokens_after: ev.tokens_after,
           ...(ev.stages && ev.stages.length > 0 ? { stages: ev.stages } : {}),
           ...(ev.decision_source ? { decision_source: ev.decision_source } : {}),
+          ...(ev.agent_name ? { agent_name: ev.agent_name } : {}),
         });
         break;
       case "AssistantReply":

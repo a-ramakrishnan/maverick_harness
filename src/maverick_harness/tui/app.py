@@ -228,8 +228,13 @@ async def run_tui(
                     if event.stages
                     else ""
                 )
+                who = (
+                    f"[{event.agent_name}] "
+                    if event.agent_name and event.agent_name != runner.agent.agent_name
+                    else ""
+                )
                 console.print(
-                    f"  [magenta]📦 Context compacted ({event.decision_source}): "
+                    f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
                     f"{event.before_messages} -> {event.after_messages} msgs "
                     f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
                 )

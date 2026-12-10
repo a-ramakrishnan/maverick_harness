@@ -95,6 +95,7 @@ export type HarnessEvent =
       decision_source?: string;
       summary_sha256?: string;
       summary_chars?: number;
+      agent_name?: string;
     }
   | {
       event_type: "AssistantReply";

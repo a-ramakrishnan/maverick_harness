@@ -16,7 +16,12 @@ from maverick_harness.agents.delegate import (
     build_agent_from_spec,
     make_delegate_tool,
 )
-from maverick_harness.harness.events import AssistantReply, ToolCallStarted
+from maverick_harness.evals.replay import analyze_trace
+from maverick_harness.harness.events import (
+    AssistantReply,
+    ContextCompacted,
+    ToolCallStarted,
+)
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.permissions.policy import PermissionPolicy
 
@@ -322,3 +327,109 @@ def test_subagent_step_limit_usage_still_counted_in_parent_totals(
     assert sub_step == 15
     assert replies[0].requests == 17  # 2 parent requests + 15 subagent requests
     parent.close()
+
+
+def test_subagent_compacts_mid_turn_inheriting_parent_limits_and_emits_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Subagent inherits parent's live max_context_tokens, compacts mid-turn, and surfaces ContextCompacted."""
+    monkeypatch.chdir(tmp_path)
+    for i in range(6):
+        (tmp_path / f"big_{i}.txt").write_text(
+            f"file-{i}\n" + ("a" * 6_000) + "\n", encoding="utf-8"
+        )
+
+    parent_step = 0
+    sub_step = 0
+
+    def fake_parent(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal parent_step
+        parent_step += 1
+        if parent_step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="delegate_task",
+                        args={"agent_name": "explore", "task": "Read all 6 big files."},
+                        tool_call_id="p_comp_1",
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[TextPart(content="Explore finished with compaction.")]
+        )
+
+    def fake_sub(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal sub_step
+        if sub_step < 6:
+            idx = sub_step
+            sub_step += 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": f"big_{idx}.txt"},
+                        tool_call_id=f"sub_big_{idx}",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Summarized all 6 big files.")])
+
+    models = iter([FunctionModel(fake_parent), FunctionModel(fake_sub)])
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model", lambda _s: next(models)
+    )
+
+    parent = build_agent_from_spec("build", policy=PermissionPolicy(auto_approve=True))
+    # Set max_context_tokens on HarnessRunner AFTER build_agent_from_spec to verify live inheritance
+    runner = HarnessRunner(parent, max_context_tokens=4_000)
+    events = asyncio.run(_collect(runner, "Delegate reading 6 big files."))
+
+    replies = [e for e in events if isinstance(e, AssistantReply)]
+    compactions = [e for e in events if isinstance(e, ContextCompacted)]
+    assert len(replies) == 1
+    assert "Explore finished" in replies[0].text
+    assert len(compactions) >= 1
+    assert all(c.agent_name == "explore" for c in compactions)
+    assert all(c.tokens_after <= 2_400 for c in compactions)
+
+    # TraceAnalysis separates subagent compactions from parent compactions and stage counts
+    trace_dicts = [{"event_type": type(e).__name__, **e.model_dump()} for e in events]
+    summary = analyze_trace(trace_dicts)
+    assert summary.compactions == 0
+    assert summary.subagent_compactions == len(compactions)
+    assert summary.compaction_stages == {}
+    assert summary.requests_between_compactions == []
+    parent.close()
+
+
+def test_subagent_doom_loop_stops_early_and_returns_error_string(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "loop.txt").write_text("same content\n", encoding="utf-8")
+
+    sub_calls = 0
+
+    def stuck_sub(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal sub_calls
+        sub_calls += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="read_file",
+                    args={"path": "loop.txt"},
+                    tool_call_id=f"stuck_{sub_calls}",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(stuck_sub),
+    )
+
+    delegate = make_delegate_tool()
+    result = asyncio.run(delegate("explore", "Read loop.txt"))
+    assert "Doom-loop detected" in result
+    assert sub_calls == 3

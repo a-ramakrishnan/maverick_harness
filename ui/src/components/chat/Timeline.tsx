@@ -281,10 +281,11 @@ export function TimelineCard({ item }: { item: TimelineItem }) {
         item.stages && item.stages.length > 0
           ? ` · ${item.stages.map((s) => `${s.stage} (-${formatTokens(s.tokens_saved)})`).join(", ")}`
           : "";
+      const who = item.agent_name ? `[${item.agent_name}] ` : "";
       return (
         <Pill className="border-compact/40 bg-compact/10 text-compact">
           <Package className="size-3" />
-          Context compacted{item.decision_source ? ` (${item.decision_source})` : ""}:{" "}
+          {who}Context compacted{item.decision_source ? ` (${item.decision_source})` : ""}:{" "}
           {item.before_messages} → {item.after_messages} msgs (~{formatTokens(item.tokens_before)} →
           ~{formatTokens(item.tokens_after)} tokens){stageSummary} · Pinned rules preserved
         </Pill>
