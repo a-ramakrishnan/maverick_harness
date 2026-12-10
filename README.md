@@ -6,7 +6,7 @@
 
 **Mel Harness** is a transparent, domain-agnostic coding agent harness built from scratch in Python on top of `pydantic-ai`, paired with a secured local Control Plane API (`--serve`) and a React/Vite web workspace (`ui/`).
 
-Designed to be **model-switchable mid-conversation** across cloud and local providers, benchmarked end-to-end on **Terminal-Bench 2.0 & 4.1**, and architected with clean boundaries between the agent loop, sandboxes, permission gates, observability, and UI.
+Designed to be **model-switchable mid-conversation** across cloud and local providers, pilot-tested on **Terminal-Bench 2.0 & 4.1**, and architected with clean boundaries between the agent loop, sandboxes, permission gates, observability, and UI.
 
 > **Project Showcase:** [a-ramakrishnan.github.io/maverick_harness](https://a-ramakrishnan.github.io/maverick_harness/)
 
@@ -38,15 +38,15 @@ flowchart LR
 
 ---
 
-## Verified Benchmark Results (Terminal-Bench)
+## Terminal-Bench Pilot Runs
 
-Evaluated on `v1.0-terminal-bench` using [Harbor](https://github.com/laude-institute/harbor) with `ATIF-v1.8` trajectory validation:
+Small-sample pilot runs on `v1.0-terminal-bench` using [Harbor](https://github.com/laude-institute/harbor) with `ATIF-v1.8` trajectory validation *(sample sizes are small — full-dataset runs are pending)*:
 
-| Benchmark | Model | Environment | Score | Highlights |
+| Benchmark | Model | Environment | Pilot Result | Notes |
 |---|---|---|---:|---|
-| **Terminal-Bench 2.0** | `openai/gpt-6.1-terra` | Docker | **80.0%** (4/5) | 100% of non-refused tasks |
-| **Terminal-Bench 4.1** | `openai/gpt-6.1-terra` | Modal | **25.0%** (3/12) | Baseline run |
-| **Terminal-Bench 4.1** | `openai/gpt-6.2-sol` | Modal | **55.6%** (5/9) | 97.2% prompt cache hit · 10/10 valid `ATIF-v1.8` · H100 GPU `fp8-rmsnorm-gemm` passed in 28 steps |
+| **Terminal-Bench 2.0** | `openai/gpt-6.1-terra` | Docker | **4 / 5 tasks** | 5-task pilot slice (1 task refused by model policy) |
+| **Terminal-Bench 4.1** | `openai/gpt-6.1-terra` | Modal | **3 / 12 tasks** | 12-task baseline pilot slice |
+| **Terminal-Bench 4.1** | `openai/gpt-6.2-sol` | Modal | **5 / 9 tasks** | 9-task pilot slice · 97.2% prompt cache hit · 10/10 valid `ATIF-v1.8` · H100 GPU `fp8-rmsnorm-gemm` passed in 28 steps |
 
 ---
 
@@ -117,7 +117,7 @@ npm run dev
 
 Open `http://localhost:5173`, paste the printed Bearer token into the sidebar token field, and press **Enter**.
 
-> **Security defaults:** `--serve` enforces loopback-only `Host` headers, exact CORS origins, Bearer authentication on all `/api/*` routes, and disables API-driven `auto_approve` / `allow_session` / shell eval `verify_command` unless you explicitly pass `--allow-api-auto-approve`.
+> **Security defaults:** `--serve` enforces loopback-only `Host` headers, exact CORS origins, Bearer authentication on all `/api/*` routes, and disables API-driven `auto_approve` / `allow_session` / shell eval `verify_command` unless you explicitly pass `--allow-api-auto-approve`. Note that shell command blocklists are defense-in-depth only; the real protection against destructive commands is keeping interactive approvals enabled and running untrusted tasks inside `--sandbox docker`.
 
 > **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
 

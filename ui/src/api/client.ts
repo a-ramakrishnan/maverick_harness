@@ -62,6 +62,7 @@ export type HarnessEvent =
       agent_name: string;
       model_spec?: string;
     }
+  | { event_type: "RulePinned"; ts: string; rules: string[]; dropped?: string[] }
   | { event_type: "ToolCallStarted"; ts: string; tool_name: string; args: string }
   | {
       event_type: "ToolCallFinished";
@@ -89,6 +90,11 @@ export type HarnessEvent =
       after_messages: number;
       tokens_before: number;
       tokens_after: number;
+      stages?: Array<{ stage: string; tokens_saved: number }>;
+      decision_tokens?: number;
+      decision_source?: string;
+      summary_sha256?: string;
+      summary_chars?: number;
     }
   | {
       event_type: "AssistantReply";

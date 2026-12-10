@@ -64,6 +64,7 @@ const MATCHES: Record<Filter, (ev: HarnessEvent) => boolean> = {
 
 const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   TurnStarted: "neutral",
+  RulePinned: "warning",
   ToolCallStarted: "info",
   ToolCallFinished: "success",
   ApprovalRequired: "warning",
@@ -76,14 +77,21 @@ function summarize(ev: HarnessEvent): string {
   switch (ev.event_type) {
     case "TurnStarted":
       return ev.prompt.split("\n")[0] ?? "";
+    case "RulePinned":
+      return `Pinned: ${ev.rules.join(" · ")}${ev.dropped?.length ? ` (dropped: ${ev.dropped.join(", ")})` : ""}`;
     case "ToolCallStarted":
       return `${ev.tool_name}  ${summarizeArgs(ev.args)}`;
     case "ToolCallFinished":
       return `${ev.tool_name}  ${ev.output_preview.split("\n")[0] ?? ""}`;
     case "ApprovalRequired":
       return `${ev.tool_name}  ${ev.reason}`;
-    case "ContextCompacted":
-      return `${ev.before_messages} → ${ev.after_messages} msgs (~${formatTokens(ev.tokens_before)} → ~${formatTokens(ev.tokens_after)} tokens)`;
+    case "ContextCompacted": {
+      const stages =
+        ev.stages && ev.stages.length > 0
+          ? ` [${ev.stages.map((s) => `${s.stage}: -${formatTokens(s.tokens_saved)}`).join(", ")}]`
+          : "";
+      return `${ev.before_messages} → ${ev.after_messages} msgs (~${formatTokens(ev.tokens_before)} → ~${formatTokens(ev.tokens_after)} tokens)${stages}`;
+    }
     case "AssistantReply":
       return ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? "";
     case "RunError":

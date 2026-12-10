@@ -40,6 +40,8 @@ export type TimelineItem =
       after_messages: number;
       tokens_before: number;
       tokens_after: number;
+      stages?: Array<{ stage: string; tokens_saved: number }>;
+      decision_source?: string;
     }
   | {
       kind: "assistant";
@@ -53,6 +55,7 @@ export type TimelineItem =
     }
   | { kind: "error"; id: string; ts: string; failure: FailureKind; message: string }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
+  | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
   | { kind: "stopped"; id: string; ts: string };
 
 export function isToolError(output: string): boolean {
@@ -134,6 +137,8 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           after_messages: ev.after_messages,
           tokens_before: ev.tokens_before,
           tokens_after: ev.tokens_after,
+          ...(ev.stages && ev.stages.length > 0 ? { stages: ev.stages } : {}),
+          ...(ev.decision_source ? { decision_source: ev.decision_source } : {}),
         });
         break;
       case "AssistantReply":
@@ -157,6 +162,17 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           failure: classifyFailure(ev.message),
           message: ev.message,
         });
+        break;
+      case "RulePinned":
+        if (ev.rules.length > 0) {
+          items.push({
+            kind: "pin",
+            id,
+            ts: ev.ts,
+            rules: ev.rules,
+            ...(ev.dropped && ev.dropped.length > 0 ? { dropped: ev.dropped } : {}),
+          });
+        }
         break;
       case "ModelSwitched":
         model = ev.model_spec;

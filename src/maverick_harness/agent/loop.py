@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import Any
 
 from pydantic_ai import Agent, UsageLimitExceeded, UsageLimits
+from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.usage import RunUsage
 
@@ -11,6 +12,18 @@ from maverick_harness.agent.factory import (
     parse_model_spec,
 )
 from maverick_harness.agent.prompts import build_system_prompt
+from maverick_harness.agent.pydantic_adapter import (
+    from_pydantic_messages,
+    to_pydantic_messages,
+)
+from maverick_harness.context.compaction import (
+    DEFAULT_COMPACTION_RATIO,
+    DEFAULT_OVERHEAD_TOKENS,
+    CompactionReport,
+    context_window_for_model,
+    estimate_tokens,
+    maybe_compact_with_report,
+)
 from maverick_harness.context.portable import sanitize_history_for_model_switch
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy
@@ -36,6 +49,8 @@ class CodingAgent:
         extra_tools: list[Callable[..., Any]] | None = None,
         system_prompt: str | None = None,
         agent_name: str | None = None,
+        context_window: int | None = None,
+        max_context_tokens: int | None = None,
     ) -> None:
         provider_name, model_name = parse_model_spec(model_spec)
         self.agent_name = (
@@ -45,11 +60,18 @@ class CodingAgent:
         )
         self.model_spec = f"{provider_name}:{model_name}"
         self.max_steps = max_steps
+        self.context_window = context_window
+        self.max_context_tokens = max_context_tokens
         self.policy = policy or PermissionPolicy(auto_approve=False)
         self.message_history: list[ModelMessage] = []
         self.last_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.last_compaction: tuple[int, int, int, int] | None = None
+        self.last_compaction_report: CompactionReport | None = None
         self.subagent_usage: list[int] = [0, 0, 0, 0]
         self.sandbox: SandboxBackend = sandbox or LocalSandbox()
+        self._history_processor: (
+            Callable[[list[ModelMessage]], list[ModelMessage]] | None
+        ) = None
 
         instructions = (
             system_prompt
@@ -59,6 +81,7 @@ class CodingAgent:
         self._agent = Agent(
             model=create_model(self.model_spec),
             instructions=instructions,
+            capabilities=[ProcessHistory(self._apply_history_processor)],
         )
 
         tool_list = (
@@ -122,22 +145,64 @@ class CodingAgent:
                 run_usage.requests or 0,
             )
 
+    def _apply_history_processor(
+        self, messages: list[ModelMessage]
+    ) -> list[ModelMessage]:
+        """Public ProcessHistory capability callback delegating to active runner hook."""
+        if self._history_processor is not None:
+            return self._history_processor(messages)
+        return messages
+
+    def effective_context_window(self, model_spec: str | None = None) -> int:
+        """Resolve context window using explicit override, OLLAMA_NUM_CTX, or model table."""
+        return context_window_for_model(
+            model_spec or self.model_spec,
+            context_window_override=self.context_window,
+        )
+
+    def effective_max_context_tokens(self, model_spec: str | None = None) -> int:
+        """Resolve compaction threshold using explicit max_context_tokens or 75% of window."""
+        if self.max_context_tokens is not None:
+            return self.max_context_tokens
+        return int(self.effective_context_window(model_spec) * DEFAULT_COMPACTION_RATIO)
+
     def switch_model(self, new_model_spec: str) -> int:
         """Hot-swap the active LLM mid-session without losing conversation history.
 
         Validates and creates the new model before mutating state so invalid specs
         or missing keys leave the current session intact. Sanitizes provider-specific
-        metadata on any model change (including same-provider or OpenRouter vendor
-        switches). Returns the number of stripped ThinkingPart blocks.
+        metadata on any model change and compacts history if switching down to a
+        smaller-context model. Returns the number of stripped ThinkingPart blocks.
         """
         provider_name, model_name = parse_model_spec(new_model_spec)
         normalized = f"{provider_name}:{model_name}"
         new_model = create_model(normalized)
         stripped = 0
+        self.last_compaction = None
+        self.last_compaction_report = None
         if self.message_history and normalized != self.model_spec:
-            self.message_history, stripped = sanitize_history_for_model_switch(
-                self.message_history
+            transcript = from_pydantic_messages(self.message_history)
+            sanitized, stripped = sanitize_history_for_model_switch(transcript)
+            overhead = DEFAULT_OVERHEAD_TOKENS if self.max_context_tokens is None else 0
+            before_msgs = len(sanitized)
+            before_tok = estimate_tokens(sanitized, overhead_tokens=overhead)
+            compacted, report = maybe_compact_with_report(
+                sanitized,
+                max_tokens=self.effective_max_context_tokens(normalized),
+                overhead_tokens=overhead,
             )
+            if report.did_compact:
+                after_tok = estimate_tokens(compacted, overhead_tokens=overhead)
+                self.last_compaction = (
+                    before_msgs,
+                    len(compacted),
+                    before_tok,
+                    after_tok,
+                )
+                self.last_compaction_report = report
+                self.message_history = to_pydantic_messages(compacted)
+            else:
+                self.message_history = to_pydantic_messages(sanitized)
         self._agent.model = new_model
         self.model_spec = normalized
         return stripped

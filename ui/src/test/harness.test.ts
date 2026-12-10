@@ -144,6 +144,12 @@ describe("timeline", () => {
       summary: "found",
     });
     expect(items[2]).toMatchObject({ kind: "tool", tool_name: "run_bash", status: "running" });
+
+    const withPin = buildTimeline([
+      turn("x"),
+      { event_type: "RulePinned", ts, rules: ["Never touch prod"] },
+    ]);
+    expect(withPin[1]).toMatchObject({ kind: "pin", rules: ["Never touch prod"] });
   });
 
   it("stops waiting on an approval once it is resolved", () => {

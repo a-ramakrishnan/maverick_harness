@@ -63,6 +63,7 @@ async def _run_swarm_cli(
     concurrency: int,
     read_only: bool,
     max_steps: int | None,
+    context_window: int | None,
     auto_approve: bool,
     container_mode: bool,
     sandbox_type: Literal["local", "docker"],
@@ -99,6 +100,7 @@ async def _run_swarm_cli(
         container_mode=container_mode,
         read_only=read_only,
         max_steps_override=max_steps,
+        context_window_override=context_window,
         sandbox_type=sandbox_type,
         docker_image=docker_image,
         traces_dir=traces_dir,
@@ -152,6 +154,7 @@ async def _run_eval_cli(
     concurrency: int,
     read_only: bool,
     max_steps: int | None,
+    context_window: int | None,
     auto_approve: bool,
     container_mode: bool,
     sandbox_type: Literal["local", "docker"],
@@ -180,6 +183,7 @@ async def _run_eval_cli(
         container_mode=container_mode,
         read_only=read_only,
         max_steps_override=max_steps,
+        context_window_override=context_window,
         sandbox_type=sandbox_type,
         docker_image=docker_image,
         traces_dir=traces_dir,
@@ -339,6 +343,12 @@ async def _run_eval_cli(
     help="Port to bind when using --serve.",
 )
 @click.option(
+    "--context-window",
+    type=int,
+    default=None,
+    help="Override the model's context window size in tokens (used for compaction thresholds).",
+)
+@click.option(
     "--allow-api-auto-approve",
     is_flag=True,
     default=False,
@@ -349,6 +359,7 @@ def main(
     model: str,
     read_only: bool,
     max_steps: int | None,
+    context_window: int | None,
     auto_approve: bool,
     prompt: str | None,
     trace: Path | None,
@@ -392,6 +403,7 @@ def main(
         app = create_app(
             traces_dir=trace,
             allow_api_auto_approve=allow_api_auto_approve,
+            default_context_window=context_window,
         )
         console.print(
             f"[bold cyan]Maverick Control Plane API:[/bold cyan] http://{host}:{port}\n"
@@ -408,6 +420,7 @@ def main(
                 concurrency=concurrency,
                 read_only=read_only,
                 max_steps=max_steps,
+                context_window=context_window,
                 auto_approve=auto_approve,
                 container_mode=container_mode,
                 sandbox_type=cast(Literal["local", "docker"], sandbox_type),
@@ -427,6 +440,7 @@ def main(
                 concurrency=concurrency,
                 read_only=read_only,
                 max_steps=max_steps,
+                context_window=context_window,
                 auto_approve=auto_approve,
                 container_mode=container_mode,
                 sandbox_type=cast(Literal["local", "docker"], sandbox_type),
@@ -467,6 +481,7 @@ def main(
             approver=None,
             sandbox=sandbox,
             autonomous=True,
+            context_window=context_window,
         )
         runner = HarnessRunner(agent)
         try:
@@ -485,6 +500,7 @@ def main(
         approver=approver,
         sandbox=sandbox,
         autonomous=False,
+        context_window=context_window,
     )
     runner = HarnessRunner(agent)
     try:

@@ -103,6 +103,8 @@ def build_agent_from_spec(
     sandbox: SandboxBackend | None = None,
     autonomous: bool = False,
     catalog: dict[str, AgentSpec] | None = None,
+    context_window: int | None = None,
+    max_context_tokens: int | None = None,
 ) -> CodingAgent:
     """Build a CodingAgent configured from an AgentSpec (with delegate_task if allowed)."""
     spec = get_agent_spec(agent_name, catalog=catalog)
@@ -159,6 +161,8 @@ def build_agent_from_spec(
         extra_tools=extra_tools,
         system_prompt="\n\n".join(prompt_parts) + "\n",
         agent_name=spec.name,
+        context_window=context_window,
+        max_context_tokens=max_context_tokens,
     )
     parent_ref.append(agent)
     agent.subagent_usage = sub_usage

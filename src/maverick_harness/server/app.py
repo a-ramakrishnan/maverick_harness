@@ -54,6 +54,8 @@ class CreateSessionRequest(BaseModel):
     sandbox: Literal["local", "docker"] = "local"
     auto_approve: bool = False
     max_steps: int | None = None
+    context_window: int | None = None
+    max_context_tokens: int | None = None
 
 
 class UpdateSessionRequest(BaseModel):
@@ -114,6 +116,8 @@ class _ManagedSession:
     sandbox_type: Literal["local", "docker"]
     max_steps_override: int | None
     runner: HarnessRunner
+    context_window: int | None = None
+    max_context_tokens: int | None = None
     status: Literal["idle", "running", "awaiting_approval", "error"] = "idle"
     active_turn: bool = False
     turns: int = 0
@@ -158,6 +162,7 @@ def create_app(
     api_token: str | None = None,
     allowed_origins: list[str] | None = None,
     allow_api_auto_approve: bool = False,
+    default_context_window: int | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     app = FastAPI(
@@ -329,12 +334,23 @@ def create_app(
             sandbox.close()
             raise HTTPException(status_code=400, detail=str(e)) from e
 
+        effective_window = (
+            req.context_window
+            if req.context_window is not None
+            else default_context_window
+        )
         sess = _ManagedSession(
             session_id=session_id,
             title=req.title.strip() or "New session",
             sandbox_type=req.sandbox,
             max_steps_override=req.max_steps,
-            runner=HarnessRunner(agent),
+            context_window=effective_window,
+            max_context_tokens=req.max_context_tokens,
+            runner=HarnessRunner(
+                agent,
+                max_context_tokens=req.max_context_tokens,
+                context_window=effective_window,
+            ),
         )
         session_ref.append(sess)
         sessions[session_id] = sess
@@ -373,6 +389,24 @@ def create_app(
                     "model_spec": sess.runner.agent.model_spec,
                 }
             )
+            if sess.runner.agent.last_compaction is not None:
+                before_m, after_m, before_t, after_t = sess.runner.agent.last_compaction
+                rep = sess.runner.agent.last_compaction_report
+                sess.record_event(
+                    {
+                        "ts": _utc_now(),
+                        "event_type": "ContextCompacted",
+                        "before_messages": before_m,
+                        "after_messages": after_m,
+                        "tokens_before": before_t,
+                        "tokens_after": after_t,
+                        "stages": rep.stages if rep else [],
+                        "decision_tokens": rep.decision_tokens if rep else before_t,
+                        "decision_source": rep.decision_source if rep else "estimate",
+                        "summary_sha256": rep.summary_sha256 if rep else "",
+                        "summary_chars": rep.summary_chars if rep else 0,
+                    }
+                )
         if (
             req.agent_name is not None
             and req.agent_name != sess.runner.agent.agent_name
@@ -402,6 +436,8 @@ def create_app(
             except (ValueError, RuntimeError) as e:
                 new_sandbox.close()
                 raise HTTPException(status_code=400, detail=str(e)) from e
+            new_agent.context_window = sess.context_window
+            new_agent.max_context_tokens = sess.max_context_tokens
             sess.runner.agent = new_agent
             old_agent.close()
         return sess.to_info(stripped_parts=stripped)
@@ -426,6 +462,7 @@ def create_app(
         before_messages = len(sess.runner.agent.message_history)
         before, after = sess.runner.compact_now()
         after_messages = len(sess.runner.agent.message_history)
+        rep = sess.runner.last_compaction_report
         record = {
             "ts": _utc_now(),
             "event_type": "ContextCompacted",
@@ -433,6 +470,11 @@ def create_app(
             "after_messages": after_messages,
             "tokens_before": before,
             "tokens_after": after,
+            "stages": rep.stages if rep else [],
+            "decision_tokens": rep.decision_tokens if rep else before,
+            "decision_source": rep.decision_source if rep else "estimate",
+            "summary_sha256": rep.summary_sha256 if rep else "",
+            "summary_chars": rep.summary_chars if rep else 0,
         }
         sess.record_event(record)
         return record

@@ -1,148 +1,1011 @@
+import dataclasses
+import hashlib
+import os
 import re
+from dataclasses import dataclass, field
+from typing import Any
 
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelRequest,
-    ModelResponse,
-    TextPart,
-    ToolCallPart,
-    ToolReturnPart,
-    UserPromptPart,
+from maverick_harness.context.transcript import (
+    TextItem,
+    ToolCallItem,
+    ToolResultItem,
+    TranscriptMessage,
 )
 
 CHARS_PER_TOKEN = 4
 DEFAULT_MAX_TOKENS = 120_000
+DEFAULT_OVERHEAD_TOKENS = 4_000  # Reserve for system prompt + tool schemas
+DEFAULT_COMPACTION_RATIO = 0.75
 DEFAULT_KEEP_RECENT = 8
 MAX_DIGEST_CHARS = 6_000
+MAX_EARLIER_REQUEST_CHARS = 1_000
+MAX_EARLIER_REQUESTS_TOTAL_CHARS = 4_000
+
+OLDER_TOOL_RESULT_MAX_CHARS = 8_000  # ~2k tokens
+LATEST_TOOL_RESULT_MAX_CHARS = 32_000  # ~8k tokens
+MIN_COMPACTION_REDUCTION_RATIO = 0.10
+MAX_TOKEN_SCALE = 3.0
 
 PIN_KEYWORD = "!PIN"
+MAX_PINNED_RULES = 20
+MAX_PIN_LENGTH = 300
+
 PINNED_HEADER = "[PINNED MEMORY — NEVER COMPACT — READ BEFORE ANY ACTION]"
+SUMMARY_MARKER = "<!-- maverick:summary:v1 -->"
 COMPACT_HEADER = "[Context compacted —"
+LEGACY_COMPACT_RE = re.compile(
+    r"^\[Context compacted — summary of \d+ earlier messages\]", re.MULTILINE
+)
+OMITTED_RO_RE = re.compile(r"^\.\.\. \[(\d+) earlier read-only steps omitted\] \.\.\.$")
+OMITTED_ASST_RE = re.compile(
+    r"^\.\.\. \[(\d+) earlier assistant notes omitted\] \.\.\.$"
+)
+OMITTED_OTHER_RE = re.compile(r"^\.\.\. \[(\d+) earlier steps omitted\] \.\.\.$")
+
+SECTION_GOAL = "## Original goal"
+SECTION_CURRENT = "## Current task"
+SECTION_EARLIER = "## Earlier user requests"
+SECTION_STATE = "## Working state"
+SECTION_HISTORY = "## History summary"
+
+READ_ONLY_TOOLS = frozenset({"read_file", "glob_files", "grep_search", "load_skill"})
+FILE_MUTATION_TOOLS = frozenset({"write_file", "edit_file"})
+CHECK_TOOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pytest", re.compile(r"\bpytest\b", re.IGNORECASE)),
+    ("vitest", re.compile(r"\bvitest\b", re.IGNORECASE)),
+    ("npm test", re.compile(r"\bnpm\s+test\b", re.IGNORECASE)),
+    ("ruff", re.compile(r"\bruff\b", re.IGNORECASE)),
+    ("tsc", re.compile(r"\btsc\b", re.IGNORECASE)),
+    ("eslint", re.compile(r"\beslint\b", re.IGNORECASE)),
+    ("cargo test", re.compile(r"\bcargo\s+test\b", re.IGNORECASE)),
+    ("go test", re.compile(r"\bgo\s+test\b", re.IGNORECASE)),
+)
+EXIT_CODE_RE = re.compile(r"exit_code:\s*(-?\d+)")
+
+
+ERROR_TOOLS_RE = re.compile(r"^\[tool:([a-z0-9_ ,+-]+)\]\s*")
+
+
+def _detect_check_tools(command: str) -> list[str]:
+    """Return all canonical check/test tool names present in a command string."""
+    found: list[str] = []
+    for name, pattern in CHECK_TOOL_PATTERNS:
+        if pattern.search(command):
+            found.append(name)
+    return found
+
+
+def _format_error_with_tools(tools: list[str], body: str) -> str:
+    if not tools:
+        return body
+    return f"[tool:{','.join(tools)}] {body}"
+
+
+def _extract_error_tools(entry: str) -> list[str]:
+    """Read stored tool tag from an error entry (never inspects error text)."""
+    cleaned = entry.removeprefix("[may be stale] ")
+    m = ERROR_TOOLS_RE.match(cleaned)
+    if not m:
+        return []
+    return [t.strip() for t in m.group(1).split(",") if t.strip()]
+
+
+def _strip_error_prefixes(entry: str) -> str:
+    cleaned = entry.removeprefix("[may be stale] ")
+    return ERROR_TOOLS_RE.sub("", cleaned, count=1)
+
 
 # Matches lines like: "!PIN -> NEVER WRITE TO THE FOLDER" (optional leading "- ")
 PIN_LINE_RE = re.compile(rf"(?i)^\s*(?:-\s*)?{re.escape(PIN_KEYWORD)}\s*->\s*(.+)$")
 
 
-def estimate_tokens(messages: list[ModelMessage]) -> int:
-    """Fast heuristic token estimate (~4 chars per token) across all message parts."""
+@dataclass
+class SummarySections:
+    """Structured representation of the compacted summary block (format-agnostic)."""
+
+    pinned_rules: list[str] = field(default_factory=list)
+    original_goal: str = ""
+    current_task: str = ""
+    earlier_requests: list[str] = field(default_factory=list)
+    files_changed: list[str] = field(default_factory=list)
+    commands_run: list[str] = field(default_factory=list)
+    check_results: dict[str, str] = field(default_factory=dict)
+    open_errors: list[str] = field(default_factory=list)
+    history_entries: list[str] = field(default_factory=list)
+
+    @property
+    def last_test_result(self) -> str:
+        """Compact summary of per-tool check/test results."""
+        return "; ".join(f"{k}: {v}" for k, v in self.check_results.items())
+
+
+def context_window_for_model(
+    model_spec: str,
+    *,
+    context_window_override: int | None = None,
+) -> int:
+    """Return a conservative context window (tokens) for a 'provider:model' spec.
+
+    Honors an explicit `context_window_override` first, then `OLLAMA_NUM_CTX` for
+    `ollama:` models, then the built-in provider table.
+    """
+    if context_window_override is not None and context_window_override > 0:
+        return context_window_override
+
+    spec = model_spec.strip().lower()
+    provider, _, model_name = spec.partition(":")
+
+    if provider == "ollama":
+        raw_ctx = os.getenv("OLLAMA_NUM_CTX", "").strip()
+        if raw_ctx:
+            try:
+                parsed = int(raw_ctx)
+                if parsed > 0:
+                    return parsed
+            except ValueError:
+                pass
+        return 32_000
+    if provider == "lmstudio":
+        return 32_000
+    if provider == "anthropic" or model_name.startswith("anthropic/"):
+        return 200_000
+    if model_name.startswith("google/") or "gemini" in model_name:
+        return 256_000
+    if provider == "openai" or model_name.startswith("openai/"):
+        if "gpt-4o" in model_name or "o3-mini" in model_name:
+            return 128_000
+        return 200_000
+    return 128_000
+
+
+def compaction_threshold_for_model(
+    model_spec: str,
+    *,
+    ratio: float = DEFAULT_COMPACTION_RATIO,
+    context_window_override: int | None = None,
+) -> int:
+    """Return the token threshold at which compaction triggers for a given model."""
+    return int(
+        context_window_for_model(
+            model_spec, context_window_override=context_window_override
+        )
+        * ratio
+    )
+
+
+def estimate_tokens(
+    messages: list[TranscriptMessage],
+    *,
+    overhead_tokens: int = 0,
+) -> int:
+    """Heuristic token estimate (~4 chars/token) across message parts plus optional overhead."""
     total_chars = 0
     for msg in messages:
         for part in msg.parts:
-            if isinstance(part, (UserPromptPart, TextPart)):
+            if isinstance(part, TextItem):
                 total_chars += len(str(part.content))
-            elif isinstance(part, ToolCallPart):
+            elif isinstance(part, ToolCallItem):
                 total_chars += len(part.tool_name) + len(str(part.args))
-            elif isinstance(part, ToolReturnPart):
+            elif isinstance(part, ToolResultItem):
                 total_chars += len(part.tool_name) + len(str(part.content))
-    return total_chars // CHARS_PER_TOKEN
+    base = total_chars // CHARS_PER_TOKEN
+    return base + (overhead_tokens if messages else 0)
 
 
-def extract_pinned_instructions(messages: list[ModelMessage]) -> list[str]:
-    """Extract all verbatim directives following '!PIN ->' across the full session."""
-    seen: set[str] = set()
+# ---------------------------------------------------------------------------
+# Item 4: User-only pinned rule extraction with count & length safeguards
+# ---------------------------------------------------------------------------
+
+
+def extract_pins_from_text(text: str) -> list[str]:
+    """Extract '!PIN -> ...' rules from a single user text string (keeps newest MAX_PINNED_RULES)."""
+    rules: list[str] = []
+    for line in text.splitlines():
+        match = PIN_LINE_RE.match(line)
+        if not match:
+            continue
+        directive = match.group(1).strip()
+        if not directive:
+            continue
+        if len(directive) > MAX_PIN_LENGTH:
+            directive = directive[:MAX_PIN_LENGTH].rstrip()
+        if directive not in rules:
+            rules.append(directive)
+    return rules[-MAX_PINNED_RULES:]
+
+
+def extract_pinned_instructions(messages: list[TranscriptMessage]) -> list[str]:
+    """Extract verbatim '!PIN ->' directives from user TextItems in request messages ONLY.
+
+    Keeps the newest MAX_PINNED_RULES rules so newly pinned rules are never silently dropped.
+    """
     pinned: list[str] = []
     for msg in messages:
+        if msg.role != "request":
+            continue
         for part in msg.parts:
-            if not isinstance(part, (UserPromptPart, TextPart)):
+            if not isinstance(part, TextItem):
                 continue
-            for line in str(part.content).splitlines():
-                match = PIN_LINE_RE.match(line)
-                if match:
-                    directive = match.group(1).strip()
-                    if directive and directive not in seen:
-                        seen.add(directive)
-                        pinned.append(directive)
-    return pinned
+            for directive in extract_pins_from_text(str(part.content)):
+                if directive not in pinned:
+                    pinned.append(directive)
+    return pinned[-MAX_PINNED_RULES:]
 
 
-def _summarize_middle(messages: list[ModelMessage]) -> str:
-    """Compress older messages into a concise, deterministic step-by-step digest."""
+# ---------------------------------------------------------------------------
+# Step 0: Structured summary block parser & renderer (pure text/list helpers)
+# ---------------------------------------------------------------------------
+
+
+def _is_summary_block(text: str) -> bool:
+    return SUMMARY_MARKER in text or bool(LEGACY_COMPACT_RE.search(text))
+
+
+def parse_summary_block(text: str) -> SummarySections | None:
+    """Parse a structured (or legacy unlabelled) summary block into SummarySections."""
+    if not _is_summary_block(text):
+        return None
+
+    sections = SummarySections(pinned_rules=extract_pins_from_text(text))
+    body = text.strip()
+    if body.startswith(PINNED_HEADER):
+        _, _, rest = body.partition("\n\n")
+        body = rest.strip()
+    if body.startswith(SUMMARY_MARKER):
+        body = body[len(SUMMARY_MARKER) :].strip()
+
+    # New labelled format
+    if SUMMARY_MARKER in text and (SECTION_GOAL in body or SECTION_HISTORY in body):
+        header_re = re.compile(
+            rf"^({re.escape(SECTION_GOAL)}|{re.escape(SECTION_CURRENT)}|"
+            rf"{re.escape(SECTION_EARLIER)}|{re.escape(SECTION_STATE)}|"
+            rf"{re.escape(SECTION_HISTORY)})$",
+            re.MULTILINE,
+        )
+        matches = list(header_re.finditer(body))
+        for i, m in enumerate(matches):
+            label = m.group(1)
+            start = m.end()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
+            content = body[start:end].strip()
+            if label == SECTION_GOAL:
+                sections.original_goal = content
+            elif label == SECTION_CURRENT:
+                sections.current_task = content
+            elif label == SECTION_EARLIER:
+                if content:
+                    blocks = [b.strip() for b in content.split("\n---\n") if b.strip()]
+                    sections.earlier_requests.extend(blocks)
+            elif label == SECTION_STATE:
+                sub = ""
+                for line in content.splitlines():
+                    ln = line.strip()
+                    if not ln:
+                        continue
+                    if ln.startswith("### "):
+                        sub = ln[4:].strip().lower()
+                        continue
+                    if ln.startswith("- "):
+                        val = ln[2:].strip()
+                        if sub.startswith("files changed"):
+                            sections.files_changed.append(val)
+                        elif sub.startswith("commands run"):
+                            sections.commands_run.append(val)
+                        elif sub.startswith(
+                            ("check & test results", "last test result")
+                        ):
+                            if ":" in val:
+                                tool_k, _, tool_v = val.partition(":")
+                                sections.check_results[tool_k.strip()] = tool_v.strip()
+                        elif sub.startswith("open errors"):
+                            sections.open_errors.append(val)
+                        elif ln.startswith("- Files changed:"):
+                            sections.files_changed.extend(
+                                x.strip()
+                                for x in ln.split(":", 1)[1].split(",")
+                                if x.strip()
+                            )
+                        elif ln.startswith("- Commands run:"):
+                            sections.commands_run.extend(
+                                x.strip()
+                                for x in ln.split(":", 1)[1].split(";")
+                                if x.strip()
+                            )
+                        elif ln.startswith("- Last test result:"):
+                            rest = ln.split(":", 1)[1].strip()
+                            if ":" in rest:
+                                tool_k, _, tool_v = rest.partition(":")
+                                sections.check_results[tool_k.strip()] = tool_v.strip()
+                        elif ln.startswith("- Open errors:"):
+                            sections.open_errors.extend(
+                                x.strip()
+                                for x in ln.split(":", 1)[1].split(";")
+                                if x.strip()
+                            )
+            elif label == SECTION_HISTORY:
+                lines = [
+                    ln
+                    for ln in content.splitlines()
+                    if ln.strip() and not ln.strip().startswith(COMPACT_HEADER)
+                ]
+                sections.history_entries.extend(lines)
+        return sections
+
+    # Legacy unlabelled format: before "[Context compacted" = goal, after = history summary
+    if COMPACT_HEADER in body:
+        before, _, after = body.partition(COMPACT_HEADER)
+        sections.original_goal = before.strip()
+        after_lines = after.splitlines()
+        hist_lines = [ln for ln in after_lines[1:] if ln.strip()]
+        sections.history_entries = hist_lines
+        return sections
+
+    return None
+
+
+def _trim_earlier_requests(requests: list[str]) -> list[str]:
+    """Keep earlier requests within total char budget, dropping oldest first."""
+    trimmed: list[str] = []
+    for req in requests:
+        if len(req) > MAX_EARLIER_REQUEST_CHARS:
+            req = req[:MAX_EARLIER_REQUEST_CHARS].rstrip() + " [truncated]"
+        trimmed.append(req)
+
+    total = sum(len(r) for r in trimmed)
+    dropped = 0
+    while trimmed and total > MAX_EARLIER_REQUESTS_TOTAL_CHARS:
+        removed = trimmed.pop(0)
+        total -= len(removed)
+        dropped += 1
+    if dropped:
+        trimmed.insert(0, f"... [{dropped} earlier user request(s) omitted] ...")
+    return trimmed
+
+
+def _entry_priority(line: str) -> int:
+    """Lower number = trimmed first when history summary exceeds MAX_DIGEST_CHARS."""
+    stripped = line.strip()
+    for tool in READ_ONLY_TOOLS:
+        if stripped.startswith((f"- [call] {tool}(", f"-> [result:{tool}]")):
+            return 1
+    if stripped.startswith("- [assistant]"):
+        return 2
+    return 3
+
+
+def _trim_history_entries(
+    entries: list[str], *, max_chars: int = MAX_DIGEST_CHARS
+) -> list[str]:
+    """Trim history entries by priority when over max_chars, merging omitted counts."""
+    omitted_counts = {1: 0, 2: 0, 3: 0}
+    raw_entries: list[str] = []
+    for line in entries:
+        stripped = line.strip()
+        if m := OMITTED_RO_RE.match(stripped):
+            omitted_counts[1] += int(m.group(1))
+        elif m := OMITTED_ASST_RE.match(stripped):
+            omitted_counts[2] += int(m.group(1))
+        elif m := OMITTED_OTHER_RE.match(stripped):
+            omitted_counts[3] += int(m.group(1))
+        else:
+            raw_entries.append(line)
+
+    def _notes() -> list[str]:
+        out: list[str] = []
+        if omitted_counts[1]:
+            out.append(f"... [{omitted_counts[1]} earlier read-only steps omitted] ...")
+        if omitted_counts[2]:
+            out.append(f"... [{omitted_counts[2]} earlier assistant notes omitted] ...")
+        if omitted_counts[3]:
+            out.append(f"... [{omitted_counts[3]} earlier steps omitted] ...")
+        return out
+
+    def _size(lst: list[str]) -> int:
+        return sum(len(x) + 1 for x in lst)
+
+    if _size(_notes()) + _size(raw_entries) <= max_chars:
+        return [*_notes(), *raw_entries]
+
+    # Pass 1: deduplicate repeated read-only calls AND their immediately following result line
+    seen_reads: set[str] = set()
+    working: list[str] = []
+    i = 0
+    while i < len(raw_entries):
+        line = raw_entries[i]
+        stripped = line.strip()
+        if _entry_priority(line) == 1 and stripped.startswith("- [call] "):
+            if stripped in seen_reads:
+                omitted_counts[1] += 1
+                if i + 1 < len(raw_entries) and raw_entries[i + 1].strip().startswith(
+                    "-> [result:"
+                ):
+                    i += 1
+                i += 1
+                continue
+            seen_reads.add(stripped)
+        working.append(line)
+        i += 1
+
+    for prio in (1, 2, 3):
+        if _size(_notes()) + _size(working) <= max_chars:
+            break
+        kept: list[str] = []
+        for idx, line in enumerate(working):
+            if _size(_notes()) + _size(kept) + _size(working[idx:]) <= max_chars:
+                kept.extend(working[idx:])
+                break
+            if _entry_priority(line) == prio:
+                omitted_counts[prio] += 1
+            else:
+                kept.append(line)
+        working = kept
+
+    return [*_notes(), *working]
+
+
+def render_summary_block(sections: SummarySections) -> str:
+    """Render SummarySections into the canonical labelled summary block."""
+    parts: list[str] = []
+    if sections.pinned_rules:
+        pinned_lines = "\n".join(
+            f"- {PIN_KEYWORD} -> {rule}"
+            for rule in sections.pinned_rules[-MAX_PINNED_RULES:]
+        )
+        parts.append(f"{PINNED_HEADER}\n{pinned_lines}")
+
+    parts.append(SUMMARY_MARKER)
+
+    if sections.original_goal:
+        parts.append(f"{SECTION_GOAL}\n{sections.original_goal}")
+
+    if sections.current_task and sections.current_task != sections.original_goal:
+        parts.append(f"{SECTION_CURRENT}\n{sections.current_task}")
+
+    earlier = _trim_earlier_requests(
+        [
+            r
+            for r in sections.earlier_requests
+            if r and r != sections.original_goal and r != sections.current_task
+        ]
+    )
+    if earlier:
+        parts.append(f"{SECTION_EARLIER}\n" + "\n---\n".join(earlier))
+
+    state_blocks: list[str] = []
+    if sections.files_changed:
+        state_blocks.append(
+            "### Files changed (by editing tools)\n"
+            + "\n".join(f"- {p}" for p in sections.files_changed[-20:])
+        )
+    if sections.commands_run:
+        state_blocks.append(
+            "### Commands run\n"
+            + "\n".join(f"- {c}" for c in sections.commands_run[-10:])
+        )
+    if sections.check_results:
+        state_blocks.append(
+            "### Check & test results\n"
+            + "\n".join(f"- {k}: {v}" for k, v in sections.check_results.items())
+        )
+    if sections.open_errors:
+        state_blocks.append(
+            "### Open errors (may be stale)\n"
+            + "\n".join(f"- {e}" for e in sections.open_errors[-5:])
+        )
+    if state_blocks:
+        parts.append(f"{SECTION_STATE}\n" + "\n".join(state_blocks))
+
+    history = _trim_history_entries(sections.history_entries)
+    hist_body = "\n".join(history) if history else "(no earlier tool steps)"
+    parts.append(f"{SECTION_HISTORY}\n{COMPACT_HEADER} summary]\n{hist_body}")
+
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Item 3: Tool output shortening (pure text helper + message pass)
+# ---------------------------------------------------------------------------
+
+
+def shorten_text_head_tail(text: str, max_chars: int) -> str:
+    """Shorten oversized text to head + tail lines with an explicit cut note."""
+    if len(text) <= max_chars:
+        return text
+
+    lines = text.splitlines()
+    keep_budget = max(200, max_chars - 120)
+    head_budget = keep_budget // 2
+    tail_budget = keep_budget - head_budget
+
+    head_lines: list[str] = []
+    used = 0
+    for ln in lines:
+        if used + len(ln) + 1 > head_budget:
+            break
+        head_lines.append(ln)
+        used += len(ln) + 1
+
+    tail_lines: list[str] = []
+    used = 0
+    for ln in reversed(lines[len(head_lines) :]):
+        if used + len(ln) + 1 > tail_budget:
+            break
+        tail_lines.append(ln)
+        used += len(ln) + 1
+    tail_lines.reverse()
+
+    if not head_lines and not tail_lines:
+        cut_chars = len(text) - keep_budget
+        return (
+            text[:head_budget]
+            + f"\n... [{cut_chars:,} characters cut; rerun the command to see them] ...\n"
+            + text[-tail_budget:]
+        )
+
+    kept_lines = len(head_lines) + len(tail_lines)
+    cut_lines = max(0, len(lines) - kept_lines)
+    kept_chars = sum(len(x) for x in head_lines) + sum(len(x) for x in tail_lines)
+    cut_chars = max(0, len(text) - kept_chars)
+    note = (
+        f"... [{cut_lines:,} lines / {cut_chars:,} characters cut; "
+        "rerun the command to see them] ..."
+    )
+    return "\n".join([*head_lines, note, *tail_lines])
+
+
+def shorten_tool_outputs(
+    messages: list[TranscriptMessage],
+    *,
+    max_tokens: int,
+    overhead_tokens: int = DEFAULT_OVERHEAD_TOKENS,
+    older_limit_chars: int = OLDER_TOOL_RESULT_MAX_CHARS,
+    latest_limit_chars: int = LATEST_TOOL_RESULT_MAX_CHARS,
+    force: bool = False,
+) -> list[TranscriptMessage]:
+    """Shorten oversized ToolResultItems (oldest & largest first), preserving call IDs.
+
+    When force=True (explicit /compact), applies per-result caps even if total history fits.
+    """
+    positions: list[tuple[int, int, int]] = []
+    for mi, msg in enumerate(messages):
+        if msg.role != "request":
+            continue
+        for pi, part in enumerate(msg.parts):
+            if isinstance(part, ToolResultItem):
+                positions.append((mi, pi, len(str(part.content))))
+
+    if not positions:
+        return list(messages)
+
+    latest_pos = (positions[-1][0], positions[-1][1])
+    older_candidates = [
+        (mi, pi, ln)
+        for (mi, pi, ln) in positions
+        if (mi, pi) != latest_pos and ln > older_limit_chars
+    ]
+    older_candidates.sort(key=lambda item: (item[0], -item[2]))
+
+    latest_candidates = [
+        (mi, pi, ln)
+        for (mi, pi, ln) in positions
+        if (mi, pi) == latest_pos and ln > latest_limit_chars
+    ]
+
+    result = list(messages)
+    for mi, pi, _ in [*older_candidates, *latest_candidates]:
+        if (
+            not force
+            and estimate_tokens(result, overhead_tokens=overhead_tokens) <= max_tokens
+        ):
+            break
+        msg = result[mi]
+        part = msg.parts[pi]
+        if not isinstance(part, ToolResultItem):
+            continue
+        limit = latest_limit_chars if (mi, pi) == latest_pos else older_limit_chars
+        shortened = shorten_text_head_tail(str(part.content), limit)
+        new_part = dataclasses.replace(part, content=shortened)
+        new_parts = list(msg.parts)
+        new_parts[pi] = new_part
+        result[mi] = dataclasses.replace(msg, parts=new_parts)
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Core compaction (Steps 0, 1, 2, 3)
+# ---------------------------------------------------------------------------
+
+
+def _summarize_step_entries(messages: list[TranscriptMessage]) -> list[str]:
+    """Convert non-user-prompt messages into concise step lines."""
     lines: list[str] = []
     for msg in messages:
         for part in msg.parts:
-            if isinstance(part, UserPromptPart):
-                snippet = str(part.content).strip().splitlines()[0][:160]
-                lines.append(f"- [user] {snippet}")
-            elif isinstance(part, ToolCallPart):
+            if isinstance(part, ToolCallItem):
                 args_str = str(part.args).replace("\n", " ")[:140]
                 lines.append(f"- [call] {part.tool_name}({args_str})")
-            elif isinstance(part, ToolReturnPart):
-                first_line = (
-                    str(part.content).strip().splitlines()[0][:140]
-                    if part.content
-                    else ""
-                )
+            elif isinstance(part, ToolResultItem):
+                raw = str(part.content).strip()
+                first_line = raw.splitlines()[0][:140] if raw else ""
                 lines.append(f"  -> [result:{part.tool_name}] {first_line}")
-            elif isinstance(part, TextPart):
-                snippet = (
-                    part.content.strip().splitlines()[0][:160]
-                    if part.content.strip()
-                    else ""
-                )
+            elif isinstance(part, TextItem) and msg.role == "response":
+                raw = part.content.strip()
+                snippet = raw.splitlines()[0][:160] if raw else ""
                 if snippet:
                     lines.append(f"- [assistant] {snippet}")
-
-    digest = "\n".join(lines)
-    if len(digest) > MAX_DIGEST_CHARS:
-        digest = "... [earlier steps omitted]\n" + digest[-MAX_DIGEST_CHARS:]
-    return digest
+    return lines
 
 
-def _extract_first_prompt(msg: ModelMessage) -> str:
-    """Extract the original user goal from messages[0], stripping prior compaction wrappers."""
-    chunks = [str(p.content) for p in msg.parts if isinstance(p, UserPromptPart)]
-    raw = "\n".join(chunks).strip()
-    if COMPACT_HEADER in raw:
-        raw = raw.split(COMPACT_HEADER, 1)[0].strip()
-    if raw.startswith(PINNED_HEADER):
-        parts = raw.split("\n\n", 1)
-        raw = parts[1].strip() if len(parts) > 1 else ""
-    return raw
+def _extract_user_prompts(messages: list[TranscriptMessage]) -> list[str]:
+    prompts: list[str] = []
+    for msg in messages:
+        if msg.role != "request":
+            continue
+        for part in msg.parts:
+            if isinstance(part, TextItem):
+                text = str(part.content).strip()
+                if text and not _is_summary_block(text):
+                    prompts.append(text)
+    return prompts
 
 
 def compact_messages(
-    messages: list[ModelMessage],
+    messages: list[TranscriptMessage],
     *,
     keep_recent: int = DEFAULT_KEEP_RECENT,
-) -> list[ModelMessage]:
-    """Compact older turns while preserving pinned '!PIN ->' rules, goal, and recent tool pairs."""
-    if len(messages) <= keep_recent + 2:
+) -> list[TranscriptMessage]:
+    """Compact older turns into a structured summary block while preserving rules, goals, and recent pairs."""
+    if not messages:
         return messages
 
-    # Choose split_idx so messages[split_idx] is a ModelResponse (never an orphaned ToolReturnPart)
+    first_text = ""
+    if messages[0].role == "request":
+        first_text = "\n".join(
+            str(p.content) for p in messages[0].parts if isinstance(p, TextItem)
+        ).strip()
+    prev_summary = parse_summary_block(first_text)
+
+    # Choose split_idx so messages[split_idx] is a response (never an orphaned ToolResultItem)
+    if len(messages) <= keep_recent + 1:
+        return messages
+
     split_idx = len(messages) - keep_recent
-    while split_idx > 1 and not isinstance(messages[split_idx], ModelResponse):
+    while split_idx > 1 and messages[split_idx].role != "response":
         split_idx -= 1
 
     if split_idx <= 1:
         return messages
 
-    pinned = extract_pinned_instructions(messages)
-    original_goal = _extract_first_prompt(messages[0])
-    digest = _summarize_middle(messages[1:split_idx])
+    middle = messages[1:split_idx]
+    kept_recent = messages[split_idx:]
 
-    sections: list[str] = []
-    if pinned:
-        pinned_lines = "\n".join(f"- {PIN_KEYWORD} -> {rule}" for rule in pinned)
-        sections.append(f"{PINNED_HEADER}\n{pinned_lines}")
-    if original_goal:
-        sections.append(original_goal)
-    sections.append(
-        f"{COMPACT_HEADER} summary of {split_idx - 1} earlier messages]\n{digest}"
+    # 1. Start from previous summary block (or create fresh sections from messages[0])
+    if prev_summary is not None:
+        sections = SummarySections(
+            pinned_rules=list(prev_summary.pinned_rules),
+            original_goal=prev_summary.original_goal,
+            current_task=prev_summary.current_task,
+            earlier_requests=list(prev_summary.earlier_requests),
+            files_changed=list(prev_summary.files_changed),
+            commands_run=list(prev_summary.commands_run),
+            check_results=dict(prev_summary.check_results),
+            open_errors=list(prev_summary.open_errors),
+            history_entries=list(prev_summary.history_entries),
+        )
+    else:
+        sections = SummarySections(original_goal=first_text)
+
+    # 2. Refresh pinned rules from user prompts across the entire conversation
+    sections.pinned_rules = extract_pinned_instructions(messages)
+
+    # 3. Incorporate user prompts from the newly compacted middle slice (Item 2)
+    middle_prompts = _extract_user_prompts(middle)
+    recent_has_user_prompt = bool(_extract_user_prompts(kept_recent))
+
+    for prompt in middle_prompts:
+        if prompt == sections.original_goal:
+            continue
+        if (
+            sections.current_task
+            and sections.current_task != prompt
+            and sections.current_task not in sections.earlier_requests
+        ):
+            sections.earlier_requests.append(sections.current_task)
+        sections.current_task = prompt
+
+    # If the latest prompt is still inside kept_recent, move current_task into earlier_requests
+    if recent_has_user_prompt and sections.current_task:
+        if (
+            sections.current_task != sections.original_goal
+            and sections.current_task not in sections.earlier_requests
+        ):
+            sections.earlier_requests.append(sections.current_task)
+        sections.current_task = ""
+
+    # 4. Update Working State (files changed, commands + exit codes, tests, errors)
+    _update_working_state(sections, middle)
+
+    # 5. Append newly compacted tool/assistant steps to history_entries (Item 1)
+    sections.history_entries.extend(_summarize_step_entries(middle))
+
+    compacted_head = TranscriptMessage(
+        role="request",
+        parts=[TextItem(content=render_summary_block(sections))],
     )
-
-    compacted_head = ModelRequest(parts=[UserPromptPart(content="\n\n".join(sections))])
-    return [compacted_head, *messages[split_idx:]]
+    return [compacted_head, *kept_recent]
 
 
-def maybe_compact(
-    messages: list[ModelMessage],
+def _mark_stale(err: str) -> str:
+    return err if err.startswith("[may be stale] ") else f"[may be stale] {err}"
+
+
+def _update_working_state(
+    sections: SummarySections, messages: list[TranscriptMessage]
+) -> None:
+    """Extract files changed, commands run with exit codes, test status, and errors."""
+    # Errors carried over from earlier compactions may already be resolved
+    sections.open_errors = [_mark_stale(e) for e in sections.open_errors]
+
+    calls_by_id: dict[str, tuple[str, Any]] = {}
+    for msg in messages:
+        for part in msg.parts:
+            if isinstance(part, ToolCallItem):
+                calls_by_id[part.tool_call_id] = (part.tool_name, part.args)
+                if part.tool_name in FILE_MUTATION_TOOLS:
+                    args = part.args if isinstance(part.args, dict) else {}
+                    path = str(args.get("path", "")).strip()
+                    if path and path not in sections.files_changed:
+                        sections.files_changed.append(path)
+            elif isinstance(part, ToolResultItem):
+                output = str(part.content).strip()
+                call_info = calls_by_id.get(part.tool_call_id)
+                if part.tool_name == "run_bash":
+                    cmd_str = ""
+                    if call_info and isinstance(call_info[1], dict):
+                        raw_cmd = str(call_info[1].get("command", "")).strip()
+                        cmd_str = raw_cmd.splitlines()[0][:80] if raw_cmd else ""
+                    m = EXIT_CODE_RE.search(output)
+                    exit_code = int(m.group(1)) if m else None
+                    entry = (
+                        f"{cmd_str} (exit {exit_code})"
+                        if cmd_str and exit_code is not None
+                        else (cmd_str or f"run_bash (exit {exit_code})")
+                    )
+                    if entry and entry not in sections.commands_run:
+                        sections.commands_run.append(entry)
+                    tools = _detect_check_tools(cmd_str) if cmd_str else []
+                    if exit_code == 0 and cmd_str:
+                        # Clear any prior error from the exact same command
+                        sections.open_errors = [
+                            e
+                            for e in sections.open_errors
+                            if not _strip_error_prefixes(e).startswith(f"{cmd_str}:")
+                        ]
+                    if tools:
+                        if exit_code == 0:
+                            for tool in tools:
+                                sections.check_results[tool] = "passed"
+                            # Clear errors once EVERY tool in their stored tag currently shows 'passed'
+                            sections.open_errors = [
+                                e
+                                for e in sections.open_errors
+                                if not (
+                                    (etools := _extract_error_tools(e))
+                                    and all(
+                                        sections.check_results.get(t) == "passed"
+                                        for t in etools
+                                    )
+                                )
+                            ]
+                        elif exit_code is not None:
+                            status = (
+                                "failed (chained)"
+                                if len(tools) > 1
+                                else f"failed (exit {exit_code})"
+                            )
+                            for tool in tools:
+                                sections.check_results[tool] = status
+                    if exit_code is not None and exit_code != 0:
+                        err_lines = [
+                            ln.strip()
+                            for ln in output.splitlines()
+                            if ln.strip()
+                            and not ln.startswith(
+                                ("exit_code:", "--- stdout", "--- stderr")
+                            )
+                        ]
+                        snippet = (
+                            err_lines[-1][:120] if err_lines else f"exit {exit_code}"
+                        )
+                        err_body = f"{cmd_str or 'run_bash'}: {snippet}"
+                        err_entry = _format_error_with_tools(tools, err_body)
+                        if err_entry not in sections.open_errors:
+                            sections.open_errors.append(err_entry)
+                elif output.startswith("Error:") or "Diagnostics:" in output:
+                    first_err = output.splitlines()[0][:120]
+                    err_entry = f"{part.tool_name}: {first_err}"
+                    if err_entry not in sections.open_errors:
+                        sections.open_errors.append(err_entry)
+
+
+def compute_token_scale(
+    messages: list[TranscriptMessage],
+    *,
+    overhead_tokens: int = 0,
+    actual_input_tokens: int | None = None,
+) -> float:
+    """Compute multiplier from heuristic message tokens to real provider tokens (capped at 3x)."""
+    if not actual_input_tokens or not messages:
+        return 1.0
+    raw_msg_tokens = estimate_tokens(messages, overhead_tokens=0)
+    if raw_msg_tokens <= 0:
+        return 1.0
+    adjusted_actual = max(0, actual_input_tokens - overhead_tokens)
+    return min(MAX_TOKEN_SCALE, max(1.0, adjusted_actual / raw_msg_tokens))
+
+
+def estimate_scaled_tokens(
+    messages: list[TranscriptMessage],
+    *,
+    overhead_tokens: int = 0,
+    scale: float = 1.0,
+) -> int:
+    """Estimate message tokens scaled by `scale`, plus unscaled fixed `overhead_tokens`."""
+    if not messages:
+        return 0
+    raw = estimate_tokens(messages, overhead_tokens=0)
+    return int(raw * scale) + overhead_tokens
+
+
+@dataclass
+class CompactionReport:
+    """Per-stage breakdown and summary metadata returned by maybe_compact_with_report."""
+
+    did_compact: bool = False
+    decision_tokens: int = 0
+    decision_source: str = "estimate"
+    tokens_before: int = 0
+    tokens_after: int = 0
+    stages: list[dict[str, Any]] = field(default_factory=list)
+    summary_sha256: str = ""
+    summary_chars: int = 0
+
+
+def maybe_compact_with_report(
+    messages: list[TranscriptMessage],
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     keep_recent: int = DEFAULT_KEEP_RECENT,
-) -> tuple[list[ModelMessage], bool]:
-    """Compact messages if estimated tokens exceed max_tokens. Returns (messages, did_compact)."""
-    if estimate_tokens(messages) <= max_tokens:
-        return messages, False
-    compacted = compact_messages(messages, keep_recent=keep_recent)
-    return compacted, len(compacted) < len(messages)
+    overhead_tokens: int = DEFAULT_OVERHEAD_TOKENS,
+    actual_input_tokens: int | None = None,
+) -> tuple[list[TranscriptMessage], CompactionReport]:
+    """Shorten oversized tool outputs and compact history if over max_tokens, returning stage stats."""
+    raw_est = estimate_tokens(messages, overhead_tokens=overhead_tokens)
+    scale = compute_token_scale(
+        messages,
+        overhead_tokens=overhead_tokens,
+        actual_input_tokens=actual_input_tokens,
+    )
+    raw_msg = estimate_tokens(messages, overhead_tokens=0)
+    decision_source = (
+        "real"
+        if actual_input_tokens is not None and actual_input_tokens > raw_est
+        else "estimate"
+    )
+    decision_tokens = (
+        actual_input_tokens
+        if decision_source == "real" and actual_input_tokens is not None
+        else estimate_scaled_tokens(
+            messages, overhead_tokens=overhead_tokens, scale=scale
+        )
+    )
+    # When a fresh real count exceeds max_tokens by >3x the heuristic, use the uncapped
+    # ratio for cutting decisions so compaction never stalls with did_compact=False.
+    active_scale = scale
+    if decision_source == "real" and decision_tokens > max_tokens and raw_msg > 0:
+        active_scale = max(scale, max(0, decision_tokens - overhead_tokens) / raw_msg)
+
+    def _scaled(msgs: list[TranscriptMessage]) -> int:
+        return estimate_scaled_tokens(
+            msgs, overhead_tokens=overhead_tokens, scale=active_scale
+        )
+
+    effective_before = _scaled(messages)
+    if effective_before <= max_tokens and decision_tokens <= max_tokens:
+        return messages, CompactionReport(
+            did_compact=False,
+            decision_tokens=decision_tokens,
+            decision_source=decision_source,
+            tokens_before=effective_before,
+            tokens_after=effective_before,
+        )
+
+    stages: list[dict[str, Any]] = []
+    candidate = messages
+
+    # Step A: Shorten oversized tool outputs first (using unscaled message budget)
+    before_shorten = _scaled(candidate)
+    msg_budget = max(1, int(max(1, max_tokens - overhead_tokens) / active_scale))
+    shortened = shorten_tool_outputs(
+        candidate,
+        max_tokens=msg_budget + overhead_tokens,
+        overhead_tokens=overhead_tokens,
+    )
+    after_shorten = _scaled(shortened)
+    if after_shorten < before_shorten:
+        stages.append(
+            {
+                "stage": "shorten_tool_outputs",
+                "tokens_saved": before_shorten - after_shorten,
+            }
+        )
+        candidate = shortened
+
+    # Step B: If still over limit, progressively reduce keep_recent (e.g. 8 -> 4 -> 2)
+    if _scaled(candidate) > max_tokens:
+        steps = [k for k in (keep_recent, 4, 2) if k <= keep_recent]
+        if not steps:
+            steps = [keep_recent]
+        for k in steps:
+            before_step = _scaled(candidate)
+            compacted = compact_messages(candidate, keep_recent=k)
+            after_step = _scaled(compacted)
+            if after_step < before_step:
+                stages.append(
+                    {
+                        "stage": f"compact_keep_{k}",
+                        "tokens_saved": before_step - after_step,
+                    }
+                )
+                candidate = compacted
+            if _scaled(candidate) <= max_tokens:
+                break
+
+    effective_after = _scaled(candidate)
+    meaningful_drop = effective_before > 0 and effective_after <= effective_before * (
+        1.0 - MIN_COMPACTION_REDUCTION_RATIO
+    )
+    now_fits = effective_after <= max_tokens and effective_before > max_tokens
+    did_compact = meaningful_drop or now_fits
+
+    summary_sha256 = ""
+    summary_chars = 0
+    if did_compact and candidate and candidate[0].role == "request":
+        head_text = "\n".join(
+            str(p.content) for p in candidate[0].parts if isinstance(p, TextItem)
+        )
+        if _is_summary_block(head_text):
+            summary_chars = len(head_text)
+            summary_sha256 = hashlib.sha256(head_text.encode("utf-8")).hexdigest()[:16]
+
+    report = CompactionReport(
+        did_compact=did_compact,
+        decision_tokens=decision_tokens,
+        decision_source=decision_source,
+        tokens_before=effective_before,
+        tokens_after=effective_after if did_compact else effective_before,
+        stages=stages if did_compact else [],
+        summary_sha256=summary_sha256,
+        summary_chars=summary_chars,
+    )
+    return (candidate, report) if did_compact else (messages, report)
+
+
+def maybe_compact(
+    messages: list[TranscriptMessage],
+    *,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    keep_recent: int = DEFAULT_KEEP_RECENT,
+    overhead_tokens: int = DEFAULT_OVERHEAD_TOKENS,
+    actual_input_tokens: int | None = None,
+) -> tuple[list[TranscriptMessage], bool]:
+    """Shorten oversized tool outputs and compact history if over max_tokens."""
+    result, report = maybe_compact_with_report(
+        messages,
+        max_tokens=max_tokens,
+        keep_recent=keep_recent,
+        overhead_tokens=overhead_tokens,
+        actual_input_tokens=actual_input_tokens,
+    )
+    return result, report.did_compact

@@ -38,6 +38,7 @@ class TraceAnalysis(BaseModel):
     tool_calls: int
     tool_counts: dict[str, int] = Field(default_factory=dict)
     compactions: int = 0
+    compaction_stages: dict[str, int] = Field(default_factory=dict)
     errors: list[str] = Field(default_factory=list)
     failure_kind: str = "ok"
     final_reply: str = ""
@@ -61,6 +62,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     prompt = ""
     agent_name = ""
     tool_counts: Counter[str] = Counter()
+    compaction_stages: Counter[str] = Counter()
     errors: list[str] = []
     compactions = 0
     final_reply = ""
@@ -75,6 +77,9 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
             tool_counts[str(ev.get("tool_name", "unknown"))] += 1
         elif et == "ContextCompacted":
             compactions += 1
+            for stage_entry in ev.get("stages") or []:
+                if isinstance(stage_entry, dict) and stage_entry.get("stage"):
+                    compaction_stages[str(stage_entry["stage"])] += 1
         elif et in {"ToolCallFinished", "RunError", "AssistantReply"}:
             in_tok = max(in_tok, int(ev.get("input_tokens", 0) or 0))
             out_tok = max(out_tok, int(ev.get("output_tokens", 0) or 0))
@@ -99,6 +104,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         tool_calls=sum(tool_counts.values()),
         tool_counts=dict(tool_counts),
         compactions=compactions,
+        compaction_stages=dict(compaction_stages),
         errors=errors,
         failure_kind=failure_kind,
         final_reply=final_reply,

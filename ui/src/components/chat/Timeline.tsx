@@ -6,6 +6,7 @@ import {
   CircleSlash,
   Loader2,
   Package,
+  Pin,
   Workflow,
   X,
 } from "lucide-react";
@@ -275,13 +276,31 @@ export function TimelineCard({ item }: { item: TimelineItem }) {
       return <AssistantCard item={item} />;
     case "error":
       return <ErrorCard item={item} />;
-    case "compaction":
+    case "compaction": {
+      const stageSummary =
+        item.stages && item.stages.length > 0
+          ? ` · ${item.stages.map((s) => `${s.stage} (-${formatTokens(s.tokens_saved)})`).join(", ")}`
+          : "";
       return (
         <Pill className="border-compact/40 bg-compact/10 text-compact">
           <Package className="size-3" />
-          Context compacted: {item.before_messages} → {item.after_messages} msgs (~
-          {formatTokens(item.tokens_before)} → ~{formatTokens(item.tokens_after)} tokens) · Pinned
-          rules preserved
+          Context compacted{item.decision_source ? ` (${item.decision_source})` : ""}:{" "}
+          {item.before_messages} → {item.after_messages} msgs (~{formatTokens(item.tokens_before)} →
+          ~{formatTokens(item.tokens_after)} tokens){stageSummary} · Pinned rules preserved
+        </Pill>
+      );
+    }
+    case "pin":
+      return (
+        <Pill className="border-warning/40 bg-warning/10 text-warning">
+          <Pin className="size-3" />
+          Pinned: {item.rules.join(" · ")}
+          {item.dropped && item.dropped.length > 0 && (
+            <span className="text-muted-foreground">
+              {" "}
+              (limit reached; dropped: {item.dropped.join(", ")})
+            </span>
+          )}
         </Pill>
       );
     case "model_switch":

@@ -11,6 +11,7 @@ from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
+    RulePinned,
     RunError,
     ToolCallFinished,
     ToolCallStarted,
@@ -98,8 +99,16 @@ async def run_tui(
             continue
         if user_input == "/compact":
             before, after = runner.compact_now()
+            rep = runner.last_compaction_report
+            stage_note = (
+                " ["
+                + ", ".join(f"{s['stage']}: -{s['tokens_saved']:,}" for s in rep.stages)
+                + "]"
+                if rep and rep.stages
+                else ""
+            )
             console.print(
-                f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens.[/magenta]"
+                f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens{stage_note}.[/magenta]"
             )
             continue
         if user_input.startswith("/model"):
@@ -122,6 +131,23 @@ async def run_tui(
             console.print(
                 f"[cyan]Switched model to '{new_spec}' — history preserved{note}.[/cyan]"
             )
+            if runner.agent.last_compaction is not None:
+                before_m, after_m, before_t, after_t = runner.agent.last_compaction
+                rep = runner.agent.last_compaction_report
+                stage_note = (
+                    " ["
+                    + ", ".join(
+                        f"{s['stage']}: -{s['tokens_saved']:,}" for s in rep.stages
+                    )
+                    + "]"
+                    if rep and rep.stages
+                    else ""
+                )
+                console.print(
+                    f"  [magenta]📦 Context compacted for '{new_spec}': "
+                    f"{before_m} -> {after_m} msgs "
+                    f"(~{before_t:,} -> ~{after_t:,} tokens){stage_note}[/magenta]"
+                )
             continue
         if user_input.startswith("/agent"):
             parts = user_input.split(maxsplit=1)
@@ -146,6 +172,8 @@ async def run_tui(
                 approver=approver,
                 sandbox=runner.agent.sandbox,
                 autonomous=False,
+                context_window=runner.agent.context_window,
+                max_context_tokens=runner.agent.max_context_tokens,
             )
             console.print(
                 f"[cyan]Switched active agent to '{new_name}' "
@@ -182,11 +210,27 @@ async def run_tui(
                         border_style="blue",
                     )
                 )
+            elif isinstance(event, RulePinned):
+                for rule in event.rules:
+                    console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
+                if event.dropped:
+                    console.print(
+                        f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
+                    )
             elif isinstance(event, ContextCompacted):
+                stage_note = (
+                    " ["
+                    + ", ".join(
+                        f"{s['stage']}: -{s['tokens_saved']:,}" for s in event.stages
+                    )
+                    + "]"
+                    if event.stages
+                    else ""
+                )
                 console.print(
-                    f"  [magenta]📦 Context compacted: "
+                    f"  [magenta]📦 Context compacted ({event.decision_source}): "
                     f"{event.before_messages} -> {event.after_messages} msgs "
-                    f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens)[/magenta]"
+                    f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
                 )
             elif isinstance(event, RunError):
                 console.print(f"[bold red]Error:[/bold red] {event.message}")

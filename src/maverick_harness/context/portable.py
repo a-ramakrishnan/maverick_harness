@@ -1,13 +1,11 @@
 import dataclasses
 
-from pydantic_ai.messages import (
-    ModelMessage,
-    ModelRequest,
-    ModelResponse,
-    ModelResponsePart,
-    TextPart,
-    ThinkingPart,
-    ToolCallPart,
+from maverick_harness.context.transcript import (
+    TextItem,
+    ThinkingItem,
+    ToolCallItem,
+    TranscriptMessage,
+    TranscriptPart,
 )
 
 
@@ -19,30 +17,30 @@ def provider_of(model_spec: str) -> str:
 
 
 def sanitize_history_for_model_switch(
-    messages: list[ModelMessage],
-) -> tuple[list[ModelMessage], int]:
+    messages: list[TranscriptMessage],
+) -> tuple[list[TranscriptMessage], int]:
     """Strip provider-specific thinking/vendor metadata for safe model switching.
 
-    Preserves all ModelRequest parts verbatim (including ToolReturnPart.outcome,
-    retry, metadata, and timestamp), strips ThinkingPart blocks, and clears
-    provider_name/provider_details/id/provider_response_id on responses.
+    Preserves all request parts verbatim (including tool return outcomes, retries,
+    and metadata), strips ThinkingItem blocks, and clears provider_name /
+    provider_details / id on response parts and response envelopes.
 
     Returns (sanitized_messages, stripped_parts_count).
     """
-    cleaned: list[ModelMessage] = []
+    cleaned: list[TranscriptMessage] = []
     stripped_count = 0
 
     for msg in messages:
-        if isinstance(msg, ModelRequest):
+        if msg.role == "request":
             if msg.parts:
-                cleaned.append(ModelRequest(parts=list(msg.parts)))
-        elif isinstance(msg, ModelResponse):
-            resp_parts: list[ModelResponsePart] = []
+                cleaned.append(TranscriptMessage(role="request", parts=list(msg.parts)))
+        elif msg.role == "response":
+            resp_parts: list[TranscriptPart] = []
             for part in msg.parts:
-                if isinstance(part, ThinkingPart):
+                if isinstance(part, ThinkingItem):
                     stripped_count += 1
                     continue
-                if isinstance(part, (TextPart, ToolCallPart)):
+                if isinstance(part, (TextItem, ToolCallItem)):
                     resp_parts.append(
                         dataclasses.replace(
                             part,
@@ -54,6 +52,6 @@ def sanitize_history_for_model_switch(
                 else:
                     resp_parts.append(part)
             if resp_parts:
-                cleaned.append(ModelResponse(parts=resp_parts))
+                cleaned.append(TranscriptMessage(role="response", parts=resp_parts))
 
     return cleaned, stripped_count

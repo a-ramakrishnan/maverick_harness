@@ -30,6 +30,8 @@ class SwarmTask(BaseModel):
     agent_name: str = "explore"
     model_spec: str | None = None
     max_steps: int | None = None
+    context_window: int | None = None
+    max_context_tokens: int | None = None
 
     @field_validator("id")
     @classmethod
@@ -119,6 +121,7 @@ class SwarmRunner:
         container_mode: bool = False,
         read_only: bool = False,
         max_steps_override: int | None = None,
+        context_window_override: int | None = None,
         sandbox_type: Literal["local", "docker"] = "local",
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         traces_dir: Path | None = None,
@@ -130,6 +133,7 @@ class SwarmRunner:
         self.container_mode = container_mode
         self.read_only = read_only
         self.max_steps_override = max_steps_override
+        self.context_window_override = context_window_override
         self.sandbox_type = sandbox_type
         self.docker_image = docker_image
         self.traces_dir = traces_dir
@@ -176,7 +180,16 @@ class SwarmRunner:
             agent: CodingAgent | None = None
             try:
                 agent = self._agent_factory(task)
-                runner = HarnessRunner(agent)
+                effective_window = (
+                    task.context_window
+                    if task.context_window is not None
+                    else self.context_window_override
+                )
+                runner = HarnessRunner(
+                    agent,
+                    max_context_tokens=task.max_context_tokens,
+                    context_window=effective_window,
+                )
 
                 reply: AssistantReply | None = None
                 errors: list[str] = []

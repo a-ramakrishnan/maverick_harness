@@ -19,6 +19,10 @@ from pydantic_ai.models.openai import OpenAIChatModel
 
 import maverick_harness.agents.delegate as delegate_mod
 from maverick_harness.agent.factory import create_model
+from maverick_harness.agent.pydantic_adapter import (
+    from_pydantic_messages,
+    to_pydantic_messages,
+)
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.context.portable import sanitize_history_for_model_switch
 from maverick_harness.harness.events import AssistantReply, TurnStarted
@@ -80,7 +84,10 @@ def test_sanitize_history_strips_thinking_and_preserves_retried_tool_returns() -
         ),
     ]
 
-    cleaned, stripped = sanitize_history_for_model_switch(history)
+    cleaned_t, stripped = sanitize_history_for_model_switch(
+        from_pydantic_messages(history)
+    )
+    cleaned = to_pydantic_messages(cleaned_t)
     assert stripped == 2
     assert len(cleaned) == 4
     assert all(not isinstance(p, ThinkingPart) for msg in cleaned for p in msg.parts)

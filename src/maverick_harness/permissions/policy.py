@@ -1,4 +1,5 @@
 import re
+import shlex
 from enum import StrEnum
 from typing import Any
 
@@ -18,11 +19,9 @@ READ_ONLY_TOOL_NAMES = {
     "load_skill",
 }
 
+# Defense-in-depth denylist only. Pattern matching cannot stop every dangerous
+# shell command; real protection comes from interactive approvals and Docker.
 ALWAYS_DENY_BASH_PATTERNS = [
-    (
-        re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(/|~|\$HOME|\*)(?:\s|$)"),
-        "destructive recursive rm",
-    ),
     (re.compile(r"\b(mkfs|dd\s+if=|shutdown|reboot)\b"), "destructive system command"),
     (re.compile(r":\(\)\s*\{\s*:\|:&\s*\};:"), "fork bomb"),
 ]
@@ -34,6 +33,88 @@ HOST_ONLY_DENY_BASH_PATTERNS = [
         "piping remote script directly into shell",
     ),
 ]
+
+_SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;\n|])")
+_DANGEROUS_RM_TARGETS = frozenset(
+    {
+        "/",
+        "/*",
+        "~",
+        "~/",
+        "~/*",
+        "$HOME",
+        "${HOME}",
+        "$HOME/",
+        "${HOME}/",
+        ".",
+        "..",
+        "*",
+    }
+)
+
+
+def _has_destructive_rm(command: str) -> bool:
+    """Detect recursive+force rm targeting root, home, or wildcard paths regardless of flag order."""
+    for segment in _SHELL_SPLIT_RE.split(command):
+        segment = segment.strip()
+        if not segment:
+            continue
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            tokens = segment.split()
+        if not tokens:
+            continue
+
+        # Skip leading env assignments or command/sudo wrappers
+        idx = 0
+        while idx < len(tokens) and (
+            tokens[idx] in {"sudo", "command", "env"} or "=" in tokens[idx]
+        ):
+            idx += 1
+        if idx >= len(tokens):
+            continue
+
+        cmd = tokens[idx].rsplit("/", 1)[-1]
+        if cmd != "rm":
+            continue
+
+        has_recursive = False
+        has_force = False
+        targets: list[str] = []
+        end_of_flags = False
+
+        for tok in tokens[idx + 1 :]:
+            if end_of_flags:
+                targets.append(tok)
+                continue
+            if tok == "--":
+                end_of_flags = True
+                continue
+            if tok.startswith("--"):
+                if tok == "--recursive":
+                    has_recursive = True
+                elif tok == "--force":
+                    has_force = True
+            elif tok.startswith("-") and len(tok) > 1:
+                flags = tok[1:]
+                if "r" in flags or "R" in flags:
+                    has_recursive = True
+                if "f" in flags:
+                    has_force = True
+            else:
+                targets.append(tok)
+
+        if has_recursive and has_force:
+            for target in targets:
+                norm = (
+                    target.rstrip("/")
+                    if target not in {"/", "~/", "$HOME/", "${HOME}/"}
+                    else target
+                )
+                if target in _DANGEROUS_RM_TARGETS or norm in _DANGEROUS_RM_TARGETS:
+                    return True
+    return False
 
 
 class PermissionPolicy:
@@ -56,9 +137,14 @@ class PermissionPolicy:
 
     def evaluate(self, tool_name: str, args: dict[str, Any]) -> tuple[Decision, str]:
         """Return (Decision, reason) for a proposed tool call."""
-        # 1. Hard deny checks run FIRST (even when auto_approve=True)
+        # 1. Hard deny checks run FIRST (defense-in-depth, even when auto_approve=True)
         if tool_name == "run_bash":
             command = str(args.get("command", ""))
+            if _has_destructive_rm(command):
+                return (
+                    Decision.DENY,
+                    "Blocked dangerous shell command (destructive recursive rm).",
+                )
             patterns = (
                 ALWAYS_DENY_BASH_PATTERNS
                 if self.container_mode

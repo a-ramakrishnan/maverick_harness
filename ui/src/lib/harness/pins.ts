@@ -21,8 +21,15 @@ export function extractPins(prompt: string): string[] {
 export function collectPins(events: readonly TimelineEntry[]): string[] {
   const pins: string[] = [];
   for (const ev of events) {
-    if (ev.event_type !== "TurnStarted") continue;
-    for (const rule of extractPins(ev.prompt)) if (!pins.includes(rule)) pins.push(rule);
+    const found =
+      ev.event_type === "RulePinned"
+        ? ev.rules
+        : ev.event_type === "TurnStarted"
+          ? extractPins(ev.prompt)
+          : [];
+    for (const rule of found) {
+      if (!pins.includes(rule)) pins.push(rule);
+    }
   }
-  return pins;
+  return pins.slice(-20);
 }

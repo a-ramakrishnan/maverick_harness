@@ -6,7 +6,7 @@
     <title>Mel Harness — Model-Switchable Coding Agent Harness</title>
     <meta
       name="description"
-      content="A domain-agnostic coding agent harness with live mid-session model switching, secured local Control Plane API, React workspace UI, and verified Terminal-Bench results."
+      content="A domain-agnostic coding agent harness with live mid-session model switching, secured local Control Plane API, React workspace UI, and Terminal-Bench pilot runs."
     />
     <style>
       :root {
@@ -322,27 +322,30 @@
       </section>
 
       <section id="benchmarks">
-        <h2>Verified Terminal-Bench Results</h2>
+        <h2>Terminal-Bench Pilot Runs</h2>
+        <p style="color: var(--muted); font-size: 0.9rem; margin: -8px 0 18px;">
+          Small-sample pilot runs on <code>v1.0-terminal-bench</code> via Harbor (full-suite evaluation pending).
+        </p>
         <div class="grid">
           <div class="card">
-            <div class="metric">80.0%</div>
-            <div class="metric-label">Terminal-Bench 2.0 (4/5)</div>
+            <div class="metric">4 / 5</div>
+            <div class="metric-label">Terminal-Bench 2.0 Pilot</div>
             <div class="metric-sub">
-              <code>openai/gpt-6.1-terra</code> · Docker · 100% of non-refused tasks
+              <code>openai/gpt-6.1-terra</code> · Docker · 5-task sample (1 policy refusal)
             </div>
           </div>
           <div class="card">
-            <div class="metric">55.6%</div>
-            <div class="metric-label">Terminal-Bench 4.1 (5/9)</div>
+            <div class="metric">5 / 9</div>
+            <div class="metric-label">Terminal-Bench 4.1 Pilot</div>
             <div class="metric-sub">
               <code>openai/gpt-6.2-sol</code> · Modal · H100 GPU <code>fp8-rmsnorm-gemm</code> passed in 28 steps
             </div>
           </div>
           <div class="card">
-            <div class="metric">97.2%</div>
-            <div class="metric-label">Prompt Cache Hit Rate</div>
+            <div class="metric">10 / 10</div>
+            <div class="metric-label">Valid ATIF-v1.8 Trajectories</div>
             <div class="metric-sub">
-              10/10 valid <code>ATIF-v1.8</code> Harbor trajectories exported automatically
+              97.2% prompt cache hit rate across the 4.1 pilot run
             </div>
           </div>
         </div>

@@ -1,4 +1,6 @@
-from pydantic import BaseModel
+from typing import Any
+
+from pydantic import BaseModel, Field
 
 
 class TurnStarted(BaseModel):
@@ -7,6 +9,13 @@ class TurnStarted(BaseModel):
     prompt: str
     agent_name: str = "build"
     model_spec: str = ""
+
+
+class RulePinned(BaseModel):
+    """Emitted when the user pins one or more '!PIN ->' rules."""
+
+    rules: list[str]
+    dropped: list[str] = []
 
 
 class ToolCallStarted(BaseModel):
@@ -42,6 +51,11 @@ class ContextCompacted(BaseModel):
     after_messages: int
     tokens_before: int
     tokens_after: int
+    stages: list[dict[str, Any]] = Field(default_factory=list)
+    decision_tokens: int = 0
+    decision_source: str = "estimate"
+    summary_sha256: str = ""
+    summary_chars: int = 0
 
 
 class RunError(BaseModel):
@@ -54,6 +68,7 @@ class RunError(BaseModel):
 
 HarnessEvent = (
     TurnStarted
+    | RulePinned
     | ToolCallStarted
     | ToolCallFinished
     | AssistantReply
