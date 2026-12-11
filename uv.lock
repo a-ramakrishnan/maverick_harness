@@ -203,6 +203,25 @@ wheels = [
 ]
 
 [[package]]
+name = "anthropic"
+version = "2.20.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "docstring-parser" },
+    { name = "httpx2" },
+    { name = "jiter" },
+    { name = "opentelemetry-api" },
+    { name = "pydantic" },
+    { name = "sniffio" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/30/30/719b9a853c690db065999043646ad7e26bd45d5639ea2f17bb2c70393c54/anthropic-2.20.0.tar.gz", hash = "sha256:ccea8215a31c3bf5d81eb583c68a4017e1508cb605d2462f65a5cc41ea2d0281", size = 2336077, upload-time = "2026-12-10T18:10:40.079Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d7/e3/65da88f8df1e30b7089f6109f56277b88ab68c58eccfdcd0c784a9fec4b2/anthropic-2.20.0-py3-none-any.whl", hash = "sha256:0aeaf59a2136432f2eb56cb99c4567c0e3fb1f844f6a6809fa4b49ab562f88f9", size = 3068657, upload-time = "2026-12-10T18:10:38.574Z" },
+]
+
+[[package]]
 name = "anyio"
 version = "4.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1640,7 +1659,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "prompt-toolkit" },
     { name = "pydantic" },
-    { name = "pydantic-ai-slim", extra = ["openai", "openrouter"] },
+    { name = "pydantic-ai-slim", extra = ["anthropic", "openai", "openrouter"] },
     { name = "python-dotenv" },
     { name = "rich" },
     { name = "uvicorn" },
@@ -1665,7 +1684,7 @@ requires-dist = [
     { name = "harbor", extras = ["modal"], marker = "extra == 'bench'", specifier = ">=0.28.0" },
     { name = "prompt-toolkit", specifier = ">=3.0.53" },
     { name = "pydantic", specifier = ">=2.14.4" },
-    { name = "pydantic-ai-slim", extras = ["openai", "openrouter"], specifier = ">=2.71.0" },
+    { name = "pydantic-ai-slim", extras = ["openai", "openrouter", "anthropic"], specifier = ">=2.71.0" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "uvicorn", specifier = ">=0.55.0" },
@@ -2183,6 +2202,9 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+anthropic = [
+    { name = "anthropic" },
+]
 openai = [
     { name = "openai" },
     { name = "tiktoken" },

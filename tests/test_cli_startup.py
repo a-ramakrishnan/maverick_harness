@@ -714,6 +714,118 @@ def test_estimate_cost_usd_and_redacted_trace_replay_last(
     assert "100 in" in res.output
 
 
+def test_anthropic_provider_factory_startup_doctor_and_server_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic_ai.models.anthropic import AnthropicModel
+
+    from maverick_harness.agent.factory import (
+        DEFAULT_ANTHROPIC_MODEL,
+        create_model,
+        estimate_cost_usd,
+        list_available_models,
+    )
+
+    monkeypatch.setattr("maverick_harness.cli.load_harness_env", lambda: None)
+    monkeypatch.setattr("maverick_harness.agent.factory.load_harness_env", lambda: None)
+    monkeypatch.setattr("maverick_harness.cli.detect_local_ollama_models", list)
+    monkeypatch.setattr("maverick_harness.server.app.detect_local_ollama_models", list)
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_ollama_models", list
+    )
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    # 1. Missing key gives actionable error
+    with pytest.raises(RuntimeError, match="Missing ANTHROPIC_API_KEY"):
+        create_model(DEFAULT_ANTHROPIC_MODEL)
+
+    # 2. With key set: create_model returns AnthropicModel with caching & 8 retries
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret-key-9999")
+    model = create_model(DEFAULT_ANTHROPIC_MODEL)
+    assert isinstance(model, AnthropicModel)
+    assert model.client.max_retries == 8
+    assert model.settings is not None
+    assert model.settings.get("anthropic_cache") is True
+
+    # Verify prompt caching actually emits cache_control over HTTP
+    import asyncio
+
+    import httpx2
+    from anthropic import AsyncAnthropic
+    from pydantic_ai import Agent
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    captured_body: dict[str, object] = {}
+
+    def _fake_handler(request: httpx2.Request) -> httpx2.Response:
+        captured_body.update(json.loads(request.content.decode("utf-8")))
+        sse_lines = [
+            'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(sse_lines).encode("utf-8"),
+        )
+
+    fake_http = httpx2.AsyncClient(transport=httpx2.MockTransport(_fake_handler))
+    cached_model = AnthropicModel(
+        "claude-opus-5-5",
+        provider=AnthropicProvider(
+            anthropic_client=AsyncAnthropic(
+                api_key="sk-ant-test", http_client=fake_http
+            )
+        ),
+        settings=model.settings,
+    )
+    asyncio.run(Agent(cached_model, instructions="You are helpful.").run("ping"))
+    assert "cache_control" in json.dumps(captured_body)
+
+    console = Console(file=io.StringIO())
+    assert (
+        _resolve_startup_model(None, interactive=False, console=console)
+        == DEFAULT_ANTHROPIC_MODEL
+    )
+    avail = list_available_models()
+    assert DEFAULT_ANTHROPIC_MODEL in avail
+    assert "anthropic:claude-sonnet-5-5" in avail
+
+    # 3. Exact pricing for current 5.5 Anthropic model IDs
+    opus_cost = estimate_cost_usd("anthropic:claude-opus-5-5", 1_000_000, 1_000_000)
+    sonnet_cost = estimate_cost_usd("anthropic:claude-sonnet-5-5", 1_000_000, 1_000_000)
+    assert opus_cost == pytest.approx(24.0)
+    assert sonnet_cost == pytest.approx(12.0)
+
+    # 4. Server provider settings endpoint masks and persists ANTHROPIC_API_KEY
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    app = create_app(api_token="tok-ant")
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-ant"}
+
+    r1 = client.get("/api/settings/providers", headers=headers)
+    assert r1.status_code == 200
+    assert r1.json()["anthropic"]["configured"] is False
+
+    r2 = client.post(
+        "/api/settings/providers",
+        headers=headers,
+        json={"anthropic_api_key": "sk-ant-live-secret-4321", "save_to_env": False},
+    )
+    assert r2.status_code == 200
+    body = r2.json()
+    assert body["anthropic"]["configured"] is True
+    assert body["anthropic"]["masked_key"] == "sk-a...4321"
+    assert "sk-ant-live-secret-4321" not in json.dumps(body)
+    assert os.environ["ANTHROPIC_API_KEY"] == "sk-ant-live-secret-4321"
+
+
 def test_server_provider_settings_endpoints_mask_secrets_and_require_auth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

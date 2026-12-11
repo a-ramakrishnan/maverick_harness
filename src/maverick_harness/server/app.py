@@ -99,6 +99,7 @@ class ApprovalDecisionRequest(BaseModel):
 
 class ProviderSettingsUpdate(BaseModel):
     openai_api_key: str | None = None
+    anthropic_api_key: str | None = None
     openrouter_api_key: str | None = None
     ollama_base_url: str | None = None
     lmstudio_base_url: str | None = None
@@ -355,6 +356,7 @@ def create_app(
 
     def _provider_settings_snapshot() -> dict[str, Any]:
         openai_key = os.getenv("OPENAI_API_KEY")
+        anthropic_key = os.getenv("ANTHROPIC_API_KEY")
         openrouter_key = os.getenv("OPENROUTER_API_KEY")
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
@@ -363,6 +365,10 @@ def create_app(
             "openai": {
                 "configured": bool(openai_key),
                 "masked_key": mask_secret(openai_key),
+            },
+            "anthropic": {
+                "configured": bool(anthropic_key),
+                "masked_key": mask_secret(anthropic_key),
             },
             "openrouter": {
                 "configured": bool(openrouter_key),
@@ -388,6 +394,8 @@ def create_app(
         updates: list[tuple[str, str]] = []
         if req.openai_api_key and req.openai_api_key.strip():
             updates.append(("OPENAI_API_KEY", req.openai_api_key.strip()))
+        if req.anthropic_api_key and req.anthropic_api_key.strip():
+            updates.append(("ANTHROPIC_API_KEY", req.anthropic_api_key.strip()))
         if req.openrouter_api_key and req.openrouter_api_key.strip():
             updates.append(("OPENROUTER_API_KEY", req.openrouter_api_key.strip()))
         if req.ollama_base_url and req.ollama_base_url.strip():

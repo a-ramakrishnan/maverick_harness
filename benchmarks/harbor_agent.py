@@ -346,6 +346,9 @@ class MaverickHarborAgent(BaseAgent):
         if provider == "openai":
             if v := os.getenv("OPENAI_API_KEY"):
                 env_vars["OPENAI_API_KEY"] = v
+        elif provider == "anthropic":
+            if v := os.getenv("ANTHROPIC_API_KEY"):
+                env_vars["ANTHROPIC_API_KEY"] = v
         elif provider == "openrouter":
             if v := os.getenv("OPENROUTER_API_KEY"):
                 env_vars["OPENROUTER_API_KEY"] = v

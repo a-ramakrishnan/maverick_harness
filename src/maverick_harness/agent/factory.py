@@ -5,11 +5,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from pydantic_ai.models import Model
+from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.openrouter import OpenRouterModel
+from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 
@@ -19,11 +22,16 @@ from maverick_harness.context.compaction import (
 )
 
 DEFAULT_MODEL = "openai:gpt-6.1-terra"
+DEFAULT_ANTHROPIC_MODEL = "anthropic:claude-opus-5-5"
 DEFAULT_OPENROUTER_MODEL = "openrouter:anthropic/claude-sonnet-4"
 DEFAULT_OPENAI_MODELS: tuple[str, ...] = (
     DEFAULT_MODEL,
     "openai:gpt-6.2-sol",
     "openai:gpt-6.2-astra",
+)
+DEFAULT_ANTHROPIC_MODELS: tuple[str, ...] = (
+    DEFAULT_ANTHROPIC_MODEL,
+    "anthropic:claude-sonnet-5-5",
 )
 DEFAULT_OPENROUTER_MODELS: tuple[str, ...] = (
     DEFAULT_OPENROUTER_MODEL,
@@ -31,10 +39,12 @@ DEFAULT_OPENROUTER_MODELS: tuple[str, ...] = (
 )
 DEFAULT_MODELS: tuple[str, ...] = (
     *DEFAULT_OPENAI_MODELS,
+    *DEFAULT_ANTHROPIC_MODELS,
     *DEFAULT_OPENROUTER_MODELS,
 )
-OPENAI_MAX_RETRIES = 8
-SUPPORTED_PROVIDERS = ("openai", "openrouter", "ollama", "lmstudio")
+PROVIDER_MAX_RETRIES = 8
+OPENAI_MAX_RETRIES = PROVIDER_MAX_RETRIES
+SUPPORTED_PROVIDERS = ("openai", "anthropic", "openrouter", "ollama", "lmstudio")
 
 # Approximate USD per 1M tokens: (input, cached_input, output)
 # Matched by exact normalized model name (after stripping provider: and org/).
@@ -48,8 +58,12 @@ MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float, float]] = {
     "gpt-4.1": (2.00, 0.50, 8.00),
     "claude-sonnet-4": (3.00, 0.30, 15.00),
     "claude-sonnet-4.5": (3.00, 0.30, 15.00),
+    "claude-sonnet-4-5": (3.00, 0.30, 15.00),
+    "claude-sonnet-5-5": (2.00, 0.10, 10.00),
     "claude-opus-4": (15.00, 1.50, 75.00),
     "claude-opus-4.5": (5.00, 0.50, 25.00),
+    "claude-opus-4-5": (5.00, 0.50, 25.00),
+    "claude-opus-5-5": (4.00, 0.20, 20.00),
 }
 
 _openrouter_windows_loaded = False
@@ -207,6 +221,10 @@ def list_available_models(
         for spec in DEFAULT_OPENAI_MODELS:
             _add(spec)
 
+    if os.getenv("ANTHROPIC_API_KEY"):
+        for spec in DEFAULT_ANTHROPIC_MODELS:
+            _add(spec)
+
     if os.getenv("OPENROUTER_API_KEY"):
         for spec in DEFAULT_OPENROUTER_MODELS:
             _add(spec)
@@ -353,6 +371,24 @@ def create_model(model_spec: str = DEFAULT_MODEL) -> Model:
     """Resolve a 'provider:model_name' string into a Pydantic AI Model."""
     load_harness_env()
     provider_name, model_name = parse_model_spec(model_spec)
+
+    if provider_name == "anthropic":
+        api_key = os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "Missing ANTHROPIC_API_KEY in .env or environment. "
+                "Set ANTHROPIC_API_KEY, or pass --model openai:<model> or --model ollama:<model>."
+            )
+        return AnthropicModel(
+            model_name,
+            provider=AnthropicProvider(
+                anthropic_client=AsyncAnthropic(
+                    api_key=api_key,
+                    max_retries=PROVIDER_MAX_RETRIES,
+                )
+            ),
+            settings=AnthropicModelSettings(anthropic_cache=True),
+        )
 
     if provider_name == "openrouter":
         api_key = os.getenv("OPENROUTER_API_KEY")

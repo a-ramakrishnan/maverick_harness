@@ -61,6 +61,7 @@ export interface HealthInfo {
 
 export interface ProviderSettings {
   openai: { configured: boolean; masked_key: string };
+  anthropic: { configured: boolean; masked_key: string };
   openrouter: { configured: boolean; masked_key: string };
   ollama: { configured: boolean; base_url: string; detected_models: string[] };
   lmstudio: { configured: boolean; base_url: string };
@@ -68,6 +69,7 @@ export interface ProviderSettings {
 
 export interface ProviderSettingsUpdate {
   openai_api_key?: string;
+  anthropic_api_key?: string;
   openrouter_api_key?: string;
   ollama_base_url?: string;
   lmstudio_base_url?: string;
@@ -402,7 +404,7 @@ export const getHealth = (): Promise<HealthInfo> =>
     ? Promise.resolve({
         status: "ok",
         agents: ["build", "plan", "explore", "reviewer"],
-        providers: ["openai", "openrouter", "ollama", "lmstudio"],
+        providers: ["openai", "anthropic", "openrouter", "ollama", "lmstudio"],
         default_model: mock.SEED_SESSION_INFOS[0]?.model_spec ?? "",
         models: Array.from(new Set(mock.SEED_SESSION_INFOS.map((s) => s.model_spec))),
         allow_api_auto_approve: true,
@@ -462,6 +464,7 @@ export const getProviderSettings = (): Promise<ProviderSettings> =>
   USE_MOCK_DATA
     ? Promise.resolve({
         openai: { configured: true, masked_key: "sk-m...mock" },
+        anthropic: { configured: false, masked_key: "" },
         openrouter: { configured: false, masked_key: "" },
         ollama: {
           configured: false,

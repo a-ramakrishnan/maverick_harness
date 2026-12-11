@@ -17,7 +17,7 @@ Designed to be **model-switchable mid-conversation** across cloud and local prov
 
 ## Core Capabilities
 
-- **Live Mid-Session Model Switching (`Track 0`):** Hot-swap between `openai:`, `openrouter:`, `ollama:`, and `lmstudio:` mid-conversation without losing context. `context/portable.py` strips vendor-specific reasoning metadata (OpenAI Responses IDs, thinking signatures) while preserving retried tool outcomes, and subagents inherit the parent's active model at call time.
+- **Live Mid-Session Model Switching (`Track 0`):** Hot-swap between `openai:`, `anthropic:`, `openrouter:`, `ollama:`, and `lmstudio:` mid-conversation without losing context. `context/portable.py` strips vendor-specific reasoning metadata (OpenAI Responses IDs, thinking signatures) while preserving retried tool outcomes, and subagents inherit the parent's active model at call time.
 - **Secured Local Control Plane API (`--serve`) + Web UI (`ui/`):** Per-launch Bearer token auth, loopback-only `Host` header DNS-rebinding protection, exact CORS origins, non-blocking async tool approvals (`asyncio.to_thread`), SSE turn streaming, session history replay, and a live React 19 / TanStack Start Control Plane with Chat, Swarm, Evals, and Trace Analyzer views.
 - **Sandboxed Execution & Permission Gates:** Local or Docker sandbox backends, hardened persistent container shell (`LocalSandbox(persistent=True)` with script-file isolation, stdin cutoff, thread lock, and restart notices), and interactive approval prompts (`allow` / `allow_session` / `deny`) with read-only tools auto-allowed.
 - **Context Engineering:** Automatic `AGENTS.md` / instruction-file discovery, progressive-disclosure skills, model-aware adaptive context compaction with `!PIN -> <rule>` preservation, retrievable shortened tool outputs via `recall_output`, and doom-loop detection.
@@ -92,7 +92,7 @@ uv sync
 
 ### 1. Interactive Terminal UI (TUI)
 
-Start a coding session in the current workspace (auto-detects local Ollama if running, or prompts to enter an OpenAI / OpenRouter key on first launch):
+Start a coding session in the current workspace (when `--model` is omitted, startup priority is `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `OPENROUTER_API_KEY` → local Ollama → interactive prompt):
 
 ```bash
 # Auto-detect local Ollama (or prompt for API key if none is set)
@@ -108,7 +108,7 @@ uv run maverick-harness --model openai:gpt-6.1-terra
 Useful CLI flags:
 - `--agent build|plan|explore|reviewer` — select the agent role (default: `build`).
 - `--sandbox local|docker` — run shell commands locally or inside Docker.
-- `--model <provider:model>` — e.g. `openai:gpt-6.1-terra`, `openrouter:anthropic/claude-sonnet-4`, `ollama:qwen3.5:4b`, `lmstudio:qwen2.5-coder`.
+- `--model <provider:model>` — e.g. `openai:gpt-6.1-terra`, `anthropic:claude-opus-5-5`, `openrouter:anthropic/claude-sonnet-4`, `ollama:qwen3.5:4b`, `lmstudio:qwen2.5-coder`.
 - `--trace traces/` — write JSONL session traces for later analysis/replay.
 - `--auto-approve` — skip interactive tool confirmation prompts in trusted environments.
 

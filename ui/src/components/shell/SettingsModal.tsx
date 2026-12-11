@@ -23,6 +23,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
   const store = useHarnessStore();
   const [settings, setSettings] = useState<api.ProviderSettings | null>(null);
   const [openaiKey, setOpenaiKey] = useState("");
+  const [anthropicKey, setAnthropicKey] = useState("");
   const [openrouterKey, setOpenrouterKey] = useState("");
   const [ollamaUrl, setOllamaUrl] = useState("");
   const [saveToEnv, setSaveToEnv] = useState(false);
@@ -51,6 +52,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
     try {
       const payload: api.ProviderSettingsUpdate = { save_to_env: saveToEnv };
       if (openaiKey.trim()) payload.openai_api_key = openaiKey.trim();
+      if (anthropicKey.trim()) payload.anthropic_api_key = anthropicKey.trim();
       if (openrouterKey.trim()) payload.openrouter_api_key = openrouterKey.trim();
       if (ollamaUrl.trim() && ollamaUrl.trim() !== settings?.ollama.base_url) {
         payload.ollama_base_url = ollamaUrl.trim();
@@ -58,6 +60,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
       const updated = await api.updateProviderSettings(payload);
       setSettings(updated);
       setOpenaiKey("");
+      setAnthropicKey("");
       setOpenrouterKey("");
       toast.success(
         saveToEnv
@@ -101,6 +104,25 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
               value={openaiKey}
               onChange={(e) => setOpenaiKey(e.target.value)}
               placeholder="sk-..."
+              className="h-8 w-full rounded-md border border-border bg-background px-2.5 font-mono text-xs outline-none focus:border-primary"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label htmlFor="anthropic-key" className="font-medium">
+                Anthropic API Key
+              </label>
+              <span className="font-mono text-[10px] text-muted-foreground">
+                {settings?.anthropic.configured ? settings.anthropic.masked_key : "Not set"}
+              </span>
+            </div>
+            <input
+              id="anthropic-key"
+              type="password"
+              value={anthropicKey}
+              onChange={(e) => setAnthropicKey(e.target.value)}
+              placeholder="sk-ant-..."
               className="h-8 w-full rounded-md border border-border bg-background px-2.5 font-mono text-xs outline-none focus:border-primary"
             />
           </div>
@@ -152,7 +174,8 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
               onChange={(e) => setSaveToEnv(e.target.checked)}
               className="rounded border-border"
             />
-            Also save changes to <code className="font-mono text-[11px]">.env</code> (mode 0600)
+            Also save changes to <code className="font-mono text-[11px]">~/.maverick/.env</code>{" "}
+            (mode 0600)
           </label>
         </div>
 
