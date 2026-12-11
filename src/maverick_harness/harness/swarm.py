@@ -139,6 +139,7 @@ class SwarmRunner:
         trace_summaries_override: bool = False,
         sandbox_type: Literal["local", "docker"] = "local",
         docker_image: str = DEFAULT_DOCKER_IMAGE,
+        workspace_root: Path | None = None,
         traces_dir: Path | None = None,
         agent_factory: AgentFactory | None = None,
     ) -> None:
@@ -154,14 +155,18 @@ class SwarmRunner:
         self.trace_summaries_override = trace_summaries_override
         self.sandbox_type = sandbox_type
         self.docker_image = docker_image
+        self.workspace_root = (workspace_root or Path.cwd()).resolve()
         self.traces_dir = traces_dir
         self._agent_factory = agent_factory or self._default_agent_factory
 
     def _default_agent_factory(self, task: SwarmTask) -> CodingAgent:
         sandbox: SandboxBackend = (
-            DockerSandbox(image=self.docker_image)
+            DockerSandbox(workspace_root=self.workspace_root, image=self.docker_image)
             if self.sandbox_type == "docker"
-            else LocalSandbox(allow_outside_workspace=self.container_mode)
+            else LocalSandbox(
+                workspace_root=self.workspace_root,
+                allow_outside_workspace=self.container_mode,
+            )
         )
         policy = PermissionPolicy(
             auto_approve=self.auto_approve,
@@ -178,6 +183,7 @@ class SwarmRunner:
             policy=policy,
             approver=None,
             sandbox=sandbox,
+            workspace_root=self.workspace_root,
             autonomous=True,
             summarizer=self.summarizer_override,
             trace_summaries=task.trace_summaries or self.trace_summaries_override,

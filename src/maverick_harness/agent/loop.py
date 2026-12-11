@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from pydantic_ai import Agent, UsageLimitExceeded, UsageLimits
@@ -51,6 +52,7 @@ class CodingAgent:
         policy: PermissionPolicy | None = None,
         approver: Approver | None = None,
         sandbox: SandboxBackend | None = None,
+        workspace_root: Path | None = None,
         autonomous: bool = False,
         tools: list[Callable[..., Any]] | None = None,
         extra_tools: list[Callable[..., Any]] | None = None,
@@ -85,7 +87,16 @@ class CodingAgent:
         self.summarizer_usage: list[int] = [0, 0, 0, 0]
         self.subagent_compactions: list[Any] = []
         self.output_store = OutputStore()
-        self.sandbox: SandboxBackend = sandbox or LocalSandbox()
+        resolved_root = (
+            workspace_root
+            if workspace_root is not None
+            else getattr(sandbox, "workspace_root", None)
+        )
+        self.workspace_root: Path = (resolved_root or Path.cwd()).resolve()
+        self.sandbox: SandboxBackend = sandbox or LocalSandbox(
+            workspace_root=self.workspace_root,
+            allow_outside_workspace=self.policy.container_mode,
+        )
         self._history_processor: (
             Callable[[list[ModelMessage]], list[ModelMessage]] | None
         ) = None
@@ -93,7 +104,11 @@ class CodingAgent:
         instructions = (
             system_prompt
             if system_prompt is not None
-            else build_system_prompt(read_only=read_only, autonomous=autonomous)
+            else build_system_prompt(
+                workspace=self.workspace_root,
+                read_only=read_only,
+                autonomous=autonomous,
+            )
         )
         self._instructions = instructions
         self._agent = Agent(
@@ -110,6 +125,7 @@ class CodingAgent:
                 sandbox=self.sandbox,
                 container_mode=self.policy.container_mode,
                 store=self.output_store,
+                workspace_root=self.workspace_root,
             )
         )
         if extra_tools:

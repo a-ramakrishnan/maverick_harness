@@ -74,6 +74,7 @@ class CreateSessionRequest(BaseModel):
     agent_name: str = "build"
     model_spec: str | None = None
     sandbox: Literal["local", "docker"] = "local"
+    workspace_root: str | None = None
     auto_approve: bool = False
     max_steps: int | None = None
     context_window: int | None = None
@@ -111,6 +112,7 @@ class SwarmRunRequest(BaseModel):
     model_spec: str | None = None
     concurrency: int = 4
     sandbox: Literal["local", "docker"] = "local"
+    workspace_root: str | None = None
     auto_approve: bool = False
     read_only: bool = False
 
@@ -132,6 +134,7 @@ class SessionInfo(BaseModel):
     agent_name: str
     model_spec: str
     sandbox: Literal["local", "docker"]
+    workspace_root: str = ""
     auto_approve: bool
     status: Literal["idle", "running", "awaiting_approval", "error"]
     turns: int = 0
@@ -152,6 +155,7 @@ class _ManagedSession:
     sandbox_type: Literal["local", "docker"]
     max_steps_override: int | None
     runner: HarnessRunner
+    workspace_root: Path = field(default_factory=lambda: Path.cwd().resolve())
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
@@ -195,6 +199,7 @@ class _ManagedSession:
             agent_name=self.runner.agent.agent_name,
             model_spec=self.runner.agent.model_spec,
             sandbox=self.sandbox_type,
+            workspace_root=str(self.workspace_root),
             auto_approve=self.runner.agent.policy.auto_approve,
             status=self.status,
             turns=self.turns,
@@ -224,6 +229,7 @@ def create_app(
     default_compaction_target: int | None = None,
     default_summarizer: HistorySummarizer | None = None,
     default_trace_summaries: bool = False,
+    default_workspace_root: Path | None = None,
     static_ui_dir: Path | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
@@ -278,13 +284,32 @@ def create_app(
 
     sessions: dict[str, _ManagedSession] = {}
     traces_root = (traces_dir or Path("traces")).resolve()
+    server_workspace_root = (default_workspace_root or Path.cwd()).resolve()
     builder = agent_builder or build_agent_from_spec
 
-    def _make_sandbox(sandbox_type: Literal["local", "docker"]) -> SandboxBackend:
+    def _resolve_workspace_root(raw: str | None) -> Path:
+        if not raw or not raw.strip():
+            return server_workspace_root
+        candidate = Path(raw).expanduser().resolve()
+        if not candidate.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Workspace directory not found: '{raw}'.",
+            )
+        if candidate == candidate.parent or candidate == Path.home().resolve():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Refusing to use overly broad directory as workspace_root: '{candidate}'.",
+            )
+        return candidate
+
+    def _make_sandbox(
+        sandbox_type: Literal["local", "docker"], workspace_root: Path
+    ) -> SandboxBackend:
         return (
-            DockerSandbox(image=DEFAULT_DOCKER_IMAGE)
+            DockerSandbox(workspace_root=workspace_root, image=DEFAULT_DOCKER_IMAGE)
             if sandbox_type == "docker"
-            else LocalSandbox()
+            else LocalSandbox(workspace_root=workspace_root)
         )
 
     def _make_async_approver(
@@ -413,8 +438,12 @@ def create_app(
         return snapshot
 
     @app.get("/api/workspace")
-    async def workspace_context() -> dict[str, Any]:
-        root = Path.cwd().resolve()
+    async def workspace_context(session_id: str | None = None) -> dict[str, Any]:
+        root = (
+            _get_session(session_id).workspace_root
+            if session_id is not None
+            else server_workspace_root
+        )
         return {
             "workspace": str(root),
             "instruction_files": [
@@ -446,8 +475,9 @@ def create_app(
             )
         session_id = f"sess-{uuid.uuid4().hex[:8]}"
         session_ref: list[_ManagedSession] = []
+        session_root = _resolve_workspace_root(req.workspace_root)
         policy = PermissionPolicy(auto_approve=req.auto_approve)
-        sandbox = _make_sandbox(req.sandbox)
+        sandbox = _make_sandbox(req.sandbox, session_root)
         try:
             agent = builder(
                 req.agent_name,
@@ -456,6 +486,7 @@ def create_app(
                 policy=policy,
                 approver=_make_async_approver(session_ref),
                 sandbox=sandbox,
+                workspace_root=session_root,
                 autonomous=False,
             )
         except (ValueError, RuntimeError) as e:
@@ -484,6 +515,7 @@ def create_app(
             title=req.title.strip() or "New session",
             sandbox_type=req.sandbox,
             max_steps_override=req.max_steps,
+            workspace_root=session_root,
             context_window=effective_window,
             max_context_tokens=req.max_context_tokens,
             compaction_target_tokens=effective_target,
@@ -568,7 +600,7 @@ def create_app(
                 )
             session_ref = [sess]
             old_agent = sess.runner.agent
-            new_sandbox = _make_sandbox(sess.sandbox_type)
+            new_sandbox = _make_sandbox(sess.sandbox_type, sess.workspace_root)
             try:
                 new_agent = builder(
                     req.agent_name,
@@ -577,6 +609,7 @@ def create_app(
                     policy=old_agent.policy,
                     approver=_make_async_approver(session_ref),
                     sandbox=new_sandbox,
+                    workspace_root=sess.workspace_root,
                     autonomous=False,
                 )
             except (ValueError, RuntimeError) as e:
@@ -756,21 +789,27 @@ def create_app(
                 status_code=403,
                 detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
             )
+        swarm_root = _resolve_workspace_root(req.workspace_root)
         swarm = SwarmRunner(
             default_model=req.model_spec or default_model,
             max_concurrency=req.concurrency,
             auto_approve=req.auto_approve,
             read_only=req.read_only,
             sandbox_type=req.sandbox,
+            workspace_root=swarm_root,
         )
         report = await swarm.run_all(req.tasks)
         return report.model_dump()
 
     @app.post("/api/evals/run")
     async def run_evals(req: EvalRunRequest) -> dict[str, Any]:
+        # Eval suites are repo-level runs anchored deliberately to the server's start folder.
         target_name = req.resolved_eval_file()
-        eval_path = Path(target_name).resolve()
-        if not eval_path.is_relative_to(Path.cwd().resolve()) or not eval_path.exists():
+        eval_path = (server_workspace_root / target_name).resolve()
+        if (
+            not eval_path.is_relative_to(server_workspace_root)
+            or not eval_path.exists()
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=f"Eval file not found in workspace: {target_name}",
@@ -786,6 +825,7 @@ def create_app(
             default_model=req.model_spec or default_model,
             max_concurrency=req.concurrency,
             read_only=req.read_only,
+            workspace=server_workspace_root,
         )
         report = await runner.run(cases)
         return report.model_dump()

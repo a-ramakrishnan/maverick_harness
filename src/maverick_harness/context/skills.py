@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -65,18 +66,33 @@ def format_skills_catalog(workspace: Path | None = None) -> str:
     )
 
 
+def make_load_skill_tool(workspace: Path | None = None) -> Callable[[str], str]:
+    """Build a `load_skill` tool bound to a specific workspace root."""
+    bound_root = workspace.resolve() if workspace is not None else None
+
+    def load_skill(name: str) -> str:
+        """Load the full instructions of a skill by name.
+
+        Args:
+            name: Exact skill name from the Available skills catalog.
+        """
+        skills = discover_skills(bound_root)
+        skill = skills.get(name)
+        if skill is None:
+            available = ", ".join(sorted(skills)) or "(none)"
+            return f"Error: skill '{name}' not found. Available skills: {available}"
+        try:
+            return skill.path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            return f"Error reading skill '{name}': {e}"
+
+    return load_skill
+
+
 def load_skill(name: str) -> str:
     """Load the full instructions of a skill by name.
 
     Args:
         name: Exact skill name from the Available skills catalog.
     """
-    skills = discover_skills()
-    skill = skills.get(name)
-    if skill is None:
-        available = ", ".join(sorted(skills)) or "(none)"
-        return f"Error: skill '{name}' not found. Available skills: {available}"
-    try:
-        return skill.path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as e:
-        return f"Error reading skill '{name}': {e}"
+    return make_load_skill_tool()(name)
