@@ -5,6 +5,7 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
+- **ACP stdio agent (`mel acp`):** Added the `mel` CLI entry point, `agent-client-protocol>=0.12.1`, and `src/maverick_harness/acp/server.py` supporting `initialize`, `session/new` (per-session `workspace_root`), `session/prompt`, `session/cancel`, streamed tool-call diffs, ACP `session/request_permission` bridge (with hard-deny enforcement and `--yes` ignored), advertised `list_available_models()` config options & slash commands (`/compact`, `/clear`, `/status`, `/model`, `/agent`), and T3 Code setup docs in `README.md`.
 - **Per-session `workspace_root`:** Threaded `workspace_root` through file/skill tools, Local/Docker sandboxes, `CodingAgent`, delegated subagents, `SwarmRunner`, `EvalRunner`, TUI, and server `/api/sessions` & `/api/workspace`.
 - **Native `anthropic:` provider:** Added `pydantic-ai-slim[anthropic]` support (`anthropic:claude-opus-5-5` and `anthropic:claude-sonnet-5-5` defaults) with prompt caching enabled (`anthropic_cache=True`), 8 retries, pricing entries, CLI/doctor/init/Harbor support, and Anthropic API Key management in the Web UI Provider Keys modal.
 

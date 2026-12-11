@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "agent-client-protocol>=0.12.1",
     "click>=8.5.1",
     "fastapi>=0.165.1",
     "prompt-toolkit>=3.0.53",
@@ -25,6 +26,7 @@ bench = [
 
 [project.scripts]
 maverick-harness = "maverick_harness.cli:main"
+mel = "maverick_harness.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.4,<0.14.0"]

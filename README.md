@@ -140,7 +140,27 @@ npm run dev
 
 > **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
 
-### 3. Swarm, Evals & Trace Analysis
+### 3. Using Mel with T3 Code (ACP)
+
+Mel works with **T3 Code** (and any other Agent Client Protocol v1 client such as Zed) over stdio via `mel acp` (or `maverick-harness acp`).
+
+1. Install Mel Harness so `mel` is on your `PATH` (`uv tool install git+https://github.com/a-ramakrishnan/maverick_harness`) and configure a provider via `mel init` (or start Ollama locally).
+2. In T3 Code, open **Settings → Providers → Local ACP command** and set:
+
+```text
+mel acp
+```
+
+Optional flags:
+- `mel acp --model ollama:qwen3.5:4b` — pin a specific startup model (you can also switch models live via the ACP model picker or `/model <provider:model>`).
+- `mel acp --sandbox docker` — run shell commands inside Docker while keeping T3 Code's diff/approval flow.
+
+Notes:
+- **Permissions:** In ACP mode, Mel always delegates approval (`ASK`) decisions to the ACP client so the thread's permission mode (*Supervised*, *Auto-accept*, or *Full access*) controls approvals, while Mel's hard-deny rules stay enforced unconditionally.
+- **Slash commands:** `/compact`, `/clear`, `/status`, `/model`, and `/agent` are advertised over ACP (`available_commands_update`) and handled directly inside ACP sessions.
+- **Workspace isolation:** Each ACP session uses the working directory (`cwd`) sent by the client as its isolated `workspace_root`.
+
+### 4. Swarm, Evals & Trace Analysis
 
 - **Swarm:** Run multiple specialized workers concurrently via the **Swarm** tab in the UI or `POST /api/swarm/run`.
 - **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`.

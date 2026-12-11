@@ -42,6 +42,7 @@ from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.tools.files import validate_workspace_root
 
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSION_EVENTS = 500
@@ -290,18 +291,10 @@ def create_app(
     def _resolve_workspace_root(raw: str | None) -> Path:
         if not raw or not raw.strip():
             return server_workspace_root
-        candidate = Path(raw).expanduser().resolve()
-        if not candidate.is_dir():
-            raise HTTPException(
-                status_code=400,
-                detail=f"Workspace directory not found: '{raw}'.",
-            )
-        if candidate == candidate.parent or candidate == Path.home().resolve():
-            raise HTTPException(
-                status_code=400,
-                detail=f"Refusing to use overly broad directory as workspace_root: '{candidate}'.",
-            )
-        return candidate
+        try:
+            return validate_workspace_root(raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
     def _make_sandbox(
         sandbox_type: Literal["local", "docker"], workspace_root: Path

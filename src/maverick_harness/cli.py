@@ -1340,5 +1340,83 @@ def replay_cmd(
         click.echo(diff_trace_summaries(events))
 
 
+@main.command("acp")
+@click.option(
+    "--agent",
+    "agent_name",
+    type=click.Choice(sorted(BUILTIN_AGENTS)),
+    default="build",
+    show_default=True,
+    help="Agent persona for new ACP sessions.",
+)
+@click.option(
+    "--model",
+    default=None,
+    help="Model spec in 'provider:model' format (auto-detects keys or local Ollama if omitted).",
+)
+@click.option(
+    "--sandbox",
+    "sandbox_type",
+    type=click.Choice(["local", "docker"]),
+    default="local",
+    show_default=True,
+    help="Sandbox backend for ACP sessions ('local' or 'docker').",
+)
+@click.option(
+    "--docker-image",
+    default=DEFAULT_DOCKER_IMAGE,
+    show_default=True,
+    help="Docker image used when --sandbox=docker.",
+)
+@click.option(
+    "--context-window",
+    type=int,
+    default=None,
+    help="Override context window size in tokens.",
+)
+@click.option(
+    "--yes",
+    "-y",
+    "ignored_yes",
+    is_flag=True,
+    default=False,
+    hidden=True,
+)
+@click.option(
+    "--auto-approve",
+    "ignored_auto_approve",
+    is_flag=True,
+    default=False,
+    hidden=True,
+)
+def acp_cmd(
+    agent_name: str,
+    model: str | None,
+    sandbox_type: str,
+    docker_image: str,
+    context_window: int | None,
+    ignored_yes: bool,
+    ignored_auto_approve: bool,
+) -> None:
+    """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
+    from maverick_harness.acp.server import run_acp_stdio
+
+    del ignored_yes, ignored_auto_approve
+    os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
+    err_console = Console(stderr=True)
+    resolved_model = _resolve_startup_model(
+        model, interactive=False, console=err_console
+    )
+    asyncio.run(
+        run_acp_stdio(
+            default_model=resolved_model,
+            agent_name=agent_name,
+            sandbox_type=cast(Literal["local", "docker"], sandbox_type),
+            docker_image=docker_image,
+            context_window=context_window,
+        )
+    )
+
+
 if __name__ == "__main__":
     main()

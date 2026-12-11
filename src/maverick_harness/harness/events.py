@@ -21,12 +21,15 @@ class RulePinned(BaseModel):
 class ToolCallStarted(BaseModel):
     tool_name: str
     args: str
+    tool_call_id: str = ""
 
 
 class ToolCallFinished(BaseModel):
     tool_name: str
     output_preview: str
     full_output: str | None = None
+    tool_call_id: str = ""
+    is_error: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -63,6 +66,7 @@ class ContextCompacted(BaseModel):
 
 class RunError(BaseModel):
     message: str
+    kind: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0

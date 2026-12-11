@@ -24,6 +24,21 @@ def _is_secret_path(path: Path) -> bool:
     return name in SECRET_NAMES or path.suffix.lower() in SECRET_SUFFIXES
 
 
+def validate_workspace_root(raw: str | Path) -> Path:
+    """Resolve and validate a session workspace directory, rejecting missing dirs, /, and $HOME."""
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("Workspace directory path is required.")
+    candidate = Path(text).expanduser().resolve()
+    if not candidate.is_dir():
+        raise ValueError(f"Workspace directory not found: '{raw}'.")
+    if candidate == candidate.parent or candidate == Path.home().resolve():
+        raise ValueError(
+            f"Refusing to use overly broad directory as workspace_root: '{candidate}'."
+        )
+    return candidate
+
+
 def _resolve_path(
     path: str,
     *,
