@@ -106,7 +106,7 @@ uv run maverick-harness --model openai:gpt-6.1-terra
 Useful CLI flags:
 - `--agent build|plan|explore|reviewer` — select the agent role (default: `build`).
 - `--sandbox local|docker` — run shell commands locally or inside Docker.
-- `--model <provider:model>` — e.g. `openai:gpt-6.2-sol`, `openrouter:anthropic/claude-sonnet-4.5`, `ollama:qwen3-coder`, `lmstudio:qwen2.5-coder`.
+- `--model <provider:model>` — e.g. `openai:gpt-6.1-terra`, `openrouter:anthropic/claude-sonnet-4`, `ollama:qwen3.5:4b`, `lmstudio:qwen2.5-coder`.
 - `--trace traces/` — write JSONL session traces for later analysis/replay.
 - `--auto-approve` — skip interactive tool confirmation prompts in trusted environments.
 

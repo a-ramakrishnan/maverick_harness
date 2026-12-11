@@ -227,4 +227,12 @@ describe("HarnessStore server-first behavior", () => {
       expect(store.getState().connectionError).toBeNull();
     }
   });
+
+  it("extracts #token= from URL hash, persists to sessionStorage, and scrubs the hash", () => {
+    window.sessionStorage.clear();
+    window.history.replaceState(null, "", "/#token=one-click-tok-99");
+    expect(api.getApiToken()).toBe("one-click-tok-99");
+    expect(window.location.hash).toBe("");
+    expect(window.sessionStorage.getItem("maverick_api_token")).toBe("one-click-tok-99");
+  });
 });

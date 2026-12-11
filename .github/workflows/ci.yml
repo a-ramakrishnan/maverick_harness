@@ -71,3 +71,9 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+      - name: Verify built static UI is up to date
+        run: |
+          npm run build:static
+          git diff --exit-code -- ../src/maverick_harness/server/static
+          test -z "$(git ls-files --others --exclude-standard -- ../src/maverick_harness/server/static)"

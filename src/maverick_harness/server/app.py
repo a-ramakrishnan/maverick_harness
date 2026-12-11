@@ -11,10 +11,17 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from maverick_harness.agent.factory import DEFAULT_MODEL, SUPPORTED_PROVIDERS
+from maverick_harness.agent.factory import (
+    DEFAULT_MODEL,
+    SUPPORTED_PROVIDERS,
+    detect_local_ollama_models,
+    list_available_models,
+    mask_secret,
+    save_env_key,
+)
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
@@ -33,6 +40,15 @@ from maverick_harness.sandbox.local import LocalSandbox
 
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSION_EVENTS = 500
+STATIC_UI_DIR = Path(__file__).resolve().parent / "static"
+
+
+def get_static_ui_dir(override: Path | None = None) -> Path | None:
+    """Return the built static Web UI directory if index.html is present, else None."""
+    candidate = (override or STATIC_UI_DIR).resolve()
+    if (candidate / "index.html").is_file():
+        return candidate
+    return None
 
 
 def _utc_now() -> str:
@@ -76,9 +92,17 @@ class ApprovalDecisionRequest(BaseModel):
     decision: Literal["allow", "allow_session", "deny"]
 
 
+class ProviderSettingsUpdate(BaseModel):
+    openai_api_key: str | None = None
+    openrouter_api_key: str | None = None
+    ollama_base_url: str | None = None
+    lmstudio_base_url: str | None = None
+    save_to_env: bool = False
+
+
 class SwarmRunRequest(BaseModel):
     tasks: list[SwarmTask]
-    model_spec: str = DEFAULT_MODEL
+    model_spec: str | None = None
     concurrency: int = 4
     sandbox: Literal["local", "docker"] = "local"
     auto_approve: bool = False
@@ -88,7 +112,7 @@ class SwarmRunRequest(BaseModel):
 class EvalRunRequest(BaseModel):
     eval_file: str | None = None
     suite: str | None = None
-    model_spec: str = DEFAULT_MODEL
+    model_spec: str | None = None
     concurrency: int = 4
     read_only: bool = False
 
@@ -172,6 +196,7 @@ def create_app(
     default_compaction_target: int | None = None,
     default_summarizer: HistorySummarizer | None = None,
     default_trace_summaries: bool = False,
+    static_ui_dir: Path | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     app = FastAPI(
@@ -290,8 +315,67 @@ def create_app(
             "agents": sorted(BUILTIN_AGENTS),
             "providers": list(SUPPORTED_PROVIDERS),
             "default_model": default_model,
+            "models": list_available_models(default_model),
             "allow_api_auto_approve": allow_api_auto_approve,
         }
+
+    @app.get("/api/models")
+    async def get_models() -> dict[str, Any]:
+        return {
+            "default_model": default_model,
+            "models": list_available_models(default_model),
+        }
+
+    def _provider_settings_snapshot() -> dict[str, Any]:
+        openai_key = os.getenv("OPENAI_API_KEY")
+        openrouter_key = os.getenv("OPENROUTER_API_KEY")
+        ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
+        ollama_models = detect_local_ollama_models(ollama_url)
+        return {
+            "openai": {
+                "configured": bool(openai_key),
+                "masked_key": mask_secret(openai_key),
+            },
+            "openrouter": {
+                "configured": bool(openrouter_key),
+                "masked_key": mask_secret(openrouter_key),
+            },
+            "ollama": {
+                "configured": bool(ollama_models),
+                "base_url": ollama_url,
+                "detected_models": ollama_models,
+            },
+            "lmstudio": {
+                "configured": bool(os.getenv("LMSTUDIO_BASE_URL")),
+                "base_url": lmstudio_url,
+            },
+        }
+
+    @app.get("/api/settings/providers")
+    async def get_provider_settings() -> dict[str, Any]:
+        return _provider_settings_snapshot()
+
+    @app.post("/api/settings/providers")
+    async def update_provider_settings(req: ProviderSettingsUpdate) -> dict[str, Any]:
+        updates: list[tuple[str, str]] = []
+        if req.openai_api_key and req.openai_api_key.strip():
+            updates.append(("OPENAI_API_KEY", req.openai_api_key.strip()))
+        if req.openrouter_api_key and req.openrouter_api_key.strip():
+            updates.append(("OPENROUTER_API_KEY", req.openrouter_api_key.strip()))
+        if req.ollama_base_url and req.ollama_base_url.strip():
+            updates.append(("OLLAMA_BASE_URL", req.ollama_base_url.strip()))
+        if req.lmstudio_base_url and req.lmstudio_base_url.strip():
+            updates.append(("LMSTUDIO_BASE_URL", req.lmstudio_base_url.strip()))
+        saved_path: Path | None = None
+        for key_name, val in updates:
+            os.environ[key_name] = val
+            if req.save_to_env:
+                saved_path = save_env_key(key_name, val)
+        snapshot = _provider_settings_snapshot()
+        if saved_path is not None:
+            snapshot["saved_path"] = str(saved_path)
+        return snapshot
 
     @app.get("/api/workspace")
     async def workspace_context() -> dict[str, Any]:
@@ -630,7 +714,7 @@ def create_app(
                 detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
             )
         swarm = SwarmRunner(
-            default_model=req.model_spec,
+            default_model=req.model_spec or default_model,
             max_concurrency=req.concurrency,
             auto_approve=req.auto_approve,
             read_only=req.read_only,
@@ -656,7 +740,7 @@ def create_app(
             )
         runner = EvalRunner(
             suite_name=eval_path.stem,
-            default_model=req.model_spec,
+            default_model=req.model_spec or default_model,
             max_concurrency=req.concurrency,
             read_only=req.read_only,
         )
@@ -693,5 +777,19 @@ def create_app(
         events = load_trace(target)
         analysis = analyze_trace(events)
         return {"analysis": analysis.model_dump(), "events": events}
+
+    ui_root = get_static_ui_dir(static_ui_dir)
+    if ui_root is not None:
+        index_html = ui_root / "index.html"
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str) -> FileResponse:
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not found.")
+            if full_path:
+                candidate = (ui_root / full_path).resolve()
+                if candidate.is_relative_to(ui_root) and candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(index_html)
 
     return app

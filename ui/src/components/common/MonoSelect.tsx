@@ -1,6 +1,6 @@
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
-import { MODELS } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
+import { useHarnessState } from "@/store/harness-store";
 
 export interface MonoOption {
   value: string;
@@ -45,13 +45,14 @@ export function MonoSelect({
   );
 }
 
-const MODEL_OPTIONS = MODELS.map((value) => ({ value }));
-
 export function ModelSelect(props: {
   value: string;
   onChange: (value: string) => void;
   className?: string;
   label?: string;
 }) {
-  return <MonoSelect label={props.label ?? "Model"} options={MODEL_OPTIONS} {...props} />;
+  const { models } = useHarnessState();
+  const list = props.value && !models.includes(props.value) ? [props.value, ...models] : models;
+  const options = list.map((value) => ({ value }));
+  return <MonoSelect label={props.label ?? "Model"} options={options} {...props} />;
 }

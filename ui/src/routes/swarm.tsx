@@ -27,7 +27,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { formatDuration, formatTokens } from "@/lib/harness/format";
-import { AGENTS, MODELS } from "@/lib/harness/models";
+import { AGENTS } from "@/lib/harness/models";
 import { cachedPct } from "@/lib/harness/usage";
 import { useHarnessState } from "@/store/harness-store";
 
@@ -51,13 +51,13 @@ export const Route = createFileRoute("/swarm")({
 const AGENT_OPTIONS = AGENTS.map((a) => ({ value: a.name }));
 const SANDBOX_OPTIONS = [{ value: "local" }, { value: "docker" }];
 const INHERIT = "swarm default";
-const TASK_MODEL_OPTIONS = [{ value: INHERIT }, ...MODELS.map((value) => ({ value }))];
 
 const inputClass =
   "h-9 w-full min-w-0 rounded-lg border border-border bg-card px-3 text-xs shadow-xs outline-hidden transition-all placeholder:text-muted-foreground focus:border-primary/50 focus:ring-2 focus:ring-ring";
 
 function SwarmView() {
   const harness = useHarnessState();
+  const taskModelOptions = [{ value: INHERIT }, ...harness.models.map((value) => ({ value }))];
   const [tasks, setTasks] = useState<SwarmTask[]>(api.initialSwarmTasks);
   const [concurrency, setConcurrency] = useState(3);
   const [sandbox, setSandbox] = useState<Sandbox>(harness.sandbox);
@@ -200,7 +200,7 @@ function SwarmView() {
                 <MonoSelect
                   label={`Task ${i + 1} model`}
                   value={task.model_spec ?? INHERIT}
-                  options={TASK_MODEL_OPTIONS}
+                  options={taskModelOptions}
                   onChange={(v) =>
                     update(i, ({ model_spec: _old, ...rest }) =>
                       v === INHERIT ? rest : { ...rest, model_spec: v },

@@ -11,7 +11,6 @@ import { toast } from "sonner";
 import * as api from "@/api/client";
 import type { AgentName, ApprovalDecision, HarnessEvent, Sandbox, SessionInfo } from "@/api/client";
 import * as mock from "@/api/mock/engine";
-import { DEFAULT_MODEL } from "@/lib/harness/models";
 import { applyEvent } from "@/lib/harness/session";
 import { pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
 
@@ -22,6 +21,7 @@ export interface HarnessState {
   autoApprove: boolean;
   traceSummaries: boolean;
   defaultModel: string;
+  models: string[];
   allowApiAutoApprove: boolean;
   connectionError: string | null;
 }
@@ -29,13 +29,17 @@ export interface HarnessState {
 const now = () => new Date().toISOString();
 
 function initialState(): HarnessState {
+  const mockModels = api.USE_MOCK_DATA
+    ? Array.from(new Set(mock.SEED_SESSION_INFOS.map((s) => s.model_spec)))
+    : [];
   return {
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
     sandbox: "local",
     autoApprove: false,
     traceSummaries: false,
-    defaultModel: DEFAULT_MODEL,
+    defaultModel: mockModels[0] ?? "",
+    models: mockModels,
     allowApiAutoApprove: api.USE_MOCK_DATA,
     connectionError: null,
   };
@@ -110,6 +114,12 @@ export class HarnessStore {
         sessions,
         events: { ...s.events, ...eventsMap },
         defaultModel: health.default_model || s.defaultModel,
+        models:
+          health.models && health.models.length > 0
+            ? health.models
+            : health.default_model
+              ? [health.default_model]
+              : s.models,
         allowApiAutoApprove: health.allow_api_auto_approve,
         autoApprove: health.allow_api_auto_approve ? s.autoApprove : false,
         connectionError: null,
@@ -163,7 +173,7 @@ export class HarnessStore {
     try {
       const info = await api.createSession({
         agent_name: "build",
-        model_spec: this.state.defaultModel,
+        ...(this.state.defaultModel ? { model_spec: this.state.defaultModel } : {}),
         sandbox: this.state.sandbox,
         auto_approve: this.state.allowApiAutoApprove ? this.state.autoApprove : false,
         trace_summaries: this.state.traceSummaries,

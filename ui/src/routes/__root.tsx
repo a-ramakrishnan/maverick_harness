@@ -114,6 +114,9 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
 });
 
 function RootShell({ children }: { children: ReactNode }) {
+  if (import.meta.env["VITE_STATIC_SPA"] === "true") {
+    return <>{children}</>;
+  }
   return (
     <html lang="en" className="dark" suppressHydrationWarning>
       <head>

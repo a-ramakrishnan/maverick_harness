@@ -2,6 +2,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   Activity,
   FlaskConical,
+  KeyRound,
   MessageSquare,
   Network,
   PanelLeft,
@@ -18,6 +19,7 @@ import { shortModel } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 import { Logo } from "./Logo";
+import { SettingsModal } from "./SettingsModal";
 import { ThemeToggle } from "./ThemeToggle";
 
 const VIEWS = [
@@ -36,6 +38,7 @@ export function AppSidebar() {
   const location = useLocation();
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Start collapsed on narrow screens so the chat keeps its room.
   useEffect(() => {
@@ -271,11 +274,21 @@ export function AppSidebar() {
             />
           </label>
           <div>
+            <Button
+              variant="outline"
+              size="sm"
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="mb-3 h-8 w-full justify-start gap-2 text-xs"
+            >
+              <KeyRound className="size-3.5 text-muted-foreground" /> Provider Keys
+            </Button>
             <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
             <ThemeToggle />
           </div>
         </div>
       )}
+      <SettingsModal open={settingsOpen} onOpenChange={setSettingsOpen} />
     </aside>
   );
 }
