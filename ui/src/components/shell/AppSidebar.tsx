@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { getApiToken, setApiToken, USE_MOCK_DATA, type Sandbox } from "@/api/client";
+import { BASE_URL, getApiToken, setApiToken, USE_MOCK_DATA, type Sandbox } from "@/api/client";
 import { AgentTag, StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -28,6 +28,21 @@ const VIEWS = [
   { to: "/evals", label: "Evals", icon: FlaskConical },
   { to: "/traces", label: "Traces", icon: Activity },
 ] as const;
+
+function enginePortLabel(): string {
+  if (BASE_URL) {
+    try {
+      const parsed = new URL(BASE_URL);
+      if (parsed.port) return `:${parsed.port}`;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (typeof window !== "undefined" && window.location.port) {
+    return `:${window.location.port}`;
+  }
+  return ":8420";
+}
 
 const SANDBOXES: Sandbox[] = ["local", "docker"];
 
@@ -106,7 +121,7 @@ export function AppSidebar() {
             >
               {connectionError ? "Disconnected" : "Engine ready"}
             </span>{" "}
-            · :8420
+            · {enginePortLabel()}
           </span>
           {USE_MOCK_DATA && <Tag className="ml-auto">mock</Tag>}
         </div>
