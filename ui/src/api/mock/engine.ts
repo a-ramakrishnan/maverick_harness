@@ -303,9 +303,10 @@ export function seedEvents(): Record<string, TimelineEntry[]> {
 
 export async function createSession(req: CreateSessionRequest): Promise<SessionInfo> {
   const session_id = nextId("s");
+  const model_spec = req.model_spec ?? SEED_SESSION_INFOS[0]?.model_spec ?? "";
   sessions.set(session_id, {
     agent_name: req.agent_name,
-    model_spec: req.model_spec,
+    model_spec,
     auto_approve: req.auto_approve,
     allowed: new Set(),
     messages: 0,
@@ -315,6 +316,7 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionI
     session_id,
     title: "New session",
     ...req,
+    model_spec,
     status: "idle",
     turns: 0,
     input_tokens: 0,

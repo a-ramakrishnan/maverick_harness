@@ -3,6 +3,9 @@ import json
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("harbor")
+
 from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories import Trajectory
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart

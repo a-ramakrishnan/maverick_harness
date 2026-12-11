@@ -2,6 +2,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   Activity,
   FlaskConical,
+  KeyRound,
   MessageSquare,
   Network,
   PanelLeft,
@@ -10,14 +11,16 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { getApiToken, setApiToken, USE_MOCK_DATA, type Sandbox } from "@/api/client";
+import { BASE_URL, getApiToken, setApiToken, USE_MOCK_DATA, type Sandbox } from "@/api/client";
 import { AgentTag, StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { formatTokens } from "@/lib/harness/format";
 import { shortModel } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 import { Logo } from "./Logo";
+import { SettingsModal } from "./SettingsModal";
 import { ThemeToggle } from "./ThemeToggle";
 
 const VIEWS = [
@@ -26,6 +29,21 @@ const VIEWS = [
   { to: "/evals", label: "Evals", icon: FlaskConical },
   { to: "/traces", label: "Traces", icon: Activity },
 ] as const;
+
+function enginePortLabel(): string {
+  if (BASE_URL) {
+    try {
+      const parsed = new URL(BASE_URL);
+      if (parsed.port) return `:${parsed.port}`;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (typeof window !== "undefined" && window.location.port) {
+    return `:${window.location.port}`;
+  }
+  return ":8420";
+}
 
 const SANDBOXES: Sandbox[] = ["local", "docker"];
 
@@ -36,6 +54,7 @@ export function AppSidebar() {
   const location = useLocation();
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Start collapsed on narrow screens so the chat keeps its room.
   useEffect(() => {
@@ -103,7 +122,7 @@ export function AppSidebar() {
             >
               {connectionError ? "Disconnected" : "Engine ready"}
             </span>{" "}
-            · :8420
+            · {enginePortLabel()}
           </span>
           {USE_MOCK_DATA && <Tag className="ml-auto">mock</Tag>}
         </div>
@@ -223,6 +242,56 @@ export function AppSidebar() {
         </div>
       ) : (
         <div className="space-y-3 border-t border-sidebar-border px-4 py-4">
+          {(() => {
+            const current = sessions.find((s) => s.session_id === activeSession) ?? sessions[0];
+            if (!current) return null;
+            const ctxUsed = current.context_tokens ?? 0;
+            const ctxWin = current.context_window ?? 0;
+            const pct = ctxWin > 0 ? Math.min(100, Math.round((ctxUsed / ctxWin) * 100)) : 0;
+            const compactions = current.compactions ?? 0;
+            return (
+              <div
+                aria-label="Session status"
+                className="space-y-1.5 rounded-lg border border-border/70 bg-card/70 px-2.5 py-2 font-mono text-[10px]"
+              >
+                <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                  <span className="truncate font-medium text-foreground">
+                    {shortModel(current.model_spec)}
+                  </span>
+                  <span className="shrink-0">
+                    {current.sandbox} · {current.auto_approve ? "auto" : "ask"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-muted-foreground">
+                  <span>
+                    Context {formatTokens(ctxUsed)}
+                    {ctxWin > 0 ? ` / ${formatTokens(ctxWin)} (${pct}%)` : ""}
+                  </span>
+                  <span>
+                    {compactions} {compactions === 1 ? "compact" : "compacts"}
+                  </span>
+                </div>
+                {ctxWin > 0 && (
+                  <div
+                    role="progressbar"
+                    aria-label="Context gauge"
+                    aria-valuenow={pct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+                  >
+                    <div
+                      className={cn(
+                        "h-full rounded-full transition-all",
+                        pct >= 80 ? "bg-destructive" : pct >= 60 ? "bg-amber-500" : "bg-primary",
+                      )}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
               <Terminal className="size-3" /> Sandbox
@@ -271,11 +340,21 @@ export function AppSidebar() {
             />
           </label>
           <div>
+            <Button
+              variant="outline"
+              size="sm"
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="mb-3 h-8 w-full justify-start gap-2 text-xs"
+            >
+              <KeyRound className="size-3.5 text-muted-foreground" /> Provider Keys
+            </Button>
             <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
             <ThemeToggle />
           </div>
         </div>
       )}
+      <SettingsModal open={settingsOpen} onOpenChange={setSettingsOpen} />
     </aside>
   );
 }

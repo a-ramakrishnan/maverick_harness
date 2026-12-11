@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from maverick_harness.agent.factory import DEFAULT_MODEL
+from maverick_harness.agent.factory import DEFAULT_MODEL, check_ollama_context_mismatch
 from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.harness.swarm import (
     SAFE_TASK_ID_RE,
@@ -95,6 +95,7 @@ class EvalReport(BaseModel):
     suite_name: str
     model_spec: str
     results: list[EvalCaseResult]
+    warnings: list[str] = Field(default_factory=list)
 
     @property
     def total(self) -> int:
@@ -374,8 +375,17 @@ class EvalRunner:
             else self.default_model
         )
 
+        warnings: list[str] = []
+        for mspec in sorted(used_models or {self.default_model}):
+            w = check_ollama_context_mismatch(
+                mspec, context_window=self._swarm.context_window_override
+            )
+            if w and w not in warnings:
+                warnings.append(w)
+
         return EvalReport(
             suite_name=self.suite_name,
             model_spec=report_model,
             results=graded,
+            warnings=warnings,
         )

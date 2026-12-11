@@ -1,18 +1,30 @@
 import asyncio
 import os
+import shutil
+import socket
+import subprocess
 import sys
+import threading
+import time
+import webbrowser
 from pathlib import Path
 from typing import Literal, cast
 
 import click
-from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
 from maverick_harness.agent.factory import (
     DEFAULT_MODEL,
     DEFAULT_OPENROUTER_MODEL,
+    check_ollama_context_mismatch,
+    check_ollama_model_ready,
+    default_user_env_path,
     detect_local_ollama_models,
+    detect_ollama_running_models,
+    load_harness_env,
+    mask_secret,
+    save_env_key,
 )
 from maverick_harness.agent.summarizer import make_llm_summarizer
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
@@ -22,6 +34,12 @@ from maverick_harness.context.compaction import (
     make_tiktoken_counter,
     set_token_counter,
 )
+from maverick_harness.evals.replay import (
+    analyze_trace,
+    diff_trace_summaries,
+    format_trace_summaries,
+    load_trace,
+)
 from maverick_harness.evals.runner import EvalRunner, load_eval_suite
 from maverick_harness.harness.events import (
     AssistantReply,
@@ -30,7 +48,11 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, load_swarm_tasks
-from maverick_harness.harness.trace import TraceLogger
+from maverick_harness.harness.trace import (
+    TraceLogger,
+    default_trace_path,
+    find_latest_trace,
+)
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
@@ -194,6 +216,9 @@ async def _run_eval_cli(
         f"[bold cyan]Running Maverick Eval Suite:[/bold cyan] "
         f"{eval_file.name} • {len(cases)} case(s) • concurrency={concurrency} • model={model}"
     )
+    ctx_warning = check_ollama_context_mismatch(model, context_window=context_window)
+    if ctx_warning:
+        console.print(f"[bold yellow]Warning:[/bold yellow] {ctx_warning}")
 
     runner = EvalRunner(
         suite_name=eval_file.stem,
@@ -258,7 +283,7 @@ def _resolve_startup_model(
     console: Console,
 ) -> str:
     """Resolve the startup model: explicit flag -> cloud keys -> local Ollama -> interactive onboarding."""
-    load_dotenv()
+    load_harness_env()
     if explicit_model:
         return explicit_model
 
@@ -307,12 +332,32 @@ def _resolve_startup_model(
             if not key:
                 raise click.ClickException("No OPENAI_API_KEY entered.")
             os.environ["OPENAI_API_KEY"] = key
+            save_ans = (
+                console.input(
+                    f"[dim]Save OPENAI_API_KEY to {default_user_env_path()}? [y/N]: [/dim]"
+                )
+                .strip()
+                .lower()
+            )
+            if save_ans in {"y", "yes"}:
+                saved = save_env_key("OPENAI_API_KEY", key)
+                console.print(f"[green]Saved to {saved} (mode 0600).[/green]")
             return DEFAULT_MODEL
         if choice == "3":
             key = click.prompt("OPENROUTER_API_KEY", hide_input=True).strip()
             if not key:
                 raise click.ClickException("No OPENROUTER_API_KEY entered.")
             os.environ["OPENROUTER_API_KEY"] = key
+            save_ans = (
+                console.input(
+                    f"[dim]Save OPENROUTER_API_KEY to {default_user_env_path()}? [y/N]: [/dim]"
+                )
+                .strip()
+                .lower()
+            )
+            if save_ans in {"y", "yes"}:
+                saved = save_env_key("OPENROUTER_API_KEY", key)
+                console.print(f"[green]Saved to {saved} (mode 0600).[/green]")
             return DEFAULT_OPENROUTER_MODEL
 
     if ollama_models:
@@ -320,7 +365,338 @@ def _resolve_startup_model(
     return DEFAULT_MODEL
 
 
-@click.command()
+def _check_port_available(host: str, port: int) -> None:
+    """Raise RuntimeError with an actionable message if host:port is already in use."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError as e:
+            raise RuntimeError(
+                f"Port {port} is already in use on {host}. "
+                f"Stop the other process or pass --port {port + 1}."
+            ) from e
+
+
+def _is_docker_daemon_running() -> bool:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [docker_bin, "info"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _maybe_show_first_run_safety_notice(
+    console: Console,
+    *,
+    sandbox_type: str,
+    container_mode: bool,
+) -> None:
+    """Show a one-time safety notice when the local host sandbox is used."""
+    if sandbox_type != "local" or container_mode:
+        return
+    marker = Path.home() / ".maverick" / "safety_notice_seen"
+    if marker.exists():
+        return
+    docker_hint = (
+        " Docker is running — pass `--sandbox docker` (or `--profile safe`) to isolate commands."
+        if _is_docker_daemon_running()
+        else " Pass `--sandbox docker` once Docker is running to isolate commands."
+    )
+    console.print(
+        "[bold yellow]Safety notice (shown once):[/bold yellow] "
+        "The local sandbox executes shell commands directly on this machine; "
+        f"interactive approvals are enabled for mutating actions.{docker_hint}"
+    )
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("seen\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _confirm_local_auto_approve(
+    console: Console,
+    *,
+    interactive: bool,
+    yes: bool,
+) -> None:
+    """Require explicit confirmation before running --auto-approve on the local host."""
+    if yes:
+        return
+    if not interactive:
+        raise RuntimeError(
+            "--auto-approve with the local sandbox requires confirmation. "
+            "Pass --yes for non-interactive runs, or use --sandbox docker."
+        )
+    console.print(
+        "[bold yellow]Warning:[/bold yellow] --auto-approve is enabled with the local sandbox "
+        "(commands and file edits run on this machine without prompting)."
+    )
+    ans = console.input('Type "yes" to continue: ').strip().lower()
+    if ans != "yes":
+        raise RuntimeError("Aborted — confirmation not received.")
+
+
+def _check_docker_ready(*, interactive: bool) -> None:
+    """For non-interactive --sandbox docker runs, fail fast with a 1-line error if Docker is down."""
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise RuntimeError(
+            "Docker is not installed. Install Docker Desktop or run without --sandbox docker."
+        )
+    if interactive:
+        return
+    try:
+        proc = subprocess.run(
+            [docker_bin, "info"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception as e:
+        raise RuntimeError(
+            "Docker is not running. Start Docker Desktop or run without --sandbox docker."
+        ) from e
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "Docker is not running. Start Docker Desktop or run without --sandbox docker."
+        )
+
+
+def _run_doctor(console: Console) -> int:
+    """Check Python/uv, provider keys, Ollama & context_length, Docker, and built Web UI."""
+    from maverick_harness.server.app import get_static_ui_dir
+
+    load_harness_env()
+    table = Table(title="Mel Harness — Environment Check (doctor)")
+    table.add_column("Check", style="bold")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    has_blocker = False
+
+    py_ver = (
+        f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    )
+    py_ok = sys.version_info >= (3, 12)
+    uv_bin = shutil.which("uv")
+    if py_ok and uv_bin:
+        table.add_row("Python & uv", "[green]OK[/green]", f"Python {py_ver}, uv found")
+    elif not py_ok:
+        has_blocker = True
+        table.add_row(
+            "Python & uv",
+            "[red]FAIL[/red]",
+            f"Python {py_ver} (< 3.12 required)",
+        )
+    else:
+        table.add_row(
+            "Python & uv",
+            "[yellow]WARN[/yellow]",
+            f"Python {py_ver}, uv not installed (optional; https://docs.astral.sh/uv/)",
+        )
+
+    openai_set = bool(os.getenv("OPENAI_API_KEY"))
+    openrouter_set = bool(os.getenv("OPENROUTER_API_KEY"))
+    table.add_row(
+        "API keys",
+        "[green]OK[/green]" if (openai_set or openrouter_set) else "[dim]None[/dim]",
+        f"OPENAI_API_KEY: {'yes' if openai_set else 'no'}, "
+        f"OPENROUTER_API_KEY: {'yes' if openrouter_set else 'no'}",
+    )
+
+    ollama_models = detect_local_ollama_models()
+    if ollama_models:
+        table.add_row(
+            "Local Ollama",
+            "[green]OK[/green]",
+            f"Reachable ({', '.join(ollama_models[:4])})",
+        )
+    else:
+        table.add_row(
+            "Local Ollama",
+            "[dim]Not reachable[/dim]",
+            "Optional; install from ollama.com and run `ollama pull qwen3.5:4b`",
+        )
+
+    has_any_provider = bool(openai_set or openrouter_set or ollama_models)
+    if not has_any_provider:
+        has_blocker = True
+        table.add_row(
+            "LLM provider",
+            "[red]FAIL[/red]",
+            "Run `maverick-harness init`, set OPENAI_API_KEY/OPENROUTER_API_KEY, or start Ollama",
+        )
+
+    expected_ctx_raw = os.getenv("OLLAMA_NUM_CTX", "").strip()
+    expected_ctx = int(expected_ctx_raw) if expected_ctx_raw.isdigit() else 0
+    running_ollama = detect_ollama_running_models()
+    mismatches: list[str] = []
+    loaded_info: list[str] = []
+    for item in running_ollama:
+        mname = str(item.get("name", ""))
+        ctx_len = item.get("context_length")
+        if isinstance(ctx_len, int) and ctx_len > 0:
+            loaded_info.append(f"{mname} ({ctx_len:,})")
+            if expected_ctx > 0 and ctx_len < expected_ctx:
+                mismatches.append(
+                    f"{mname}: loaded {ctx_len:,} < OLLAMA_NUM_CTX={expected_ctx:,}"
+                )
+    if mismatches:
+        has_blocker = True
+        table.add_row(
+            "Ollama context",
+            "[red]FAIL[/red]",
+            f"{'; '.join(mismatches)} — set OLLAMA_CONTEXT_LENGTH={expected_ctx} on the Ollama server and restart it",
+        )
+    elif loaded_info:
+        table.add_row(
+            "Ollama context",
+            "[green]OK[/green]",
+            f"Loaded: {', '.join(loaded_info)}",
+        )
+    elif ollama_models or expected_ctx > 0:
+        table.add_row(
+            "Ollama context",
+            "[yellow]Not checked[/yellow]",
+            "No model currently loaded in Ollama — run one prompt, then rerun doctor to verify context_length",
+        )
+    else:
+        table.add_row(
+            "Ollama context",
+            "[dim]Skipped[/dim]",
+            "Ollama not running",
+        )
+
+    docker_bin = shutil.which("docker")
+    if docker_bin:
+        try:
+            proc = subprocess.run(
+                [docker_bin, "info", "--format", "{{.ServerVersion}}"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                table.add_row(
+                    "Docker",
+                    "[green]OK[/green]",
+                    f"Running (Docker {proc.stdout.strip()})",
+                )
+            else:
+                table.add_row(
+                    "Docker",
+                    "[yellow]WARN[/yellow]",
+                    "Daemon stopped (optional; start Docker Desktop for --sandbox docker)",
+                )
+        except Exception as e:  # noqa: BLE001
+            table.add_row("Docker", "[yellow]WARN[/yellow]", str(e)[:80])
+    else:
+        table.add_row(
+            "Docker",
+            "[yellow]WARN[/yellow]",
+            "Not installed (optional; install Docker Desktop for --sandbox docker)",
+        )
+
+    static_ui = get_static_ui_dir()
+    if static_ui is not None:
+        table.add_row(
+            "Web UI",
+            "[green]OK[/green]",
+            "Built and ready (run `maverick-harness --serve`)",
+        )
+    else:
+        table.add_row(
+            "Web UI",
+            "[yellow]WARN[/yellow]",
+            "Not built (optional; run `cd ui && npm install && npm run build:static`)",
+        )
+
+    console.print(table)
+    return 1 if has_blocker else 0
+
+
+def _run_init(console: Console, env_file: Path | None = None) -> int:
+    """Interactive first-run setup that writes provider config after confirmation."""
+    load_harness_env()
+    target = (env_file or default_user_env_path()).resolve()
+    ollama_models = detect_local_ollama_models()
+
+    console.print("[bold cyan]Mel Harness — First-Run Setup (init)[/bold cyan]")
+    if ollama_models:
+        console.print(
+            f"  [1] Use local Ollama (detected: ollama:{ollama_models[0]})\n"
+            "  [2] Configure OpenAI API key\n"
+            "  [3] Configure OpenRouter API key"
+        )
+        choice = console.input("[bold]Choose provider [1/2/3]: [/bold]").strip()
+    else:
+        console.print(
+            "  [1] Configure OpenAI API key\n"
+            "  [2] Configure OpenRouter API key\n"
+            "  [3] Use local Ollama (configure OLLAMA_BASE_URL)"
+        )
+        raw_choice = console.input("[bold]Choose provider [1/2/3]: [/bold]").strip()
+        choice = {"1": "2", "2": "3", "3": "1"}.get(raw_choice, "")
+
+    entries: list[tuple[str, str, str]] = []  # (key, raw_value, display_value)
+    if choice in {"", "1"}:
+        base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        entries.append(("OLLAMA_BASE_URL", base_url, base_url))
+    elif choice == "2":
+        key = click.prompt("OPENAI_API_KEY", hide_input=True).strip()
+        if not key:
+            click.echo("[error] No OPENAI_API_KEY entered.", err=True)
+            return 1
+        entries.append(("OPENAI_API_KEY", key, mask_secret(key)))
+    elif choice == "3":
+        key = click.prompt("OPENROUTER_API_KEY", hide_input=True).strip()
+        if not key:
+            click.echo("[error] No OPENROUTER_API_KEY entered.", err=True)
+            return 1
+        entries.append(("OPENROUTER_API_KEY", key, mask_secret(key)))
+    else:
+        click.echo("[error] Invalid selection.", err=True)
+        return 1
+
+    preview = "\n".join(f"  {k}={disp}" for k, _, disp in entries)
+    action_word = "Update existing" if target.exists() else "Create"
+    console.print(f"\n[bold]{action_word} {target}:[/bold]\n{preview}")
+    prompt_msg = (
+        f"File {target} already exists. Update it? [y/N]: "
+        if target.exists()
+        else f"Write to {target}? [Y/n]: "
+    )
+    ans = console.input(prompt_msg).strip().lower()
+    confirmed = ans in {"y", "yes"} if target.exists() else ans in {"", "y", "yes"}
+    if not confirmed:
+        console.print("[yellow]Aborted — no files were written.[/yellow]")
+        return 0
+
+    for k, val, _ in entries:
+        save_env_key(k, val, env_path=target)
+    console.print(
+        f"[green]Saved configuration to {target} (mode 0600).[/green]\n"
+        "You can now run `maverick-harness` or `maverick-harness doctor`."
+    )
+    return 0
+
+
+@click.group(invoke_without_command=True)
+@click.pass_context
 @click.option(
     "--agent",
     "agent_name",
@@ -355,13 +731,34 @@ def _resolve_startup_model(
     "--trace",
     type=click.Path(path_type=Path),
     default=None,
-    help="Write a JSONL trajectory log (or directory of per-task traces for --swarm-file/--eval-file).",
+    help="Write a JSONL trajectory log (defaults to ~/.maverick/traces/ unless --no-trace is set).",
+)
+@click.option(
+    "--no-trace",
+    "no_trace",
+    is_flag=True,
+    default=False,
+    help="Disable default redacted trace logging to ~/.maverick/traces/.",
 )
 @click.option(
     "--auto-approve",
     is_flag=True,
     default=False,
     help="Auto-approve mutating tools (write/edit/bash). Hard-deny rules still apply.",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Confirm --auto-approve with the local sandbox without prompting (for scripts).",
+)
+@click.option(
+    "--profile",
+    type=click.Choice(["default", "safe"]),
+    default="default",
+    show_default=True,
+    help="Preset safety profile ('safe' enables Docker sandbox, approvals, and read-only subagents).",
 )
 @click.option(
     "--sandbox",
@@ -421,6 +818,26 @@ def _resolve_startup_model(
     help="Start the local HTTP/SSE Control Plane API server for the web UI.",
 )
 @click.option(
+    "--open",
+    "open_browser",
+    is_flag=True,
+    default=False,
+    help="With --serve, start the Web UI dev server (if static UI is not built) and open the browser.",
+)
+@click.option(
+    "--no-browser",
+    "no_browser",
+    is_flag=True,
+    default=False,
+    help="With --serve, do not automatically open the Web UI in the default browser.",
+)
+@click.option(
+    "--doctor",
+    is_flag=True,
+    default=False,
+    help="Check Python, provider keys, local Ollama, Docker, and Web UI readiness, then exit.",
+)
+@click.option(
     "--host",
     default="127.0.0.1",
     show_default=True,
@@ -470,6 +887,7 @@ def _resolve_startup_model(
     help="Allow auto_approve, allow_session, and eval verify_command over --serve API.",
 )
 def main(
+    ctx: click.Context,
     agent_name: str,
     model: str | None,
     read_only: bool,
@@ -480,8 +898,11 @@ def main(
     summarizer_model: str | None,
     trace_summaries: bool,
     auto_approve: bool,
+    yes: bool,
+    profile: str,
     prompt: str | None,
     trace: Path | None,
+    no_trace: bool,
     sandbox_type: str,
     docker_image: str,
     container_mode: bool,
@@ -491,11 +912,16 @@ def main(
     eval_file: Path | None,
     eval_output: Path | None,
     serve: bool,
+    open_browser: bool,
+    no_browser: bool,
+    doctor: bool,
     host: str,
     port: int,
     allow_api_auto_approve: bool,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
+    if ctx.invoked_subcommand is not None:
+        return
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
     if token_counter == "tiktoken":
         tik = make_tiktoken_counter()
@@ -528,10 +954,27 @@ def main(
 
     console = Console()
 
+    if doctor:
+        sys.exit(_run_doctor(console))
+
+    if profile == "safe":
+        sandbox_type = "docker"
+        auto_approve = False
+        console.print(
+            "[bold green]Profile: safe[/bold green] "
+            "(sandbox=docker, approvals=ask, subagents=read-only)"
+        )
+
     if serve:
         import uvicorn
 
-        from maverick_harness.server.app import create_app
+        from maverick_harness.server.app import create_app, get_static_ui_dir
+
+        try:
+            _check_port_available(host, port)
+        except RuntimeError as e:
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
 
         serve_default_model = _resolve_startup_model(
             model, interactive=False, console=console
@@ -545,14 +988,68 @@ def main(
             default_summarizer=summarizer,
             default_trace_summaries=trace_summaries,
         )
-        console.print(
-            f"[bold cyan]Maverick Control Plane API:[/bold cyan] http://{host}:{port}\n"
-            f"[bold yellow]Bearer Token:[/bold yellow] {app.state.api_token}"
+        has_static_ui = get_static_ui_dir() is not None
+        if has_static_ui:
+            ui_url = f"http://{host}:{port}/#token={app.state.api_token}"
+            console.print(
+                f"[bold cyan]Mel Control Plane & Web UI:[/bold cyan] http://{host}:{port}\n"
+                f"[bold yellow]Bearer Token:[/bold yellow] {app.state.api_token}\n"
+                f"[bold green]One-click Web UI:[/bold green] {ui_url}"
+            )
+        else:
+            ui_url = f"http://localhost:5173/#token={app.state.api_token}"
+            console.print(
+                f"[bold cyan]Mel Control Plane API:[/bold cyan] http://{host}:{port}\n"
+                f"[bold yellow]Bearer Token:[/bold yellow] {app.state.api_token}\n"
+                f"[bold green]Dev Web UI:[/bold green] {ui_url}\n"
+                "[dim]Tip: run `cd ui && npm run build:static` to serve the Web UI directly on this port.[/dim]"
+            )
+        ui_proc: subprocess.Popen[bytes] | None = None
+        should_open = (has_static_ui and not no_browser) or (
+            open_browser and not no_browser
         )
-        uvicorn.run(app, host=host, port=port)
+        if should_open:
+            if not has_static_ui:
+                ui_dir = Path.cwd() / "ui"
+                npm_bin = shutil.which("npm")
+                if npm_bin and (ui_dir / "node_modules").is_dir():
+                    ui_proc = subprocess.Popen(
+                        [npm_bin, "run", "dev"],
+                        cwd=ui_dir,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    console.print(
+                        "[dim]Starting Web UI dev server in ui/ (Ctrl+C stops both)...[/dim]"
+                    )
+                elif ui_dir.is_dir():
+                    console.print(
+                        "[yellow]ui/node_modules not found; run `cd ui && npm install` first.[/yellow]"
+                    )
+
+            def _open_later() -> None:
+                time.sleep(1.0 if has_static_ui else 1.5)
+                webbrowser.open(ui_url)
+
+            threading.Thread(target=_open_later, daemon=True).start()
+        try:
+            uvicorn.run(app, host=host, port=port)
+        finally:
+            if ui_proc is not None and ui_proc.poll() is None:
+                ui_proc.terminate()
+                try:
+                    ui_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    ui_proc.kill()
         return
 
     if eval_file is not None:
+        if auto_approve and sandbox_type == "local" and not container_mode:
+            try:
+                _confirm_local_auto_approve(console, interactive=False, yes=yes)
+            except RuntimeError as e:
+                click.echo(f"[error] {e}", err=True)
+                sys.exit(1)
         resolved_model = _resolve_startup_model(
             model, interactive=False, console=console
         )
@@ -579,6 +1076,12 @@ def main(
         sys.exit(code)
 
     if swarm_file is not None:
+        if auto_approve and sandbox_type == "local" and not container_mode:
+            try:
+                _confirm_local_auto_approve(console, interactive=False, yes=yes)
+            except RuntimeError as e:
+                click.echo(f"[error] {e}", err=True)
+                sys.exit(1)
         resolved_model = _resolve_startup_model(
             model, interactive=False, console=console
         )
@@ -608,6 +1111,29 @@ def main(
         model, interactive=(prompt is None), console=console
     )
 
+    is_interactive = prompt is None
+    _maybe_show_first_run_safety_notice(
+        console, sandbox_type=sandbox_type, container_mode=container_mode
+    )
+    if auto_approve and sandbox_type == "local" and not container_mode:
+        try:
+            _confirm_local_auto_approve(console, interactive=is_interactive, yes=yes)
+        except RuntimeError as e:
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
+
+    effective_trace: Path | None = (
+        None if no_trace else (trace or default_trace_path(agent_name))
+    )
+
+    try:
+        check_ollama_model_ready(resolved_model)
+        if sandbox_type == "docker":
+            _check_docker_ready(interactive=is_interactive)
+    except (ValueError, RuntimeError) as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
+
     def _approve_docker_start(message: str) -> bool:
         ans = (
             console.input(f"[bold yellow]{message} [Y/n]: [/bold yellow]")
@@ -617,17 +1143,26 @@ def main(
         return ans in {"", "y", "yes"}
 
     daemon_approver = _approve_docker_start if prompt is None else None
-    sandbox: SandboxBackend = (
-        DockerSandbox(image=docker_image, daemon_approver=daemon_approver)
-        if sandbox_type == "docker"
-        else LocalSandbox(
-            allow_outside_workspace=container_mode,
-            persistent=container_mode,
+    try:
+        sandbox: SandboxBackend = (
+            DockerSandbox(image=docker_image, daemon_approver=daemon_approver)
+            if sandbox_type == "docker"
+            else LocalSandbox(
+                allow_outside_workspace=container_mode,
+                persistent=container_mode,
+            )
         )
-    )
+    except RuntimeError as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
     policy = PermissionPolicy(auto_approve=auto_approve, container_mode=container_mode)
 
     if prompt is not None:
+        ctx_warning = check_ollama_context_mismatch(
+            resolved_model, context_window=context_window
+        )
+        if ctx_warning:
+            click.echo(f"[warning] {ctx_warning}", err=True)
         try:
             agent = build_agent_from_spec(
                 agent_name,
@@ -649,7 +1184,9 @@ def main(
             sys.exit(1)
         runner = HarnessRunner(agent)
         try:
-            code = asyncio.run(_run_headless(runner, prompt, trace_path=trace))
+            code = asyncio.run(
+                _run_headless(runner, prompt, trace_path=effective_trace)
+            )
         finally:
             agent.close()
         sys.exit(code)
@@ -681,12 +1218,88 @@ def main(
                 runner,
                 read_only=read_only,
                 max_steps_override=max_steps,
-                trace_path=trace,
+                trace_path=effective_trace,
                 console=console,
             )
         )
     finally:
         agent.close()
+
+
+@main.command("doctor")
+def doctor_cmd() -> None:
+    """Check Python, uv, API keys, Ollama, Docker, and Web UI readiness."""
+    sys.exit(_run_doctor(Console()))
+
+
+@main.command("init")
+@click.option(
+    "--env-file",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Path to write configuration (defaults to ~/.maverick/.env).",
+)
+def init_cmd(env_file: Path | None) -> None:
+    """Interactive first-run setup to configure Ollama or cloud API keys."""
+    sys.exit(_run_init(Console(), env_file=env_file))
+
+
+@main.command("replay")
+@click.argument("trace_file", type=click.Path(path_type=Path), required=False)
+@click.option(
+    "--last",
+    "use_last",
+    is_flag=True,
+    default=False,
+    help="Open the most recent trace in ~/.maverick/traces/ (or ./traces/).",
+)
+@click.option(
+    "--show-summaries",
+    is_flag=True,
+    default=False,
+    help="Print captured compaction summary blocks from the trace.",
+)
+@click.option(
+    "--diff-summaries",
+    is_flag=True,
+    default=False,
+    help="Print unified diffs between consecutive compaction summaries.",
+)
+def replay_cmd(
+    trace_file: Path | None,
+    use_last: bool,
+    show_summaries: bool,
+    diff_summaries: bool,
+) -> None:
+    """Inspect a recorded JSONL session trace (or use --last for the newest trace)."""
+    target = trace_file
+    if use_last or target is None:
+        target = find_latest_trace()
+        if target is None:
+            click.echo(
+                "[error] No trace files found in ~/.maverick/traces/ or ./traces/.",
+                err=True,
+            )
+            sys.exit(1)
+    if not target.is_file():
+        click.echo(f"[error] Trace file not found: {target}", err=True)
+        sys.exit(1)
+
+    events = load_trace(target)
+    analysis = analyze_trace(events)
+    console = Console()
+    console.print(
+        f"[bold cyan]Trace Replay:[/bold cyan] {target}\n"
+        f"  events={analysis.total_events} • tool_calls={analysis.tool_calls} • "
+        f"steps={analysis.requests} • compactions={analysis.compactions} • "
+        f"tokens={analysis.input_tokens:,} in ({analysis.cache_read_tokens:,} cached) / "
+        f"{analysis.output_tokens:,} out • status={analysis.failure_kind}",
+        soft_wrap=True,
+    )
+    if show_summaries:
+        click.echo(format_trace_summaries(events))
+    if diff_summaries:
+        click.echo(diff_trace_summaries(events))
 
 
 if __name__ == "__main__":

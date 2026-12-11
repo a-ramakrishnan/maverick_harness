@@ -8,13 +8,33 @@ import * as mock from "./mock/engine";
 
 const envMock = import.meta.env["VITE_USE_MOCK"] as string | undefined;
 export const USE_MOCK_DATA = envMock !== undefined ? envMock !== "false" : true;
+const envApiUrl = import.meta.env["VITE_API_URL"] as string | undefined;
 export const BASE_URL =
-  (import.meta.env["VITE_API_URL"] as string | undefined) || "http://127.0.0.1:8420";
+  envApiUrl !== undefined
+    ? envApiUrl
+    : typeof window !== "undefined" && window.location.port !== "5173"
+      ? ""
+      : "http://127.0.0.1:8420";
 
 const TOKEN_STORAGE_KEY = "maverick_api_token";
 
 export function getApiToken(): string {
   if (typeof window !== "undefined") {
+    if (window.location.hash.includes("token=")) {
+      const params = new URLSearchParams(window.location.hash.slice(1));
+      const hashToken = params.get("token")?.trim();
+      if (hashToken) {
+        window.sessionStorage.setItem(TOKEN_STORAGE_KEY, hashToken);
+        params.delete("token");
+        const rest = params.toString();
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + window.location.search + (rest ? `#${rest}` : ""),
+        );
+        return hashToken;
+      }
+    }
     const saved = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
     if (saved) return saved;
   }
@@ -35,7 +55,23 @@ export interface HealthInfo {
   agents: AgentName[];
   providers: string[];
   default_model: string;
+  models?: string[];
   allow_api_auto_approve: boolean;
+}
+
+export interface ProviderSettings {
+  openai: { configured: boolean; masked_key: string };
+  openrouter: { configured: boolean; masked_key: string };
+  ollama: { configured: boolean; base_url: string; detected_models: string[] };
+  lmstudio: { configured: boolean; base_url: string };
+}
+
+export interface ProviderSettingsUpdate {
+  openai_api_key?: string;
+  openrouter_api_key?: string;
+  ollama_base_url?: string;
+  lmstudio_base_url?: string;
+  save_to_env?: boolean;
 }
 
 export interface SessionInfo {
@@ -51,6 +87,9 @@ export interface SessionInfo {
   output_tokens: number;
   cache_read_tokens: number;
   requests: number;
+  context_tokens?: number;
+  context_window?: number;
+  compactions?: number;
 }
 
 /** Token fields on events are treated as the usage of that step, not running totals. */
@@ -108,6 +147,8 @@ export type HarnessEvent =
       output_tokens: number;
       cache_read_tokens: number;
       requests: number;
+      context_tokens?: number;
+      context_window?: number;
     }
   | {
       event_type: "RunError";
@@ -117,6 +158,8 @@ export type HarnessEvent =
       output_tokens: number;
       cache_read_tokens: number;
       requests: number;
+      context_tokens?: number;
+      context_window?: number;
     };
 
 export type Sandbox = SessionInfo["sandbox"];
@@ -126,7 +169,7 @@ export type FailureKind =
 
 export interface CreateSessionRequest {
   agent_name: AgentName;
-  model_spec: string;
+  model_spec?: string;
   sandbox: Sandbox;
   auto_approve: boolean;
   trace_summaries?: boolean;
@@ -360,7 +403,8 @@ export const getHealth = (): Promise<HealthInfo> =>
         status: "ok",
         agents: ["build", "plan", "explore", "reviewer"],
         providers: ["openai", "openrouter", "ollama", "lmstudio"],
-        default_model: "openai:gpt-6.2-sol",
+        default_model: mock.SEED_SESSION_INFOS[0]?.model_spec ?? "",
+        models: Array.from(new Set(mock.SEED_SESSION_INFOS.map((s) => s.model_spec))),
         allow_api_auto_approve: true,
       })
     : http("/api/health");
@@ -413,6 +457,23 @@ export const resetSession = (id: string): Promise<void> =>
 
 export const getWorkspaceContext = (): Promise<WorkspaceContext> =>
   USE_MOCK_DATA ? Promise.resolve(mock.WORKSPACE_CONTEXT) : http("/api/workspace");
+
+export const getProviderSettings = (): Promise<ProviderSettings> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        openai: { configured: true, masked_key: "sk-m...mock" },
+        openrouter: { configured: false, masked_key: "" },
+        ollama: {
+          configured: false,
+          base_url: "http://localhost:11434/v1",
+          detected_models: [],
+        },
+        lmstudio: { configured: false, base_url: "http://localhost:1234/v1" },
+      })
+    : http("/api/settings/providers");
+
+export const updateProviderSettings = (req: ProviderSettingsUpdate): Promise<ProviderSettings> =>
+  USE_MOCK_DATA ? getProviderSettings() : post("/api/settings/providers", req);
 
 // ---- Swarm ----
 interface RawSwarmTaskResult {

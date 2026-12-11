@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify tag matches pyproject.toml and extract CHANGELOG notes
+        run: |
+          python3 -c '
+          import os, re, tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag.lstrip("v")
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          actual = data["project"]["version"]
+          assert actual == expected, f"Tag {tag} does not match pyproject.toml version {actual}"
+
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(rf"^## \[{re.escape(expected)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pattern.search(changelog)
+          if m and m.group(1).strip():
+              Path("release-notes.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
+              print(f"Extracted CHANGELOG.md notes for {expected}")
+          else:
+              print(f"No CHANGELOG.md section found for {expected}; will use generated notes")
+          '
+
+      - name: Build wheel and sdist
+        run: uv build
+
+      - name: Verify embedded static Web UI is inside the wheel
+        run: |
+          python3 -c '
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          assert any(n.endswith("maverick_harness/server/static/index.html") for n in names), "Built UI missing from wheel"
+          print("Verified embedded Web UI in", wheels[0])
+          '
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f release-notes.md ]; then
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --title "Mel Harness ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --title "Mel Harness ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

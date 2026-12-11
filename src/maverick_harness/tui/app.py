@@ -5,9 +5,20 @@ from prompt_toolkit import PromptSession
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.table import Table
 
+from maverick_harness.agent.factory import (
+    check_ollama_context_mismatch,
+    estimate_cost_usd,
+    list_available_models,
+)
+from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.context.compaction import (
+    estimate_tokens,
+    extract_pinned_instructions,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -15,11 +26,36 @@ from maverick_harness.harness.events import (
     RunError,
     ToolCallFinished,
     ToolCallStarted,
+    TurnStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import PermissionPolicy
+
+TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
+    ("/help", "Show all commands with examples", "/help"),
+    (
+        "/status",
+        "Show model, context usage, compactions, tokens, and trace path",
+        "/status",
+    ),
+    ("/models", "List available installed/configured models", "/models"),
+    (
+        "/model",
+        "List models or switch model while keeping history",
+        "/model ollama:qwen3.5:4b",
+    ),
+    (
+        "/agent",
+        "Switch active persona (build, plan, explore, reviewer)",
+        "/agent explore",
+    ),
+    ("/compact", "Manually compact conversation history now", "/compact"),
+    ("/clear", "Clear conversation history and session counters", "/clear"),
+    ("/exit", "Exit the session and print usage totals", "/exit"),
+    ("/quit", "Alias for /exit", "/quit"),
+)
 
 
 def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approver:
@@ -62,6 +98,21 @@ async def run_tui(
     console = console or Console()
     session: PromptSession[str] = PromptSession()
     tracer = TraceLogger(trace_path) if trace_path else None
+    total_in = 0
+    total_out = 0
+    total_cache = 0
+    total_requests = 0
+    total_compactions = 0
+    total_cost_usd: float | None = None
+
+    def _print_session_summary() -> None:
+        if total_requests <= 0:
+            return
+        cost_part = f" • ~${total_cost_usd:.4f}" if total_cost_usd is not None else ""
+        console.print(
+            f"[dim]Session totals: {total_requests} step(s) • "
+            f"{total_in:,} in ({total_cache:,} cached) / {total_out:,} out{cost_part}[/dim]"
+        )
 
     mode_label = "read-only" if read_only else "full (read/write/bash)"
     trace_line = f"\n[dim]Trace:[/dim] {trace_path}" if trace_path else ""
@@ -75,30 +126,103 @@ async def run_tui(
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
             f"[dim]Approvals:[/dim] {approval_label}\n"
             f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
-            f"[dim]Commands:[/dim] /model <spec>, /agent <name>, /compact, /clear, /exit   "
+            f"[dim]Commands:[/dim] /help, /status, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
             f"[dim]Pin:[/dim] !PIN -> <rule>",
             border_style="cyan",
         )
     )
+    ctx_warning = check_ollama_context_mismatch(
+        runner.agent.model_spec, context_window=runner.agent.context_window
+    )
+    if ctx_warning:
+        console.print(f"[bold yellow]Warning:[/bold yellow] {ctx_warning}")
 
     while True:
         try:
             user_input = (await session.prompt_async("\nyou > ")).strip()
         except (EOFError, KeyboardInterrupt):
-            console.print("\n[dim]Goodbye![/dim]")
+            console.print()
+            _print_session_summary()
+            console.print("[dim]Goodbye![/dim]")
             break
 
         if not user_input:
             continue
         if user_input in {"/exit", "/quit"}:
+            _print_session_summary()
             console.print("[dim]Goodbye![/dim]")
             break
+        if user_input == "/help":
+            help_tbl = Table(title="Mel Harness — Slash Commands", show_header=True)
+            help_tbl.add_column("Command", style="bold cyan")
+            help_tbl.add_column("Action")
+            help_tbl.add_column("Example", style="dim")
+            for cmd, desc, ex in TUI_COMMANDS:
+                help_tbl.add_row(cmd, desc, ex)
+            help_tbl.add_row(
+                "!PIN -> <rule>",
+                "Pin a rule in any prompt so it survives compaction",
+                "!PIN -> Always run pytest before finishing",
+            )
+            console.print(help_tbl)
+            continue
+        if user_input == "/status":
+            transcript = from_pydantic_messages(runner.agent.message_history)
+            ov = runner.agent.measured_overhead_tokens()
+            est = estimate_tokens(transcript, overhead_tokens=ov)
+            trigger = runner.agent.effective_max_context_tokens()
+            window = runner.agent.effective_context_window()
+            pct = (est / trigger * 100.0) if trigger > 0 else 0.0
+            pins = extract_pinned_instructions(transcript)
+            pins_text = ", ".join(pins) if pins else "(none)"
+            cost_text = (
+                f" (~${total_cost_usd:.4f})" if total_cost_usd is not None else ""
+            )
+            trace_text = str(trace_path) if trace_path else "disabled (--no-trace)"
+            console.print(
+                Panel.fit(
+                    f"[dim]Agent:[/dim] {runner.agent.agent_name}   "
+                    f"[dim]Model:[/dim] {runner.agent.model_spec}\n"
+                    f"[dim]Context:[/dim] ~{est:,} / {trigger:,} trigger tokens "
+                    f"({pct:.1f}% of trigger · window {window:,})   "
+                    f"[dim]Compactions:[/dim] {total_compactions}\n"
+                    f"[dim]Tokens:[/dim] {total_in:,} in ({total_cache:,} cached) / "
+                    f"{total_out:,} out ({total_requests} steps){cost_text}\n"
+                    f"[dim]Messages:[/dim] {len(runner.agent.message_history)}   "
+                    f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
+                    f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
+                    f"[dim]Trace:[/dim] {trace_text}\n"
+                    f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}",
+                    title="[bold cyan]Session Status[/bold cyan]",
+                    border_style="cyan",
+                )
+            )
+            continue
+        if user_input == "/models" or user_input == "/model":
+            avail = list_available_models(runner.agent.model_spec)
+            tbl = Table(title="Available Models")
+            tbl.add_column("Provider", style="bold")
+            tbl.add_column("Model Spec")
+            tbl.add_column("Active")
+            for spec in avail:
+                prov = spec.split(":", 1)[0] if ":" in spec else ""
+                active = "[green]*[/green]" if spec == runner.agent.model_spec else ""
+                tbl.add_row(prov, spec, active)
+            console.print(tbl)
+            example = avail[0] if avail else runner.agent.model_spec
+            console.print(
+                f"[dim]Switch anytime with: /model <provider:model> (e.g. /model {example})[/dim]"
+            )
+            continue
         if user_input == "/clear":
             runner.reset()
+            total_in = total_out = total_cache = total_requests = total_compactions = 0
+            total_cost_usd = None
             console.print("[yellow]Conversation history cleared.[/yellow]")
             continue
         if user_input == "/compact":
             before, after = runner.compact_now()
+            total_compactions += 1
             rep = runner.last_compaction_report
             stage_note = (
                 " ["
@@ -111,15 +235,11 @@ async def run_tui(
                 f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens{stage_note}.[/magenta]"
             )
             continue
-        if user_input.startswith("/model"):
+        if user_input.startswith("/model "):
             parts = user_input.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                console.print(
-                    f"[yellow]Current model: {runner.agent.model_spec}  "
-                    "(usage: /model <provider:model>, e.g. /model ollama:qwen3-coder)[/yellow]"
-                )
-                continue
             new_spec = parts[1].strip()
+            if not new_spec:
+                continue
             try:
                 stripped = runner.agent.switch_model(new_spec)
             except (ValueError, RuntimeError) as e:
@@ -185,60 +305,95 @@ async def run_tui(
             continue
 
         console.print()
-        async for event in runner.run_turn(user_input):
-            if tracer:
-                tracer.log_event(event)
-            if isinstance(event, ToolCallStarted):
-                console.print(
-                    f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
-                    f"[dim]{event.args}[/dim]"
-                )
-            elif isinstance(event, ToolCallFinished):
-                first_line = (
-                    event.output_preview.splitlines()[0] if event.output_preview else ""
-                )
-                console.print(
-                    f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]"
-                )
-            elif isinstance(event, AssistantReply):
-                subtitle = (
-                    f"[dim]{event.model_spec} • steps: {event.requests} • "
-                    f"tokens: {event.input_tokens:,} in / {event.output_tokens:,} out[/dim]"
-                )
-                console.print(
-                    Panel(
-                        Markdown(event.text),
-                        title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
-                        subtitle=subtitle,
-                        border_style="blue",
-                    )
-                )
-            elif isinstance(event, RulePinned):
-                for rule in event.rules:
-                    console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
-                if event.dropped:
+        status = console.status("[cyan]Thinking...[/cyan]", spinner="dots")
+        status.start()
+        try:
+            async for event in runner.run_turn(user_input):
+                if tracer:
+                    tracer.log_event(event)
+                if isinstance(event, TurnStarted):
+                    continue
+                status.stop()
+                if isinstance(event, ToolCallStarted):
                     console.print(
-                        f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
+                        f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
+                        f"[dim]{event.args}[/dim]"
                     )
-            elif isinstance(event, ContextCompacted):
-                stage_note = (
-                    " ["
-                    + ", ".join(
-                        f"{s['stage']}: -{s['tokens_saved']:,}" for s in event.stages
+                elif isinstance(event, ToolCallFinished):
+                    first_line = (
+                        event.output_preview.splitlines()[0]
+                        if event.output_preview
+                        else ""
                     )
-                    + "]"
-                    if event.stages
-                    else ""
-                )
-                who = (
-                    f"[{event.agent_name}] "
-                    if event.agent_name and event.agent_name != runner.agent.agent_name
-                    else ""
-                )
-                console.print(
-                    f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
-                    f"{event.before_messages} -> {event.after_messages} msgs "
-                    f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
-                )
-            elif isinstance(event, RunError):
-                console.print(f"[bold red]Error:[/bold red] {event.message}")
+                    console.print(
+                        f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]"
+                    )
+                    status.start()
+                elif isinstance(event, AssistantReply):
+                    total_in += event.input_tokens
+                    total_out += event.output_tokens
+                    total_cache += event.cache_read_tokens
+                    total_requests += event.requests
+                    active_model = event.model_spec or runner.agent.model_spec
+                    turn_cost = estimate_cost_usd(
+                        active_model,
+                        event.input_tokens,
+                        event.output_tokens,
+                        event.cache_read_tokens,
+                    )
+                    if turn_cost is not None:
+                        total_cost_usd = (total_cost_usd or 0.0) + turn_cost
+                        cost_str = f" • ~${turn_cost:.4f}"
+                    elif active_model.lower().startswith(("ollama:", "lmstudio:")):
+                        cost_str = ""
+                    else:
+                        cost_str = " • cost unknown"
+                    subtitle = (
+                        f"[dim]{event.model_spec} • steps: {event.requests} • "
+                        f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
+                        f"{event.output_tokens:,} out{cost_str}[/dim]"
+                    )
+                    console.print(
+                        Panel(
+                            Markdown(event.text),
+                            title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
+                            subtitle=subtitle,
+                            border_style="blue",
+                        )
+                    )
+                elif isinstance(event, RulePinned):
+                    for rule in event.rules:
+                        console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
+                    if event.dropped:
+                        console.print(
+                            f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
+                        )
+                    status.start()
+                elif isinstance(event, ContextCompacted):
+                    total_compactions += 1
+                    stage_note = (
+                        " ["
+                        + ", ".join(
+                            f"{s['stage']}: -{s['tokens_saved']:,}"
+                            for s in event.stages
+                        )
+                        + "]"
+                        if event.stages
+                        else ""
+                    )
+                    who = (
+                        f"[{event.agent_name}] "
+                        if event.agent_name
+                        and event.agent_name != runner.agent.agent_name
+                        else ""
+                    )
+                    console.print(
+                        f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
+                        f"{event.before_messages} -> {event.after_messages} msgs "
+                        f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
+                    )
+                    status.start()
+                elif isinstance(event, RunError):
+                    console.print(f"[bold red]Error:[/bold red] {event.message}")
+        finally:
+            status.stop()
