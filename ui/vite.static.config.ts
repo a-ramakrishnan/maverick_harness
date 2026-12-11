@@ -5,6 +5,7 @@ import { defineConfig } from "vite";
 import tsConfigPaths from "vite-tsconfig-paths";
 
 export default defineConfig({
+  envDir: false,
   plugins: [tsConfigPaths(), tailwindcss(), react()],
   resolve: {
     alias: {
@@ -14,6 +15,8 @@ export default defineConfig({
   define: {
     "import.meta.env.VITE_USE_MOCK": JSON.stringify("false"),
     "import.meta.env.VITE_STATIC_SPA": JSON.stringify("true"),
+    "import.meta.env.VITE_API_URL": JSON.stringify(""),
+    "import.meta.env.VITE_MAVERICK_TOKEN": JSON.stringify(""),
   },
   build: {
     outDir: path.resolve(__dirname, "../src/maverick_harness/server/static"),
