@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.table import Table
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
+from maverick_harness.agent.summarizer import make_llm_summarizer
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.context.compaction import (
@@ -370,6 +371,17 @@ async def _run_eval_cli(
     help="Token estimator for compaction ('chars' fast heuristic or cached 'tiktoken').",
 )
 @click.option(
+    "--summarizer-model",
+    default=None,
+    help="Optional cheap model spec (e.g. 'openai:gpt-4o-mini') to synthesize compaction history.",
+)
+@click.option(
+    "--trace-summaries",
+    is_flag=True,
+    default=False,
+    help="Include redacted compaction summary blocks in ContextCompacted events and traces.",
+)
+@click.option(
     "--allow-api-auto-approve",
     is_flag=True,
     default=False,
@@ -383,6 +395,8 @@ def main(
     context_window: int | None,
     compaction_target: int | None,
     token_counter: str,
+    summarizer_model: str | None,
+    trace_summaries: bool,
     auto_approve: bool,
     prompt: str | None,
     trace: Path | None,
@@ -413,6 +427,8 @@ def main(
             set_token_counter(None)
     else:
         set_token_counter(None)
+
+    summarizer = make_llm_summarizer(summarizer_model) if summarizer_model else None
     active_modes = [
         name
         for name, val in (
@@ -440,6 +456,8 @@ def main(
             allow_api_auto_approve=allow_api_auto_approve,
             default_context_window=context_window,
             default_compaction_target=compaction_target,
+            default_summarizer=summarizer,
+            default_trace_summaries=trace_summaries,
         )
         console.print(
             f"[bold cyan]Maverick Control Plane API:[/bold cyan] http://{host}:{port}\n"
@@ -521,6 +539,8 @@ def main(
             autonomous=True,
             context_window=context_window,
             compaction_target_tokens=compaction_target,
+            summarizer=summarizer,
+            trace_summaries=trace_summaries,
         )
         runner = HarnessRunner(agent)
         try:
@@ -541,6 +561,8 @@ def main(
         autonomous=False,
         context_window=context_window,
         compaction_target_tokens=compaction_target,
+        summarizer=summarizer,
+        trace_summaries=trace_summaries,
     )
     runner = HarnessRunner(agent)
     try:

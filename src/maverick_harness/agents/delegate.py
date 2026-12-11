@@ -9,6 +9,7 @@ from maverick_harness.agents.catalog import (
     format_subagent_catalog,
     get_agent_spec,
 )
+from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -33,6 +34,9 @@ def make_delegate_tool(
     context_window: int | Callable[[], int | None] | None = None,
     max_context_tokens: int | Callable[[], int | None] | None = None,
     compaction_target_tokens: int | Callable[[], int | None] | None = None,
+    summarizer: HistorySummarizer | None = None,
+    get_summarizer: Callable[[], HistorySummarizer | None] | None = None,
+    trace_summaries: bool | Callable[[], bool] = False,
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
@@ -89,6 +93,10 @@ def make_delegate_tool(
             context_window=_resolve_opt_int(context_window),
             max_context_tokens=_resolve_opt_int(max_context_tokens),
             compaction_target_tokens=_resolve_opt_int(compaction_target_tokens),
+            summarizer=(get_summarizer() if get_summarizer is not None else summarizer),
+            trace_summaries=(
+                trace_summaries() if callable(trace_summaries) else trace_summaries
+            ),
         )
         sub_runner = HarnessRunner(subagent)
         in_tok = out_tok = cache_tok = reqs = 0
@@ -153,6 +161,8 @@ def build_agent_from_spec(
     context_window: int | None = None,
     max_context_tokens: int | None = None,
     compaction_target_tokens: int | None = None,
+    summarizer: HistorySummarizer | None = None,
+    trace_summaries: bool = False,
 ) -> CodingAgent:
     """Build a CodingAgent configured from an AgentSpec (with delegate_task if allowed)."""
     spec = get_agent_spec(agent_name, catalog=catalog)
@@ -200,6 +210,12 @@ def build_agent_from_spec(
             else compaction_target_tokens
         )
 
+    def _current_summarizer() -> HistorySummarizer | None:
+        return parent_ref[0].summarizer if parent_ref else summarizer
+
+    def _current_trace_summaries() -> bool:
+        return parent_ref[0].trace_summaries if parent_ref else trace_summaries
+
     extra_tools: list[Callable[..., Any]] = []
     if spec.can_delegate and not effective_read_only:
         sub_catalog = format_subagent_catalog(catalog=catalog, exclude={spec.name})
@@ -214,6 +230,8 @@ def build_agent_from_spec(
                 context_window=_current_context_window,
                 max_context_tokens=_current_max_context_tokens,
                 compaction_target_tokens=_current_compaction_target,
+                get_summarizer=_current_summarizer,
+                trace_summaries=_current_trace_summaries,
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
             )
@@ -233,6 +251,8 @@ def build_agent_from_spec(
         context_window=context_window,
         max_context_tokens=max_context_tokens,
         compaction_target_tokens=compaction_target_tokens,
+        summarizer=summarizer,
+        trace_summaries=trace_summaries,
     )
     parent_ref.append(agent)
     agent.subagent_usage = sub_usage

@@ -21,6 +21,7 @@ from maverick_harness.context.compaction import (
     DEFAULT_COMPACTION_TARGET_RATIO,
     DEFAULT_EXPLICIT_TARGET_RATIO,
     CompactionReport,
+    HistorySummarizer,
     context_window_for_model,
     estimate_tokens,
     maybe_compact_with_report,
@@ -56,6 +57,8 @@ class CodingAgent:
         context_window: int | None = None,
         max_context_tokens: int | None = None,
         compaction_target_tokens: int | None = None,
+        summarizer: HistorySummarizer | None = None,
+        trace_summaries: bool = False,
     ) -> None:
         provider_name, model_name = parse_model_spec(model_spec)
         self.agent_name = (
@@ -69,6 +72,8 @@ class CodingAgent:
         self.context_window = context_window
         self.max_context_tokens = max_context_tokens
         self.compaction_target_tokens = compaction_target_tokens
+        self.summarizer = summarizer
+        self.trace_summaries = trace_summaries
         self.policy = policy or PermissionPolicy(auto_approve=False)
         self.message_history: list[ModelMessage] = []
         self.last_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -252,6 +257,8 @@ class CodingAgent:
                 overhead_tokens=overhead,
                 store=self.output_store,
                 git_changed_files=self.detect_git_changed_files,
+                summarizer=self.summarizer,
+                include_summary_text=self.trace_summaries,
             )
             if report.did_compact:
                 after_tok = estimate_tokens(compacted, overhead_tokens=overhead)

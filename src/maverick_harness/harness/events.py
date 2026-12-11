@@ -57,6 +57,7 @@ class ContextCompacted(BaseModel):
     estimated_tokens: int = 0
     summary_sha256: str = ""
     summary_chars: int = 0
+    summary_text: str = ""
     agent_name: str = ""
 
 

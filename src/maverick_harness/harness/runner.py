@@ -29,6 +29,7 @@ from maverick_harness.context.compaction import (
     estimate_tokens,
     extract_pinned_instructions,
     extract_pins_from_text,
+    format_trace_summary,
     maybe_compact_with_report,
     shorten_tool_outputs,
 )
@@ -144,6 +145,8 @@ class HarnessRunner:
             actual_input_tokens=self._last_request_input_tokens,
             store=self.agent.output_store,
             git_changed_files=self.agent.detect_git_changed_files,
+            summarizer=self.agent.summarizer,
+            include_summary_text=self.agent.trace_summaries,
         )
         event: ContextCompacted | None = None
         if report.did_compact:
@@ -161,6 +164,7 @@ class HarnessRunner:
                 estimated_tokens=report.estimated_tokens,
                 summary_sha256=report.summary_sha256,
                 summary_chars=report.summary_chars,
+                summary_text=report.summary_text,
                 agent_name=self.agent.agent_name,
             )
             result_msgs = to_pydantic_messages(compacted)
@@ -415,9 +419,13 @@ class HarnessRunner:
                 git_fetched = True
             return cached_git
 
+        final_keep: int | None = None
         for keep in (DEFAULT_KEEP_RECENT, 4, 2):
             candidate = compact_messages(
-                current, keep_recent=keep, git_changed_files=_lazy_git
+                current,
+                keep_recent=keep,
+                git_changed_files=_lazy_git,
+                summarizer=None,
             )
             cand_est = estimate_tokens(candidate, overhead_tokens=overhead)
             if cand_est < prev_est:
@@ -427,16 +435,53 @@ class HarnessRunner:
                         "tokens_saved": prev_est - cand_est,
                     }
                 )
+                final_keep = keep
             current = candidate
             prev_est = cand_est
             if cand_est <= target:
                 break
+
+        if self.agent.summarizer is not None and final_keep is not None:
+            llm_succeeded = False
+            base_summarizer = self.agent.summarizer
+
+            def _tracked(step_lines: list[str], existing: str) -> str | None:
+                nonlocal llm_succeeded
+                res = base_summarizer(step_lines, existing)
+                if isinstance(res, str) and res.strip():
+                    llm_succeeded = True
+                return res
+
+            llm_candidate = compact_messages(
+                shortened,
+                keep_recent=final_keep,
+                git_changed_files=_lazy_git,
+                summarizer=_tracked,
+            )
+            if llm_succeeded:
+                llm_est = estimate_tokens(llm_candidate, overhead_tokens=overhead)
+                if llm_est < prev_est:
+                    stages.append(
+                        {
+                            "stage": "llm_summarizer",
+                            "tokens_saved": prev_est - llm_est,
+                        }
+                    )
+                    current = llm_candidate
+                    prev_est = llm_est
+                else:
+                    stages.append(
+                        {"stage": "llm_summarizer_fallback", "tokens_saved": 0}
+                    )
+            else:
+                stages.append({"stage": "llm_summarizer_fallback", "tokens_saved": 0})
 
         compacted = current
         after = prev_est
 
         summary_sha256 = ""
         summary_chars = 0
+        summary_text = ""
         if compacted and compacted[0].role == "request":
             head_text = "\n".join(
                 str(p.content) for p in compacted[0].parts if isinstance(p, TextItem)
@@ -446,6 +491,8 @@ class HarnessRunner:
                 summary_sha256 = hashlib.sha256(head_text.encode("utf-8")).hexdigest()[
                     :16
                 ]
+                if self.agent.trace_summaries:
+                    summary_text = format_trace_summary(head_text)
 
         self.last_compaction_report = CompactionReport(
             did_compact=bool(stages),
@@ -457,6 +504,7 @@ class HarnessRunner:
             stages=stages,
             summary_sha256=summary_sha256,
             summary_chars=summary_chars,
+            summary_text=summary_text,
         )
         self.agent.message_history = to_pydantic_messages(compacted)
         self._last_request_input_tokens = 0

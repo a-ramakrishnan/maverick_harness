@@ -175,6 +175,8 @@ async def run_tui(
                 context_window=runner.agent.context_window,
                 max_context_tokens=runner.agent.max_context_tokens,
                 compaction_target_tokens=runner.agent.compaction_target_tokens,
+                summarizer=runner.agent.summarizer,
+                trace_summaries=runner.agent.trace_summaries,
             )
             console.print(
                 f"[cyan]Switched active agent to '{new_name}' "

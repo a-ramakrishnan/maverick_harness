@@ -18,6 +18,7 @@ from maverick_harness.agent.factory import DEFAULT_MODEL, SUPPORTED_PROVIDERS
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
 from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.replay import analyze_trace, load_trace
@@ -57,6 +58,7 @@ class CreateSessionRequest(BaseModel):
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
+    trace_summaries: bool | None = None
 
 
 class UpdateSessionRequest(BaseModel):
@@ -120,6 +122,7 @@ class _ManagedSession:
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
+    trace_summaries: bool | None = None
     status: Literal["idle", "running", "awaiting_approval", "error"] = "idle"
     active_turn: bool = False
     turns: int = 0
@@ -166,6 +169,8 @@ def create_app(
     allow_api_auto_approve: bool = False,
     default_context_window: int | None = None,
     default_compaction_target: int | None = None,
+    default_summarizer: HistorySummarizer | None = None,
+    default_trace_summaries: bool = False,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     app = FastAPI(
@@ -347,6 +352,13 @@ def create_app(
             if req.compaction_target_tokens is not None
             else default_compaction_target
         )
+        effective_trace_summaries = (
+            req.trace_summaries
+            if req.trace_summaries is not None
+            else default_trace_summaries
+        )
+        agent.trace_summaries = effective_trace_summaries
+        agent.summarizer = default_summarizer
         sess = _ManagedSession(
             session_id=session_id,
             title=req.title.strip() or "New session",
@@ -355,6 +367,7 @@ def create_app(
             context_window=effective_window,
             max_context_tokens=req.max_context_tokens,
             compaction_target_tokens=effective_target,
+            trace_summaries=effective_trace_summaries,
             runner=HarnessRunner(
                 agent,
                 max_context_tokens=req.max_context_tokens,
@@ -416,6 +429,7 @@ def create_app(
                         "estimated_tokens": rep.estimated_tokens if rep else before_t,
                         "summary_sha256": rep.summary_sha256 if rep else "",
                         "summary_chars": rep.summary_chars if rep else 0,
+                        "summary_text": rep.summary_text if rep else "",
                     }
                 )
         if (
@@ -450,6 +464,8 @@ def create_app(
             new_agent.context_window = sess.context_window
             new_agent.max_context_tokens = sess.max_context_tokens
             new_agent.compaction_target_tokens = sess.compaction_target_tokens
+            new_agent.trace_summaries = bool(sess.trace_summaries)
+            new_agent.summarizer = default_summarizer
             sess.runner.agent = new_agent
             old_agent.close()
         return sess.to_info(stripped_parts=stripped)
@@ -488,6 +504,7 @@ def create_app(
             "estimated_tokens": rep.estimated_tokens if rep else before,
             "summary_sha256": rep.summary_sha256 if rep else "",
             "summary_chars": rep.summary_chars if rep else 0,
+            "summary_text": rep.summary_text if rep else "",
         }
         sess.record_event(record)
         return record

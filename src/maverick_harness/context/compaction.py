@@ -24,6 +24,7 @@ DEFAULT_COMPACTION_TARGET_RATIO = 0.45
 DEFAULT_EXPLICIT_TARGET_RATIO = 0.60
 DEFAULT_KEEP_RECENT = 8
 MAX_DIGEST_CHARS = 6_000
+MAX_SUMMARY_TRACE_CHARS = 16_000
 MAX_FILES_CHANGED_DISPLAY = 50
 MAX_EARLIER_REQUEST_CHARS = 1_000
 MAX_EARLIER_REQUESTS_TOTAL_CHARS = 4_000
@@ -129,9 +130,46 @@ class SummarySections:
         return "; ".join(f"{k}: {v}" for k, v in self.check_results.items())
 
 
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-(?:ant-|or-|proj-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (
+        re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}"),
+        r"\1 [REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|password)\s*([:=])\s*['\"]?[^\s'\",;]{8,}['\"]?"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Redact common API keys, Bearer tokens, and secret assignments from trace text."""
+    out = text
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def format_trace_summary(
+    head_text: str, *, max_chars: int = MAX_SUMMARY_TRACE_CHARS
+) -> str:
+    """Redact secrets and truncate with an explicit marker if over max_chars."""
+    redacted = redact_secrets(head_text)
+    if len(redacted) <= max_chars:
+        return redacted
+    marker = "\n... [truncated]"
+    return redacted[: max(0, max_chars - len(marker))] + marker
+
+
 _GIT_PORCELAIN_RE = re.compile(r"^[ MADRCU?!]{1,2}\s+(.+)$")
 
 TokenCounter = Callable[[str], int]
+HistorySummarizer = Callable[[list[str], str], str | None]
 
 _CUSTOM_MODEL_WINDOWS: dict[str, int] = {}
 _ACTIVE_TOKEN_COUNTER: TokenCounter | None = None
@@ -855,6 +893,7 @@ def compact_messages(
     *,
     keep_recent: int = DEFAULT_KEEP_RECENT,
     git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
+    summarizer: HistorySummarizer | None = None,
 ) -> list[TranscriptMessage]:
     """Compact older turns into a structured summary block while preserving rules, goals, and recent pairs."""
     if not messages:
@@ -944,8 +983,35 @@ def compact_messages(
         sections.files_changed = merged
         sections.files_changed_source = "git" if has_git_only else "tools"
 
-    # 5. Append newly compacted tool/assistant steps to history_entries (Item 1)
-    sections.history_entries.extend(_summarize_step_entries(middle))
+    # 5. Append newly compacted tool/assistant steps (or synthesize via optional LLM summarizer)
+    new_step_lines = _summarize_step_entries(middle)
+    used_llm = False
+    if summarizer is not None and new_step_lines:
+        existing_hist = "\n".join(sections.history_entries)
+        try:
+            llm_text = summarizer(new_step_lines, existing_hist)
+        except Exception:  # noqa: BLE001
+            llm_text = None
+        if isinstance(llm_text, str) and llm_text.strip():
+            # Strip any !PIN lines so an LLM summarizer can never inject pinned rules
+            cleaned_lines = [
+                ln.rstrip()
+                for ln in llm_text.strip().splitlines()
+                if ln.strip() and not PIN_LINE_RE.match(ln)
+            ]
+            # Preserve any recall_output('<id>') hints from new_step_lines that the LLM omitted
+            joined_llm = "\n".join(cleaned_lines)
+            for step_line in new_step_lines:
+                for m_rec in re.finditer(r"recall_output\('([^']+)'\)", step_line):
+                    hint = f"recall_output('{m_rec.group(1)}')"
+                    if hint not in joined_llm:
+                        cleaned_lines.append(f"- [recall] full output: {hint}")
+                        joined_llm += f"\n{hint}"
+            if cleaned_lines:
+                sections.history_entries = cleaned_lines
+                used_llm = True
+    if not used_llm:
+        sections.history_entries.extend(new_step_lines)
 
     compacted_head = TranscriptMessage(
         role="request",
@@ -1089,6 +1155,7 @@ class CompactionReport:
     stages: list[dict[str, Any]] = field(default_factory=list)
     summary_sha256: str = ""
     summary_chars: int = 0
+    summary_text: str = ""
 
 
 def maybe_compact_with_report(
@@ -1101,6 +1168,8 @@ def maybe_compact_with_report(
     actual_input_tokens: int | None = None,
     store: OutputStore | None = None,
     git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
+    summarizer: HistorySummarizer | None = None,
+    include_summary_text: bool = False,
 ) -> tuple[list[TranscriptMessage], CompactionReport]:
     """Shorten oversized tool outputs and compact history if over max_tokens, aiming for target_tokens."""
     raw_est = estimate_tokens(messages, overhead_tokens=overhead_tokens)
@@ -1189,13 +1258,18 @@ def maybe_compact_with_report(
                 git_fetched = True
             return cached_git
 
+        pre_compact_candidate = candidate
+        final_keep: int | None = None
         steps = [k for k in (keep_recent, 4, 2) if k <= keep_recent]
         if not steps:
             steps = [keep_recent]
         for k in steps:
             before_step = _scaled(candidate)
             compacted = compact_messages(
-                candidate, keep_recent=k, git_changed_files=_lazy_git
+                candidate,
+                keep_recent=k,
+                git_changed_files=_lazy_git,
+                summarizer=None,
             )
             after_step = _scaled(compacted)
             if after_step < before_step:
@@ -1206,8 +1280,44 @@ def maybe_compact_with_report(
                     }
                 )
                 candidate = compacted
+                final_keep = k
             if _scaled(candidate) <= goal_tokens:
                 break
+
+        # Invoke optional LLM summarizer at most ONCE using the final chosen keep_recent
+        if summarizer is not None and final_keep is not None:
+            llm_succeeded = False
+
+            def _tracked_summarizer(step_lines: list[str], existing: str) -> str | None:
+                nonlocal llm_succeeded
+                res = summarizer(step_lines, existing)
+                if isinstance(res, str) and res.strip():
+                    llm_succeeded = True
+                return res
+
+            det_est = _scaled(candidate)
+            llm_compacted = compact_messages(
+                pre_compact_candidate,
+                keep_recent=final_keep,
+                git_changed_files=_lazy_git,
+                summarizer=_tracked_summarizer,
+            )
+            if llm_succeeded:
+                llm_est = _scaled(llm_compacted)
+                if llm_est < det_est:
+                    candidate = llm_compacted
+                    stages.append(
+                        {
+                            "stage": "llm_summarizer",
+                            "tokens_saved": det_est - llm_est,
+                        }
+                    )
+                else:
+                    stages.append(
+                        {"stage": "llm_summarizer_fallback", "tokens_saved": 0}
+                    )
+            else:
+                stages.append({"stage": "llm_summarizer_fallback", "tokens_saved": 0})
 
     effective_after = _scaled(candidate)
     meaningful_drop = effective_before > 0 and effective_after <= effective_before * (
@@ -1218,13 +1328,17 @@ def maybe_compact_with_report(
 
     summary_sha256 = ""
     summary_chars = 0
+    summary_text = ""
     if did_compact and candidate and candidate[0].role == "request":
         head_text = "\n".join(
             str(p.content) for p in candidate[0].parts if isinstance(p, TextItem)
         )
         if _is_summary_block(head_text):
             summary_chars = len(head_text)
+            # Hash identifies the exact full summary sent to the model (before trace redaction/truncation)
             summary_sha256 = hashlib.sha256(head_text.encode("utf-8")).hexdigest()[:16]
+            if include_summary_text:
+                summary_text = format_trace_summary(head_text)
 
     report = CompactionReport(
         did_compact=did_compact,
@@ -1236,6 +1350,7 @@ def maybe_compact_with_report(
         stages=stages if did_compact else [],
         summary_sha256=summary_sha256,
         summary_chars=summary_chars,
+        summary_text=summary_text,
     )
     return (candidate, report) if did_compact else (messages, report)
 
@@ -1250,6 +1365,7 @@ def maybe_compact(
     actual_input_tokens: int | None = None,
     store: OutputStore | None = None,
     git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
+    summarizer: HistorySummarizer | None = None,
 ) -> tuple[list[TranscriptMessage], bool]:
     """Shorten oversized tool outputs and compact history if over max_tokens."""
     result, report = maybe_compact_with_report(
@@ -1261,5 +1377,6 @@ def maybe_compact(
         actual_input_tokens=actual_input_tokens,
         store=store,
         git_changed_files=git_changed_files,
+        summarizer=summarizer,
     )
     return result, report.did_compact

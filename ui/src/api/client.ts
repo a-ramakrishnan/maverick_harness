@@ -93,8 +93,10 @@ export type HarnessEvent =
       stages?: Array<{ stage: string; tokens_saved: number }>;
       decision_tokens?: number;
       decision_source?: string;
+      estimated_tokens?: number;
       summary_sha256?: string;
       summary_chars?: number;
+      summary_text?: string;
       agent_name?: string;
     }
   | {
@@ -127,6 +129,7 @@ export interface CreateSessionRequest {
   model_spec: string;
   sandbox: Sandbox;
   auto_approve: boolean;
+  trace_summaries?: boolean;
 }
 
 export interface PatchSessionRequest {

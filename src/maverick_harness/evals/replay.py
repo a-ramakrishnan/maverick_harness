@@ -1,3 +1,5 @@
+import argparse
+import difflib
 import json
 import statistics
 from collections import Counter
@@ -41,6 +43,7 @@ class TraceAnalysis(BaseModel):
     compactions: int = 0
     subagent_compactions: int = 0
     compaction_stages: dict[str, int] = Field(default_factory=dict)
+    compaction_summaries: list[str] = Field(default_factory=list)
     requests_between_compactions: list[int] = Field(default_factory=list)
     estimate_accuracy_min: float | None = None
     estimate_accuracy_median: float | None = None
@@ -74,6 +77,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     compactions = 0
     subagent_compactions = 0
     compaction_request_points: list[int] = []
+    compaction_summaries: list[str] = []
     estimate_ratios: list[float] = []
     final_reply = ""
     total_in = total_out = total_cache = total_reqs = 0
@@ -100,6 +104,9 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
             else:
                 compactions += 1
                 compaction_request_points.append(total_reqs + turn_reqs)
+                summary_txt = ev.get("summary_text")
+                if isinstance(summary_txt, str) and summary_txt:
+                    compaction_summaries.append(summary_txt)
                 if ev.get("decision_source") == "real":
                     dec = int(ev.get("decision_tokens", 0) or 0)
                     est = int(ev.get("estimated_tokens", 0) or 0)
@@ -145,6 +152,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         compactions=compactions,
         subagent_compactions=subagent_compactions,
         compaction_stages=dict(compaction_stages),
+        compaction_summaries=compaction_summaries,
         requests_between_compactions=requests_between_compactions,
         estimate_accuracy_min=min(estimate_ratios) if estimate_ratios else None,
         estimate_accuracy_median=(
@@ -332,3 +340,67 @@ def trace_to_eval_case(
         expected_files=expected_files or [],
         verify_command=verify_command,
     )
+
+
+def format_trace_summaries(events: list[dict[str, Any]]) -> str:
+    """Format all captured compaction summary blocks from a trace for display."""
+    summaries = analyze_trace(events).compaction_summaries
+    if not summaries:
+        return "(no compaction summaries recorded in trace)"
+    blocks = [
+        f"=== Compaction #{i} ===\n{text}" for i, text in enumerate(summaries, start=1)
+    ]
+    return "\n\n".join(blocks)
+
+
+def diff_trace_summaries(
+    events_a: list[dict[str, Any]],
+    events_b: list[dict[str, Any]],
+    *,
+    label_a: str = "trace_a",
+    label_b: str = "trace_b",
+) -> str:
+    """Return a unified diff comparing captured compaction summaries between two traces."""
+    text_a = (format_trace_summaries(events_a) + "\n").splitlines(keepends=True)
+    text_b = (format_trace_summaries(events_b) + "\n").splitlines(keepends=True)
+    diff = "".join(
+        difflib.unified_diff(text_a, text_b, fromfile=label_a, tofile=label_b)
+    )
+    return diff or "(compaction summaries are identical)"
+
+
+def _replay_cli() -> None:
+    parser = argparse.ArgumentParser(description="Inspect Mel Harness JSONL traces.")
+    parser.add_argument(
+        "--show-summaries",
+        type=Path,
+        default=None,
+        help="Print all compaction summary blocks recorded in a trace JSONL file.",
+    )
+    parser.add_argument(
+        "--diff-summaries",
+        nargs=2,
+        type=Path,
+        metavar=("TRACE_A", "TRACE_B"),
+        default=None,
+        help="Diff compaction summary blocks between two trace JSONL files.",
+    )
+    args = parser.parse_args()
+    if args.show_summaries is not None:
+        print(format_trace_summaries(load_trace(args.show_summaries)))
+    elif args.diff_summaries is not None:
+        path_a, path_b = args.diff_summaries
+        print(
+            diff_trace_summaries(
+                load_trace(path_a),
+                load_trace(path_b),
+                label_a=str(path_a),
+                label_b=str(path_b),
+            )
+        )
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    _replay_cli()
