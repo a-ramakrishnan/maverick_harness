@@ -10,6 +10,7 @@ from pydantic_ai import (
     UsageLimitExceeded,
     UsageLimits,
 )
+from pydantic_ai.exceptions import ContentFilterError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.usage import RunUsage
 
@@ -314,6 +315,10 @@ class HarnessRunner:
                                         yield ToolCallStarted(
                                             tool_name=sig[0],
                                             args=sig[1],
+                                            tool_call_id=getattr(
+                                                event.part, "tool_call_id", ""
+                                            )
+                                            or "",
                                         )
                                     elif isinstance(event, FunctionToolResultEvent):
                                         content = str(event.part.content)
@@ -333,6 +338,17 @@ class HarnessRunner:
                                                 if event.part.tool_name
                                                 == "delegate_task"
                                                 else None
+                                            ),
+                                            tool_call_id=getattr(
+                                                event.part, "tool_call_id", ""
+                                            )
+                                            or "",
+                                            is_error=content.startswith(
+                                                (
+                                                    "Error:",
+                                                    "Permission denied",
+                                                    "Denied:",
+                                                )
                                             ),
                                             input_tokens=in_t,
                                             output_tokens=out_t,
@@ -376,6 +392,7 @@ class HarnessRunner:
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                 yield RunError(
                     message=str(e),
+                    kind="max_tokens",
                     input_tokens=in_t,
                     output_tokens=out_t,
                     cache_read_tokens=cache_t,
@@ -385,6 +402,17 @@ class HarnessRunner:
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                 yield RunError(
                     message=f"Reached max step limit ({self.agent.max_steps}).",
+                    kind="max_steps",
+                    input_tokens=in_t,
+                    output_tokens=out_t,
+                    cache_read_tokens=cache_t,
+                    requests=reqs,
+                )
+            except ContentFilterError as e:
+                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+                yield RunError(
+                    message=e.message,
+                    kind="refusal",
                     input_tokens=in_t,
                     output_tokens=out_t,
                     cache_read_tokens=cache_t,
@@ -392,8 +420,16 @@ class HarnessRunner:
                 )
             except Exception as e:  # noqa: BLE001
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+                msg = str(e)
+                lower = msg.lower()
+                kind = (
+                    "refusal"
+                    if ("cyber_policy" in lower or "cybersecurity risk" in lower)
+                    else ""
+                )
                 yield RunError(
-                    message=str(e),
+                    message=msg,
+                    kind=kind,
                     input_tokens=in_t,
                     output_tokens=out_t,
                     cache_read_tokens=cache_t,
