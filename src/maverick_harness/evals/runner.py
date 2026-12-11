@@ -336,6 +336,7 @@ class EvalRunner:
             trace_summaries_override=trace_summaries_override,
             sandbox_type=sandbox_type,
             docker_image=docker_image,
+            workspace_root=workspace,
             traces_dir=traces_dir,
             agent_factory=agent_factory,
         )

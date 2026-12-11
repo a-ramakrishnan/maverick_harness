@@ -24,9 +24,14 @@ def _is_secret_path(path: Path) -> bool:
     return name in SECRET_NAMES or path.suffix.lower() in SECRET_SUFFIXES
 
 
-def _resolve_path(path: str, *, allow_outside_workspace: bool = False) -> Path | str:
+def _resolve_path(
+    path: str,
+    *,
+    allow_outside_workspace: bool = False,
+    workspace_root: Path | None = None,
+) -> Path | str:
     """Resolve a path inside the workspace root (or anywhere if allowed) and block secret files."""
-    root = Path.cwd().resolve()
+    root = (workspace_root or Path.cwd()).resolve()
     target = (root / path).resolve()
     if not allow_outside_workspace and not target.is_relative_to(root):
         return f"Error: path '{path}' escapes workspace root."
@@ -36,10 +41,13 @@ def _resolve_path(path: str, *, allow_outside_workspace: bool = False) -> Path |
 
 
 def _resolve_glob(
-    pattern: str, *, allow_outside_workspace: bool = False
+    pattern: str,
+    *,
+    allow_outside_workspace: bool = False,
+    workspace_root: Path | None = None,
 ) -> tuple[Path, str] | str:
     """Resolve a glob pattern (relative or absolute) into (base_dir, rel_pattern)."""
-    root = Path.cwd().resolve()
+    root = (workspace_root or Path.cwd()).resolve()
     if not pattern.startswith("/"):
         return root, pattern
 
@@ -63,9 +71,15 @@ def _resolve_glob(
 
 
 def make_file_tools(
-    *, allow_outside_workspace: bool = False
+    *,
+    allow_outside_workspace: bool = False,
+    workspace_root: Path | None = None,
 ) -> tuple[list[Callable[..., str]], list[Callable[..., str]]]:
-    """Build (read_only_file_tools, write_file_tools) bound to a single workspace policy."""
+    """Build (read_only_file_tools, write_file_tools) bound to a workspace root and policy."""
+    bound_root = workspace_root.resolve() if workspace_root is not None else None
+
+    def _root() -> Path:
+        return bound_root if bound_root is not None else Path.cwd().resolve()
 
     def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
         """Read a text file with line numbers.
@@ -75,7 +89,11 @@ def make_file_tools(
             start_line: 1-based starting line number (inclusive).
             end_line: 1-based ending line number (inclusive).
         """
-        target = _resolve_path(path, allow_outside_workspace=allow_outside_workspace)
+        target = _resolve_path(
+            path,
+            allow_outside_workspace=allow_outside_workspace,
+            workspace_root=_root(),
+        )
         if isinstance(target, str):
             return target
         if not target.exists():
@@ -102,7 +120,11 @@ def make_file_tools(
             path: Target file path (relative to workspace root).
             content: Complete text content to write.
         """
-        target = _resolve_path(path, allow_outside_workspace=allow_outside_workspace)
+        target = _resolve_path(
+            path,
+            allow_outside_workspace=allow_outside_workspace,
+            workspace_root=_root(),
+        )
         if isinstance(target, str):
             return target
         try:
@@ -122,7 +144,11 @@ def make_file_tools(
             old_text: Exact existing text to find (must match once).
             new_text: Replacement text.
         """
-        target = _resolve_path(path, allow_outside_workspace=allow_outside_workspace)
+        target = _resolve_path(
+            path,
+            allow_outside_workspace=allow_outside_workspace,
+            workspace_root=_root(),
+        )
         if isinstance(target, str):
             return target
         if not target.exists():
@@ -165,14 +191,16 @@ def make_file_tools(
         Args:
             pattern: Glob pattern (e.g. 'src/**/*.py', '*.toml').
         """
+        root = _root()
         resolved = _resolve_glob(
-            pattern, allow_outside_workspace=allow_outside_workspace
+            pattern,
+            allow_outside_workspace=allow_outside_workspace,
+            workspace_root=root,
         )
         if isinstance(resolved, str):
             return resolved
         base, rel_pattern = resolved
 
-        root = Path.cwd().resolve()
         matches: list[str] = []
         try:
             candidates = sorted(base.glob(rel_pattern))
@@ -202,8 +230,11 @@ def make_file_tools(
         except re.error as e:
             return f"Error: invalid regex '{pattern}': {e}"
 
+        root = _root()
         resolved = _resolve_glob(
-            glob_pattern, allow_outside_workspace=allow_outside_workspace
+            glob_pattern,
+            allow_outside_workspace=allow_outside_workspace,
+            workspace_root=root,
         )
         if isinstance(resolved, str):
             return resolved
@@ -214,7 +245,6 @@ def make_file_tools(
         except (NotImplementedError, ValueError, OSError) as e:
             return f"Error: invalid glob pattern '{glob_pattern}': {e}"
 
-        root = Path.cwd().resolve()
         hits: list[str] = []
 
         for p in candidates:

@@ -125,7 +125,7 @@ async def run_tui(
             f"[dim]Mode:[/dim] {mode_label}\n"
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
             f"[dim]Approvals:[/dim] {approval_label}\n"
-            f"[dim]Workspace:[/dim] {Path.cwd()}{trace_line}\n"
+            f"[dim]Workspace:[/dim] {runner.agent.workspace_root}{trace_line}\n"
             f"[dim]Commands:[/dim] /help, /status, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
             f"[dim]Pin:[/dim] !PIN -> <rule>",
             border_style="cyan",
@@ -291,6 +291,7 @@ async def run_tui(
                 policy=runner.agent.policy,
                 approver=approver,
                 sandbox=runner.agent.sandbox,
+                workspace_root=runner.agent.workspace_root,
                 autonomous=False,
                 context_window=runner.agent.context_window,
                 max_context_tokens=runner.agent.max_context_tokens,

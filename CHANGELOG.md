@@ -5,6 +5,7 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
+- **Per-session `workspace_root`:** Threaded `workspace_root` through file/skill tools, Local/Docker sandboxes, `CodingAgent`, delegated subagents, `SwarmRunner`, `EvalRunner`, TUI, and server `/api/sessions` & `/api/workspace`.
 - **Native `anthropic:` provider:** Added `pydantic-ai-slim[anthropic]` support (`anthropic:claude-opus-5-5` and `anthropic:claude-sonnet-5-5` defaults) with prompt caching enabled (`anthropic_cache=True`), 8 retries, pricing entries, CLI/doctor/init/Harbor support, and Anthropic API Key management in the Web UI Provider Keys modal.
 
 ## [0.2.0] - 2026-12-11

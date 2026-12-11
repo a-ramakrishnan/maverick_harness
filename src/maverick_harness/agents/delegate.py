@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
@@ -29,6 +30,7 @@ def make_delegate_tool(
     default_model: str | Callable[[], str] = DEFAULT_MODEL,
     catalog: dict[str, AgentSpec] | None = None,
     sandbox: SandboxBackend | None = None,
+    workspace_root: Path | None = None,
     container_mode: bool = False,
     allow_mutating_subagents: bool = False,
     context_window: int | Callable[[], int | None] | None = None,
@@ -73,7 +75,14 @@ def make_delegate_tool(
             )
 
         resolved_default = default_model() if callable(default_model) else default_model
-        base_prompt = build_system_prompt(read_only=spec.read_only, autonomous=True)
+        effective_root = (
+            workspace_root
+            if workspace_root is not None
+            else getattr(sandbox, "workspace_root", None)
+        )
+        base_prompt = build_system_prompt(
+            workspace=effective_root, read_only=spec.read_only, autonomous=True
+        )
         sub_prompt = f"{base_prompt}\nRole instructions ({spec.name}):\n{spec.role_instructions}\n"
 
         sub_policy = PermissionPolicy(
@@ -87,6 +96,7 @@ def make_delegate_tool(
             policy=sub_policy,
             approver=None,
             sandbox=sandbox,
+            workspace_root=effective_root,
             autonomous=True,
             system_prompt=sub_prompt,
             agent_name=spec.name,
@@ -156,6 +166,7 @@ def build_agent_from_spec(
     policy: PermissionPolicy | None = None,
     approver: Approver | None = None,
     sandbox: SandboxBackend | None = None,
+    workspace_root: Path | None = None,
     autonomous: bool = False,
     catalog: dict[str, AgentSpec] | None = None,
     context_window: int | None = None,
@@ -172,9 +183,14 @@ def build_agent_from_spec(
     )
     effective_model = spec.model_override or model_spec
     effective_policy = policy or PermissionPolicy(auto_approve=False)
+    effective_root = (
+        workspace_root
+        if workspace_root is not None
+        else getattr(sandbox, "workspace_root", None)
+    )
 
     base_prompt = build_system_prompt(
-        read_only=effective_read_only, autonomous=autonomous
+        workspace=effective_root, read_only=effective_read_only, autonomous=autonomous
     )
     prompt_parts = [
         base_prompt,
@@ -226,6 +242,7 @@ def build_agent_from_spec(
                 default_model=_current_parent_model,
                 catalog=catalog,
                 sandbox=sandbox,
+                workspace_root=effective_root,
                 container_mode=effective_policy.container_mode,
                 context_window=_current_context_window,
                 max_context_tokens=_current_max_context_tokens,
@@ -244,6 +261,7 @@ def build_agent_from_spec(
         policy=effective_policy,
         approver=approver,
         sandbox=sandbox,
+        workspace_root=effective_root,
         autonomous=autonomous,
         extra_tools=extra_tools,
         system_prompt="\n\n".join(prompt_parts) + "\n",
