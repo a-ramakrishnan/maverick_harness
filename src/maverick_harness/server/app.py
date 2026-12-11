@@ -51,7 +51,7 @@ def _extract_hostname(host_header: str) -> str:
 class CreateSessionRequest(BaseModel):
     title: str = "New session"
     agent_name: str = "build"
-    model_spec: str = DEFAULT_MODEL
+    model_spec: str | None = None
     sandbox: Literal["local", "docker"] = "local"
     auto_approve: bool = False
     max_steps: int | None = None
@@ -167,6 +167,7 @@ def create_app(
     api_token: str | None = None,
     allowed_origins: list[str] | None = None,
     allow_api_auto_approve: bool = False,
+    default_model: str = DEFAULT_MODEL,
     default_context_window: int | None = None,
     default_compaction_target: int | None = None,
     default_summarizer: HistorySummarizer | None = None,
@@ -288,7 +289,7 @@ def create_app(
             "status": "ok",
             "agents": sorted(BUILTIN_AGENTS),
             "providers": list(SUPPORTED_PROVIDERS),
-            "default_model": DEFAULT_MODEL,
+            "default_model": default_model,
             "allow_api_auto_approve": allow_api_auto_approve,
         }
 
@@ -331,7 +332,7 @@ def create_app(
         try:
             agent = builder(
                 req.agent_name,
-                model_spec=req.model_spec,
+                model_spec=req.model_spec or default_model,
                 max_steps_override=req.max_steps,
                 policy=policy,
                 approver=_make_async_approver(session_ref),

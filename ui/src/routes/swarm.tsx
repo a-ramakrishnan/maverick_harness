@@ -27,7 +27,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { formatDuration, formatTokens } from "@/lib/harness/format";
-import { AGENTS, DEFAULT_MODEL, MODELS } from "@/lib/harness/models";
+import { AGENTS, MODELS } from "@/lib/harness/models";
 import { cachedPct } from "@/lib/harness/usage";
 import { useHarnessState } from "@/store/harness-store";
 
@@ -61,7 +61,8 @@ function SwarmView() {
   const [tasks, setTasks] = useState<SwarmTask[]>(api.initialSwarmTasks);
   const [concurrency, setConcurrency] = useState(3);
   const [sandbox, setSandbox] = useState<Sandbox>(harness.sandbox);
-  const [model, setModel] = useState(DEFAULT_MODEL);
+  const [modelOverride, setModel] = useState<string | null>(null);
+  const model = modelOverride ?? harness.defaultModel;
   const [results, setResults] = useState<SwarmResult[]>(api.initialSwarmReport?.results ?? []);
   const [runTasks, setRunTasks] = useState<SwarmTask[] | null>(null);
   const [preview, setPreview] = useState<SwarmResult | null>(null);

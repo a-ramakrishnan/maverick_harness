@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 from typing import Any
@@ -20,11 +21,18 @@ from harbor.models.trajectories import (
     Trajectory,
 )
 
+from maverick_harness.agent.factory import SUPPORTED_PROVIDERS
 from maverick_harness.evals.replay import classify_error_message
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONTAINER_APP_DIR = "/tmp/maverick"
 CONTAINER_BIN = f"{CONTAINER_APP_DIR}/.venv/bin/maverick-harness"
+_LOCALHOST_URL_RE = re.compile(r"(://)(?:localhost|127\.0\.0\.1|\[::1\])(?=[/:]|$)")
+
+
+def _rewrite_localhost_for_container(url: str) -> str:
+    """Rewrite loopback hostnames to host.docker.internal for local Docker Desktop containers."""
+    return _LOCALHOST_URL_RE.sub(r"\1host.docker.internal", url)
 
 
 def extract_trace_summary(trace_path: Path) -> dict[str, Any] | None:
@@ -249,12 +257,28 @@ class MaverickHarborAgent(BaseAgent):
         return "0.1.0"
 
     def _resolve_model_spec(self) -> str:
-        """Convert Harbor's 'openai/gpt-6.1-terra' into Maverick's 'openai:gpt-6.1-terra'."""
+        """Convert Harbor's 'provider/model[:tag]' into Maverick's 'provider:model[:tag]'."""
         if not self.model_name:
             return "openai:gpt-6.1-terra"
-        if ":" in self.model_name:
-            return self.model_name
-        return self.model_name.replace("/", ":", 1)
+        raw = self.model_name.strip()
+        lower = raw.lower()
+        supported_colon = tuple(f"{p}:" for p in SUPPORTED_PROVIDERS)
+        if lower.startswith(supported_colon):
+            return raw
+        if "/" in raw:
+            provider, model = raw.split("/", 1)
+            provider_l = provider.strip().lower()
+            if provider_l in SUPPORTED_PROVIDERS and model.strip():
+                return f"{provider_l}:{model.strip()}"
+            supported = ", ".join(f"'{p}'" for p in SUPPORTED_PROVIDERS)
+            raise ValueError(
+                f"Unsupported provider '{provider}' in model '{raw}'. Supported: {supported}."
+            )
+        supported = ", ".join(f"'{p}'" for p in SUPPORTED_PROVIDERS)
+        raise ValueError(
+            f"Invalid model '{raw}'. Expected 'provider/model' or 'provider:model' "
+            f"(supported providers: {supported})."
+        )
 
     async def setup(self, environment: BaseEnvironment) -> None:
         """Upload maverick_harness source and install into an isolated venv inside the container."""
@@ -303,20 +327,45 @@ class MaverickHarborAgent(BaseAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        """Invoke maverick-harness headlessly inside the container for one benchmark task."""
+        """Invoke maverick-harness headlessly inside the container for one benchmark task.
+
+        Notes for local models (`ollama:`, `lmstudio:`):
+        - Loopback base URLs (`localhost` / `127.0.0.1`) are rewritten to
+          `host.docker.internal`, which works on local Docker Desktop (Linux Docker
+          requires `--add-host=host.docker.internal:host-gateway`, and remote Modal
+          containers cannot reach a local host).
+        - `OLLAMA_NUM_CTX` only tells the harness what context window to assume;
+          Ollama itself serves models at its default (e.g. 4,096) unless
+          `OLLAMA_CONTEXT_LENGTH` is also configured on the Ollama server.
+        """
         load_dotenv(REPO_ROOT / ".env")
-        env_vars = {
-            "PYTHONUNBUFFERED": "1",
-            **{
-                k: v
-                for k in ("OPENAI_API_KEY", "OPENROUTER_API_KEY")
-                if (v := os.getenv(k))
-            },
-        }
+        model_spec = self._resolve_model_spec()
+        provider = model_spec.split(":", 1)[0].lower()
+
+        env_vars: dict[str, str] = {"PYTHONUNBUFFERED": "1"}
+        if provider == "openai":
+            if v := os.getenv("OPENAI_API_KEY"):
+                env_vars["OPENAI_API_KEY"] = v
+        elif provider == "openrouter":
+            if v := os.getenv("OPENROUTER_API_KEY"):
+                env_vars["OPENROUTER_API_KEY"] = v
+        elif provider == "ollama":
+            base_url = os.getenv(
+                "OLLAMA_BASE_URL", "http://host.docker.internal:11434/v1"
+            )
+            env_vars["OLLAMA_BASE_URL"] = _rewrite_localhost_for_container(base_url)
+            if v := os.getenv("OLLAMA_NUM_CTX"):
+                env_vars["OLLAMA_NUM_CTX"] = v
+        elif provider == "lmstudio":
+            base_url = os.getenv(
+                "LMSTUDIO_BASE_URL", "http://host.docker.internal:1234/v1"
+            )
+            env_vars["LMSTUDIO_BASE_URL"] = _rewrite_localhost_for_container(base_url)
+            if v := os.getenv("LMSTUDIO_CONTEXT_LENGTH"):
+                env_vars["LMSTUDIO_CONTEXT_LENGTH"] = v
 
         trace_file = f"{self.environment_logs_dir}/maverick_trace.jsonl"
         run_log = f"{self.environment_logs_dir}/maverick_run.log"
-        model_spec = self._resolve_model_spec()
         inner_cmd = (
             f"{CONTAINER_BIN} "
             f"--container-mode --auto-approve --max-steps {self.max_steps} "

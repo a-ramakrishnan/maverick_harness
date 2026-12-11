@@ -21,6 +21,7 @@ export interface HarnessState {
   sandbox: Sandbox;
   autoApprove: boolean;
   traceSummaries: boolean;
+  defaultModel: string;
   allowApiAutoApprove: boolean;
   connectionError: string | null;
 }
@@ -34,6 +35,7 @@ function initialState(): HarnessState {
     sandbox: "local",
     autoApprove: false,
     traceSummaries: false,
+    defaultModel: DEFAULT_MODEL,
     allowApiAutoApprove: api.USE_MOCK_DATA,
     connectionError: null,
   };
@@ -107,6 +109,7 @@ export class HarnessStore {
         ...s,
         sessions,
         events: { ...s.events, ...eventsMap },
+        defaultModel: health.default_model || s.defaultModel,
         allowApiAutoApprove: health.allow_api_auto_approve,
         autoApprove: health.allow_api_auto_approve ? s.autoApprove : false,
         connectionError: null,
@@ -160,7 +163,7 @@ export class HarnessStore {
     try {
       const info = await api.createSession({
         agent_name: "build",
-        model_spec: DEFAULT_MODEL,
+        model_spec: this.state.defaultModel,
         sandbox: this.state.sandbox,
         auto_approve: this.state.allowApiAutoApprove ? this.state.autoApprove : false,
         trace_summaries: this.state.traceSummaries,

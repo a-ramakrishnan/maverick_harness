@@ -13,6 +13,7 @@ let mockState: HarnessState = {
   sandbox: "local",
   autoApprove: false,
   traceSummaries: false,
+  defaultModel: "openai:gpt-6.1-terra",
   allowApiAutoApprove: false,
   connectionError: null,
 };
@@ -48,6 +49,7 @@ describe("AppSidebar live connection & token", () => {
       sandbox: "local",
       autoApprove: false,
       traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
       allowApiAutoApprove: false,
       connectionError: null,
     };

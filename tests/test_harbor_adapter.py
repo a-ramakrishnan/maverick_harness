@@ -205,3 +205,51 @@ def test_populate_context_post_run_writes_valid_atif_trajectory(tmp_path: Path) 
     assert traj.final_metrics is not None
     assert traj.final_metrics.total_prompt_tokens == 15_000
     assert traj.final_metrics.total_cached_tokens == 11_000
+
+
+def test_harbor_resolve_model_spec_handles_ollama_tags_and_forwards_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("benchmarks.harbor_agent.load_dotenv", lambda *_a, **_kw: False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-should-not-leak")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "16384")
+
+    adapter = MaverickHarborAgent(logs_dir=tmp_path, model_name="ollama/qwen3.5:4b")
+    assert adapter._resolve_model_spec() == "ollama:qwen3.5:4b"
+    assert (
+        MaverickHarborAgent(
+            logs_dir=tmp_path, model_name="ollama:qwen3.5:4b"
+        )._resolve_model_spec()
+        == "ollama:qwen3.5:4b"
+    )
+    assert (
+        MaverickHarborAgent(
+            logs_dir=tmp_path, model_name="openrouter/anthropic/claude-sonnet-4"
+        )._resolve_model_spec()
+        == "openrouter:anthropic/claude-sonnet-4"
+    )
+
+    with pytest.raises(ValueError, match="Unsupported provider"):
+        MaverickHarborAgent(
+            logs_dir=tmp_path, model_name="anthropic/claude-sonnet-4"
+        )._resolve_model_spec()
+    with pytest.raises(ValueError, match="Invalid model"):
+        MaverickHarborAgent(
+            logs_dir=tmp_path, model_name="qwen3.5:4b"
+        )._resolve_model_spec()
+
+    captured_env: dict[str, str] = {}
+
+    class _FakeEnv:
+        async def exec(
+            self, _cmd: str, env: dict[str, str] | None = None, **_kw: object
+        ) -> None:
+            if env:
+                captured_env.update(env)
+
+    asyncio.run(adapter.run("Say hi", _FakeEnv(), AgentContext()))  # type: ignore[arg-type]
+    assert captured_env["OLLAMA_BASE_URL"] == "http://host.docker.internal:11434/v1"
+    assert captured_env["OLLAMA_NUM_CTX"] == "16384"
+    assert "OPENAI_API_KEY" not in captured_env
+    assert "OPENROUTER_API_KEY" not in captured_env

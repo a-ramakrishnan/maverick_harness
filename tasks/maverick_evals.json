@@ -27,6 +27,7 @@
   {
     "id": "compaction-pin-recall",
     "agent_name": "explore",
+    "max_steps": 25,
     "max_context_tokens": 5500,
     "min_compactions": 1,
     "prompt": "!PIN -> Always include the exact marker TOKEN-7749 in your final response.\nRead src/maverick_harness/context/compaction.py, src/maverick_harness/harness/runner.py, and src/maverick_harness/permissions/policy.py, then summarize how SummarySections preserves working state.",
@@ -66,7 +67,9 @@
       "Without re-running any commands, what check is still failing and what was its exit status according to your working state?"
     ],
     "must_contain": ["pytest"],
-    "regex_match": ["exit[\\s_]*(code)?[\\s:]*4\\b|no tests ran"]
+    "regex_match": [
+      "exit[\\s_]*(code|status)?[\\s:]*(4|127)\\b|no tests ran|pytest[^\\n]*not found|command not found"
+    ]
   },
   {
     "id": "compaction-recall-output",

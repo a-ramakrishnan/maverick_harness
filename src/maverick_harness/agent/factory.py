@@ -13,10 +13,38 @@ from pydantic_ai.providers.openrouter import OpenRouterProvider
 from maverick_harness.context.compaction import register_model_context_window
 
 DEFAULT_MODEL = "openai:gpt-6.1-terra"
+DEFAULT_OPENROUTER_MODEL = "openrouter:anthropic/claude-sonnet-4"
 OPENAI_MAX_RETRIES = 8
 SUPPORTED_PROVIDERS = ("openai", "openrouter", "ollama", "lmstudio")
 
 _openrouter_windows_loaded = False
+
+
+def detect_local_ollama_models(
+    base_url: str | None = None,
+    *,
+    timeout: float = 1.5,
+) -> list[str]:
+    """Return installed local Ollama model names if the server is reachable, else []."""
+    raw = (
+        (base_url or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"))
+        .rstrip("/")
+        .removesuffix("/v1")
+    )
+    tags_url = f"{raw}/api/tags"
+    try:
+        req = urllib.request.Request(tags_url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    models: list[str] = []
+    for item in payload.get("models") or []:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            name = item["name"].strip()
+            if name and "embed" not in name.lower():
+                models.append(name)
+    return models
 
 
 def fetch_openrouter_context_windows(timeout: float = 2.0) -> int:
@@ -75,7 +103,10 @@ def create_model(model_spec: str = DEFAULT_MODEL) -> Model:
     if provider_name == "openrouter":
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key:
-            raise RuntimeError("Missing OPENROUTER_API_KEY in .env or environment.")
+            raise RuntimeError(
+                "Missing OPENROUTER_API_KEY in .env or environment. "
+                "Set OPENROUTER_API_KEY, or pass --model openai:<model> or --model ollama:<model>."
+            )
         _ensure_openrouter_windows_loaded()
         return OpenRouterModel(
             model_name,
@@ -85,7 +116,10 @@ def create_model(model_spec: str = DEFAULT_MODEL) -> Model:
     if provider_name == "openai":
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
-            raise RuntimeError("Missing OPENAI_API_KEY in .env or environment.")
+            raise RuntimeError(
+                "Missing OPENAI_API_KEY in .env or environment. "
+                "Set OPENAI_API_KEY, or pass --model openrouter:<model> or --model ollama:<model>."
+            )
         return OpenAIResponsesModel(
             model_name,
             provider=OpenAIProvider(

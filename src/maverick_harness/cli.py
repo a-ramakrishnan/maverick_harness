@@ -5,10 +5,15 @@ from pathlib import Path
 from typing import Literal, cast
 
 import click
+from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
-from maverick_harness.agent.factory import DEFAULT_MODEL
+from maverick_harness.agent.factory import (
+    DEFAULT_MODEL,
+    DEFAULT_OPENROUTER_MODEL,
+    detect_local_ollama_models,
+)
 from maverick_harness.agent.summarizer import make_llm_summarizer
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
@@ -246,6 +251,75 @@ async def _run_eval_cli(
     return 0 if report.passed_count == report.total else 1
 
 
+def _resolve_startup_model(
+    explicit_model: str | None,
+    *,
+    interactive: bool,
+    console: Console,
+) -> str:
+    """Resolve the startup model: explicit flag -> cloud keys -> local Ollama -> interactive onboarding."""
+    load_dotenv()
+    if explicit_model:
+        return explicit_model
+
+    has_openai = bool(os.getenv("OPENAI_API_KEY"))
+    has_openrouter = bool(os.getenv("OPENROUTER_API_KEY"))
+    if has_openai:
+        return DEFAULT_MODEL
+    if has_openrouter:
+        return DEFAULT_OPENROUTER_MODEL
+
+    ollama_models = detect_local_ollama_models()
+
+    if interactive:
+        if ollama_models:
+            local_spec = f"ollama:{ollama_models[0]}"
+            console.print(
+                f"[bold cyan]Local Ollama detected:[/bold cyan] {local_spec}\n"
+                "[dim]No OpenAI or OpenRouter API key found in environment/.env.[/dim]\n"
+                f"  [1] Use local Ollama ({local_spec}) [default]\n"
+                "  [2] Enter OpenAI API key for this session\n"
+                "  [3] Enter OpenRouter API key for this session"
+            )
+            choice = console.input("[bold]Choose provider [1/2/3]: [/bold]").strip()
+            if choice in {"", "1"}:
+                return local_spec
+        else:
+            console.print(
+                "[bold yellow]No API key or running local Ollama server detected.[/bold yellow]\n"
+                "  [1] Enter OpenAI API key for this session\n"
+                "  [2] Enter OpenRouter API key for this session\n"
+                "  [3] Exit (or start Ollama locally and re-run)"
+            )
+            choice = console.input("[bold]Choose option [1/2/3]: [/bold]").strip()
+            if choice == "1":
+                choice = "2"
+            elif choice == "2":
+                choice = "3"
+            else:
+                raise click.ClickException(
+                    "No model configured. Set OPENAI_API_KEY / OPENROUTER_API_KEY, "
+                    "or start Ollama and pass --model ollama:<model>."
+                )
+
+        if choice == "2":
+            key = click.prompt("OPENAI_API_KEY", hide_input=True).strip()
+            if not key:
+                raise click.ClickException("No OPENAI_API_KEY entered.")
+            os.environ["OPENAI_API_KEY"] = key
+            return DEFAULT_MODEL
+        if choice == "3":
+            key = click.prompt("OPENROUTER_API_KEY", hide_input=True).strip()
+            if not key:
+                raise click.ClickException("No OPENROUTER_API_KEY entered.")
+            os.environ["OPENROUTER_API_KEY"] = key
+            return DEFAULT_OPENROUTER_MODEL
+
+    if ollama_models:
+        return f"ollama:{ollama_models[0]}"
+    return DEFAULT_MODEL
+
+
 @click.command()
 @click.option(
     "--agent",
@@ -257,9 +331,8 @@ async def _run_eval_cli(
 )
 @click.option(
     "--model",
-    default=DEFAULT_MODEL,
-    show_default=True,
-    help="Model spec in 'provider:model' format.",
+    default=None,
+    help="Model spec in 'provider:model' format (auto-detects local Ollama or cloud keys if omitted).",
 )
 @click.option(
     "--read-only",
@@ -398,7 +471,7 @@ async def _run_eval_cli(
 )
 def main(
     agent_name: str,
-    model: str,
+    model: str | None,
     read_only: bool,
     max_steps: int | None,
     context_window: int | None,
@@ -460,9 +533,13 @@ def main(
 
         from maverick_harness.server.app import create_app
 
+        serve_default_model = _resolve_startup_model(
+            model, interactive=False, console=console
+        )
         app = create_app(
             traces_dir=trace,
             allow_api_auto_approve=allow_api_auto_approve,
+            default_model=serve_default_model,
             default_context_window=context_window,
             default_compaction_target=compaction_target,
             default_summarizer=summarizer,
@@ -476,10 +553,13 @@ def main(
         return
 
     if eval_file is not None:
+        resolved_model = _resolve_startup_model(
+            model, interactive=False, console=console
+        )
         code = asyncio.run(
             _run_eval_cli(
                 eval_file=eval_file,
-                model=model,
+                model=resolved_model,
                 concurrency=concurrency,
                 read_only=read_only,
                 max_steps=max_steps,
@@ -499,10 +579,13 @@ def main(
         sys.exit(code)
 
     if swarm_file is not None:
+        resolved_model = _resolve_startup_model(
+            model, interactive=False, console=console
+        )
         code = asyncio.run(
             _run_swarm_cli(
                 swarm_file=swarm_file,
-                model=model,
+                model=resolved_model,
                 concurrency=concurrency,
                 read_only=read_only,
                 max_steps=max_steps,
@@ -520,6 +603,10 @@ def main(
             )
         )
         sys.exit(code)
+
+    resolved_model = _resolve_startup_model(
+        model, interactive=(prompt is None), console=console
+    )
 
     def _approve_docker_start(message: str) -> bool:
         ans = (
@@ -541,20 +628,25 @@ def main(
     policy = PermissionPolicy(auto_approve=auto_approve, container_mode=container_mode)
 
     if prompt is not None:
-        agent = build_agent_from_spec(
-            agent_name,
-            model_spec=model,
-            read_only_override=read_only,
-            max_steps_override=max_steps,
-            policy=policy,
-            approver=None,
-            sandbox=sandbox,
-            autonomous=True,
-            context_window=context_window,
-            compaction_target_tokens=compaction_target,
-            summarizer=summarizer,
-            trace_summaries=trace_summaries,
-        )
+        try:
+            agent = build_agent_from_spec(
+                agent_name,
+                model_spec=resolved_model,
+                read_only_override=read_only,
+                max_steps_override=max_steps,
+                policy=policy,
+                approver=None,
+                sandbox=sandbox,
+                autonomous=True,
+                context_window=context_window,
+                compaction_target_tokens=compaction_target,
+                summarizer=summarizer,
+                trace_summaries=trace_summaries,
+            )
+        except (ValueError, RuntimeError) as e:
+            sandbox.close()
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
         runner = HarnessRunner(agent)
         try:
             code = asyncio.run(_run_headless(runner, prompt, trace_path=trace))
@@ -563,20 +655,25 @@ def main(
         sys.exit(code)
 
     approver = None if auto_approve else make_terminal_approver(console, policy)
-    agent = build_agent_from_spec(
-        agent_name,
-        model_spec=model,
-        read_only_override=read_only,
-        max_steps_override=max_steps,
-        policy=policy,
-        approver=approver,
-        sandbox=sandbox,
-        autonomous=False,
-        context_window=context_window,
-        compaction_target_tokens=compaction_target,
-        summarizer=summarizer,
-        trace_summaries=trace_summaries,
-    )
+    try:
+        agent = build_agent_from_spec(
+            agent_name,
+            model_spec=resolved_model,
+            read_only_override=read_only,
+            max_steps_override=max_steps,
+            policy=policy,
+            approver=approver,
+            sandbox=sandbox,
+            autonomous=False,
+            context_window=context_window,
+            compaction_target_tokens=compaction_target,
+            summarizer=summarizer,
+            trace_summaries=trace_summaries,
+        )
+    except (ValueError, RuntimeError) as e:
+        sandbox.close()
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
     runner = HarnessRunner(agent)
     try:
         asyncio.run(

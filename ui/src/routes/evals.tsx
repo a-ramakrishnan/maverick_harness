@@ -18,7 +18,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { formatTokens } from "@/lib/harness/format";
-import { DEFAULT_MODEL } from "@/lib/harness/models";
+import { useHarnessState } from "@/store/harness-store";
 import { evalKpis } from "@/lib/harness/trace";
 import { cn } from "@/lib/utils";
 
@@ -43,9 +43,11 @@ const SUITE_OPTIONS = api.EVAL_SUITES.map((value) => ({ value }));
 const CONCURRENCY_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ value: String(n) }));
 
 function EvalsView() {
+  const harness = useHarnessState();
   const seed = api.initialEvalReport;
   const [suite, setSuite] = useState<string>(seed?.suite ?? api.EVAL_SUITES[0]);
-  const [model, setModel] = useState(seed?.model_spec ?? DEFAULT_MODEL);
+  const [modelOverride, setModel] = useState<string | null>(seed?.model_spec ?? null);
+  const model = modelOverride ?? harness.defaultModel;
   const [concurrency, setConcurrency] = useState("4");
   const [results, setResults] = useState<EvalCaseResult[]>(seed?.results ?? []);
   const [reportOf, setReportOf] = useState(seed ? `${seed.suite} · ${seed.model_spec}` : "");

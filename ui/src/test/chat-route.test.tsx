@@ -65,6 +65,7 @@ describe("ChatView stale approval banner guard", () => {
       sandbox: "local",
       autoApprove: false,
       traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
       allowApiAutoApprove: false,
       connectionError: null,
     };
@@ -83,6 +84,7 @@ describe("ChatView stale approval banner guard", () => {
       sandbox: "local",
       autoApprove: false,
       traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
       allowApiAutoApprove: false,
       connectionError: null,
     };

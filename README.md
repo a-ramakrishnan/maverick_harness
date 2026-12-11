@@ -3,11 +3,14 @@
 [![CI](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/ci.yml/badge.svg)](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/ci.yml)
 [![Pages](https://github.com/a-ramakrishnan/maverick_harness/actions/workflows/pages.yml/badge.svg)](https://a-ramakrishnan.github.io/maverick_harness/)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 **Mel Harness** is a transparent, domain-agnostic coding agent harness built from scratch in Python on top of `pydantic-ai`, paired with a secured local Control Plane API (`--serve`) and a React/Vite web workspace (`ui/`).
 
 Designed to be **model-switchable mid-conversation** across cloud and local providers, pilot-tested on **Terminal-Bench 2.0 & 4.1**, and architected with clean boundaries between the agent loop, sandboxes, permission gates, observability, and UI.
 
+> **Naming:** **Mel Harness** is the project name; the repository (`maverick_harness`), Python package (`maverick_harness`), and CLI command (`maverick-harness`) keep their original `maverick` identifiers for compatibility.
+>
 > **Project Showcase:** [a-ramakrishnan.github.io/maverick_harness](https://a-ramakrishnan.github.io/maverick_harness/)
 
 ---
@@ -52,18 +55,26 @@ Small-sample pilot runs on `v1.0-terminal-bench` using [Harbor](https://github.c
 
 ## Quickstart
 
+> **Safety:** By default (`--sandbox local`), shell commands run directly on your machine (behind an interactive approval prompt unless `--auto-approve` is passed). Use `--sandbox docker` for untrusted tasks or automated eval suites.
+
 ### Prerequisites
+- **Platform:** Tested on **macOS**. Linux should work; Windows is currently untested (the local sandbox invokes `sh`).
 - Python **3.12+** and [`uv`](https://docs.astral.sh/uv/)
 - Node.js **22+** (only required for the web Control Plane UI)
-- At least one provider key in `.env` (or a local Ollama / LM Studio server):
+- A running local **Ollama** / **LM Studio** server, or an **OpenAI** / **OpenRouter** API key in `.env` (or entered interactively on first launch):
 
 ```bash
-cp .env.example .env   # or create .env with:
+cp .env.example .env
+# Edit .env with your provider keys or local server settings:
 # OPENAI_API_KEY=sk-...
 # OPENROUTER_API_KEY=sk-or-...
 # OLLAMA_BASE_URL=http://localhost:11434/v1
+# OLLAMA_NUM_CTX=16384
 # LMSTUDIO_BASE_URL=http://localhost:1234/v1
+# LMSTUDIO_CONTEXT_LENGTH=16384
 ```
+
+> **Ollama context length:** `OLLAMA_NUM_CTX` tells Mel Harness what window size to assume for compaction, but Ollama itself serves models at its server default (often `4096`) unless you also set `OLLAMA_CONTEXT_LENGTH` on the Ollama server (e.g. `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`).
 
 ### Install
 
@@ -79,9 +90,16 @@ uv sync
 
 ### 1. Interactive Terminal UI (TUI)
 
-Start a coding session in the current workspace:
+Start a coding session in the current workspace (auto-detects local Ollama if running, or prompts to enter an OpenAI / OpenRouter key on first launch):
 
 ```bash
+# Auto-detect local Ollama (or prompt for API key if none is set)
+uv run maverick-harness
+
+# Explicit local Ollama model (no API key required)
+uv run maverick-harness --model ollama:qwen3.5:4b
+
+# Explicit cloud model
 uv run maverick-harness --model openai:gpt-6.1-terra
 ```
 
@@ -157,3 +175,9 @@ npm run build
 - [ ] **Track 2 (T3 Code):** Provider Keys management from UI + `anthropic:` provider, isolated `git worktree` per session/worker, per-turn checkpoints, Diff & Rollback UI panel.
 - [ ] **Track 1 (OpenWorker):** Durable SQLite/JSONL `SessionStore`, MCP client (`.maverick/mcp.json`), declarative worker profiles (`.maverick/workers/*.toml`), trace redaction & pluggable policy evaluators.
 - [ ] **Track 3:** Domain-specific harness extensions built cleanly on top of the domain-agnostic core.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
