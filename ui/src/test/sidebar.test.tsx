@@ -12,6 +12,7 @@ let mockState: HarnessState = {
   events: {},
   sandbox: "local",
   autoApprove: false,
+  traceSummaries: false,
   allowApiAutoApprove: false,
   connectionError: null,
 };
@@ -46,6 +47,7 @@ describe("AppSidebar live connection & token", () => {
       events: {},
       sandbox: "local",
       autoApprove: false,
+      traceSummaries: false,
       allowApiAutoApprove: false,
       connectionError: null,
     };

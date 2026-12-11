@@ -31,7 +31,7 @@ const SANDBOXES: Sandbox[] = ["local", "docker"];
 
 export function AppSidebar() {
   const store = useHarnessStore();
-  const { sessions, sandbox, autoApprove, allowApiAutoApprove, connectionError } =
+  const { sessions, sandbox, autoApprove, traceSummaries, allowApiAutoApprove, connectionError } =
     useHarnessState();
   const location = useLocation();
   const navigate = useNavigate();
@@ -257,6 +257,19 @@ export function AppSidebar() {
               />
             </label>
           )}
+          <label
+            className="flex items-center justify-between gap-2"
+            title="Applies to new sessions"
+          >
+            <span className="text-xs font-medium text-muted-foreground">
+              Trace Summaries <span className="text-[10px] opacity-70">(new)</span>
+            </span>
+            <Switch
+              checked={traceSummaries}
+              onCheckedChange={(v) => store.setTraceSummaries(v)}
+              aria-label="Trace Summaries (new sessions)"
+            />
+          </label>
           <div>
             <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
             <ThemeToggle />

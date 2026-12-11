@@ -64,6 +64,7 @@ describe("ChatView stale approval banner guard", () => {
       events: { "sess-1": staleApprovalEvents },
       sandbox: "local",
       autoApprove: false,
+      traceSummaries: false,
       allowApiAutoApprove: false,
       connectionError: null,
     };
@@ -81,6 +82,7 @@ describe("ChatView stale approval banner guard", () => {
       events: { "sess-1": staleApprovalEvents },
       sandbox: "local",
       autoApprove: false,
+      traceSummaries: false,
       allowApiAutoApprove: false,
       connectionError: null,
     };

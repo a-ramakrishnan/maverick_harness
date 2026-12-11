@@ -117,12 +117,30 @@ class HarnessRunner:
 
     def _total_usage(self, run_usage: RunUsage) -> tuple[int, int, int, int]:
         sub_in, sub_out, sub_cache, sub_req = self.agent.subagent_usage
+        sum_in, sum_out, sum_cache, sum_req = self.agent.summarizer_usage
         return (
-            (run_usage.input_tokens or 0) + sub_in,
-            (run_usage.output_tokens or 0) + sub_out,
-            (run_usage.cache_read_tokens or 0) + sub_cache,
-            (run_usage.requests or 0) + sub_req,
+            (run_usage.input_tokens or 0) + sub_in + sum_in,
+            (run_usage.output_tokens or 0) + sub_out + sum_out,
+            (run_usage.cache_read_tokens or 0) + sub_cache + sum_cache,
+            (run_usage.requests or 0) + sub_req + sum_req,
         )
+
+    def _wrapped_summarizer(self) -> Any:
+        base = self.agent.summarizer
+        if base is None:
+            return None
+
+        def _call(step_lines: list[str], existing: str) -> str | None:
+            res = base(step_lines, existing)
+            u = getattr(base, "last_usage", None)
+            if isinstance(u, tuple) and len(u) == 4:
+                self.agent.summarizer_usage[0] += int(u[0] or 0)
+                self.agent.summarizer_usage[1] += int(u[1] or 0)
+                self.agent.summarizer_usage[2] += int(u[2] or 0)
+                self.agent.summarizer_usage[3] += int(u[3] or 0)
+            return res
+
+        return _call
 
     def _compact_history(
         self,
@@ -145,7 +163,7 @@ class HarnessRunner:
             actual_input_tokens=self._last_request_input_tokens,
             store=self.agent.output_store,
             git_changed_files=self.agent.detect_git_changed_files,
-            summarizer=self.agent.summarizer,
+            summarizer=self._wrapped_summarizer(),
             include_summary_text=self.agent.trace_summaries,
         )
         event: ContextCompacted | None = None
@@ -184,6 +202,7 @@ class HarnessRunner:
             recent_calls: list[tuple[str, str]] = []
             pending_compactions: list[ContextCompacted] = []
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
+            self.agent.summarizer_usage[:] = [0, 0, 0, 0]
             self.agent.subagent_compactions.clear()
 
             if self._last_request_model_spec != self.agent.model_spec:
@@ -441,13 +460,13 @@ class HarnessRunner:
             if cand_est <= target:
                 break
 
-        if self.agent.summarizer is not None and final_keep is not None:
+        wrapped_sum = self._wrapped_summarizer()
+        if wrapped_sum is not None and final_keep is not None:
             llm_succeeded = False
-            base_summarizer = self.agent.summarizer
 
             def _tracked(step_lines: list[str], existing: str) -> str | None:
                 nonlocal llm_succeeded
-                res = base_summarizer(step_lines, existing)
+                res = wrapped_sum(step_lines, existing)
                 if isinstance(res, str) and res.strip():
                     llm_succeeded = True
                 return res

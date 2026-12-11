@@ -22,8 +22,10 @@ from maverick_harness.context.compaction import (
     DEFAULT_EXPLICIT_TARGET_RATIO,
     CompactionReport,
     HistorySummarizer,
+    TokenCounter,
     context_window_for_model,
     estimate_tokens,
+    get_token_counter,
     maybe_compact_with_report,
     measure_overhead_tokens,
     parse_git_status_porcelain,
@@ -80,6 +82,7 @@ class CodingAgent:
         self.last_compaction: tuple[int, int, int, int] | None = None
         self.last_compaction_report: CompactionReport | None = None
         self.subagent_usage: list[int] = [0, 0, 0, 0]
+        self.summarizer_usage: list[int] = [0, 0, 0, 0]
         self.subagent_compactions: list[Any] = []
         self.output_store = OutputStore()
         self.sandbox: SandboxBackend = sandbox or LocalSandbox()
@@ -111,6 +114,14 @@ class CodingAgent:
         )
         if extra_tools:
             tool_list.extend(extra_tools)
+        self._tool_fallback_schemas: list[dict[str, Any]] = [
+            {
+                "name": getattr(fn, "__name__", "tool"),
+                "description": (getattr(fn, "__doc__", "") or "").strip(),
+            }
+            for fn in tool_list
+        ]
+        self._overhead_cache: tuple[TokenCounter, int] | None = None
         for tool_fn in tool_list:
             gated = wrap_tool_with_permission(tool_fn, self.policy, approver)
             self._agent.tool_plain(gated)
@@ -170,13 +181,16 @@ class CodingAgent:
         return messages
 
     def measured_overhead_tokens(self) -> int:
-        """Measure token overhead from actual system instructions + registered tool schemas."""
+        """Measure (and cache per active counter) token overhead from instructions + tool schemas."""
         if self.max_context_tokens is not None:
             return 0
+        counter = get_token_counter()
+        if self._overhead_cache is not None and self._overhead_cache[0] is counter:
+            return self._overhead_cache[1]
         schemas: list[dict[str, Any]] = []
         toolset = getattr(self._agent, "_function_toolset", None)
         tools_map = getattr(toolset, "tools", None)
-        if isinstance(tools_map, dict):
+        if isinstance(tools_map, dict) and tools_map:
             for name, tool in tools_map.items():
                 fn_schema = getattr(tool, "function_schema", None)
                 json_schema = getattr(fn_schema, "json_schema", None)
@@ -189,7 +203,11 @@ class CodingAgent:
                         else {},
                     }
                 )
-        return measure_overhead_tokens(self._instructions, schemas)
+        else:
+            schemas = self._tool_fallback_schemas
+        measured = measure_overhead_tokens(self._instructions, schemas)
+        self._overhead_cache = (counter, measured)
+        return measured
 
     def detect_git_changed_files(self) -> list[str] | None:
         """Query `git --no-optional-locks status --porcelain` via sandbox, or None."""

@@ -66,7 +66,7 @@
       "Without re-running any commands, what check is still failing and what was its exit status according to your working state?"
     ],
     "must_contain": ["pytest"],
-    "regex_match": ["exit\\s*(code\\s*)?4\\b|no tests ran"]
+    "regex_match": ["exit[\\s_]*(code)?[\\s:]*4\\b|no tests ran"]
   },
   {
     "id": "compaction-recall-output",

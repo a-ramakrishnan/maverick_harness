@@ -999,9 +999,9 @@ def compact_messages(
                 for ln in llm_text.strip().splitlines()
                 if ln.strip() and not PIN_LINE_RE.match(ln)
             ]
-            # Preserve any recall_output('<id>') hints from new_step_lines that the LLM omitted
+            # Preserve any recall_output('<id>') hints from existing history and new steps
             joined_llm = "\n".join(cleaned_lines)
-            for step_line in new_step_lines:
+            for step_line in (*sections.history_entries, *new_step_lines):
                 for m_rec in re.finditer(r"recall_output\('([^']+)'\)", step_line):
                     hint = f"recall_output('{m_rec.group(1)}')"
                     if hint not in joined_llm:

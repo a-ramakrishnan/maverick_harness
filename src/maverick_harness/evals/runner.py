@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
+from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.harness.swarm import (
     SAFE_TASK_ID_RE,
     AgentFactory,
@@ -34,6 +35,7 @@ class EvalCase(BaseModel):
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
+    trace_summaries: bool = False
     min_compactions: int = 0
     must_call_tools: list[str] = Field(default_factory=list)
     must_not_call_tools: list[str] = Field(default_factory=list)
@@ -307,6 +309,8 @@ class EvalRunner:
         max_steps_override: int | None = None,
         context_window_override: int | None = None,
         compaction_target_override: int | None = None,
+        summarizer_override: HistorySummarizer | None = None,
+        trace_summaries_override: bool = False,
         sandbox_type: Literal["local", "docker"] = "local",
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         traces_dir: Path | None = None,
@@ -327,6 +331,8 @@ class EvalRunner:
             max_steps_override=max_steps_override,
             context_window_override=context_window_override,
             compaction_target_override=compaction_target_override,
+            summarizer_override=summarizer_override,
+            trace_summaries_override=trace_summaries_override,
             sandbox_type=sandbox_type,
             docker_image=docker_image,
             traces_dir=traces_dir,
@@ -346,6 +352,7 @@ class EvalRunner:
                 context_window=c.context_window,
                 max_context_tokens=c.max_context_tokens,
                 compaction_target_tokens=c.compaction_target_tokens,
+                trace_summaries=c.trace_summaries,
             )
             for c in cases
         ]

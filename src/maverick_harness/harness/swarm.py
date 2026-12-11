@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -40,6 +41,7 @@ class SwarmTask(BaseModel):
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
+    trace_summaries: bool = False
 
     @field_validator("id")
     @classmethod
@@ -133,6 +135,8 @@ class SwarmRunner:
         max_steps_override: int | None = None,
         context_window_override: int | None = None,
         compaction_target_override: int | None = None,
+        summarizer_override: HistorySummarizer | None = None,
+        trace_summaries_override: bool = False,
         sandbox_type: Literal["local", "docker"] = "local",
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         traces_dir: Path | None = None,
@@ -146,6 +150,8 @@ class SwarmRunner:
         self.max_steps_override = max_steps_override
         self.context_window_override = context_window_override
         self.compaction_target_override = compaction_target_override
+        self.summarizer_override = summarizer_override
+        self.trace_summaries_override = trace_summaries_override
         self.sandbox_type = sandbox_type
         self.docker_image = docker_image
         self.traces_dir = traces_dir
@@ -173,6 +179,8 @@ class SwarmRunner:
             approver=None,
             sandbox=sandbox,
             autonomous=True,
+            summarizer=self.summarizer_override,
+            trace_summaries=task.trace_summaries or self.trace_summaries_override,
         )
 
     async def _run_one(
@@ -192,6 +200,10 @@ class SwarmRunner:
             agent: CodingAgent | None = None
             try:
                 agent = self._agent_factory(task)
+                if self.summarizer_override is not None and agent.summarizer is None:
+                    agent.summarizer = self.summarizer_override
+                if task.trace_summaries or self.trace_summaries_override:
+                    agent.trace_summaries = True
                 effective_window = (
                     task.context_window
                     if task.context_window is not None

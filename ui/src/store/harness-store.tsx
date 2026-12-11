@@ -20,6 +20,7 @@ export interface HarnessState {
   events: Record<string, TimelineEntry[]>;
   sandbox: Sandbox;
   autoApprove: boolean;
+  traceSummaries: boolean;
   allowApiAutoApprove: boolean;
   connectionError: string | null;
 }
@@ -32,6 +33,7 @@ function initialState(): HarnessState {
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
     sandbox: "local",
     autoApprove: false,
+    traceSummaries: false,
     allowApiAutoApprove: api.USE_MOCK_DATA,
     connectionError: null,
   };
@@ -161,6 +163,7 @@ export class HarnessStore {
         model_spec: DEFAULT_MODEL,
         sandbox: this.state.sandbox,
         auto_approve: this.state.allowApiAutoApprove ? this.state.autoApprove : false,
+        trace_summaries: this.state.traceSummaries,
       });
       this.set((s) => ({
         ...s,
@@ -255,6 +258,10 @@ export class HarnessStore {
 
   setSandbox(sandbox: Sandbox) {
     this.set((s) => ({ ...s, sandbox }));
+  }
+
+  setTraceSummaries(traceSummaries: boolean) {
+    this.set((s) => ({ ...s, traceSummaries }));
   }
 
   async compact(id: string) {
