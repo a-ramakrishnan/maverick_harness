@@ -233,9 +233,15 @@ def test_harbor_resolve_model_spec_handles_ollama_tags_and_forwards_env(
         == "openrouter:anthropic/claude-sonnet-4"
     )
 
+    assert (
+        MaverickHarborAgent(
+            logs_dir=tmp_path, model_name="anthropic/claude-sonnet-4-5"
+        )._resolve_model_spec()
+        == "anthropic:claude-sonnet-4-5"
+    )
     with pytest.raises(ValueError, match="Unsupported provider"):
         MaverickHarborAgent(
-            logs_dir=tmp_path, model_name="anthropic/claude-sonnet-4"
+            logs_dir=tmp_path, model_name="cohere/command-r"
         )._resolve_model_spec()
     with pytest.raises(ValueError, match="Invalid model"):
         MaverickHarborAgent(

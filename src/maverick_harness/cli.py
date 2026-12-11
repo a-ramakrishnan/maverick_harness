@@ -15,6 +15,7 @@ from rich.console import Console
 from rich.table import Table
 
 from maverick_harness.agent.factory import (
+    DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_MODEL,
     DEFAULT_OPENROUTER_MODEL,
     check_ollama_context_mismatch,
@@ -288,9 +289,12 @@ def _resolve_startup_model(
         return explicit_model
 
     has_openai = bool(os.getenv("OPENAI_API_KEY"))
+    has_anthropic = bool(os.getenv("ANTHROPIC_API_KEY"))
     has_openrouter = bool(os.getenv("OPENROUTER_API_KEY"))
     if has_openai:
         return DEFAULT_MODEL
+    if has_anthropic:
+        return DEFAULT_ANTHROPIC_MODEL
     if has_openrouter:
         return DEFAULT_OPENROUTER_MODEL
 
@@ -301,12 +305,13 @@ def _resolve_startup_model(
             local_spec = f"ollama:{ollama_models[0]}"
             console.print(
                 f"[bold cyan]Local Ollama detected:[/bold cyan] {local_spec}\n"
-                "[dim]No OpenAI or OpenRouter API key found in environment/.env.[/dim]\n"
+                "[dim]No OpenAI, Anthropic, or OpenRouter API key found in environment/.env.[/dim]\n"
                 f"  [1] Use local Ollama ({local_spec}) [default]\n"
                 "  [2] Enter OpenAI API key for this session\n"
-                "  [3] Enter OpenRouter API key for this session"
+                "  [3] Enter OpenRouter API key for this session\n"
+                "  [4] Enter Anthropic API key for this session"
             )
-            choice = console.input("[bold]Choose provider [1/2/3]: [/bold]").strip()
+            choice = console.input("[bold]Choose provider [1/2/3/4]: [/bold]").strip()
             if choice in {"", "1"}:
                 return local_spec
         else:
@@ -314,16 +319,19 @@ def _resolve_startup_model(
                 "[bold yellow]No API key or running local Ollama server detected.[/bold yellow]\n"
                 "  [1] Enter OpenAI API key for this session\n"
                 "  [2] Enter OpenRouter API key for this session\n"
-                "  [3] Exit (or start Ollama locally and re-run)"
+                "  [3] Enter Anthropic API key for this session\n"
+                "  [4] Exit (or start Ollama locally and re-run)"
             )
-            choice = console.input("[bold]Choose option [1/2/3]: [/bold]").strip()
+            choice = console.input("[bold]Choose option [1/2/3/4]: [/bold]").strip()
             if choice == "1":
                 choice = "2"
             elif choice == "2":
                 choice = "3"
+            elif choice == "3":
+                choice = "4"
             else:
                 raise click.ClickException(
-                    "No model configured. Set OPENAI_API_KEY / OPENROUTER_API_KEY, "
+                    "No model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY, "
                     "or start Ollama and pass --model ollama:<model>."
                 )
 
@@ -359,6 +367,22 @@ def _resolve_startup_model(
                 saved = save_env_key("OPENROUTER_API_KEY", key)
                 console.print(f"[green]Saved to {saved} (mode 0600).[/green]")
             return DEFAULT_OPENROUTER_MODEL
+        if choice == "4":
+            key = click.prompt("ANTHROPIC_API_KEY", hide_input=True).strip()
+            if not key:
+                raise click.ClickException("No ANTHROPIC_API_KEY entered.")
+            os.environ["ANTHROPIC_API_KEY"] = key
+            save_ans = (
+                console.input(
+                    f"[dim]Save ANTHROPIC_API_KEY to {default_user_env_path()}? [y/N]: [/dim]"
+                )
+                .strip()
+                .lower()
+            )
+            if save_ans in {"y", "yes"}:
+                saved = save_env_key("ANTHROPIC_API_KEY", key)
+                console.print(f"[green]Saved to {saved} (mode 0600).[/green]")
+            return DEFAULT_ANTHROPIC_MODEL
 
     if ollama_models:
         return f"ollama:{ollama_models[0]}"
@@ -509,11 +533,15 @@ def _run_doctor(console: Console) -> int:
         )
 
     openai_set = bool(os.getenv("OPENAI_API_KEY"))
+    anthropic_set = bool(os.getenv("ANTHROPIC_API_KEY"))
     openrouter_set = bool(os.getenv("OPENROUTER_API_KEY"))
     table.add_row(
         "API keys",
-        "[green]OK[/green]" if (openai_set or openrouter_set) else "[dim]None[/dim]",
+        "[green]OK[/green]"
+        if (openai_set or anthropic_set or openrouter_set)
+        else "[dim]None[/dim]",
         f"OPENAI_API_KEY: {'yes' if openai_set else 'no'}, "
+        f"ANTHROPIC_API_KEY: {'yes' if anthropic_set else 'no'}, "
         f"OPENROUTER_API_KEY: {'yes' if openrouter_set else 'no'}",
     )
 
@@ -531,7 +559,9 @@ def _run_doctor(console: Console) -> int:
             "Optional; install from ollama.com and run `ollama pull qwen3.5:4b`",
         )
 
-    has_any_provider = bool(openai_set or openrouter_set or ollama_models)
+    has_any_provider = bool(
+        openai_set or anthropic_set or openrouter_set or ollama_models
+    )
     if not has_any_provider:
         has_blocker = True
         table.add_row(
@@ -640,17 +670,19 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
         console.print(
             f"  [1] Use local Ollama (detected: ollama:{ollama_models[0]})\n"
             "  [2] Configure OpenAI API key\n"
-            "  [3] Configure OpenRouter API key"
+            "  [3] Configure OpenRouter API key\n"
+            "  [4] Configure Anthropic API key"
         )
-        choice = console.input("[bold]Choose provider [1/2/3]: [/bold]").strip()
+        choice = console.input("[bold]Choose provider [1/2/3/4]: [/bold]").strip()
     else:
         console.print(
             "  [1] Configure OpenAI API key\n"
             "  [2] Configure OpenRouter API key\n"
-            "  [3] Use local Ollama (configure OLLAMA_BASE_URL)"
+            "  [3] Configure Anthropic API key\n"
+            "  [4] Use local Ollama (configure OLLAMA_BASE_URL)"
         )
-        raw_choice = console.input("[bold]Choose provider [1/2/3]: [/bold]").strip()
-        choice = {"1": "2", "2": "3", "3": "1"}.get(raw_choice, "")
+        raw_choice = console.input("[bold]Choose provider [1/2/3/4]: [/bold]").strip()
+        choice = {"1": "2", "2": "3", "3": "4", "4": "1"}.get(raw_choice, "")
 
     entries: list[tuple[str, str, str]] = []  # (key, raw_value, display_value)
     if choice in {"", "1"}:
@@ -668,6 +700,12 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
             click.echo("[error] No OPENROUTER_API_KEY entered.", err=True)
             return 1
         entries.append(("OPENROUTER_API_KEY", key, mask_secret(key)))
+    elif choice == "4":
+        key = click.prompt("ANTHROPIC_API_KEY", hide_input=True).strip()
+        if not key:
+            click.echo("[error] No ANTHROPIC_API_KEY entered.", err=True)
+            return 1
+        entries.append(("ANTHROPIC_API_KEY", key, mask_secret(key)))
     else:
         click.echo("[error] Invalid selection.", err=True)
         return 1
