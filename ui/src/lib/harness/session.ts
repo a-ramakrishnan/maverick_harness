@@ -14,6 +14,12 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
       return { ...info, status: "idle" };
     case "ModelSwitched":
       return { ...info, model_spec: ev.model_spec };
+    case "ContextCompacted":
+      return {
+        ...info,
+        context_tokens: ev.tokens_after,
+        compactions: (info.compactions ?? 0) + 1,
+      };
     case "ToolCallFinished":
     case "AssistantReply":
     case "RunError":
@@ -29,6 +35,14 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
         output_tokens: info.output_tokens + ev.output_tokens,
         cache_read_tokens: info.cache_read_tokens + ev.cache_read_tokens,
         requests: info.requests + ev.requests,
+        context_tokens:
+          ev.event_type !== "ToolCallFinished" && ev.context_tokens !== undefined
+            ? ev.context_tokens
+            : (info.context_tokens ?? 0),
+        context_window:
+          ev.event_type !== "ToolCallFinished" && ev.context_window !== undefined
+            ? ev.context_window
+            : (info.context_window ?? 0),
       };
     default:
       return info;

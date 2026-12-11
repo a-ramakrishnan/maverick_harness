@@ -577,6 +577,143 @@ def test_eval_report_includes_ollama_context_warning(
     assert "OLLAMA_CONTEXT_LENGTH" in report.warnings[0]
 
 
+def test_first_run_safety_notice_shown_once_and_skipped_for_docker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from maverick_harness.cli import _maybe_show_first_run_safety_notice
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("maverick_harness.cli._is_docker_daemon_running", lambda: True)
+
+    # Skipped for docker sandbox
+    buf_docker = io.StringIO()
+    _maybe_show_first_run_safety_notice(
+        Console(file=buf_docker), sandbox_type="docker", container_mode=False
+    )
+    assert buf_docker.getvalue() == ""
+    assert not (tmp_path / ".maverick" / "safety_notice_seen").exists()
+
+    # Shown once for local sandbox
+    buf1 = io.StringIO()
+    _maybe_show_first_run_safety_notice(
+        Console(file=buf1), sandbox_type="local", container_mode=False
+    )
+    assert "Safety notice" in buf1.getvalue()
+    assert "--sandbox docker" in buf1.getvalue()
+    assert (tmp_path / ".maverick" / "safety_notice_seen").is_file()
+
+    # Not shown on second run
+    buf2 = io.StringIO()
+    _maybe_show_first_run_safety_notice(
+        Console(file=buf2), sandbox_type="local", container_mode=False
+    )
+    assert buf2.getvalue() == ""
+
+
+def test_auto_approve_local_headless_requires_yes_and_profile_safe_sets_docker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("maverick_harness.cli.load_harness_env", lambda: None)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    runner = CliRunner()
+    res = runner.invoke(
+        main,
+        ["--prompt", "hi", "--model", DEFAULT_MODEL, "--auto-approve", "--no-trace"],
+    )
+    assert res.exit_code == 1
+    assert "--yes" in res.output
+    assert "Traceback" not in res.output
+
+    # --profile safe switches to docker & approvals=ask and prints startup line
+    monkeypatch.setattr("maverick_harness.cli.shutil.which", lambda _n: None)
+    res_safe = runner.invoke(
+        main,
+        ["--prompt", "hi", "--model", DEFAULT_MODEL, "--profile", "safe", "--no-trace"],
+    )
+    assert "Profile: safe" in res_safe.output
+    assert "sandbox=docker" in res_safe.output
+    assert "subagents=read-only" in res_safe.output
+
+
+def test_tui_help_lists_every_handled_slash_command() -> None:
+    import re
+
+    from maverick_harness.tui import app as tui_app
+
+    source = Path(tui_app.__file__).read_text(encoding="utf-8")
+    handled = set(re.findall(r'["\'](/[a-z]+)(?:\s|["\'])', source))
+    documented = {cmd for cmd, _desc, _ex in tui_app.TUI_COMMANDS}
+    assert handled <= documented, f"Undocumented TUI commands: {handled - documented}"
+
+
+def test_estimate_cost_usd_and_redacted_trace_replay_last(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+
+    from maverick_harness.agent.factory import estimate_cost_usd
+    from maverick_harness.harness.events import AssistantReply, ToolCallStarted
+    from maverick_harness.harness.trace import TraceLogger
+
+    # Pricing: known cloud model vs local model
+    cost = estimate_cost_usd(
+        "openai:gpt-4o-mini",
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        cache_read_tokens=500_000,
+    )
+    assert cost is not None
+    assert round(cost, 4) == round((0.5 * 0.15) + (0.5 * 0.075) + 0.60, 4)
+    assert estimate_cost_usd(DEFAULT_MODEL, 100_000, 10_000) is not None
+    assert (
+        estimate_cost_usd("openrouter:anthropic/claude-opus-4-beta", 1000, 100) is None
+    )
+    assert estimate_cost_usd("ollama:qwen3.5:4b", 10_000, 500) is None
+
+    # Redacted trace writing + replay --last opens newest trace
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    traces_dir = tmp_path / ".maverick" / "traces"
+    older = traces_dir / "20261210-100000-build.jsonl"
+    newer = traces_dir / "20261211-100000-build.jsonl"
+
+    TraceLogger(older).log_event(
+        AssistantReply(text="old", input_tokens=10, output_tokens=5, requests=1)
+    )
+    time.sleep(0.02)
+    t_new = TraceLogger(newer)
+    t_new.log_event(
+        ToolCallStarted(
+            tool_name="run_bash",
+            args="curl -H 'Authorization: Bearer sk-secret-token-1234567890abcdef'",
+        )
+    )
+    t_new.log_event(
+        AssistantReply(
+            text="Using key sk-proj-supersecretvalue1234567890",
+            input_tokens=100,
+            output_tokens=20,
+            cache_read_tokens=40,
+            requests=2,
+        )
+    )
+
+    raw_text = newer.read_text(encoding="utf-8")
+    assert "sk-secret-token-1234567890abcdef" not in raw_text
+    assert "sk-proj-supersecretvalue1234567890" not in raw_text
+    assert "[REDACTED]" in raw_text
+    if os.name == "posix":
+        assert stat.S_IMODE(newer.stat().st_mode) == 0o600
+        assert stat.S_IMODE(traces_dir.stat().st_mode) == 0o700
+
+    runner = CliRunner()
+    res = runner.invoke(main, ["replay", "--last"])
+    assert res.exit_code == 0, res.output
+    assert newer.name in res.output
+    assert "100 in" in res.output
+
+
 def test_server_provider_settings_endpoints_mask_secrets_and_require_auth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

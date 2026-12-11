@@ -53,32 +53,34 @@ Small-sample pilot runs on `v1.0-terminal-bench` using [Harbor](https://github.c
 
 ---
 
-## Quickstart
+## Quickstart (3 Commands)
 
-> **Safety:** By default (`--sandbox local`), shell commands run directly on your machine (behind an interactive approval prompt unless `--auto-approve` is passed). Use `--sandbox docker` for untrusted tasks or automated eval suites.
-
-### Prerequisites
-- **Platform:** Tested on **macOS**. Linux should work; Windows is currently untested (the local sandbox invokes `sh`).
-- Python **3.12+** and [`uv`](https://docs.astral.sh/uv/)
-- Node.js **22+** (only required for the web Control Plane UI)
-- A running local **Ollama** / **LM Studio** server, or an **OpenAI** / **OpenRouter** API key in `.env` (or entered interactively on first launch):
+> **Safety:** By default (`--sandbox local`), shell commands run directly on your machine behind an interactive approval prompt. Pass `--sandbox docker` or `--profile safe` for isolated execution.
 
 ```bash
-cp .env.example .env
-# Edit .env with your provider keys or local server settings:
-# OPENAI_API_KEY=sk-...
-# OPENROUTER_API_KEY=sk-or-...
-# OLLAMA_BASE_URL=http://localhost:11434/v1
-# OLLAMA_NUM_CTX=16384
-# LMSTUDIO_BASE_URL=http://localhost:1234/v1
-# LMSTUDIO_CONTEXT_LENGTH=16384
+# 1. Install (no Node.js required — the built Web UI is included)
+uv tool install git+https://github.com/a-ramakrishnan/maverick_harness
+
+# 2. Check your environment (and optionally run `maverick-harness init` to save API keys to ~/.maverick/.env)
+maverick-harness doctor
+
+# 3. Run — auto-detects cloud keys or local Ollama, or launches the embedded Web UI
+maverick-harness                          # Interactive TUI (Ollama or cloud)
+maverick-harness --model ollama:qwen3.5:4b
+maverick-harness --model openai:gpt-6.1-terra
+maverick-harness --serve                  # Opens the signed-in Web UI at http://127.0.0.1:8420
 ```
 
-> **Ollama context length:** `OLLAMA_NUM_CTX` tells Mel Harness what window size to assume for compaction, but Ollama itself serves models at its server default (often `4096`) unless you also set `OLLAMA_CONTEXT_LENGTH` on the Ollama server (e.g. `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`).
+### Prerequisites & Local Development
+- **Platform:** Tested on **macOS and Linux** (Windows is currently unsupported because the local sandbox invokes `sh`).
+- Python **3.12+** and [`uv`](https://docs.astral.sh/uv/) (Node.js **22+** is only needed if you develop inside `ui/`).
+- A running local **Ollama** / **LM Studio** server, or an **OpenAI** / **OpenRouter** API key saved via `maverick-harness init` (written to `~/.maverick/.env` with mode `0600`; project `.env` overrides `~/.maverick/.env`).
+- For Terminal-Bench / Harbor benchmarks, install the optional `bench` extra: `uv sync --extra bench`.
 
-### Install
+> **Ollama context length:** `OLLAMA_NUM_CTX` tells Mel Harness what window size to assume for compaction, but Ollama itself serves models at its server default (often `4096`) unless you also set `OLLAMA_CONTEXT_LENGTH` on the Ollama server (e.g. `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`). `maverick-harness doctor` and startup checks warn automatically if they disagree.
 
 ```bash
+# Clone for local development
 git clone https://github.com/a-ramakrishnan/maverick_harness.git
 cd maverick_harness
 uv sync
@@ -118,13 +120,14 @@ In-session slash commands:
 
 ### 2. Local Control Plane API + Web UI
 
-Start the secured local API server (binds to `127.0.0.1:8420` and prints a per-launch Bearer token):
+Start the secured local server and open the embedded Web UI already signed in (binds to `127.0.0.1:8420`, no Node.js required):
 
 ```bash
-uv run maverick-harness --serve
+maverick-harness --serve
+# Pass --no-browser to print the link without opening a browser tab, or --port 8460 for another port
 ```
 
-In a second terminal, launch the Control Plane UI:
+For live frontend development in `ui/`:
 
 ```bash
 cd ui
@@ -133,17 +136,30 @@ echo "VITE_USE_MOCK=false" > .env.local
 npm run dev
 ```
 
-Open `http://localhost:5173`, paste the printed Bearer token into the sidebar token field, and press **Enter**.
-
-> **Security defaults:** `--serve` enforces loopback-only `Host` headers, exact CORS origins, Bearer authentication on all `/api/*` routes, and disables API-driven `auto_approve` / `allow_session` / shell eval `verify_command` unless you explicitly pass `--allow-api-auto-approve`. Note that shell command blocklists are defense-in-depth only; the real protection against destructive commands is keeping interactive approvals enabled and running untrusted tasks inside `--sandbox docker`.
+> **Security defaults:** `--serve` enforces loopback-only `Host` headers, exact CORS origins, Bearer authentication on all `/api/*` routes, and disables API-driven `auto_approve` / `allow_session` / shell eval `verify_command` unless you explicitly pass `--allow-api-auto-approve`. The signed-in URL puts the token in the `#token=...` fragment (never sent to the server) and the UI clears it from the address bar on load.
 
 > **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
 
 ### 3. Swarm, Evals & Trace Analysis
 
 - **Swarm:** Run multiple specialized workers concurrently via the **Swarm** tab in the UI or `POST /api/swarm/run`.
-- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --sandbox docker` (required for `build` cases that execute `run_bash`).
-- **Traces:** Inspect token usage, cache hit rates, tool frequency, compactions, and failure classifications in the **Traces** tab or via `maverick_harness.evals.replay`.
+- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`.
+- **Traces:** Redacted JSONL traces are saved to `~/.maverick/traces/` by default (mode `0600`; disable with `--no-trace`). Inspect the latest run with `maverick-harness replay --last` (or add `--show-summaries` / `--diff-summaries`).
+
+---
+
+## Troubleshooting
+
+Run `maverick-harness doctor` first. Common fixes:
+
+| Check / Error | Fix |
+|---|---|
+| **No LLM provider configured** | Run `maverick-harness init` to save an OpenAI/OpenRouter key to `~/.maverick/.env`, or start Ollama locally. |
+| **Ollama is not reachable** | Start the Ollama app or run `ollama serve`, then retry. |
+| **Ollama model not installed** | Pull the model first: `ollama pull qwen3.5:4b`. |
+| **Ollama context mismatch (e.g. loaded 4,096 < 16,384)** | Set `OLLAMA_CONTEXT_LENGTH=16384` on the Ollama server and restart Ollama, or pass `--context-window 4096`. |
+| **Docker is not running** | Start Docker Desktop / Colima, or run without `--sandbox docker`. |
+| **Port 8420 is already in use** | Stop the other process or pass `--port 8421`. |
 
 ---
 

@@ -15,6 +15,7 @@ import { BASE_URL, getApiToken, setApiToken, USE_MOCK_DATA, type Sandbox } from 
 import { AgentTag, StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { formatTokens } from "@/lib/harness/format";
 import { shortModel } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
@@ -241,6 +242,56 @@ export function AppSidebar() {
         </div>
       ) : (
         <div className="space-y-3 border-t border-sidebar-border px-4 py-4">
+          {(() => {
+            const current = sessions.find((s) => s.session_id === activeSession) ?? sessions[0];
+            if (!current) return null;
+            const ctxUsed = current.context_tokens ?? 0;
+            const ctxWin = current.context_window ?? 0;
+            const pct = ctxWin > 0 ? Math.min(100, Math.round((ctxUsed / ctxWin) * 100)) : 0;
+            const compactions = current.compactions ?? 0;
+            return (
+              <div
+                aria-label="Session status"
+                className="space-y-1.5 rounded-lg border border-border/70 bg-card/70 px-2.5 py-2 font-mono text-[10px]"
+              >
+                <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                  <span className="truncate font-medium text-foreground">
+                    {shortModel(current.model_spec)}
+                  </span>
+                  <span className="shrink-0">
+                    {current.sandbox} · {current.auto_approve ? "auto" : "ask"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-muted-foreground">
+                  <span>
+                    Context {formatTokens(ctxUsed)}
+                    {ctxWin > 0 ? ` / ${formatTokens(ctxWin)} (${pct}%)` : ""}
+                  </span>
+                  <span>
+                    {compactions} {compactions === 1 ? "compact" : "compacts"}
+                  </span>
+                </div>
+                {ctxWin > 0 && (
+                  <div
+                    role="progressbar"
+                    aria-label="Context gauge"
+                    aria-valuenow={pct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+                  >
+                    <div
+                      className={cn(
+                        "h-full rounded-full transition-all",
+                        pct >= 80 ? "bg-destructive" : pct >= 60 ? "bg-amber-500" : "bg-primary",
+                      )}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
               <Terminal className="size-3" /> Sandbox

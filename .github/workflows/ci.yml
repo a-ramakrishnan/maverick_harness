@@ -12,8 +12,12 @@ concurrency:
 
 jobs:
   backend:
-    name: Backend (Python 3.12)
-    runs-on: ubuntu-latest
+    name: Backend (${{ matrix.os }}, Python 3.12)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,7 +31,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Sync dependencies
-        run: uv sync --frozen
+        run: uv sync --frozen --extra bench
 
       - name: Ruff format check
         run: uv run ruff format --check src tests benchmarks

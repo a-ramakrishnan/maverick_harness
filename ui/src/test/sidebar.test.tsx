@@ -81,4 +81,33 @@ describe("AppSidebar live connection & token", () => {
     expect(screen.getByText("Disconnected")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent("401 Unauthorized");
   });
+
+  it("renders the active session status and context gauge", () => {
+    mockState = {
+      ...mockState,
+      sessions: [
+        {
+          session_id: "sess-g1",
+          title: "Gauge session",
+          agent_name: "build",
+          model_spec: "ollama:qwen3.5:4b",
+          sandbox: "docker",
+          auto_approve: false,
+          status: "idle",
+          turns: 2,
+          input_tokens: 16_000,
+          output_tokens: 400,
+          cache_read_tokens: 0,
+          requests: 3,
+          context_tokens: 16_000,
+          context_window: 32_000,
+          compactions: 1,
+        },
+      ],
+    };
+    render(<AppSidebar />);
+    expect(screen.getByLabelText("Session status")).toBeInTheDocument();
+    expect(screen.getByLabelText("Context gauge")).toHaveAttribute("aria-valuenow", "50");
+    expect(screen.getByText(/1 compact$/)).toBeInTheDocument();
+  });
 });

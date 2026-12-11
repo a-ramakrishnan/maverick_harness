@@ -1633,7 +1633,7 @@ wheels = [
 
 [[package]]
 name = "maverick-harness"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -1646,9 +1646,14 @@ dependencies = [
     { name = "uvicorn" },
 ]
 
+[package.optional-dependencies]
+bench = [
+    { name = "harbor", extra = ["modal"] },
+]
+
 [package.dev-dependencies]
 dev = [
-    { name = "harbor", extra = ["modal"] },
+    { name = "httpx" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -1657,6 +1662,7 @@ dev = [
 requires-dist = [
     { name = "click", specifier = ">=8.5.1" },
     { name = "fastapi", specifier = ">=0.165.1" },
+    { name = "harbor", extras = ["modal"], marker = "extra == 'bench'", specifier = ">=0.28.0" },
     { name = "prompt-toolkit", specifier = ">=3.0.53" },
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pydantic-ai-slim", extras = ["openai", "openrouter"], specifier = ">=2.71.0" },
@@ -1664,10 +1670,11 @@ requires-dist = [
     { name = "rich", specifier = ">=15.0.0" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]
+provides-extras = ["bench"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "harbor", extras = ["modal"], specifier = ">=0.28.0" },
+    { name = "httpx", specifier = ">=0.28.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
 ]

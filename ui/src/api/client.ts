@@ -87,6 +87,9 @@ export interface SessionInfo {
   output_tokens: number;
   cache_read_tokens: number;
   requests: number;
+  context_tokens?: number;
+  context_window?: number;
+  compactions?: number;
 }
 
 /** Token fields on events are treated as the usage of that step, not running totals. */
@@ -144,6 +147,8 @@ export type HarnessEvent =
       output_tokens: number;
       cache_read_tokens: number;
       requests: number;
+      context_tokens?: number;
+      context_window?: number;
     }
   | {
       event_type: "RunError";
@@ -153,6 +158,8 @@ export type HarnessEvent =
       output_tokens: number;
       cache_read_tokens: number;
       requests: number;
+      context_tokens?: number;
+      context_window?: number;
     };
 
 export type Sandbox = SessionInfo["sandbox"];

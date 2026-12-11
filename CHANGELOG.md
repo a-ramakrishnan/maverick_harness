@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-11
+
+### Added
+- **Embedded Static Web UI (`--serve`):** Built React/Vite UI bundled under `src/maverick_harness/server/static/` and served directly by FastAPI on `http://127.0.0.1:8420` with no Node.js required at runtime, signed-in `#token=` URL launch (plus `--no-browser`), and CI freshness verification.
+- **Unified Model Defaults & Discovery:** Single source of truth in `agent/factory.py`, `/api/models`, and dynamic `/models` / `/model` listing in the TUI.
+- **Onboarding & Diagnostics:** `maverick-harness doctor` (Python/uv, API keys yes/no, Ollama reachability & `/api/ps` `context_length` mismatch check, Docker, built UI), `maverick-harness init` (hidden input, confirmation before updating `~/.maverick/.env` with mode `0600`), and 1-line actionable errors for missing keys, unreachable Ollama, unpulled models, stopped Docker, and busy ports.
+- **Safe Defaults & Profiles:** One-time local sandbox safety notice, `--auto-approve` local confirmation (`--yes` for scripts), and `--profile safe` (Docker + approvals + read-only subagents).
+- **Day-to-Day Observability:** Sidebar status card with live context gauge and compaction counter, TUI `/help` with examples, `/status` with compactions/tokens/trace path, per-reply & session-exit token/cost reporting, default secret-redacted traces in `~/.maverick/traces/` (mode `0600`, disable with `--no-trace`), and `maverick-harness replay --last`.
+- **Compaction Rework:** Tool-output shortening with retrievable `OutputStore` + `recall_output`, prompt-cache-friendly compaction targets, optional LLM summarizer, lazy lock-free git changed-file detection, subagent compaction, measured overhead & swappable hash-cached `tiktoken`, opt-in redacted `--trace-summaries`, and 5 compaction recall evals.
+- **Packaging & CI:** Moved `harbor[modal]` into optional `[project.optional-dependencies].bench` extra; added Linux + macOS backend CI matrix.
+
+## [0.1.0] - 2026-12-09
+- Initial public release of Mel Harness: ReAct coding agent loop, multi-provider factory (`openai:`, `openrouter:`, `ollama:`, `lmstudio:`), live mid-session model switching with portable history sanitization, Local/Docker sandboxes, interactive permission gates, Swarm/Eval runners, FastAPI Control Plane, and React/TanStack Web UI.

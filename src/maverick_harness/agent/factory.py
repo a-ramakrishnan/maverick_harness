@@ -36,6 +36,22 @@ DEFAULT_MODELS: tuple[str, ...] = (
 OPENAI_MAX_RETRIES = 8
 SUPPORTED_PROVIDERS = ("openai", "openrouter", "ollama", "lmstudio")
 
+# Approximate USD per 1M tokens: (input, cached_input, output)
+# Matched by exact normalized model name (after stripping provider: and org/).
+MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float, float]] = {
+    "gpt-6.1-terra": (2.00, 0.50, 8.00),
+    "gpt-6.2-sol": (2.50, 0.625, 10.00),
+    "gpt-6.2-astra": (1.25, 0.3125, 5.00),
+    "gpt-4o-mini": (0.15, 0.075, 0.60),
+    "gpt-4o": (2.50, 1.25, 10.00),
+    "gpt-4.1-mini": (0.40, 0.10, 1.60),
+    "gpt-4.1": (2.00, 0.50, 8.00),
+    "claude-sonnet-4": (3.00, 0.30, 15.00),
+    "claude-sonnet-4.5": (3.00, 0.30, 15.00),
+    "claude-opus-4": (15.00, 1.50, 75.00),
+    "claude-opus-4.5": (5.00, 0.50, 25.00),
+}
+
 _openrouter_windows_loaded = False
 
 
@@ -52,6 +68,34 @@ def mask_secret(value: str | None) -> str:
 def default_user_env_path() -> Path:
     """Return the per-user Mel Harness config env file (~/.maverick/.env)."""
     return Path.home() / ".maverick" / ".env"
+
+
+def default_traces_dir() -> Path:
+    """Return the per-user default traces directory (~/.maverick/traces)."""
+    return Path.home() / ".maverick" / "traces"
+
+
+def estimate_cost_usd(
+    model_spec: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+) -> float | None:
+    """Estimate USD cost for known cloud models (exact name match), or None for local/unknown."""
+    lower = model_spec.strip().lower()
+    if lower.startswith(("ollama:", "lmstudio:")):
+        return None
+    name = lower.split(":", 1)[-1].split("/")[-1]
+    rates = MODEL_PRICING_PER_MILLION.get(name)
+    if rates is None:
+        return None
+    in_rate, cache_rate, out_rate = rates
+    uncached_in = max(0, input_tokens - cache_read_tokens)
+    return (
+        (uncached_in * in_rate)
+        + (cache_read_tokens * cache_rate)
+        + (output_tokens * out_rate)
+    ) / 1_000_000.0
 
 
 def load_harness_env() -> None:

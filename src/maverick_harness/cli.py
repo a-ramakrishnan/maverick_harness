@@ -34,6 +34,12 @@ from maverick_harness.context.compaction import (
     make_tiktoken_counter,
     set_token_counter,
 )
+from maverick_harness.evals.replay import (
+    analyze_trace,
+    diff_trace_summaries,
+    format_trace_summaries,
+    load_trace,
+)
 from maverick_harness.evals.runner import EvalRunner, load_eval_suite
 from maverick_harness.harness.events import (
     AssistantReply,
@@ -42,7 +48,11 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, load_swarm_tasks
-from maverick_harness.harness.trace import TraceLogger
+from maverick_harness.harness.trace import (
+    TraceLogger,
+    default_trace_path,
+    find_latest_trace,
+)
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
@@ -369,6 +379,75 @@ def _check_port_available(host: str, port: int) -> None:
             ) from e
 
 
+def _is_docker_daemon_running() -> bool:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [docker_bin, "info"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _maybe_show_first_run_safety_notice(
+    console: Console,
+    *,
+    sandbox_type: str,
+    container_mode: bool,
+) -> None:
+    """Show a one-time safety notice when the local host sandbox is used."""
+    if sandbox_type != "local" or container_mode:
+        return
+    marker = Path.home() / ".maverick" / "safety_notice_seen"
+    if marker.exists():
+        return
+    docker_hint = (
+        " Docker is running — pass `--sandbox docker` (or `--profile safe`) to isolate commands."
+        if _is_docker_daemon_running()
+        else " Pass `--sandbox docker` once Docker is running to isolate commands."
+    )
+    console.print(
+        "[bold yellow]Safety notice (shown once):[/bold yellow] "
+        "The local sandbox executes shell commands directly on this machine; "
+        f"interactive approvals are enabled for mutating actions.{docker_hint}"
+    )
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("seen\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _confirm_local_auto_approve(
+    console: Console,
+    *,
+    interactive: bool,
+    yes: bool,
+) -> None:
+    """Require explicit confirmation before running --auto-approve on the local host."""
+    if yes:
+        return
+    if not interactive:
+        raise RuntimeError(
+            "--auto-approve with the local sandbox requires confirmation. "
+            "Pass --yes for non-interactive runs, or use --sandbox docker."
+        )
+    console.print(
+        "[bold yellow]Warning:[/bold yellow] --auto-approve is enabled with the local sandbox "
+        "(commands and file edits run on this machine without prompting)."
+    )
+    ans = console.input('Type "yes" to continue: ').strip().lower()
+    if ans != "yes":
+        raise RuntimeError("Aborted — confirmation not received.")
+
+
 def _check_docker_ready(*, interactive: bool) -> None:
     """For non-interactive --sandbox docker runs, fail fast with a 1-line error if Docker is down."""
     docker_bin = shutil.which("docker")
@@ -652,13 +731,34 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     "--trace",
     type=click.Path(path_type=Path),
     default=None,
-    help="Write a JSONL trajectory log (or directory of per-task traces for --swarm-file/--eval-file).",
+    help="Write a JSONL trajectory log (defaults to ~/.maverick/traces/ unless --no-trace is set).",
+)
+@click.option(
+    "--no-trace",
+    "no_trace",
+    is_flag=True,
+    default=False,
+    help="Disable default redacted trace logging to ~/.maverick/traces/.",
 )
 @click.option(
     "--auto-approve",
     is_flag=True,
     default=False,
     help="Auto-approve mutating tools (write/edit/bash). Hard-deny rules still apply.",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Confirm --auto-approve with the local sandbox without prompting (for scripts).",
+)
+@click.option(
+    "--profile",
+    type=click.Choice(["default", "safe"]),
+    default="default",
+    show_default=True,
+    help="Preset safety profile ('safe' enables Docker sandbox, approvals, and read-only subagents).",
 )
 @click.option(
     "--sandbox",
@@ -798,8 +898,11 @@ def main(
     summarizer_model: str | None,
     trace_summaries: bool,
     auto_approve: bool,
+    yes: bool,
+    profile: str,
     prompt: str | None,
     trace: Path | None,
+    no_trace: bool,
     sandbox_type: str,
     docker_image: str,
     container_mode: bool,
@@ -853,6 +956,14 @@ def main(
 
     if doctor:
         sys.exit(_run_doctor(console))
+
+    if profile == "safe":
+        sandbox_type = "docker"
+        auto_approve = False
+        console.print(
+            "[bold green]Profile: safe[/bold green] "
+            "(sandbox=docker, approvals=ask, subagents=read-only)"
+        )
 
     if serve:
         import uvicorn
@@ -933,6 +1044,12 @@ def main(
         return
 
     if eval_file is not None:
+        if auto_approve and sandbox_type == "local" and not container_mode:
+            try:
+                _confirm_local_auto_approve(console, interactive=False, yes=yes)
+            except RuntimeError as e:
+                click.echo(f"[error] {e}", err=True)
+                sys.exit(1)
         resolved_model = _resolve_startup_model(
             model, interactive=False, console=console
         )
@@ -959,6 +1076,12 @@ def main(
         sys.exit(code)
 
     if swarm_file is not None:
+        if auto_approve and sandbox_type == "local" and not container_mode:
+            try:
+                _confirm_local_auto_approve(console, interactive=False, yes=yes)
+            except RuntimeError as e:
+                click.echo(f"[error] {e}", err=True)
+                sys.exit(1)
         resolved_model = _resolve_startup_model(
             model, interactive=False, console=console
         )
@@ -988,10 +1111,25 @@ def main(
         model, interactive=(prompt is None), console=console
     )
 
+    is_interactive = prompt is None
+    _maybe_show_first_run_safety_notice(
+        console, sandbox_type=sandbox_type, container_mode=container_mode
+    )
+    if auto_approve and sandbox_type == "local" and not container_mode:
+        try:
+            _confirm_local_auto_approve(console, interactive=is_interactive, yes=yes)
+        except RuntimeError as e:
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
+
+    effective_trace: Path | None = (
+        None if no_trace else (trace or default_trace_path(agent_name))
+    )
+
     try:
         check_ollama_model_ready(resolved_model)
         if sandbox_type == "docker":
-            _check_docker_ready(interactive=(prompt is None))
+            _check_docker_ready(interactive=is_interactive)
     except (ValueError, RuntimeError) as e:
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
@@ -1046,7 +1184,9 @@ def main(
             sys.exit(1)
         runner = HarnessRunner(agent)
         try:
-            code = asyncio.run(_run_headless(runner, prompt, trace_path=trace))
+            code = asyncio.run(
+                _run_headless(runner, prompt, trace_path=effective_trace)
+            )
         finally:
             agent.close()
         sys.exit(code)
@@ -1078,7 +1218,7 @@ def main(
                 runner,
                 read_only=read_only,
                 max_steps_override=max_steps,
-                trace_path=trace,
+                trace_path=effective_trace,
                 console=console,
             )
         )
@@ -1102,6 +1242,64 @@ def doctor_cmd() -> None:
 def init_cmd(env_file: Path | None) -> None:
     """Interactive first-run setup to configure Ollama or cloud API keys."""
     sys.exit(_run_init(Console(), env_file=env_file))
+
+
+@main.command("replay")
+@click.argument("trace_file", type=click.Path(path_type=Path), required=False)
+@click.option(
+    "--last",
+    "use_last",
+    is_flag=True,
+    default=False,
+    help="Open the most recent trace in ~/.maverick/traces/ (or ./traces/).",
+)
+@click.option(
+    "--show-summaries",
+    is_flag=True,
+    default=False,
+    help="Print captured compaction summary blocks from the trace.",
+)
+@click.option(
+    "--diff-summaries",
+    is_flag=True,
+    default=False,
+    help="Print unified diffs between consecutive compaction summaries.",
+)
+def replay_cmd(
+    trace_file: Path | None,
+    use_last: bool,
+    show_summaries: bool,
+    diff_summaries: bool,
+) -> None:
+    """Inspect a recorded JSONL session trace (or use --last for the newest trace)."""
+    target = trace_file
+    if use_last or target is None:
+        target = find_latest_trace()
+        if target is None:
+            click.echo(
+                "[error] No trace files found in ~/.maverick/traces/ or ./traces/.",
+                err=True,
+            )
+            sys.exit(1)
+    if not target.is_file():
+        click.echo(f"[error] Trace file not found: {target}", err=True)
+        sys.exit(1)
+
+    events = load_trace(target)
+    analysis = analyze_trace(events)
+    console = Console()
+    console.print(
+        f"[bold cyan]Trace Replay:[/bold cyan] {target}\n"
+        f"  events={analysis.total_events} • tool_calls={analysis.tool_calls} • "
+        f"steps={analysis.requests} • compactions={analysis.compactions} • "
+        f"tokens={analysis.input_tokens:,} in ({analysis.cache_read_tokens:,} cached) / "
+        f"{analysis.output_tokens:,} out • status={analysis.failure_kind}",
+        soft_wrap=True,
+    )
+    if show_summaries:
+        click.echo(format_trace_summaries(events))
+    if diff_summaries:
+        click.echo(diff_trace_summaries(events))
 
 
 if __name__ == "__main__":

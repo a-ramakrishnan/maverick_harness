@@ -23,14 +23,19 @@ from maverick_harness.agent.factory import (
     save_env_key,
 )
 from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
-from maverick_harness.context.compaction import HistorySummarizer
+from maverick_harness.context.compaction import (
+    HistorySummarizer,
+    context_window_for_model,
+    estimate_tokens,
+)
 from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
 from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.replay import analyze_trace, load_trace
 from maverick_harness.evals.runner import EvalRunner, load_eval_suite
-from maverick_harness.harness.events import AssistantReply, RunError
+from maverick_harness.harness.events import AssistantReply, ContextCompacted, RunError
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.permissions.policy import PermissionPolicy
@@ -133,6 +138,9 @@ class SessionInfo(BaseModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     requests: int = 0
+    context_tokens: int = 0
+    context_window: int = 0
+    compactions: int = 0
     stripped_parts: int = 0
 
 
@@ -154,6 +162,7 @@ class _ManagedSession:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     requests: int = 0
+    compactions: int = 0
     events: list[dict[str, Any]] = field(default_factory=list)
     pending_approvals: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
@@ -162,6 +171,21 @@ class _ManagedSession:
         self.events.append(event)
         if len(self.events) > MAX_SESSION_EVENTS:
             del self.events[: len(self.events) - MAX_SESSION_EVENTS]
+
+    def current_context_tokens(self) -> int:
+        history = self.runner.agent.message_history
+        return (
+            estimate_tokens(from_pydantic_messages(history))
+            + self.runner.agent.measured_overhead_tokens()
+            if history
+            else 0
+        )
+
+    def current_context_window(self) -> int:
+        return context_window_for_model(
+            self.runner.agent.model_spec,
+            context_window_override=self.runner.agent.context_window,
+        )
 
     def to_info(self, *, stripped_parts: int = 0) -> SessionInfo:
         return SessionInfo(
@@ -177,6 +201,9 @@ class _ManagedSession:
             output_tokens=self.output_tokens,
             cache_read_tokens=self.cache_read_tokens,
             requests=self.requests,
+            context_tokens=self.current_context_tokens(),
+            context_window=self.current_context_window(),
+            compactions=self.compactions,
             stripped_parts=stripped_parts,
         )
 
@@ -498,6 +525,7 @@ def create_app(
                 }
             )
             if sess.runner.agent.last_compaction is not None:
+                sess.compactions += 1
                 before_m, after_m, before_t, after_t = sess.runner.agent.last_compaction
                 rep = sess.runner.agent.last_compaction_report
                 sess.record_event(
@@ -591,6 +619,7 @@ def create_app(
             "summary_chars": rep.summary_chars if rep else 0,
             "summary_text": rep.summary_text if rep else "",
         }
+        sess.compactions += 1
         sess.record_event(record)
         return record
 
@@ -608,6 +637,7 @@ def create_app(
         sess.output_tokens = 0
         sess.cache_read_tokens = 0
         sess.requests = 0
+        sess.compactions = 0
         sess.status = "idle"
         return sess.to_info()
 
@@ -661,7 +691,9 @@ def create_app(
             cancelled = False
             try:
                 async for event in sess.runner.run_turn(req.prompt):
-                    if isinstance(event, AssistantReply):
+                    if isinstance(event, ContextCompacted):
+                        sess.compactions += 1
+                    elif isinstance(event, AssistantReply):
                         sess.turns += 1
                         sess.input_tokens += event.input_tokens
                         sess.output_tokens += event.output_tokens
@@ -678,6 +710,9 @@ def create_app(
                         "event_type": type(event).__name__,
                         **event.model_dump(),
                     }
+                    if isinstance(event, (AssistantReply, RunError)):
+                        record["context_tokens"] = sess.current_context_tokens()
+                        record["context_window"] = sess.current_context_window()
                     sess.record_event(record)
                     await queue.put(record)
             except asyncio.CancelledError:

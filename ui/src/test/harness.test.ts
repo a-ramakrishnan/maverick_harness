@@ -4,6 +4,7 @@ import * as api from "@/api/client";
 import type { HarnessEvent } from "@/api/client";
 import { needsApproval } from "@/lib/harness/approval";
 import { collectPins } from "@/lib/harness/pins";
+import { applyEvent } from "@/lib/harness/session";
 import { buildTimeline, pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
 import { analyzeTrace, parseJsonl } from "@/lib/harness/trace";
 import { cachedPct } from "@/lib/harness/usage";
@@ -234,5 +235,34 @@ describe("HarnessStore server-first behavior", () => {
     expect(api.getApiToken()).toBe("one-click-tok-99");
     expect(window.location.hash).toBe("");
     expect(window.sessionStorage.getItem("maverick_api_token")).toBe("one-click-tok-99");
+  });
+
+  it("updates context_tokens and compactions from server context_tokens (not cumulative turn input_tokens)", () => {
+    const s0 = sampleSession({ context_tokens: 0, context_window: 16_000, compactions: 0 });
+    const s1 = applyEvent(s0, {
+      event_type: "AssistantReply",
+      ts,
+      text: "done",
+      input_tokens: 90_000,
+      output_tokens: 200,
+      cache_read_tokens: 0,
+      requests: 10,
+      context_tokens: 8_500,
+      context_window: 16_000,
+    });
+    expect(s1.context_tokens).toBe(8_500);
+    expect(s1.context_window).toBe(16_000);
+    expect(s1.compactions).toBe(0);
+
+    const s2 = applyEvent(s1, {
+      event_type: "ContextCompacted",
+      ts,
+      before_messages: 20,
+      after_messages: 6,
+      tokens_before: 14_500,
+      tokens_after: 5_200,
+    });
+    expect(s2.context_tokens).toBe(5_200);
+    expect(s2.compactions).toBe(1);
   });
 });
