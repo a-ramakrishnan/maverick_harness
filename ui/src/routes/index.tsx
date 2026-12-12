@@ -54,6 +54,7 @@ function ChatView() {
   const activeId = session?.session_id;
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [focusTick, setFocusTick] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -98,6 +99,15 @@ function ChatView() {
   const send = () => {
     store.sendPrompt(id, draft);
     setDraft("");
+  };
+
+  const commentOnLine = (filePath: string, lineNumber: number) => {
+    setDrafts((prev) => {
+      const cur = prev[id] ?? "";
+      const prefix = cur && !cur.endsWith("\n") ? `${cur}\n` : cur;
+      return { ...prev, [id]: `${prefix}${filePath}:${lineNumber} — ` };
+    });
+    setFocusTick((t) => t + 1);
   };
 
   return (
@@ -181,11 +191,20 @@ function ChatView() {
                 onStop={() => store.stop(id)}
                 busy={busy}
                 model={session.model_spec}
+                focusTick={focusTick}
               />
             </div>
           </div>
         </div>
-        {inspectorOpen && <Inspector pins={pins} usage={usage} />}
+        {inspectorOpen && (
+          <Inspector
+            sessionId={id}
+            refreshKey={session.turns * 1000 + events.length}
+            pins={pins}
+            usage={usage}
+            onCommentLine={commentOnLine}
+          />
+        )}
       </div>
     </div>
   );

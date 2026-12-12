@@ -58,6 +58,7 @@ from maverick_harness.vcs.checkpoints import (
     delete_session_checkpoints,
     revert_to_checkpoint,
 )
+from maverick_harness.vcs.diffs import DiffScope, compute_session_diff
 
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSION_EVENTS = 500
@@ -893,6 +894,32 @@ def create_app(
             }
             for c in store.list_checkpoints(session_id)
         ]
+
+    @app.get("/api/sessions/{session_id}/diff")
+    async def get_session_diff(
+        session_id: str,
+        scope: DiffScope = "uncommitted",
+    ) -> dict[str, Any]:
+        live = sessions.get(session_id)
+        if live is not None:
+            ws_root = live.workspace_root
+        else:
+            stored = store.get_session(session_id)
+            if stored is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Session '{session_id}' not found."
+                )
+            ws_root = Path(stored.workspace_root)
+        if not ws_root.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Workspace directory no longer exists: {ws_root}",
+            )
+        try:
+            diff = compute_session_diff(ws_root, session_id, scope)
+        except (CheckpointError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return diff.to_dict()
 
     @app.post("/api/sessions/{session_id}/revert/{turn}")
     async def revert_session_turn(

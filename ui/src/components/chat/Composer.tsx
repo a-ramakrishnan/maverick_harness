@@ -12,6 +12,7 @@ export function Composer({
   onStop,
   busy,
   model,
+  focusTick,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -19,8 +20,13 @@ export function Composer({
   onStop: () => void;
   busy: boolean;
   model: string;
+  focusTick?: number | undefined;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (focusTick && focusTick > 0) ref.current?.focus();
+  }, [focusTick]);
 
   // Grow with the text, up to a cap.
   useEffect(() => {

@@ -1,6 +1,7 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "@/api/client";
 import type { SessionInfo } from "@/api/client";
 import { Route } from "@/routes/index";
 import type { HarnessState } from "@/store/harness-store";
@@ -140,5 +141,62 @@ describe("ChatView stale approval banner guard", () => {
 
     expect(screen.getByRole("button", { name: "Revert to start" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Revert to turn 1" })).toBeInTheDocument();
+  });
+
+  it("shows Changes tab diff and inserts file:line comment into composer on line click", async () => {
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    vi.spyOn(api, "getSessionDiff").mockResolvedValue({
+      scope: "uncommitted",
+      is_git_repo: true,
+      base_ref: "HEAD",
+      truncated: false,
+      raw_diff: "",
+      files: [
+        {
+          path: "src/app.py",
+          old_path: "src/app.py",
+          status: "modified",
+          binary: false,
+          additions: 1,
+          deletions: 1,
+          hunks: [
+            {
+              header: "@@ -10,2 +10,2 @@",
+              old_start: 10,
+              new_start: 10,
+              lines: [
+                { kind: "del", old_line: 10, new_line: null, text: "old_val = 1" },
+                { kind: "add", old_line: null, new_line: 10, text: "new_val = 2" },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    mockState = {
+      sessions: [makeSession("idle")],
+      events: { "sess-1": [] },
+      sandbox: "local",
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Changes/i }));
+    await waitFor(() => expect(screen.getByText("src/app.py")).toBeInTheDocument());
+
+    const lineButtons = screen.getAllByRole("button", { name: "Comment on src/app.py:10" });
+    fireEvent.click(lineButtons[1]!);
+
+    const promptBox = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(promptBox.value).toBe("src/app.py:10 — ");
   });
 });

@@ -113,6 +113,43 @@ export interface RevertResponse {
   restored_files: string[];
 }
 
+export type DiffScope = "turn" | "uncommitted" | "branch";
+
+export interface DiffLine {
+  kind: "context" | "add" | "del";
+  old_line: number | null;
+  new_line: number | null;
+  text: string;
+}
+
+export interface DiffHunk {
+  header: string;
+  old_start: number;
+  new_start: number;
+  lines: DiffLine[];
+}
+
+export interface FileDiff {
+  path: string;
+  old_path: string;
+  status: "added" | "modified" | "deleted" | "renamed";
+  binary: boolean;
+  too_large?: boolean;
+  generated?: boolean;
+  additions: number;
+  deletions: number;
+  hunks: DiffHunk[];
+}
+
+export interface SessionDiff {
+  scope: DiffScope;
+  is_git_repo: boolean;
+  base_ref: string;
+  truncated: boolean;
+  files: FileDiff[];
+  raw_diff: string;
+}
+
 /** Token fields on events are treated as the usage of that step, not running totals. */
 export type HarnessEvent =
   | {
@@ -495,6 +532,18 @@ export async function revertSession(
   const toDelta = makeDeltaConverter();
   return { ...res, events: res.events.map(toDelta) };
 }
+
+export const getSessionDiff = (id: string, scope: DiffScope): Promise<SessionDiff> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        scope,
+        is_git_repo: true,
+        base_ref: scope === "branch" ? "origin/main" : "HEAD",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      })
+    : http(`/api/sessions/${id}/diff?scope=${encodeURIComponent(scope)}`);
 
 export const getWorkspaceContext = (): Promise<WorkspaceContext> =>
   USE_MOCK_DATA ? Promise.resolve(mock.WORKSPACE_CONTEXT) : http("/api/workspace");
