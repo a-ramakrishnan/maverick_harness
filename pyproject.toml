@@ -16,7 +16,7 @@ dependencies = [
     "pydantic-ai-slim[openai,openrouter,anthropic]>=2.71.0",
     "python-dotenv>=1.2.4",
     "rich>=15.0.0",
-    "uvicorn>=0.55.0",
+    "uvicorn>=0.56.0",
 ]
 
 [project.optional-dependencies]
