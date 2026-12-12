@@ -142,6 +142,11 @@ class CodingAgent:
             gated = wrap_tool_with_permission(tool_fn, self.policy, approver)
             self._agent.tool_plain(gated)
 
+    @property
+    def model(self) -> Any:
+        """Active pydantic-ai Model instance for this agent."""
+        return self._agent.model
+
     def run_turn(self, user_prompt: str) -> str:
         """Run one user turn (may execute multiple LLM <-> tool steps internally)."""
         limits = UsageLimits(request_limit=self.max_steps)

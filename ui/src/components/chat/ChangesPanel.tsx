@@ -1,7 +1,14 @@
-import { ChevronRight, FileCode2, MessageSquarePlus, RefreshCw } from "lucide-react";
+import {
+  ChevronRight,
+  FileCode2,
+  GitPullRequest,
+  MessageSquarePlus,
+  RefreshCw,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import { getSessionDiff, type DiffScope, type FileDiff, type SessionDiff } from "@/api/client";
+import { GitPrDialog } from "@/components/chat/GitPrDialog";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -144,6 +151,7 @@ export function ChangesPanel({
   const [diff, setDiff] = useState<SessionDiff | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [gitDialogOpen, setGitDialogOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -199,6 +207,19 @@ export function ChangesPanel({
         >
           <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
         </Button>
+        {diff?.is_git_repo && (
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            aria-label="Commit or open PR"
+            title="Commit, push, or open PR"
+            onClick={() => setGitDialogOpen(true)}
+            className="h-7 shrink-0 gap-1 px-2 text-[10px]"
+          >
+            <GitPullRequest className="size-3" /> PR
+          </Button>
+        )}
       </div>
 
       {error ? (
@@ -250,6 +271,12 @@ export function ChangesPanel({
           </div>
         </>
       ) : null}
+      <GitPrDialog
+        sessionId={sessionId}
+        open={gitDialogOpen}
+        onOpenChange={setGitDialogOpen}
+        onCommitted={() => void load()}
+      />
     </div>
   );
 }
