@@ -153,7 +153,13 @@ export class HarnessStore {
     this.controllers.set(id, controller);
     const run = (async () => {
       try {
-        for await (const ev of stream) this.append(id, ev);
+        for await (const ev of stream) {
+          if (ev.event_type === "QueueUpdated") {
+            this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
+            continue;
+          }
+          this.append(id, ev);
+        }
       } catch (error) {
         if (controller.signal.aborted) {
           this.append(id, { event_type: "TurnStopped", ts: now() });
@@ -170,6 +176,7 @@ export class HarnessStore {
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
+        this.updateInfo(id, (i) => ({ ...i, queued_prompts: [] }));
         if (!api.USE_MOCK_DATA) {
           void api
             .listSessionCheckpoints(id)
@@ -234,7 +241,65 @@ export class HarnessStore {
     void this.consume(id, api.streamTurn(id, text, controller.signal), controller);
   }
 
+  async queuePrompt(id: string, prompt: string) {
+    const info = this.info(id);
+    const text = prompt.trim();
+    if (!info || !text) return;
+    if (!this.isBusy(id)) {
+      this.sendPrompt(id, text);
+      return;
+    }
+    try {
+      const res = await api.queueSessionPrompt(id, text);
+      if (res.status === "idle") {
+        this.sendPrompt(id, text);
+        return;
+      }
+      this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to queue message";
+      toast.error(msg);
+    }
+  }
+
+  async steerPrompt(id: string, prompt: string) {
+    const info = this.info(id);
+    const text = prompt.trim();
+    if (!info || !text) return;
+    if (!this.isBusy(id)) {
+      this.sendPrompt(id, text);
+      return;
+    }
+    try {
+      const res = await api.steerSession(id, text);
+      if (res.status === "idle") {
+        this.sendPrompt(id, text);
+        return;
+      }
+      this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to steer turn";
+      toast.error(msg);
+    }
+  }
+
+  async removeQueued(id: string, queueId: string) {
+    try {
+      const res = await api.removeQueuedPrompt(id, queueId);
+      this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to remove queued message";
+      toast.error(msg);
+    }
+  }
+
   stop(id: string) {
+    if (!api.USE_MOCK_DATA) {
+      void api.cancelSessionTurn(id).catch(() => {
+        this.controllers.get(id)?.abort();
+      });
+      return;
+    }
     this.controllers.get(id)?.abort();
   }
 

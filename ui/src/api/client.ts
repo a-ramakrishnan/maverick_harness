@@ -77,6 +77,12 @@ export interface ProviderSettingsUpdate {
   save_to_env?: boolean;
 }
 
+export interface QueuedPrompt {
+  queue_id: string;
+  prompt: string;
+  created_at: string;
+}
+
 export interface SessionInfo {
   session_id: string;
   title: string;
@@ -98,6 +104,7 @@ export interface SessionInfo {
   context_window?: number;
   compactions?: number;
   checkpoints?: number[];
+  queued_prompts?: QueuedPrompt[];
 }
 
 export interface CheckpointRecord {
@@ -259,6 +266,16 @@ export type HarnessEvent =
       requests: number;
       context_tokens?: number;
       context_window?: number;
+    }
+  | {
+      event_type: "TurnStopped";
+      ts: string;
+      reason?: "cancelled" | "steered";
+    }
+  | {
+      event_type: "QueueUpdated";
+      ts: string;
+      queued: QueuedPrompt[];
     }
   | {
       event_type: "RunError";
@@ -572,6 +589,42 @@ export const deleteSession = (id: string): Promise<void> =>
   USE_MOCK_DATA
     ? Promise.resolve()
     : http<unknown>(`/api/sessions/${id}`, { method: "DELETE" }).then(() => undefined);
+
+export const queueSessionPrompt = (
+  id: string,
+  prompt: string,
+): Promise<{ status: "queued" | "idle"; queue_id?: string; queued: QueuedPrompt[] }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ status: "idle", queued: [] })
+    : post(`/api/sessions/${id}/queue`, { prompt });
+
+export const removeQueuedPrompt = (
+  id: string,
+  queueId: string,
+): Promise<{ removed: string; queued: QueuedPrompt[] }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ removed: queueId, queued: [] })
+    : http(`/api/sessions/${id}/queue/${encodeURIComponent(queueId)}`, { method: "DELETE" });
+
+export const steerSession = (
+  id: string,
+  prompt: string,
+): Promise<{
+  status: "steering" | "idle";
+  queue_id?: string;
+  killed_command: boolean;
+  queued: QueuedPrompt[];
+}> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ status: "idle", killed_command: false, queued: [] })
+    : post(`/api/sessions/${id}/steer`, { prompt });
+
+export const cancelSessionTurn = (
+  id: string,
+): Promise<{ status: "cancelled"; killed_command: boolean; queued: QueuedPrompt[] }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ status: "cancelled", killed_command: false, queued: [] })
+    : post(`/api/sessions/${id}/cancel`);
 
 export const listSessionCheckpoints = (id: string): Promise<CheckpointRecord[]> =>
   USE_MOCK_DATA ? Promise.resolve([]) : http(`/api/sessions/${id}/checkpoints`);

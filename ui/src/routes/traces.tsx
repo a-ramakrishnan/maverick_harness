@@ -70,6 +70,8 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   ApprovalRequired: "warning",
   ContextCompacted: "compact",
   AssistantReply: "pinned",
+  TurnStopped: "warning",
+  QueueUpdated: "neutral",
   RunError: "danger",
 };
 
@@ -95,6 +97,10 @@ function summarize(ev: HarnessEvent): string {
     }
     case "AssistantReply":
       return ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? "";
+    case "TurnStopped":
+      return ev.reason === "steered" ? "Turn steered by user" : "Turn stopped";
+    case "QueueUpdated":
+      return `${ev.queued.length} queued message(s)`;
     case "RunError":
       return ev.message;
   }

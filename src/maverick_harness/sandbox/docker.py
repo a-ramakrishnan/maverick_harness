@@ -1,6 +1,9 @@
+import os
 import platform
 import shutil
+import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
@@ -33,6 +36,9 @@ class DockerSandbox:
         self.network_enabled = network_enabled
         self.daemon_approver = daemon_approver
         self._container_id: str | None = None
+        self._active_proc: subprocess.Popen[str] | None = None
+        self._proc_lock = threading.Lock()
+        self._cancelled = False
 
     def _ensure_started(self) -> str:
         """Lazily start the session container on first command."""
@@ -130,9 +136,10 @@ class DockerSandbox:
                 stderr=f"Error: workdir '{workdir}' escapes workspace root.",
             )
 
+        proc: subprocess.Popen[str] | None = None
         try:
             container_id = self._ensure_started()
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 [
                     "docker",
                     "exec",
@@ -143,17 +150,39 @@ class DockerSandbox:
                     "-c",
                     command,
                 ],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_seconds,
-                check=False,
+                start_new_session=True,
             )
+            with self._proc_lock:
+                self._cancelled = False
+                self._active_proc = proc
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            with self._proc_lock:
+                was_cancelled = self._cancelled
+                self._cancelled = False
+            if was_cancelled:
+                return CommandResult(
+                    exit_code=137,
+                    stdout=stdout.strip(),
+                    stderr="Command cancelled by user.",
+                )
             return CommandResult(
-                exit_code=result.returncode,
-                stdout=result.stdout.strip(),
-                stderr=result.stderr.strip(),
+                exit_code=proc.returncode,
+                stdout=stdout.strip(),
+                stderr=stderr.strip(),
             )
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
             return CommandResult(
                 exit_code=124,
                 stderr=f"Error: command timed out after {timeout_seconds}s: {command}",
@@ -163,15 +192,48 @@ class DockerSandbox:
             return CommandResult(
                 exit_code=1, stderr=f"Error executing in Docker sandbox: {e}"
             )
+        finally:
+            if proc is not None:
+                with self._proc_lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
+
+    def cancel_running(self) -> bool:
+        """Terminate an in-flight docker exec command and recycle the container."""
+        with self._proc_lock:
+            proc = self._active_proc
+            cid = self._container_id
+            if proc is None or proc.poll() is not None:
+                return False
+            self._cancelled = True
+            self._container_id = None
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if cid is not None:
+            subprocess.run(
+                ["docker", "rm", "-f", cid],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        return True
 
     def close(self) -> None:
         """Stop and remove the session container if it was started."""
-        if self._container_id is None:
+        self.cancel_running()
+        with self._proc_lock:
+            cid = self._container_id
+            self._container_id = None
+        if cid is None:
             return
         subprocess.run(
-            ["docker", "rm", "-f", self._container_id],
+            ["docker", "rm", "-f", cid],
             capture_output=True,
             text=True,
             check=False,
         )
-        self._container_id = None

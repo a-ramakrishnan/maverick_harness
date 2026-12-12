@@ -218,6 +218,21 @@ class SessionInfo(BaseModel):
     compactions: int = 0
     stripped_parts: int = 0
     checkpoints: list[int] = []
+    queued_prompts: list[dict[str, str]] = []
+
+
+@dataclass
+class _QueuedPrompt:
+    queue_id: str
+    prompt: str
+    created_at: str = field(default_factory=_utc_now)
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "queue_id": self.queue_id,
+            "prompt": self.prompt,
+            "created_at": self.created_at,
+        }
 
 
 @dataclass
@@ -248,6 +263,12 @@ class _ManagedSession:
     events: list[dict[str, Any]] = field(default_factory=list)
     pending_approvals: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+    queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
+    active_turn_task: asyncio.Task[bool] | None = None
+    cancel_reason: Literal["", "cancelled", "steered"] = ""
+
+    def queued_list(self) -> list[dict[str, str]]:
+        return [q.to_dict() for q in self.queued_prompts]
 
     def record_event(self, event: dict[str, Any]) -> None:
         self.events.append(event)
@@ -292,6 +313,7 @@ class _ManagedSession:
             compactions=self.compactions,
             stripped_parts=stripped_parts,
             checkpoints=list(self.checkpoints),
+            queued_prompts=self.queued_list(),
         )
 
 
@@ -518,15 +540,15 @@ def create_app(
             finally:
                 sess.pending_approvals.pop(call_id, None)
                 if not fut.done() or fut.cancelled():
-                    _record_and_persist_event(
-                        sess,
-                        {
-                            "ts": _utc_now(),
-                            "event_type": "ApprovalResolved",
-                            "call_id": call_id,
-                            "decision": "deny",
-                        },
-                    )
+                    resolved_rec = {
+                        "ts": _utc_now(),
+                        "event_type": "ApprovalResolved",
+                        "call_id": call_id,
+                        "decision": "deny",
+                    }
+                    _record_and_persist_event(sess, resolved_rec)
+                    if sess.event_queue is not None:
+                        sess.event_queue.put_nowait(resolved_rec)
                 if sess.status == "awaiting_approval":
                     sess.status = "running"
 
@@ -1331,6 +1353,97 @@ def create_app(
         )
         return {"call_id": call_id, "approved": allowed}
 
+    def _cancel_active_turn(
+        sess: _ManagedSession,
+        *,
+        reason: Literal["cancelled", "steered"],
+    ) -> bool:
+        sess.cancel_reason = reason
+        for fut in list(sess.pending_approvals.values()):
+            if not fut.done():
+                fut.cancel()
+        if sess.active_turn_task is not None and not sess.active_turn_task.done():
+            sess.active_turn_task.cancel()
+        return sess.runner.agent.sandbox.cancel_running()
+
+    async def _emit_queue_updated(sess: _ManagedSession) -> None:
+        if sess.event_queue is not None:
+            await sess.event_queue.put(
+                {
+                    "ts": _utc_now(),
+                    "event_type": "QueueUpdated",
+                    "queued": sess.queued_list(),
+                }
+            )
+
+    @app.get("/api/sessions/{session_id}/queue")
+    async def list_queued_prompts(session_id: str) -> dict[str, Any]:
+        sess = _get_session(session_id)
+        return {"queued": sess.queued_list()}
+
+    @app.post("/api/sessions/{session_id}/queue")
+    async def queue_prompt(session_id: str, req: TurnRequest) -> dict[str, Any]:
+        sess = _get_session(session_id)
+        prompt = req.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="Prompt must not be empty.")
+        if not sess.active_turn:
+            return {"status": "idle", "queued": sess.queued_list()}
+        item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
+        sess.queued_prompts.append(item)
+        await _emit_queue_updated(sess)
+        return {
+            "status": "queued",
+            "queue_id": item.queue_id,
+            "queued": sess.queued_list(),
+        }
+
+    @app.delete("/api/sessions/{session_id}/queue/{queue_id}")
+    async def remove_queued_prompt(session_id: str, queue_id: str) -> dict[str, Any]:
+        sess = _get_session(session_id)
+        before = len(sess.queued_prompts)
+        sess.queued_prompts = [q for q in sess.queued_prompts if q.queue_id != queue_id]
+        if len(sess.queued_prompts) == before:
+            raise HTTPException(
+                status_code=404, detail=f"Queued message '{queue_id}' not found."
+            )
+        await _emit_queue_updated(sess)
+        return {"removed": queue_id, "queued": sess.queued_list()}
+
+    @app.post("/api/sessions/{session_id}/steer")
+    async def steer_session(session_id: str, req: TurnRequest) -> dict[str, Any]:
+        sess = _get_session(session_id)
+        prompt = req.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="Prompt must not be empty.")
+        if not sess.active_turn:
+            return {
+                "status": "idle",
+                "killed_command": False,
+                "queued": sess.queued_list(),
+            }
+        item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
+        sess.queued_prompts.insert(0, item)
+        killed = _cancel_active_turn(sess, reason="steered")
+        await _emit_queue_updated(sess)
+        return {
+            "status": "steering",
+            "queue_id": item.queue_id,
+            "killed_command": killed,
+            "queued": sess.queued_list(),
+        }
+
+    @app.post("/api/sessions/{session_id}/cancel")
+    async def cancel_session_turn(session_id: str) -> dict[str, Any]:
+        sess = _get_session(session_id)
+        sess.queued_prompts.clear()
+        if sess.active_turn:
+            killed = _cancel_active_turn(sess, reason="cancelled")
+        else:
+            killed = sess.runner.agent.sandbox.cancel_running()
+        await _emit_queue_updated(sess)
+        return {"status": "cancelled", "killed_command": killed, "queued": []}
+
     @app.post("/api/sessions/{session_id}/turns")
     async def stream_turn(session_id: str, req: TurnRequest) -> StreamingResponse:
         sess = _get_session(session_id)
@@ -1347,12 +1460,11 @@ def create_app(
         sess.event_queue = queue
         sess.status = "running"
 
-        async def _producer() -> None:
-            had_error = False
-            cancelled = False
+        async def _run_single_turn(prompt_text: str) -> bool:
+            turn_had_error = False
             turns_before = sess.turns
             try:
-                async for event in sess.runner.run_turn(req.prompt):
+                async for event in sess.runner.run_turn(prompt_text):
                     if isinstance(event, ContextCompacted):
                         sess.compactions += 1
                     elif isinstance(event, AssistantReply):
@@ -1362,7 +1474,7 @@ def create_app(
                         sess.cache_read_tokens += event.cache_read_tokens
                         sess.requests += event.requests
                     elif isinstance(event, RunError):
-                        had_error = True
+                        turn_had_error = True
                         sess.input_tokens += event.input_tokens
                         sess.output_tokens += event.output_tokens
                         sess.cache_read_tokens += event.cache_read_tokens
@@ -1377,20 +1489,71 @@ def create_app(
                         record["context_window"] = sess.current_context_window()
                     _record_and_persist_event(sess, record)
                     await queue.put(record)
-            except asyncio.CancelledError:
-                cancelled = True
-                raise
-
             finally:
-                if cancelled:
+                if sess.turns > turns_before:
+                    _record_checkpoint(sess, sess.turns)
+                _persist_session(sess)
+            return turn_had_error
+
+        async def _producer() -> None:
+            had_error = False
+            outer_cancelled = False
+            next_prompt: str | None = req.prompt
+            try:
+                while next_prompt is not None:
+                    sess.cancel_reason = ""
+                    sess.status = "running"
+                    turn_task = asyncio.create_task(_run_single_turn(next_prompt))
+                    sess.active_turn_task = turn_task
+                    try:
+                        had_error = await turn_task
+                    except asyncio.CancelledError:
+                        reason = sess.cancel_reason
+                        if not reason:
+                            outer_cancelled = True
+                            if not turn_task.done():
+                                turn_task.cancel()
+                                sess.runner.agent.sandbox.cancel_running()
+                                try:
+                                    await turn_task
+                                except asyncio.CancelledError:
+                                    pass
+                            raise
+                        stop_rec: dict[str, Any] = {
+                            "ts": _utc_now(),
+                            "event_type": "TurnStopped",
+                            "reason": reason,
+                        }
+                        _record_and_persist_event(sess, stop_rec)
+                        await queue.put(stop_rec)
+                        _persist_session(sess)
+                        if reason == "cancelled":
+                            sess.queued_prompts.clear()
+                            await _emit_queue_updated(sess)
+                            break
+                    finally:
+                        sess.active_turn_task = None
+
+                    if sess.queued_prompts:
+                        queued_item = sess.queued_prompts.pop(0)
+                        await _emit_queue_updated(sess)
+                        next_prompt = queued_item.prompt
+                    else:
+                        next_prompt = None
+            except asyncio.CancelledError:
+                outer_cancelled = True
+                raise
+            finally:
+                if outer_cancelled:
                     _record_and_persist_event(
                         sess, {"ts": _utc_now(), "event_type": "TurnStopped"}
                     )
+                sess.active_turn_task = None
+                sess.cancel_reason = ""
+                sess.queued_prompts.clear()
                 sess.event_queue = None
                 sess.active_turn = False
                 sess.status = "error" if had_error else "idle"
-                if sess.turns > turns_before:
-                    _record_checkpoint(sess, sess.turns)
                 _persist_session(sess)
                 await queue.put(None)
 
@@ -1404,6 +1567,7 @@ def create_app(
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             finally:
                 if not task.done():
+                    sess.runner.agent.sandbox.cancel_running()
                     task.cancel()
 
         return StreamingResponse(_event_stream(), media_type="text/event-stream")

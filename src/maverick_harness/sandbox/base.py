@@ -26,6 +26,10 @@ class SandboxBackend(Protocol):
         """Execute a shell command inside the sandbox."""
         ...
 
+    def cancel_running(self) -> bool:
+        """Terminate any currently running command. Returns True if a process was killed."""
+        ...
+
     def close(self) -> None:
         """Release any resources (e.g., stop/remove container)."""
         ...
