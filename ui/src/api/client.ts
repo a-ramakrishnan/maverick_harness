@@ -49,6 +49,7 @@ export function setApiToken(token: string): void {
 }
 
 export type AgentName = "build" | "plan" | "explore" | "reviewer";
+export type PermissionMode = "supervised" | "auto_edits" | "full_access";
 
 export interface HealthInfo {
   status: string;
@@ -82,6 +83,8 @@ export interface SessionInfo {
   agent_name: AgentName;
   model_spec: string;
   sandbox: "local" | "docker";
+  workspace_root?: string;
+  permission_mode?: PermissionMode;
   auto_approve: boolean;
   status: "idle" | "running" | "awaiting_approval" | "error";
   turns: number;
@@ -173,6 +176,7 @@ export interface CreateSessionRequest {
   agent_name: AgentName;
   model_spec?: string;
   sandbox: Sandbox;
+  permission_mode?: PermissionMode;
   auto_approve: boolean;
   trace_summaries?: boolean;
 }
@@ -180,6 +184,7 @@ export interface CreateSessionRequest {
 export interface PatchSessionRequest {
   agent_name?: AgentName;
   model_spec?: string;
+  permission_mode?: PermissionMode;
   auto_approve?: boolean;
 }
 

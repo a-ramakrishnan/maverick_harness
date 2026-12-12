@@ -38,7 +38,7 @@ from maverick_harness.evals.runner import EvalRunner, load_eval_suite
 from maverick_harness.harness.events import AssistantReply, ContextCompacted, RunError
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
-from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -82,6 +82,7 @@ class CreateSessionRequest(BaseModel):
     model_spec: str | None = None
     sandbox: Literal["local", "docker"] = "local"
     workspace_root: str | None = None
+    permission_mode: PermissionMode | None = None
     auto_approve: bool = False
     max_steps: int | None = None
     context_window: int | None = None
@@ -94,6 +95,7 @@ class UpdateSessionRequest(BaseModel):
     title: str | None = None
     agent_name: str | None = None
     model_spec: str | None = None
+    permission_mode: PermissionMode | None = None
     auto_approve: bool | None = None
 
 
@@ -142,6 +144,7 @@ class SessionInfo(BaseModel):
     model_spec: str
     sandbox: Literal["local", "docker"]
     workspace_root: str = ""
+    permission_mode: PermissionMode = "supervised"
     auto_approve: bool
     status: Literal["idle", "running", "awaiting_approval", "error"]
     turns: int = 0
@@ -208,6 +211,7 @@ class _ManagedSession:
             model_spec=self.runner.agent.model_spec,
             sandbox=self.sandbox_type,
             workspace_root=str(self.workspace_root),
+            permission_mode=self.runner.agent.policy.mode,
             auto_approve=self.runner.agent.policy.auto_approve,
             status=self.status,
             turns=self.turns,
@@ -300,7 +304,7 @@ def create_app(
     builder = agent_builder or build_agent_from_spec
 
     def _persist_session(sess: _ManagedSession) -> None:
-        auto = sess.runner.agent.policy.auto_approve
+        mode = sess.runner.agent.policy.mode
         store.save_session(
             StoredSession(
                 session_id=sess.session_id,
@@ -309,8 +313,8 @@ def create_app(
                 model_spec=sess.runner.agent.model_spec,
                 sandbox_type=sess.sandbox_type,
                 workspace_root=str(sess.workspace_root),
-                permission_mode="full_access" if auto else "supervised",
-                auto_approve=auto,
+                permission_mode=mode,
+                auto_approve=mode == "full_access",
                 max_steps=sess.max_steps_override,
                 context_window=sess.context_window,
                 max_context_tokens=sess.max_context_tokens,
@@ -333,12 +337,18 @@ def create_app(
         sess.record_event(event)
         store.append_event(sess.session_id, event, max_events=MAX_SESSION_EVENTS)
 
+    def _effective_stored_mode(stored: StoredSession) -> PermissionMode:
+        if stored.permission_mode == "full_access" or stored.auto_approve:
+            return "full_access" if allow_api_auto_approve else "supervised"
+        return stored.permission_mode
+
     def _stored_to_info(stored: StoredSession) -> SessionInfo:
         status: Literal["idle", "running", "awaiting_approval", "error"] = (
             "idle"
             if stored.status in {"running", "awaiting_approval"}
             else stored.status
         )
+        effective_mode = _effective_stored_mode(stored)
         return SessionInfo(
             session_id=stored.session_id,
             title=stored.title,
@@ -346,7 +356,8 @@ def create_app(
             model_spec=stored.model_spec,
             sandbox=stored.sandbox_type,
             workspace_root=stored.workspace_root,
-            auto_approve=stored.auto_approve and allow_api_auto_approve,
+            permission_mode=effective_mode,
+            auto_approve=effective_mode == "full_access",
             status=status,
             turns=stored.turns,
             input_tokens=stored.input_tokens,
@@ -434,8 +445,8 @@ def create_app(
                     detail=f"Saved session workspace_root is unavailable: {e}",
                 ) from e
         session_ref: list[_ManagedSession] = []
-        effective_auto = stored.auto_approve and allow_api_auto_approve
-        policy = PermissionPolicy(auto_approve=effective_auto)
+        effective_mode = _effective_stored_mode(stored)
+        policy = PermissionPolicy(mode=effective_mode)
         sandbox = _make_sandbox(stored.sandbox_type, session_root)
         try:
             agent = builder(
@@ -621,10 +632,15 @@ def create_app(
 
     @app.post("/api/sessions", response_model=SessionInfo)
     async def create_session(req: CreateSessionRequest) -> SessionInfo:
-        if req.auto_approve and not allow_api_auto_approve:
+        requested_mode: PermissionMode = (
+            req.permission_mode
+            if req.permission_mode is not None
+            else ("full_access" if req.auto_approve else "supervised")
+        )
+        if requested_mode == "full_access" and not allow_api_auto_approve:
             raise HTTPException(
                 status_code=403,
-                detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
+                detail="full_access (auto_approve) over API is disabled (start with --allow-api-auto-approve to enable).",
             )
         if req.agent_name not in BUILTIN_AGENTS:
             raise HTTPException(
@@ -633,7 +649,7 @@ def create_app(
         session_id = f"sess-{uuid.uuid4().hex[:8]}"
         session_ref: list[_ManagedSession] = []
         session_root = _resolve_workspace_root(req.workspace_root)
-        policy = PermissionPolicy(auto_approve=req.auto_approve)
+        policy = PermissionPolicy(mode=requested_mode)
         sandbox = _make_sandbox(req.sandbox, session_root)
         try:
             agent = builder(
@@ -693,15 +709,22 @@ def create_app(
     async def update_session(session_id: str, req: UpdateSessionRequest) -> SessionInfo:
         sess = _get_session(session_id)
         stripped = 0
-        if req.auto_approve is True and not allow_api_auto_approve:
-            raise HTTPException(
-                status_code=403,
-                detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
-            )
+        if req.permission_mode is not None:
+            if req.permission_mode == "full_access" and not allow_api_auto_approve:
+                raise HTTPException(
+                    status_code=403,
+                    detail="full_access (auto_approve) over API is disabled (start with --allow-api-auto-approve to enable).",
+                )
+            sess.runner.agent.policy.mode = req.permission_mode
+        elif req.auto_approve is not None:
+            if req.auto_approve is True and not allow_api_auto_approve:
+                raise HTTPException(
+                    status_code=403,
+                    detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
+                )
+            sess.runner.agent.policy.auto_approve = req.auto_approve
         if req.title is not None:
             sess.title = req.title.strip() or sess.title
-        if req.auto_approve is not None:
-            sess.runner.agent.policy.auto_approve = req.auto_approve
         if (
             req.model_spec is not None
             and req.model_spec != sess.runner.agent.model_spec

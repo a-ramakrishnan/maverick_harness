@@ -4,10 +4,12 @@ import { useHarnessState } from "@/store/harness-store";
 
 export interface MonoOption {
   value: string;
+  label?: string;
   description?: string;
+  disabled?: boolean;
 }
 
-/** Compact monospace dropdown used for agents, models, suites and traces. */
+/** Compact monospace dropdown used for agents, models, permission modes, suites and traces. */
 export function MonoSelect({
   label,
   value,
@@ -23,18 +25,25 @@ export function MonoSelect({
   className?: string;
   placeholder?: string;
 }) {
+  const selected = options.find((o) => o.value === value);
+  const display = selected?.label ?? value;
   return (
     <Select value={value} onValueChange={onChange}>
       <SelectTrigger
         aria-label={label}
         className={cn("h-9 gap-2 bg-card font-mono text-[11px] [&>span]:truncate", className)}
       >
-        <span className={value ? "" : "text-muted-foreground"}>{value || placeholder}</span>
+        <span className={display ? "" : "text-muted-foreground"}>{display || placeholder}</span>
       </SelectTrigger>
       <SelectContent>
         {options.map((o) => (
-          <SelectItem key={o.value} value={o.value} className="font-mono text-xs">
-            <span>{o.value}</span>
+          <SelectItem
+            key={o.value}
+            value={o.value}
+            disabled={o.disabled}
+            className="font-mono text-xs"
+          >
+            <span>{o.label ?? o.value}</span>
             {o.description ? (
               <span className="ml-2 font-sans text-muted-foreground">{o.description}</span>
             ) : null}

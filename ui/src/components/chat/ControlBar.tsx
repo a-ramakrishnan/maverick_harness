@@ -1,13 +1,14 @@
 import { Eraser, Package, PanelRight } from "lucide-react";
 
-import type { AgentName, SessionInfo } from "@/api/client";
+import type { AgentName, PermissionMode, SessionInfo } from "@/api/client";
 import { ModelSelect, MonoSelect } from "@/components/common/MonoSelect";
 import { StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
+import { PERMISSION_MODE_META, resolvePermissionMode } from "@/lib/harness/approval";
 import { formatTokens } from "@/lib/harness/format";
 import { AGENTS } from "@/lib/harness/models";
 import { cachedPct, type Usage } from "@/lib/harness/usage";
-import { useHarnessStore } from "@/store/harness-store";
+import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
 const AGENT_OPTIONS = AGENTS.map((a) => ({ value: a.name, description: a.description }));
 
@@ -25,7 +26,20 @@ export function ControlBar({
   onToggleInspector: () => void;
 }) {
   const store = useHarnessStore();
+  const { allowApiAutoApprove } = useHarnessState();
   const id = session.session_id;
+  const currentPermMode = resolvePermissionMode(session);
+  const permissionOptions = (
+    ["supervised", "auto_edits", "full_access"] as const satisfies readonly PermissionMode[]
+  ).map((mode) => ({
+    value: mode,
+    label: PERMISSION_MODE_META[mode].label,
+    description:
+      mode === "full_access" && !allowApiAutoApprove
+        ? "Requires --allow-api-auto-approve"
+        : PERMISSION_MODE_META[mode].description,
+    disabled: mode === "full_access" && !allowApiAutoApprove,
+  }));
   return (
     <header className="shrink-0 border-b border-border/80 bg-card">
       <div className="flex items-start gap-3 px-5 pt-5 pb-4 sm:px-7">
@@ -68,6 +82,13 @@ export function ControlBar({
           value={session.model_spec}
           onChange={(v) => void store.setModel(id, v)}
           className="w-full min-w-0 sm:w-60"
+        />
+        <MonoSelect
+          label="Permission mode"
+          value={currentPermMode}
+          options={permissionOptions}
+          onChange={(v) => void store.setSessionPermissionMode(id, v as PermissionMode)}
+          className="col-span-2 w-full sm:w-36"
         />
         <Button
           variant="ghost"

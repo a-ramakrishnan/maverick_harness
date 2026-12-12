@@ -11,10 +11,18 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { BASE_URL, getApiToken, setApiToken, USE_MOCK_DATA, type Sandbox } from "@/api/client";
+import {
+  BASE_URL,
+  getApiToken,
+  setApiToken,
+  USE_MOCK_DATA,
+  type PermissionMode,
+  type Sandbox,
+} from "@/api/client";
 import { AgentTag, StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { PERMISSION_MODE_META, resolvePermissionMode } from "@/lib/harness/approval";
 import { formatTokens } from "@/lib/harness/format";
 import { shortModel } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
@@ -49,8 +57,14 @@ const SANDBOXES: Sandbox[] = ["local", "docker"];
 
 export function AppSidebar() {
   const store = useHarnessStore();
-  const { sessions, sandbox, autoApprove, traceSummaries, allowApiAutoApprove, connectionError } =
-    useHarnessState();
+  const {
+    sessions,
+    sandbox,
+    permissionMode,
+    traceSummaries,
+    allowApiAutoApprove,
+    connectionError,
+  } = useHarnessState();
   const location = useLocation();
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(false);
@@ -259,7 +273,8 @@ export function AppSidebar() {
                     {shortModel(current.model_spec)}
                   </span>
                   <span className="shrink-0">
-                    {current.sandbox} · {current.auto_approve ? "auto" : "ask"}
+                    {current.sandbox} ·{" "}
+                    {PERMISSION_MODE_META[resolvePermissionMode(current)].shortLabel}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-muted-foreground">
@@ -316,16 +331,37 @@ export function AppSidebar() {
               ))}
             </div>
           </div>
-          {allowApiAutoApprove && (
-            <label className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-muted-foreground">Auto-Approve</span>
-              <Switch
-                checked={autoApprove}
-                onCheckedChange={(v) => void store.setAutoApprove(v)}
-                aria-label="Auto-Approve"
-              />
-            </label>
-          )}
+          <div className="space-y-1.5">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              Default Permissions <span className="text-[10px] opacity-70">(new)</span>
+            </span>
+            <div
+              role="group"
+              aria-label="Default permission mode"
+              className="flex rounded-lg bg-muted p-0.5"
+            >
+              {(allowApiAutoApprove
+                ? (["supervised", "auto_edits", "full_access"] as const)
+                : (["supervised", "auto_edits"] as const)
+              ).map((value: PermissionMode) => (
+                <Button
+                  variant="ghost"
+                  key={value}
+                  type="button"
+                  aria-pressed={permissionMode === value}
+                  onClick={() => store.setDefaultPermissionMode(value)}
+                  className={cn(
+                    "h-6 flex-1 rounded-md px-1.5 py-0.5 font-mono text-[10px]",
+                    permissionMode === value
+                      ? "bg-card text-foreground shadow-xs hover:bg-card"
+                      : "text-muted-foreground hover:bg-transparent hover:text-foreground",
+                  )}
+                >
+                  {value === "supervised" ? "Ask" : value === "auto_edits" ? "Edits" : "Full"}
+                </Button>
+              ))}
+            </div>
+          </div>
           <label
             className="flex items-center justify-between gap-2"
             title="Applies to new sessions"
