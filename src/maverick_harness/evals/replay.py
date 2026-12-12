@@ -353,6 +353,29 @@ def format_trace_summaries(events: list[dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
+def diff_consecutive_trace_summaries(events: list[dict[str, Any]]) -> str:
+    """Return unified diffs between consecutive compaction summaries within a single trace."""
+    summaries = analyze_trace(events).compaction_summaries
+    if len(summaries) < 2:
+        return "(fewer than 2 compaction summaries recorded in trace)"
+    diffs: list[str] = []
+    for i in range(len(summaries) - 1):
+        lines_a = (summaries[i] + "\n").splitlines(keepends=True)
+        lines_b = (summaries[i + 1] + "\n").splitlines(keepends=True)
+        chunk = "".join(
+            difflib.unified_diff(
+                lines_a,
+                lines_b,
+                fromfile=f"compaction_{i + 1}",
+                tofile=f"compaction_{i + 2}",
+            )
+        )
+        diffs.append(
+            chunk or f"(compaction #{i + 1} and #{i + 2} summaries are identical)"
+        )
+    return "\n".join(diffs)
+
+
 def diff_trace_summaries(
     events_a: list[dict[str, Any]],
     events_b: list[dict[str, Any]],

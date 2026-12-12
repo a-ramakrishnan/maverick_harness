@@ -1,0 +1,31 @@
+title = "Mel Harness Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow synthetic redaction and key-masking test fixtures in tests/"
+condition = "AND"
+paths = [
+  '''^tests/''',
+]
+regexes = [
+  '''sk-proj-1234567890abcdef1234567890''',
+  '''sk-proj-supersecretvalue1234567890''',
+  '''sk-secret-token-1234567890abcdef''',
+  '''sk-ant-secret-key-9999''',
+  '''sk-ant-live-secret-4321''',
+  '''sk-ant-dummy''',
+  '''sk-live-secret-abcd''',
+  '''sk-new-secret-9999''',
+  '''sk-or-added-8888''',
+  '''sk-or-test-123''',
+  '''sk-doctor-test-1234''',
+  '''sk-new-should-not-write''',
+  '''sk-confirmed-9999''',
+  '''sk-test-dummy''',
+  '''sk-should-not-leak''',
+  '''ghp_1234567890abcdefghij1234567890''',
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9''',
+]

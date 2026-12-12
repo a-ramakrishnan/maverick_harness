@@ -368,6 +368,19 @@ def test_item7_opt_in_trace_summaries_redaction_and_truncation(
     assert "-lineB\n+lineC\n" in diff_out
     assert "no compaction summaries" in format_trace_summaries([])
 
+    from maverick_harness.evals.replay import diff_consecutive_trace_summaries
+
+    consec = diff_consecutive_trace_summaries(
+        [
+            {"event_type": "ContextCompacted", "summary_text": "step1\nold"},
+            {"event_type": "ContextCompacted", "summary_text": "step1\nnew"},
+        ]
+    )
+    assert "-old\n+new\n" in consec
+    assert "fewer than 2" in diff_consecutive_trace_summaries(
+        [{"event_type": "ContextCompacted", "summary_text": "only one"}]
+    )
+
 
 def test_subagent_inherits_summarizer_and_trace_summaries_set_after_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

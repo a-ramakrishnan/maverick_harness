@@ -1,7 +1,7 @@
 """Adapter converting between pydantic-ai ModelMessage and Mel's stdlib TranscriptMessage."""
 
 import dataclasses
-from typing import Any
+from typing import Any, Literal, cast
 
 from pydantic_ai.messages import (
     ModelMessage,
@@ -70,6 +70,18 @@ def _part_from_pydantic(part: Any) -> TranscriptPart:
     return OpaqueItem(raw=part)
 
 
+_ToolOutcome = Literal["success", "failed", "denied", "interrupted", "retried"]
+_VALID_TOOL_OUTCOMES: frozenset[str] = frozenset(
+    {"success", "failed", "denied", "interrupted", "retried"}
+)
+
+
+def _normalize_tool_outcome(outcome: str | None) -> _ToolOutcome:
+    if outcome in _VALID_TOOL_OUTCOMES:
+        return cast(_ToolOutcome, outcome)
+    return "success"
+
+
 def _request_part_to_pydantic(part: TranscriptPart) -> ModelRequestPart:
     if isinstance(part, TextItem):
         if isinstance(part.raw, UserPromptPart):
@@ -78,13 +90,14 @@ def _request_part_to_pydantic(part: TranscriptPart) -> ModelRequestPart:
             return dataclasses.replace(part.raw, content=part.content)
         return UserPromptPart(content=part.content)
     if isinstance(part, ToolResultItem):
+        outcome = _normalize_tool_outcome(part.outcome)
         if isinstance(part.raw, ToolReturnPart):
             return dataclasses.replace(
                 part.raw,
                 tool_name=part.tool_name,
                 content=part.content,
                 tool_call_id=part.tool_call_id,
-                outcome=part.outcome,
+                outcome=outcome,
                 retry=part.retry,
                 metadata=part.metadata,
             )
@@ -92,7 +105,7 @@ def _request_part_to_pydantic(part: TranscriptPart) -> ModelRequestPart:
             tool_name=part.tool_name,
             content=part.content,
             tool_call_id=part.tool_call_id,
-            outcome=part.outcome,
+            outcome=outcome,
             retry=part.retry,
             metadata=part.metadata,
         )
