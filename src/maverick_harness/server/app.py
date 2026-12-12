@@ -59,6 +59,13 @@ from maverick_harness.vcs.checkpoints import (
     revert_to_checkpoint,
 )
 from maverick_harness.vcs.diffs import DiffScope, compute_session_diff
+from maverick_harness.vcs.worktree import (
+    DirtyWorktreeError,
+    WorktreeError,
+    WorktreeInfo,
+    create_session_worktree,
+    remove_session_worktree,
+)
 
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSION_EVENTS = 500
@@ -92,6 +99,7 @@ class CreateSessionRequest(BaseModel):
     model_spec: str | None = None
     sandbox: Literal["local", "docker"] = "local"
     workspace_root: str | None = None
+    use_worktree: bool = False
     permission_mode: PermissionMode | None = None
     auto_approve: bool = False
     max_steps: int | None = None
@@ -158,6 +166,8 @@ class SessionInfo(BaseModel):
     model_spec: str
     sandbox: Literal["local", "docker"]
     workspace_root: str = ""
+    use_worktree: bool = False
+    worktree_branch: str = ""
     permission_mode: PermissionMode = "supervised"
     auto_approve: bool
     status: Literal["idle", "running", "awaiting_approval", "error"]
@@ -181,6 +191,9 @@ class _ManagedSession:
     max_steps_override: int | None
     runner: HarnessRunner
     workspace_root: Path = field(default_factory=lambda: Path.cwd().resolve())
+    worktree_path: Path | None = None
+    worktree_repo_root: Path | None = None
+    worktree_branch: str = ""
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
@@ -227,6 +240,8 @@ class _ManagedSession:
             model_spec=self.runner.agent.model_spec,
             sandbox=self.sandbox_type,
             workspace_root=str(self.workspace_root),
+            use_worktree=self.worktree_path is not None,
+            worktree_branch=self.worktree_branch,
             permission_mode=self.runner.agent.policy.mode,
             auto_approve=self.runner.agent.policy.auto_approve,
             status=self.status,
@@ -330,6 +345,11 @@ def create_app(
                 model_spec=sess.runner.agent.model_spec,
                 sandbox_type=sess.sandbox_type,
                 workspace_root=str(sess.workspace_root),
+                worktree_path=str(sess.worktree_path) if sess.worktree_path else "",
+                worktree_repo_root=(
+                    str(sess.worktree_repo_root) if sess.worktree_repo_root else ""
+                ),
+                worktree_branch=sess.worktree_branch,
                 permission_mode=mode,
                 auto_approve=mode == "full_access",
                 max_steps=sess.max_steps_override,
@@ -396,6 +416,8 @@ def create_app(
             model_spec=stored.model_spec,
             sandbox=stored.sandbox_type,
             workspace_root=stored.workspace_root,
+            use_worktree=bool(stored.worktree_path),
+            worktree_branch=stored.worktree_branch,
             permission_mode=effective_mode,
             auto_approve=effective_mode == "full_access",
             status=status,
@@ -518,6 +540,11 @@ def create_app(
             sandbox_type=stored.sandbox_type,
             max_steps_override=stored.max_steps,
             workspace_root=session_root,
+            worktree_path=Path(stored.worktree_path) if stored.worktree_path else None,
+            worktree_repo_root=(
+                Path(stored.worktree_repo_root) if stored.worktree_repo_root else None
+            ),
+            worktree_branch=stored.worktree_branch,
             context_window=stored.context_window,
             max_context_tokens=stored.max_context_tokens,
             compaction_target_tokens=stored.compaction_target_tokens,
@@ -691,6 +718,13 @@ def create_app(
         session_id = f"sess-{uuid.uuid4().hex[:8]}"
         session_ref: list[_ManagedSession] = []
         session_root = _resolve_workspace_root(req.workspace_root)
+        wt_info: WorktreeInfo | None = None
+        if req.use_worktree:
+            try:
+                wt_info = create_session_worktree(session_root, session_id)
+            except (WorktreeError, ValueError) as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            session_root = wt_info.worktree_path
         policy = PermissionPolicy(mode=requested_mode)
         sandbox = _make_sandbox(req.sandbox, session_root)
         try:
@@ -706,6 +740,15 @@ def create_app(
             )
         except (ValueError, RuntimeError) as e:
             sandbox.close()
+            if wt_info is not None:
+                try:
+                    remove_session_worktree(
+                        wt_info.repo_root,
+                        wt_info.worktree_path,
+                        branch_name=wt_info.branch_name,
+                    )
+                except WorktreeError:
+                    pass
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         effective_window = (
@@ -731,6 +774,9 @@ def create_app(
             sandbox_type=req.sandbox,
             max_steps_override=req.max_steps,
             workspace_root=session_root,
+            worktree_path=wt_info.worktree_path if wt_info is not None else None,
+            worktree_repo_root=wt_info.repo_root if wt_info is not None else None,
+            worktree_branch=wt_info.branch_name if wt_info is not None else "",
             context_window=effective_window,
             max_context_tokens=req.max_context_tokens,
             compaction_target_tokens=effective_target,
@@ -853,31 +899,69 @@ def create_app(
 
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, str]:
-        sess = sessions.pop(session_id, None)
+        sess = sessions.get(session_id)
+        stored = None if sess is not None else store.get_session(session_id)
+        if sess is None and stored is None:
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found."
+            )
+        if sess is not None and sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete a session while a turn is running.",
+            )
+
+        wt_path = (
+            sess.worktree_path
+            if sess is not None
+            else (
+                Path(stored.worktree_path) if stored and stored.worktree_path else None
+            )
+        )
+        wt_repo_root = (
+            sess.worktree_repo_root
+            if sess is not None
+            else (
+                Path(stored.worktree_repo_root)
+                if stored and stored.worktree_repo_root
+                else None
+            )
+        )
+        wt_branch = (
+            sess.worktree_branch
+            if sess is not None
+            else (stored.worktree_branch if stored else "")
+        )
+        ws_path = (
+            sess.workspace_root if sess is not None else Path(stored.workspace_root)  # type: ignore[union-attr]
+        )
+
+        # Refuse deleting a dirty worktree BEFORE removing the session or its records
+        if wt_path is not None and wt_path.exists():
+            try:
+                remove_session_worktree(
+                    wt_repo_root or wt_path, wt_path, branch_name=wt_branch
+                )
+            except DirtyWorktreeError as e:
+                raise HTTPException(status_code=409, detail=str(e)) from e
+            except WorktreeError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+
+        ref_cleanup_root = wt_repo_root if wt_repo_root is not None else ws_path
+        if ref_cleanup_root.is_dir():
+            try:
+                delete_session_checkpoints(ref_cleanup_root, session_id)
+            except (CheckpointError, ValueError):
+                pass
+
         if sess is not None:
+            sessions.pop(session_id, None)
             for fut in sess.pending_approvals.values():
                 if not fut.done():
                     fut.set_result(False)
             sess.runner.agent.close()
-            try:
-                delete_session_checkpoints(sess.workspace_root, session_id)
-            except (CheckpointError, ValueError):
-                pass
-            store.delete_session(session_id)
-            return {"deleted": session_id}
-        stored = store.get_session(session_id)
-        if stored is not None:
-            ws_path = Path(stored.workspace_root)
-            if ws_path.is_dir():
-                try:
-                    delete_session_checkpoints(ws_path, session_id)
-                except (CheckpointError, ValueError):
-                    pass
-            store.delete_session(session_id)
-            return {"deleted": session_id}
-        raise HTTPException(
-            status_code=404, detail=f"Session '{session_id}' not found."
-        )
+        store.delete_session(session_id)
+        return {"deleted": session_id}
 
     @app.get("/api/sessions/{session_id}/checkpoints")
     async def list_session_checkpoints(session_id: str) -> list[dict[str, Any]]:

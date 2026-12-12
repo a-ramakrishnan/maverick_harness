@@ -84,6 +84,8 @@ export interface SessionInfo {
   model_spec: string;
   sandbox: "local" | "docker";
   workspace_root?: string;
+  use_worktree?: boolean;
+  worktree_branch?: string;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
   status: "idle" | "running" | "awaiting_approval" | "error";
@@ -229,6 +231,7 @@ export interface CreateSessionRequest {
   agent_name: AgentName;
   model_spec?: string;
   sandbox: Sandbox;
+  use_worktree?: boolean;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
   trace_summaries?: boolean;
@@ -514,6 +517,11 @@ export const resetSession = (id: string): Promise<void> =>
   USE_MOCK_DATA
     ? mock.resetSession(id)
     : post<unknown>(`/api/sessions/${id}/reset`).then(() => undefined);
+
+export const deleteSession = (id: string): Promise<void> =>
+  USE_MOCK_DATA
+    ? Promise.resolve()
+    : http<unknown>(`/api/sessions/${id}`, { method: "DELETE" }).then(() => undefined);
 
 export const listSessionCheckpoints = (id: string): Promise<CheckpointRecord[]> =>
   USE_MOCK_DATA ? Promise.resolve([]) : http(`/api/sessions/${id}/checkpoints`);

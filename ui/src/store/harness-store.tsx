@@ -25,6 +25,7 @@ export interface HarnessState {
   sessions: SessionInfo[];
   events: Record<string, TimelineEntry[]>;
   sandbox: Sandbox;
+  useWorktree: boolean;
   permissionMode: PermissionMode;
   autoApprove: boolean;
   traceSummaries: boolean;
@@ -44,6 +45,7 @@ function initialState(): HarnessState {
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
     sandbox: "local",
+    useWorktree: false,
     permissionMode: "supervised",
     autoApprove: false,
     traceSummaries: false,
@@ -201,6 +203,7 @@ export class HarnessStore {
         agent_name: "build",
         ...(this.state.defaultModel ? { model_spec: this.state.defaultModel } : {}),
         sandbox: this.state.sandbox,
+        use_worktree: this.state.useWorktree,
         permission_mode: effectiveMode,
         auto_approve: effectiveMode === "full_access",
         trace_summaries: this.state.traceSummaries,
@@ -334,8 +337,36 @@ export class HarnessStore {
     this.set((s) => ({ ...s, sandbox }));
   }
 
+  setUseWorktree(useWorktree: boolean) {
+    this.set((s) => ({ ...s, useWorktree }));
+  }
+
   setTraceSummaries(traceSummaries: boolean) {
     this.set((s) => ({ ...s, traceSummaries }));
+  }
+
+  async deleteSession(id: string): Promise<boolean> {
+    if (this.isBusy(id)) {
+      toast.error("Cannot delete a session while a turn is running.");
+      return false;
+    }
+    try {
+      await api.deleteSession(id);
+      this.set((s) => {
+        const nextEvents = { ...s.events };
+        delete nextEvents[id];
+        return {
+          ...s,
+          sessions: s.sessions.filter((i) => i.session_id !== id),
+          events: nextEvents,
+        };
+      });
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Cannot delete session";
+      toast.error(msg);
+      return false;
+    }
   }
 
   async compact(id: string) {

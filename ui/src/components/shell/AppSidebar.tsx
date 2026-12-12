@@ -2,6 +2,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   Activity,
   FlaskConical,
+  GitBranch,
   KeyRound,
   MessageSquare,
   Network,
@@ -60,6 +61,7 @@ export function AppSidebar() {
   const {
     sessions,
     sandbox,
+    useWorktree,
     permissionMode,
     traceSummaries,
     allowApiAutoApprove,
@@ -362,6 +364,20 @@ export function AppSidebar() {
               ))}
             </div>
           </div>
+          <label
+            className="flex items-center justify-between gap-2"
+            title="Create each new session in an isolated git worktree under ~/.maverick/worktrees/"
+          >
+            <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <GitBranch className="size-3" /> Worktree{" "}
+              <span className="text-[10px] opacity-70">(new)</span>
+            </span>
+            <Switch
+              checked={useWorktree}
+              onCheckedChange={(v) => store.setUseWorktree(v)}
+              aria-label="Isolated Worktree (new sessions)"
+            />
+          </label>
           <label
             className="flex items-center justify-between gap-2"
             title="Applies to new sessions"
