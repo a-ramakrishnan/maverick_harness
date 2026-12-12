@@ -37,7 +37,7 @@ from maverick_harness.context.compaction import (
 )
 from maverick_harness.evals.replay import (
     analyze_trace,
-    diff_trace_summaries,
+    diff_consecutive_trace_summaries,
     format_trace_summaries,
     load_trace,
 )
@@ -1337,7 +1337,7 @@ def replay_cmd(
     if show_summaries:
         click.echo(format_trace_summaries(events))
     if diff_summaries:
-        click.echo(diff_trace_summaries(events))
+        click.echo(diff_consecutive_trace_summaries(events))
 
 
 @main.command("acp")

@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import acp
 from acp import schema as s
@@ -200,7 +200,7 @@ class _AcpSession:
     claimed_perm_ids: set[str] = field(default_factory=set)
 
 
-class MelAcpAgent(acp.Agent):
+class MelAcpAgent:
     """ACP stdio server adapter driving Mel Harness's CodingAgent & HarnessRunner."""
 
     def __init__(
@@ -688,8 +688,8 @@ class MelAcpAgent(acp.Agent):
 
     async def prompt(
         self,
-        prompt: list[Any],
         session_id: str,
+        prompt: list[Any],
         **kwargs: Any,
     ) -> s.PromptResponse:
         del kwargs
@@ -766,7 +766,9 @@ async def run_acp_stdio(
         agent_builder=agent_builder,
     )
     try:
-        await acp.run_agent(agent, input_stream=writer, output_stream=reader)
+        await acp.run_agent(
+            cast(acp.Agent, agent), input_stream=writer, output_stream=reader
+        )
     finally:
         agent.close_all()
         sys.stdout = orig_stdout

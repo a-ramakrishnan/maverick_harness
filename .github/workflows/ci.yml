@@ -39,6 +39,9 @@ jobs:
       - name: Ruff lint
         run: uv run ruff check src tests benchmarks
 
+      - name: Pyright typecheck
+        run: uv run pyright
+
       - name: Run pytest
         env:
           PYTHONPATH: .
@@ -81,3 +84,17 @@ jobs:
           npm run build:static
           git diff --exit-code -- ../src/maverick_harness/server/static
           test -z "$(git ls-files --others --exclude-standard -- ../src/maverick_harness/server/static)"
+
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

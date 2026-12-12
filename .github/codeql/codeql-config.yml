@@ -1,0 +1,5 @@
+name: "Mel Harness CodeQL Config"
+
+paths-ignore:
+  # Built Vite bundle (TypeScript source is scanned in ui/src/**)
+  - "src/maverick_harness/server/static/**"
