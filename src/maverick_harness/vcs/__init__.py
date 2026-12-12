@@ -1,0 +1,31 @@
+from maverick_harness.vcs.checkpoints import (
+    CHECKPOINT_REF_PREFIX,
+    CheckpointError,
+    CheckpointInfo,
+    CheckpointNotFoundError,
+    OutsideChangesError,
+    RevertResult,
+    create_checkpoint,
+    delete_session_checkpoints,
+    git_repo_root,
+    has_outside_changes,
+    is_git_repo,
+    list_checkpoints,
+    revert_to_checkpoint,
+)
+
+__all__ = [
+    "CHECKPOINT_REF_PREFIX",
+    "CheckpointError",
+    "CheckpointInfo",
+    "CheckpointNotFoundError",
+    "OutsideChangesError",
+    "RevertResult",
+    "create_checkpoint",
+    "delete_session_checkpoints",
+    "git_repo_root",
+    "has_outside_changes",
+    "is_git_repo",
+    "list_checkpoints",
+    "revert_to_checkpoint",
+]

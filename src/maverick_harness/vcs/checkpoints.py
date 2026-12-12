@@ -1,0 +1,441 @@
+"""Hidden git checkpoints and safe diff-based rollback for Mel Harness sessions.
+
+Snapshots are written to hidden refs (``refs/mel/checkpoints/<session_id>/<turn>``)
+using a temporary ``GIT_INDEX_FILE`` so the user's real ``.git/index``, ``HEAD``,
+and branch ``git log`` are never modified.
+
+Rollback diffs the current worktree against the target snapshot, deleting only
+files introduced after the target turn and restoring modified/deleted files from
+the target commit via a temporary index. ``git clean`` is never invoked, so
+ignored files such as ``.env`` and ``node_modules`` always survive.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+CHECKPOINT_REF_PREFIX = "refs/mel/checkpoints"
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_GIT_TIMEOUT_SECONDS = 30
+
+
+class CheckpointError(RuntimeError):
+    """Base error for checkpoint operations."""
+
+
+class CheckpointNotFoundError(CheckpointError):
+    """Raised when a requested session checkpoint turn does not exist."""
+
+
+class OutsideChangesError(CheckpointError):
+    """Raised when workspace files were modified outside Mel since the latest checkpoint."""
+
+    def __init__(self, changed_files: list[str]) -> None:
+        self.changed_files = changed_files
+        preview = ", ".join(changed_files[:10])
+        suffix = (
+            f" (+{len(changed_files) - 10} more)" if len(changed_files) > 10 else ""
+        )
+        super().__init__(
+            f"Files changed outside Mel since the latest checkpoint: {preview}{suffix}. "
+            "Pass force=true to revert anyway."
+        )
+
+
+@dataclass(frozen=True)
+class CheckpointInfo:
+    session_id: str
+    turn: int
+    ref: str
+    commit_sha: str
+    tree_sha: str
+
+
+@dataclass(frozen=True)
+class RevertResult:
+    session_id: str
+    target_turn: int
+    deleted_files: list[str]
+    restored_files: list[str]
+    removed_refs: int
+
+
+def _validate_session_id(session_id: str) -> str:
+    if not _SESSION_ID_RE.match(session_id) or ".." in session_id:
+        raise ValueError(f"Invalid session_id for git checkpoint ref: {session_id!r}")
+    return session_id
+
+
+def _validate_turn(turn: int) -> int:
+    if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
+        raise ValueError(f"Checkpoint turn must be a non-negative int, got {turn!r}")
+    return turn
+
+
+def _checkpoint_ref(session_id: str, turn: int) -> str:
+    sid = _validate_session_id(session_id)
+    t = _validate_turn(turn)
+    return f"{CHECKPOINT_REF_PREFIX}/{sid}/{t}"
+
+
+def _run_git(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        env=merged_env,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if check and proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise CheckpointError(f"git {' '.join(args[:3])} failed: {detail}")
+    return proc
+
+
+def git_repo_root(workspace_root: Path) -> Path | None:
+    """Return the resolved git top-level directory for workspace_root, or None."""
+    try:
+        proc = _run_git(
+            ["--no-optional-locks", "rev-parse", "--show-toplevel"],
+            cwd=workspace_root,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.strip()
+    return Path(raw).resolve() if raw else None
+
+
+def is_git_repo(workspace_root: Path) -> bool:
+    """Return True if workspace_root is inside a git repository."""
+    return git_repo_root(workspace_root) is not None
+
+
+def _snapshot_worktree_tree_sha(repo_root: Path) -> str:
+    """Index the entire non-ignored worktree into a temporary GIT_INDEX_FILE and return its tree SHA."""
+    with tempfile.TemporaryDirectory(prefix="mel_git_idx_") as tmpdir:
+        tmp_index = str(Path(tmpdir) / "index")
+        idx_env = {"GIT_INDEX_FILE": tmp_index}
+        _run_git(["add", "-A"], cwd=repo_root, env=idx_env)
+        tree_proc = _run_git(["write-tree"], cwd=repo_root, env=idx_env)
+        return tree_proc.stdout.strip()
+
+
+def _resolve_ref(repo_root: Path, ref: str) -> str | None:
+    proc = _run_git(
+        ["--no-optional-locks", "rev-parse", "--verify", "--quiet", ref],
+        cwd=repo_root,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def create_checkpoint(
+    workspace_root: Path,
+    session_id: str,
+    turn: int,
+) -> CheckpointInfo | None:
+    """Snapshot workspace_root to refs/mel/checkpoints/<session_id>/<turn>.
+
+    Returns None gracefully when workspace_root is not inside a git repository.
+    Never modifies .git/index, HEAD, or any user branch.
+    """
+    ref = _checkpoint_ref(session_id, turn)
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        return None
+
+    tree_sha = _snapshot_worktree_tree_sha(repo_root)
+    commit_args = ["commit-tree", tree_sha]
+    if turn > 0:
+        prev_sha = _resolve_ref(repo_root, _checkpoint_ref(session_id, turn - 1))
+        if prev_sha:
+            commit_args.extend(["-p", prev_sha])
+    commit_args.extend(["-m", f"mel checkpoint {session_id} turn {turn}"])
+
+    identity_env = {
+        "GIT_AUTHOR_NAME": os.environ.get("GIT_AUTHOR_NAME", "Mel Harness"),
+        "GIT_AUTHOR_EMAIL": os.environ.get("GIT_AUTHOR_EMAIL", "mel@local"),
+        "GIT_COMMITTER_NAME": os.environ.get("GIT_COMMITTER_NAME", "Mel Harness"),
+        "GIT_COMMITTER_EMAIL": os.environ.get("GIT_COMMITTER_EMAIL", "mel@local"),
+    }
+    commit_sha = _run_git(commit_args, cwd=repo_root, env=identity_env).stdout.strip()
+    _run_git(["update-ref", ref, commit_sha], cwd=repo_root)
+    return CheckpointInfo(
+        session_id=session_id,
+        turn=turn,
+        ref=ref,
+        commit_sha=commit_sha,
+        tree_sha=tree_sha,
+    )
+
+
+def list_checkpoints(workspace_root: Path, session_id: str) -> list[CheckpointInfo]:
+    """List existing git checkpoint refs for a session ordered by turn ascending."""
+    sid = _validate_session_id(session_id)
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        return []
+
+    prefix = f"{CHECKPOINT_REF_PREFIX}/{sid}/"
+    proc = _run_git(
+        [
+            "--no-optional-locks",
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(tree)",
+            prefix,
+        ],
+        cwd=repo_root,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+
+    items: list[CheckpointInfo] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 3:
+            continue
+        ref_name, commit_sha, tree_sha = parts[0], parts[1], parts[2]
+        turn_str = ref_name.removeprefix(prefix)
+        if not turn_str.isdigit():
+            continue
+        items.append(
+            CheckpointInfo(
+                session_id=sid,
+                turn=int(turn_str),
+                ref=ref_name,
+                commit_sha=commit_sha,
+                tree_sha=tree_sha,
+            )
+        )
+    items.sort(key=lambda c: c.turn)
+    return items
+
+
+def _parse_diff_tree_name_status_z(raw: str) -> list[tuple[str, str]]:
+    """Parse ``git diff-tree -r --name-status -z --no-commit-id --no-renames`` output."""
+    tokens = [tok for tok in raw.split("\0") if tok]
+    pairs: list[tuple[str, str]] = []
+    idx = 0
+    while idx + 1 < len(tokens):
+        status = tokens[idx]
+        rel_path = tokens[idx + 1]
+        pairs.append((status, rel_path))
+        idx += 2
+    return pairs
+
+
+def has_outside_changes(
+    workspace_root: Path, session_id: str
+) -> tuple[bool, list[str]]:
+    """Return (changed, paths) comparing the current worktree to the session's latest checkpoint."""
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        return False, []
+    existing = list_checkpoints(repo_root, session_id)
+    if not existing:
+        return False, []
+    latest = existing[-1]
+    current_tree = _snapshot_worktree_tree_sha(repo_root)
+    if current_tree == latest.tree_sha:
+        return False, []
+    proc = _run_git(
+        [
+            "--no-optional-locks",
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            "--no-commit-id",
+            latest.tree_sha,
+            current_tree,
+        ],
+        cwd=repo_root,
+    )
+    changed = [p for p in proc.stdout.split("\0") if p]
+    return bool(changed), changed
+
+
+def _prune_empty_parents(path: Path, stop_at: Path) -> None:
+    parent = path.parent
+    while parent != stop_at and parent.is_relative_to(stop_at):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def _safe_worktree_path(repo_root: Path, rel_path: str) -> Path:
+    """Validate rel_path stays inside repo_root without following a leaf symlink."""
+    rel = Path(rel_path)
+    if not rel_path or rel.is_absolute() or ".." in rel.parts:
+        raise CheckpointError(
+            f"Refusing to touch path outside repository root: {rel_path}"
+        )
+    # Reject any symlinked parent directory along the path
+    cur = repo_root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise CheckpointError(
+                f"Refusing to traverse symlinked parent directory: {rel_path}"
+            )
+    candidate = repo_root / rel
+    if not candidate.parent.resolve().is_relative_to(repo_root):
+        raise CheckpointError(
+            f"Refusing to touch path outside repository root: {rel_path}"
+        )
+    return candidate
+
+
+def revert_to_checkpoint(
+    workspace_root: Path,
+    session_id: str,
+    target_turn: int,
+    *,
+    force: bool = False,
+) -> RevertResult:
+    """Safely restore workspace_root to the state captured at target_turn.
+
+    - Refuses with ``OutsideChangesError`` if files changed outside Mel since the
+      latest checkpoint (unless ``force=True``).
+    - Deletes only files added after ``target_turn``; never runs ``git clean``.
+    - Restores modified/deleted files using a temporary ``GIT_INDEX_FILE`` so
+      the user's ``.git/index`` is untouched.
+    - Removes checkpoint refs for turns strictly greater than ``target_turn``.
+    """
+    sid = _validate_session_id(session_id)
+    turn = _validate_turn(target_turn)
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        raise CheckpointNotFoundError(
+            f"Workspace '{workspace_root}' is not a git repository."
+        )
+
+    existing = list_checkpoints(repo_root, sid)
+    target = next((c for c in existing if c.turn == turn), None)
+    if target is None:
+        raise CheckpointNotFoundError(
+            f"No checkpoint found for session '{sid}' at turn {turn}."
+        )
+
+    latest = existing[-1]
+    current_tree = _snapshot_worktree_tree_sha(repo_root)
+    if not force and current_tree != latest.tree_sha:
+        diff_out = _run_git(
+            [
+                "--no-optional-locks",
+                "diff-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                "--no-commit-id",
+                latest.tree_sha,
+                current_tree,
+            ],
+            cwd=repo_root,
+        ).stdout
+        outside = [p for p in diff_out.split("\0") if p]
+        if outside:
+            raise OutsideChangesError(outside)
+
+    deleted_files: list[str] = []
+    restored_files: list[str] = []
+
+    if current_tree != target.tree_sha:
+        diff_raw = _run_git(
+            [
+                "--no-optional-locks",
+                "diff-tree",
+                "-r",
+                "--name-status",
+                "-z",
+                "--no-commit-id",
+                "--no-renames",
+                target.tree_sha,
+                current_tree,
+            ],
+            cwd=repo_root,
+        ).stdout
+        # Validate every diff path up front before mutating anything on disk.
+        to_delete: list[tuple[str, Path]] = []
+        to_restore: list[str] = []
+        for status, rel_path in _parse_diff_tree_name_status_z(diff_raw):
+            candidate = _safe_worktree_path(repo_root, rel_path)
+            if status == "A":
+                to_delete.append((rel_path, candidate))
+            else:
+                to_restore.append(rel_path)
+
+        for rel_path, candidate in to_delete:
+            # File or symlink did not exist at target_turn -> remove it itself (never follow symlink)
+            if candidate.is_symlink() or candidate.is_file():
+                candidate.unlink(missing_ok=True)
+                _prune_empty_parents(candidate, repo_root)
+            deleted_files.append(rel_path)
+
+        restored_files.extend(to_restore)
+        if restored_files:
+            with tempfile.TemporaryDirectory(prefix="mel_git_restore_") as tmpdir:
+                tmp_index = str(Path(tmpdir) / "index")
+                idx_env = {"GIT_INDEX_FILE": tmp_index}
+                batch_size = 200
+                for start in range(0, len(restored_files), batch_size):
+                    batch = restored_files[start : start + batch_size]
+                    _run_git(
+                        ["checkout", target.commit_sha, "--", *batch],
+                        cwd=repo_root,
+                        env=idx_env,
+                    )
+
+    removed_refs = 0
+    for cp in existing:
+        if cp.turn > turn:
+            _run_git(["update-ref", "-d", cp.ref], cwd=repo_root)
+            removed_refs += 1
+
+    return RevertResult(
+        session_id=sid,
+        target_turn=turn,
+        deleted_files=deleted_files,
+        restored_files=restored_files,
+        removed_refs=removed_refs,
+    )
+
+
+def delete_session_checkpoints(workspace_root: Path, session_id: str) -> int:
+    """Delete all refs/mel/checkpoints/<session_id>/* refs for a session."""
+    sid = _validate_session_id(session_id)
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        return 0
+    existing = list_checkpoints(repo_root, sid)
+    deleted = 0
+    for cp in existing:
+        proc = _run_git(["update-ref", "-d", cp.ref], cwd=repo_root, check=False)
+        if proc.returncode == 0:
+            deleted += 1
+    return deleted

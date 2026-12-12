@@ -44,11 +44,20 @@ from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.store.sessions import (
     SessionStore,
+    StoredCheckpoint,
     StoredSession,
     deserialize_messages,
     serialize_messages,
 )
 from maverick_harness.tools.files import validate_workspace_root
+from maverick_harness.vcs.checkpoints import (
+    CheckpointError,
+    CheckpointNotFoundError,
+    OutsideChangesError,
+    create_checkpoint,
+    delete_session_checkpoints,
+    revert_to_checkpoint,
+)
 
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSION_EVENTS = 500
@@ -107,6 +116,10 @@ class ApprovalDecisionRequest(BaseModel):
     decision: Literal["allow", "allow_session", "deny"]
 
 
+class RevertRequest(BaseModel):
+    force: bool = False
+
+
 class ProviderSettingsUpdate(BaseModel):
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
@@ -156,6 +169,7 @@ class SessionInfo(BaseModel):
     context_window: int = 0
     compactions: int = 0
     stripped_parts: int = 0
+    checkpoints: list[int] = []
 
 
 @dataclass
@@ -179,6 +193,7 @@ class _ManagedSession:
     requests: int = 0
     compactions: int = 0
     created_at: str = field(default_factory=_utc_now)
+    checkpoints: list[int] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     pending_approvals: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
@@ -223,6 +238,7 @@ class _ManagedSession:
             context_window=self.current_context_window(),
             compactions=self.compactions,
             stripped_parts=stripped_parts,
+            checkpoints=list(self.checkpoints),
         )
 
 
@@ -337,6 +353,29 @@ def create_app(
         sess.record_event(event)
         store.append_event(sess.session_id, event, max_events=MAX_SESSION_EVENTS)
 
+    def _record_checkpoint(sess: _ManagedSession, turn: int) -> None:
+        try:
+            cp = create_checkpoint(sess.workspace_root, sess.session_id, turn)
+        except (CheckpointError, ValueError):
+            return
+        if cp is None:
+            return
+        store.save_checkpoint(
+            StoredCheckpoint(
+                session_id=sess.session_id,
+                turn=turn,
+                commit_sha=cp.commit_sha,
+                event_count=len(sess.events),
+                conversation_json=serialize_messages(sess.runner.agent.message_history),
+                input_tokens=sess.input_tokens,
+                output_tokens=sess.output_tokens,
+                cache_read_tokens=sess.cache_read_tokens,
+                requests=sess.requests,
+                compactions=sess.compactions,
+            )
+        )
+        sess.checkpoints = [c.turn for c in store.list_checkpoints(sess.session_id)]
+
     def _effective_stored_mode(stored: StoredSession) -> PermissionMode:
         if stored.permission_mode == "full_access" or stored.auto_approve:
             return "full_access" if allow_api_auto_approve else "supervised"
@@ -371,6 +410,7 @@ def create_app(
             ),
             compactions=stored.compactions,
             stripped_parts=0,
+            checkpoints=[c.turn for c in store.list_checkpoints(stored.session_id)],
         )
 
     def _resolve_workspace_root(raw: str | None) -> Path:
@@ -489,6 +529,7 @@ def create_app(
             requests=stored.requests,
             compactions=stored.compactions,
             created_at=stored.created_at or _utc_now(),
+            checkpoints=[c.turn for c in store.list_checkpoints(stored.session_id)],
             events=store.load_events(stored.session_id),
             runner=HarnessRunner(
                 agent,
@@ -703,6 +744,7 @@ def create_app(
         session_ref.append(sess)
         sessions[session_id] = sess
         _persist_session(sess)
+        _record_checkpoint(sess, 0)
         return sess.to_info()
 
     @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
@@ -816,13 +858,95 @@ def create_app(
                 if not fut.done():
                     fut.set_result(False)
             sess.runner.agent.close()
+            try:
+                delete_session_checkpoints(sess.workspace_root, session_id)
+            except (CheckpointError, ValueError):
+                pass
             store.delete_session(session_id)
             return {"deleted": session_id}
-        if store.delete_session(session_id):
+        stored = store.get_session(session_id)
+        if stored is not None:
+            ws_path = Path(stored.workspace_root)
+            if ws_path.is_dir():
+                try:
+                    delete_session_checkpoints(ws_path, session_id)
+                except (CheckpointError, ValueError):
+                    pass
+            store.delete_session(session_id)
             return {"deleted": session_id}
         raise HTTPException(
             status_code=404, detail=f"Session '{session_id}' not found."
         )
+
+    @app.get("/api/sessions/{session_id}/checkpoints")
+    async def list_session_checkpoints(session_id: str) -> list[dict[str, Any]]:
+        if session_id not in sessions and store.get_session(session_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found."
+            )
+        return [
+            {
+                "turn": c.turn,
+                "commit_sha": c.commit_sha,
+                "event_count": c.event_count,
+                "created_at": c.created_at,
+            }
+            for c in store.list_checkpoints(session_id)
+        ]
+
+    @app.post("/api/sessions/{session_id}/revert/{turn}")
+    async def revert_session_turn(
+        session_id: str,
+        turn: int,
+        req: RevertRequest | None = None,
+    ) -> dict[str, Any]:
+        sess = _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409, detail="Cannot revert while a turn is running."
+            )
+        stored_cp = store.get_checkpoint(session_id, turn)
+        if stored_cp is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No checkpoint found for session '{session_id}' at turn {turn}.",
+            )
+        force = bool(req.force) if req is not None else False
+        try:
+            result = revert_to_checkpoint(
+                sess.workspace_root, session_id, turn, force=force
+            )
+        except CheckpointNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        except OutsideChangesError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        except (CheckpointError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        sess.runner.agent.message_history = deserialize_messages(
+            stored_cp.conversation_json
+        )
+        sess.runner.agent.output_store.clear()
+        truncated_events = sess.events[: stored_cp.event_count]
+        sess.events = truncated_events
+        store.replace_events(session_id, truncated_events)
+        store.delete_checkpoints_after(session_id, turn)
+        sess.turns = turn
+        sess.input_tokens = stored_cp.input_tokens
+        sess.output_tokens = stored_cp.output_tokens
+        sess.cache_read_tokens = stored_cp.cache_read_tokens
+        sess.requests = stored_cp.requests
+        sess.compactions = stored_cp.compactions
+        sess.status = "idle"
+        sess.checkpoints = [c.turn for c in store.list_checkpoints(session_id)]
+        _persist_session(sess)
+        return {
+            "session": sess.to_info().model_dump(),
+            "events": list(sess.events),
+            "reverted_to_turn": turn,
+            "deleted_files": result.deleted_files,
+            "restored_files": result.restored_files,
+        }
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session(session_id: str) -> dict[str, Any]:
@@ -865,6 +989,12 @@ def create_app(
         sess.runner.reset()
         sess.events.clear()
         store.clear_events(session_id)
+        try:
+            delete_session_checkpoints(sess.workspace_root, session_id)
+        except (CheckpointError, ValueError):
+            pass
+        store.clear_checkpoints(session_id)
+        sess.checkpoints.clear()
         sess.turns = 0
         sess.input_tokens = 0
         sess.output_tokens = 0
@@ -873,6 +1003,7 @@ def create_app(
         sess.compactions = 0
         sess.status = "idle"
         _persist_session(sess)
+        _record_checkpoint(sess, 0)
         return sess.to_info()
 
     @app.post("/api/sessions/{session_id}/approvals/{call_id}")
@@ -925,6 +1056,7 @@ def create_app(
         async def _producer() -> None:
             had_error = False
             cancelled = False
+            turns_before = sess.turns
             try:
                 async for event in sess.runner.run_turn(req.prompt):
                     if isinstance(event, ContextCompacted):
@@ -963,6 +1095,8 @@ def create_app(
                 sess.event_queue = None
                 sess.active_turn = False
                 sess.status = "error" if had_error else "idle"
+                if sess.turns > turns_before:
+                    _record_checkpoint(sess, sess.turns)
                 _persist_session(sess)
                 await queue.put(None)
 

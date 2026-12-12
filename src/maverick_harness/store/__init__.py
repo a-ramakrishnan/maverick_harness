@@ -1,6 +1,7 @@
 from maverick_harness.store.sessions import (
     SCHEMA_VERSION,
     SessionStore,
+    StoredCheckpoint,
     StoredSession,
     default_sessions_db_path,
     deserialize_messages,
@@ -10,6 +11,7 @@ from maverick_harness.store.sessions import (
 __all__ = [
     "SCHEMA_VERSION",
     "SessionStore",
+    "StoredCheckpoint",
     "StoredSession",
     "default_sessions_db_path",
     "deserialize_messages",
