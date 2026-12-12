@@ -42,6 +42,12 @@ from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.store.sessions import (
+    SessionStore,
+    StoredSession,
+    deserialize_messages,
+    serialize_messages,
+)
 from maverick_harness.tools.files import validate_workspace_root
 
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -169,6 +175,7 @@ class _ManagedSession:
     cache_read_tokens: int = 0
     requests: int = 0
     compactions: int = 0
+    created_at: str = field(default_factory=_utc_now)
     events: list[dict[str, Any]] = field(default_factory=list)
     pending_approvals: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
@@ -232,6 +239,8 @@ def create_app(
     default_trace_summaries: bool = False,
     default_workspace_root: Path | None = None,
     static_ui_dir: Path | None = None,
+    session_store: SessionStore | None = None,
+    sessions_db_path: Path | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     app = FastAPI(
@@ -284,9 +293,74 @@ def create_app(
     )
 
     sessions: dict[str, _ManagedSession] = {}
+    store = session_store or SessionStore(db_path=sessions_db_path)
+    app.state.session_store = store
     traces_root = (traces_dir or Path("traces")).resolve()
     server_workspace_root = (default_workspace_root or Path.cwd()).resolve()
     builder = agent_builder or build_agent_from_spec
+
+    def _persist_session(sess: _ManagedSession) -> None:
+        auto = sess.runner.agent.policy.auto_approve
+        store.save_session(
+            StoredSession(
+                session_id=sess.session_id,
+                title=sess.title,
+                agent_name=sess.runner.agent.agent_name,
+                model_spec=sess.runner.agent.model_spec,
+                sandbox_type=sess.sandbox_type,
+                workspace_root=str(sess.workspace_root),
+                permission_mode="full_access" if auto else "supervised",
+                auto_approve=auto,
+                max_steps=sess.max_steps_override,
+                context_window=sess.context_window,
+                max_context_tokens=sess.max_context_tokens,
+                compaction_target_tokens=sess.compaction_target_tokens,
+                trace_summaries=bool(sess.trace_summaries),
+                turns=sess.turns,
+                input_tokens=sess.input_tokens,
+                output_tokens=sess.output_tokens,
+                cache_read_tokens=sess.cache_read_tokens,
+                requests=sess.requests,
+                compactions=sess.compactions,
+                context_tokens=sess.current_context_tokens(),
+                status=sess.status,
+                conversation_json=serialize_messages(sess.runner.agent.message_history),
+                created_at=sess.created_at,
+            )
+        )
+
+    def _record_and_persist_event(sess: _ManagedSession, event: dict[str, Any]) -> None:
+        sess.record_event(event)
+        store.append_event(sess.session_id, event, max_events=MAX_SESSION_EVENTS)
+
+    def _stored_to_info(stored: StoredSession) -> SessionInfo:
+        status: Literal["idle", "running", "awaiting_approval", "error"] = (
+            "idle"
+            if stored.status in {"running", "awaiting_approval"}
+            else stored.status
+        )
+        return SessionInfo(
+            session_id=stored.session_id,
+            title=stored.title,
+            agent_name=stored.agent_name,
+            model_spec=stored.model_spec,
+            sandbox=stored.sandbox_type,
+            workspace_root=stored.workspace_root,
+            auto_approve=stored.auto_approve and allow_api_auto_approve,
+            status=status,
+            turns=stored.turns,
+            input_tokens=stored.input_tokens,
+            output_tokens=stored.output_tokens,
+            cache_read_tokens=stored.cache_read_tokens,
+            requests=stored.requests,
+            context_tokens=stored.context_tokens,
+            context_window=context_window_for_model(
+                stored.model_spec,
+                context_window_override=stored.context_window,
+            ),
+            compactions=stored.compactions,
+            stripped_parts=0,
+        )
 
     def _resolve_workspace_root(raw: str | None) -> Path:
         if not raw or not raw.strip():
@@ -325,7 +399,7 @@ def create_app(
                 "args": args,
                 "reason": f"Tool '{tool_name}' requires user approval.",
             }
-            sess.record_event(record)
+            _record_and_persist_event(sess, record)
             if sess.event_queue is not None:
                 await sess.event_queue.put(record)
             try:
@@ -333,26 +407,99 @@ def create_app(
             finally:
                 sess.pending_approvals.pop(call_id, None)
                 if not fut.done() or fut.cancelled():
-                    sess.record_event(
+                    _record_and_persist_event(
+                        sess,
                         {
                             "ts": _utc_now(),
                             "event_type": "ApprovalResolved",
                             "call_id": call_id,
                             "decision": "deny",
-                        }
+                        },
                     )
                 if sess.status == "awaiting_approval":
                     sess.status = "running"
 
         return approve
 
+    def _hydrate_session(stored: StoredSession) -> _ManagedSession:
+        raw_root = Path(stored.workspace_root).expanduser().resolve()
+        if raw_root == server_workspace_root and server_workspace_root.is_dir():
+            session_root = server_workspace_root
+        else:
+            try:
+                session_root = validate_workspace_root(stored.workspace_root)
+            except ValueError as e:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Saved session workspace_root is unavailable: {e}",
+                ) from e
+        session_ref: list[_ManagedSession] = []
+        effective_auto = stored.auto_approve and allow_api_auto_approve
+        policy = PermissionPolicy(auto_approve=effective_auto)
+        sandbox = _make_sandbox(stored.sandbox_type, session_root)
+        try:
+            agent = builder(
+                stored.agent_name,
+                model_spec=stored.model_spec,
+                max_steps_override=stored.max_steps,
+                policy=policy,
+                approver=_make_async_approver(session_ref),
+                sandbox=sandbox,
+                workspace_root=session_root,
+                autonomous=False,
+            )
+        except (ValueError, RuntimeError) as e:
+            sandbox.close()
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        agent.trace_summaries = stored.trace_summaries
+        agent.summarizer = default_summarizer
+        agent.message_history = deserialize_messages(stored.conversation_json)
+        restored_status: Literal["idle", "running", "awaiting_approval", "error"] = (
+            "idle"
+            if stored.status in {"running", "awaiting_approval"}
+            else stored.status
+        )
+        sess = _ManagedSession(
+            session_id=stored.session_id,
+            title=stored.title,
+            sandbox_type=stored.sandbox_type,
+            max_steps_override=stored.max_steps,
+            workspace_root=session_root,
+            context_window=stored.context_window,
+            max_context_tokens=stored.max_context_tokens,
+            compaction_target_tokens=stored.compaction_target_tokens,
+            trace_summaries=stored.trace_summaries,
+            status=restored_status,
+            turns=stored.turns,
+            input_tokens=stored.input_tokens,
+            output_tokens=stored.output_tokens,
+            cache_read_tokens=stored.cache_read_tokens,
+            requests=stored.requests,
+            compactions=stored.compactions,
+            created_at=stored.created_at or _utc_now(),
+            events=store.load_events(stored.session_id),
+            runner=HarnessRunner(
+                agent,
+                max_context_tokens=stored.max_context_tokens,
+                context_window=stored.context_window,
+                compaction_target_tokens=stored.compaction_target_tokens,
+            ),
+        )
+        session_ref.append(sess)
+        sessions[stored.session_id] = sess
+        return sess
+
     def _get_session(session_id: str) -> _ManagedSession:
         sess = sessions.get(session_id)
-        if sess is None:
-            raise HTTPException(
-                status_code=404, detail=f"Session '{session_id}' not found."
-            )
-        return sess
+        if sess is not None:
+            return sess
+        stored = store.get_session(session_id)
+        if stored is not None:
+            return _hydrate_session(stored)
+        raise HTTPException(
+            status_code=404, detail=f"Session '{session_id}' not found."
+        )
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -448,12 +595,29 @@ def create_app(
 
     @app.get("/api/sessions", response_model=list[SessionInfo])
     async def list_sessions() -> list[SessionInfo]:
-        return [s.to_info() for s in sessions.values()]
+        result: list[SessionInfo] = []
+        seen: set[str] = set()
+        for stored in store.list_sessions():
+            seen.add(stored.session_id)
+            live = sessions.get(stored.session_id)
+            result.append(
+                live.to_info() if live is not None else _stored_to_info(stored)
+            )
+        for sid, live in sessions.items():
+            if sid not in seen:
+                result.append(live.to_info())
+        return result
 
     @app.get("/api/sessions/{session_id}/events")
     async def get_session_events(session_id: str) -> list[dict[str, Any]]:
-        sess = _get_session(session_id)
-        return list(sess.events)
+        live = sessions.get(session_id)
+        if live is not None:
+            return list(live.events)
+        if store.get_session(session_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found."
+            )
+        return store.load_events(session_id)
 
     @app.post("/api/sessions", response_model=SessionInfo)
     async def create_session(req: CreateSessionRequest) -> SessionInfo:
@@ -522,6 +686,7 @@ def create_app(
         )
         session_ref.append(sess)
         sessions[session_id] = sess
+        _persist_session(sess)
         return sess.to_info()
 
     @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
@@ -550,18 +715,20 @@ def create_app(
                 stripped = sess.runner.agent.switch_model(req.model_spec)
             except (ValueError, RuntimeError) as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            sess.record_event(
+            _record_and_persist_event(
+                sess,
                 {
                     "ts": _utc_now(),
                     "event_type": "ModelSwitched",
                     "model_spec": sess.runner.agent.model_spec,
-                }
+                },
             )
             if sess.runner.agent.last_compaction is not None:
                 sess.compactions += 1
                 before_m, after_m, before_t, after_t = sess.runner.agent.last_compaction
                 rep = sess.runner.agent.last_compaction_report
-                sess.record_event(
+                _record_and_persist_event(
+                    sess,
                     {
                         "ts": _utc_now(),
                         "event_type": "ContextCompacted",
@@ -576,7 +743,7 @@ def create_app(
                         "summary_sha256": rep.summary_sha256 if rep else "",
                         "summary_chars": rep.summary_chars if rep else 0,
                         "summary_text": rep.summary_text if rep else "",
-                    }
+                    },
                 )
         if (
             req.agent_name is not None
@@ -615,17 +782,24 @@ def create_app(
             new_agent.summarizer = default_summarizer
             sess.runner.agent = new_agent
             old_agent.close()
+        _persist_session(sess)
         return sess.to_info(stripped_parts=stripped)
 
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, str]:
-        sess = _get_session(session_id)
-        for fut in sess.pending_approvals.values():
-            if not fut.done():
-                fut.set_result(False)
-        sess.runner.agent.close()
-        del sessions[session_id]
-        return {"deleted": session_id}
+        sess = sessions.pop(session_id, None)
+        if sess is not None:
+            for fut in sess.pending_approvals.values():
+                if not fut.done():
+                    fut.set_result(False)
+            sess.runner.agent.close()
+            store.delete_session(session_id)
+            return {"deleted": session_id}
+        if store.delete_session(session_id):
+            return {"deleted": session_id}
+        raise HTTPException(
+            status_code=404, detail=f"Session '{session_id}' not found."
+        )
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session(session_id: str) -> dict[str, Any]:
@@ -654,7 +828,8 @@ def create_app(
             "summary_text": rep.summary_text if rep else "",
         }
         sess.compactions += 1
-        sess.record_event(record)
+        _record_and_persist_event(sess, record)
+        _persist_session(sess)
         return record
 
     @app.post("/api/sessions/{session_id}/reset")
@@ -666,6 +841,7 @@ def create_app(
             )
         sess.runner.reset()
         sess.events.clear()
+        store.clear_events(session_id)
         sess.turns = 0
         sess.input_tokens = 0
         sess.output_tokens = 0
@@ -673,6 +849,7 @@ def create_app(
         sess.requests = 0
         sess.compactions = 0
         sess.status = "idle"
+        _persist_session(sess)
         return sess.to_info()
 
     @app.post("/api/sessions/{session_id}/approvals/{call_id}")
@@ -692,15 +869,17 @@ def create_app(
             )
         if req.decision == "allow_session":
             sess.runner.agent.policy.auto_approve = True
+            _persist_session(sess)
         allowed = req.decision in {"allow", "allow_session"}
         fut.set_result(allowed)
-        sess.record_event(
+        _record_and_persist_event(
+            sess,
             {
                 "ts": _utc_now(),
                 "event_type": "ApprovalResolved",
                 "call_id": call_id,
                 "decision": req.decision,
-            }
+            },
         )
         return {"call_id": call_id, "approved": allowed}
 
@@ -747,7 +926,7 @@ def create_app(
                     if isinstance(event, (AssistantReply, RunError)):
                         record["context_tokens"] = sess.current_context_tokens()
                         record["context_window"] = sess.current_context_window()
-                    sess.record_event(record)
+                    _record_and_persist_event(sess, record)
                     await queue.put(record)
             except asyncio.CancelledError:
                 cancelled = True
@@ -755,10 +934,13 @@ def create_app(
 
             finally:
                 if cancelled:
-                    sess.record_event({"ts": _utc_now(), "event_type": "TurnStopped"})
+                    _record_and_persist_event(
+                        sess, {"ts": _utc_now(), "event_type": "TurnStopped"}
+                    )
                 sess.event_queue = None
                 sess.active_turn = False
                 sess.status = "error" if had_error else "idle"
+                _persist_session(sess)
                 await queue.put(None)
 
         async def _event_stream() -> AsyncIterator[str]:
