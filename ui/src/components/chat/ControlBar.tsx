@@ -1,4 +1,4 @@
-import { Eraser, Package, PanelRight } from "lucide-react";
+import { Eraser, Package, PanelRight, Undo2 } from "lucide-react";
 
 import type { AgentName, PermissionMode, SessionInfo } from "@/api/client";
 import { ModelSelect, MonoSelect } from "@/components/common/MonoSelect";
@@ -101,6 +101,19 @@ export function ControlBar({
         >
           <Package className="size-3.5" />
         </Button>
+        {session.checkpoints?.includes(0) && session.turns > 0 && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-8 w-8 px-0 text-muted-foreground"
+            aria-label="Revert to start"
+            title="Revert workspace and conversation to turn 0"
+            disabled={session.status === "running" || session.status === "awaiting_approval"}
+            onClick={() => void store.revert(id, 0)}
+          >
+            <Undo2 className="size-3.5" />
+          </Button>
+        )}
         <Button
           variant="ghost"
           size="sm"

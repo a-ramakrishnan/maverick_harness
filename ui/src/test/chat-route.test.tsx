@@ -48,6 +48,7 @@ vi.mock("@/store/harness-store", () => ({
     setModel: vi.fn(),
     setSessionPermissionMode: vi.fn(),
     compact: vi.fn(),
+    revert: vi.fn(),
     clear: vi.fn(),
   }),
   useHarnessState: () => mockState,
@@ -99,5 +100,45 @@ describe("ChatView stale approval banner guard", () => {
 
     expect(screen.getByRole("button", { name: /Allow once/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Deny/i })).toBeInTheDocument();
+  });
+
+  it("shows Revert buttons when checkpoints are available", () => {
+    const sess = { ...makeSession("idle"), turns: 1, checkpoints: [0, 1] };
+    mockState = {
+      sessions: [sess],
+      events: {
+        "sess-1": [
+          {
+            event_type: "TurnStarted" as const,
+            ts: "2026-12-09T10:00:00.000Z",
+            prompt: "Edit file",
+            agent_name: "build",
+          },
+          {
+            event_type: "AssistantReply" as const,
+            ts: "2026-12-09T10:00:02.000Z",
+            text: "Done editing.",
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            requests: 1,
+          },
+        ],
+      },
+      sandbox: "local",
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    expect(screen.getByRole("button", { name: "Revert to start" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Revert to turn 1" })).toBeInTheDocument();
   });
 });

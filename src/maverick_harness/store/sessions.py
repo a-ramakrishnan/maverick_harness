@@ -26,7 +26,7 @@ from maverick_harness.permissions.policy import (
     PermissionMode,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_MAX_STORED_EVENTS = 500
 
 
@@ -83,6 +83,23 @@ class StoredSession:
     updated_at: str = ""
 
 
+@dataclass
+class StoredCheckpoint:
+    """Persisted checkpoint metadata & conversation snapshot for a session turn."""
+
+    session_id: str
+    turn: int
+    commit_sha: str
+    event_count: int
+    conversation_json: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    requests: int = 0
+    compactions: int = 0
+    created_at: str = ""
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -128,8 +145,31 @@ def _migrate_v1(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v2(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS session_checkpoints (
+            session_id TEXT NOT NULL,
+            turn INTEGER NOT NULL,
+            commit_sha TEXT NOT NULL,
+            event_count INTEGER NOT NULL,
+            conversation_json TEXT NOT NULL DEFAULT '[]',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            requests INTEGER NOT NULL DEFAULT 0,
+            compactions INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, turn),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        """
+    )
+
+
 _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1),
+    (2, _migrate_v2),
 ]
 
 
@@ -436,3 +476,91 @@ class SessionStore:
             if row is None:
                 return []
             return deserialize_messages(str(row["conversation_json"]))
+
+    @staticmethod
+    def _row_to_checkpoint(row: sqlite3.Row) -> StoredCheckpoint:
+        return StoredCheckpoint(
+            session_id=str(row["session_id"]),
+            turn=int(row["turn"]),
+            commit_sha=str(row["commit_sha"]),
+            event_count=int(row["event_count"]),
+            conversation_json=str(row["conversation_json"]),
+            input_tokens=int(row["input_tokens"]),
+            output_tokens=int(row["output_tokens"]),
+            cache_read_tokens=int(row["cache_read_tokens"]),
+            requests=int(row["requests"]),
+            compactions=int(row["compactions"]),
+            created_at=str(row["created_at"]),
+        )
+
+    def save_checkpoint(self, cp: StoredCheckpoint) -> None:
+        now = _utc_now()
+        created = cp.created_at or now
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO session_checkpoints (
+                    session_id, turn, commit_sha, event_count, conversation_json,
+                    input_tokens, output_tokens, cache_read_tokens, requests,
+                    compactions, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, turn) DO UPDATE SET
+                    commit_sha = excluded.commit_sha,
+                    event_count = excluded.event_count,
+                    conversation_json = excluded.conversation_json,
+                    input_tokens = excluded.input_tokens,
+                    output_tokens = excluded.output_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    requests = excluded.requests,
+                    compactions = excluded.compactions,
+                    created_at = excluded.created_at
+                """,
+                (
+                    cp.session_id,
+                    cp.turn,
+                    cp.commit_sha,
+                    cp.event_count,
+                    cp.conversation_json,
+                    cp.input_tokens,
+                    cp.output_tokens,
+                    cp.cache_read_tokens,
+                    cp.requests,
+                    cp.compactions,
+                    created,
+                ),
+            )
+
+    def get_checkpoint(self, session_id: str, turn: int) -> StoredCheckpoint | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM session_checkpoints WHERE session_id = ? AND turn = ?",
+                (session_id, turn),
+            ).fetchone()
+            return self._row_to_checkpoint(row) if row is not None else None
+
+    def list_checkpoints(self, session_id: str) -> list[StoredCheckpoint]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM session_checkpoints
+                WHERE session_id = ?
+                ORDER BY turn ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            return [self._row_to_checkpoint(r) for r in rows]
+
+    def delete_checkpoints_after(self, session_id: str, turn: int) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM session_checkpoints WHERE session_id = ? AND turn > ?",
+                (session_id, turn),
+            )
+            return cur.rowcount
+
+    def clear_checkpoints(self, session_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM session_checkpoints WHERE session_id = ?",
+                (session_id,),
+            )

@@ -140,7 +140,27 @@ function ChatView() {
                   </div>
                 </div>
               ) : (
-                items.map((item) => <TimelineCard key={`${id}-${item.id}`} item={item} />)
+                (() => {
+                  let assistantTurn = 0;
+                  const checkpoints = new Set(session.checkpoints ?? []);
+                  return items.map((item) => {
+                    let checkpointTurn: number | undefined;
+                    if (item.kind === "assistant") {
+                      assistantTurn += 1;
+                      if (!busy && checkpoints.has(assistantTurn)) {
+                        checkpointTurn = assistantTurn;
+                      }
+                    }
+                    return (
+                      <TimelineCard
+                        key={`${id}-${item.id}`}
+                        item={item}
+                        checkpointTurn={checkpointTurn}
+                        onRevert={(t) => void store.revert(id, t)}
+                      />
+                    );
+                  });
+                })()
               )}
               <div ref={endRef} />
             </div>

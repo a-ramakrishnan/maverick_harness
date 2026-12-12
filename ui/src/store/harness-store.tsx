@@ -168,6 +168,14 @@ export class HarnessStore {
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
+        if (!api.USE_MOCK_DATA) {
+          void api
+            .listSessionCheckpoints(id)
+            .then((cps) => {
+              this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
+            })
+            .catch(() => undefined);
+        }
       }
     })();
     this.activeStreams.set(id, run);
@@ -336,6 +344,27 @@ export class HarnessStore {
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Compaction failed";
       toast.error(msg);
+    }
+  }
+
+  async revert(id: string, turn: number, opts?: { force?: boolean }): Promise<boolean> {
+    if (this.isBusy(id)) {
+      toast.error("Cannot revert while a turn is running.");
+      return false;
+    }
+    try {
+      const res = await api.revertSession(id, turn, opts);
+      this.set((s) => ({
+        ...s,
+        sessions: s.sessions.map((i) => (i.session_id === id ? res.session : i)),
+        events: { ...s.events, [id]: res.events },
+      }));
+      toast.success(`Reverted workspace and conversation to turn ${turn}.`);
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Revert failed";
+      toast.error(msg);
+      return false;
     }
   }
 

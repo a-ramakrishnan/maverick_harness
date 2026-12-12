@@ -63,8 +63,10 @@ def test_session_store_permissions_schema_version_and_idempotency(
     store2 = SessionStore(db_path)
     assert store2.schema_version() == SCHEMA_VERSION
     with sqlite3.connect(str(db_path)) as conn:
-        rows = conn.execute("SELECT version FROM schema_version").fetchall()
-    assert rows == [(1,)]
+        rows = conn.execute(
+            "SELECT version FROM schema_version ORDER BY version ASC"
+        ).fetchall()
+    assert rows == [(1,), (2,)]
 
 
 def test_session_store_event_cap_replace_and_cascade_delete(tmp_path: Path) -> None:

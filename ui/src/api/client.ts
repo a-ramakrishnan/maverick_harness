@@ -95,6 +95,22 @@ export interface SessionInfo {
   context_tokens?: number;
   context_window?: number;
   compactions?: number;
+  checkpoints?: number[];
+}
+
+export interface CheckpointRecord {
+  turn: number;
+  commit_sha: string;
+  event_count: number;
+  created_at: string;
+}
+
+export interface RevertResponse {
+  session: SessionInfo;
+  events: HarnessEvent[];
+  reverted_to_turn: number;
+  deleted_files: string[];
+  restored_files: string[];
 }
 
 /** Token fields on events are treated as the usage of that step, not running totals. */
@@ -461,6 +477,24 @@ export const resetSession = (id: string): Promise<void> =>
   USE_MOCK_DATA
     ? mock.resetSession(id)
     : post<unknown>(`/api/sessions/${id}/reset`).then(() => undefined);
+
+export const listSessionCheckpoints = (id: string): Promise<CheckpointRecord[]> =>
+  USE_MOCK_DATA ? Promise.resolve([]) : http(`/api/sessions/${id}/checkpoints`);
+
+export async function revertSession(
+  id: string,
+  turn: number,
+  opts?: { force?: boolean },
+): Promise<RevertResponse> {
+  if (USE_MOCK_DATA) {
+    throw new Error("Checkpoints are only available against a live git workspace.");
+  }
+  const res = await post<RevertResponse>(`/api/sessions/${id}/revert/${turn}`, {
+    force: Boolean(opts?.force),
+  });
+  const toDelta = makeDeltaConverter();
+  return { ...res, events: res.events.map(toDelta) };
+}
 
 export const getWorkspaceContext = (): Promise<WorkspaceContext> =>
   USE_MOCK_DATA ? Promise.resolve(mock.WORKSPACE_CONTEXT) : http("/api/workspace");

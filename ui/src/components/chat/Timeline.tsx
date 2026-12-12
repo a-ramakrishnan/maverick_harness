@@ -7,6 +7,7 @@ import {
   Loader2,
   Package,
   Pin,
+  Undo2,
   Workflow,
   X,
 } from "lucide-react";
@@ -217,7 +218,15 @@ function Pill({ className, children }: { className: string; children: ReactNode 
   );
 }
 
-function AssistantCard({ item }: { item: Extract<TimelineItem, { kind: "assistant" }> }) {
+function AssistantCard({
+  item,
+  checkpointTurn,
+  onRevert,
+}: {
+  item: Extract<TimelineItem, { kind: "assistant" }>;
+  checkpointTurn?: number | undefined;
+  onRevert?: ((turn: number) => void) | undefined;
+}) {
   return (
     <div className="border-l-2 border-primary/20 pl-4 py-2">
       <div className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
@@ -238,6 +247,20 @@ function AssistantCard({ item }: { item: Extract<TimelineItem, { kind: "assistan
         <span>
           {formatTokens(item.input_tokens)} in / {formatTokens(item.output_tokens)} out
         </span>
+        {checkpointTurn !== undefined && onRevert && (
+          <Button
+            variant="ghost"
+            size="sm"
+            type="button"
+            aria-label={`Revert to turn ${checkpointTurn}`}
+            title={`Restore files and conversation to turn ${checkpointTurn}`}
+            onClick={() => onRevert(checkpointTurn)}
+            className="ml-auto h-5 gap-1 px-1.5 font-mono text-[10px] text-muted-foreground hover:text-foreground"
+          >
+            <Undo2 className="size-3" />
+            Revert to turn {checkpointTurn}
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -264,7 +287,15 @@ function ErrorCard({ item }: { item: Extract<TimelineItem, { kind: "error" }> })
   );
 }
 
-export function TimelineCard({ item }: { item: TimelineItem }) {
+export function TimelineCard({
+  item,
+  checkpointTurn,
+  onRevert,
+}: {
+  item: TimelineItem;
+  checkpointTurn?: number | undefined;
+  onRevert?: ((turn: number) => void) | undefined;
+}) {
   switch (item.kind) {
     case "user":
       return <UserCard item={item} />;
@@ -273,7 +304,7 @@ export function TimelineCard({ item }: { item: TimelineItem }) {
     case "delegation":
       return <DelegationCard item={item} />;
     case "assistant":
-      return <AssistantCard item={item} />;
+      return <AssistantCard item={item} checkpointTurn={checkpointTurn} onRevert={onRevert} />;
     case "error":
       return <ErrorCard item={item} />;
     case "compaction": {
