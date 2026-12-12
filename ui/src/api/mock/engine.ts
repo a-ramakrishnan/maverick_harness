@@ -7,6 +7,7 @@ import type {
   EvalRunRequest,
   HarnessEvent,
   PatchSessionRequest,
+  PermissionMode,
   SessionInfo,
   SwarmReport,
   SwarmResult,
@@ -26,6 +27,7 @@ export { WORKSPACE_CONTEXT };
 interface MockSession {
   agent_name: string;
   model_spec: string;
+  permission_mode: PermissionMode;
   auto_approve: boolean;
   allowed: Set<string>;
   messages: number;
@@ -39,6 +41,7 @@ const sessions = new Map<string, MockSession>(
     {
       agent_name: info.agent_name,
       model_spec: info.model_spec,
+      permission_mode: info.permission_mode ?? (info.auto_approve ? "full_access" : "supervised"),
       auto_approve: info.auto_approve,
       allowed: new Set<string>(),
       messages: events.length,
@@ -134,7 +137,11 @@ async function* runScript(
       const announced = index === 1 && pendingCallId !== undefined;
       if (
         announced ||
-        needsApproval(step.tool_name, { autoApprove: s.auto_approve, sessionAllowed: s.allowed })
+        needsApproval(step.tool_name, {
+          autoApprove: s.auto_approve,
+          permissionMode: s.permission_mode,
+          sessionAllowed: s.allowed,
+        })
       ) {
         const callId = announced ? pendingCallId : nextId("call");
         if (!announced) {
@@ -304,10 +311,14 @@ export function seedEvents(): Record<string, TimelineEntry[]> {
 export async function createSession(req: CreateSessionRequest): Promise<SessionInfo> {
   const session_id = nextId("s");
   const model_spec = req.model_spec ?? SEED_SESSION_INFOS[0]?.model_spec ?? "";
+  const permission_mode: PermissionMode =
+    req.permission_mode ?? (req.auto_approve ? "full_access" : "supervised");
+  const auto_approve = permission_mode === "full_access";
   sessions.set(session_id, {
     agent_name: req.agent_name,
     model_spec,
-    auto_approve: req.auto_approve,
+    permission_mode,
+    auto_approve,
     allowed: new Set(),
     messages: 0,
     contextTokens: 6000,
@@ -317,6 +328,8 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionI
     title: "New session",
     ...req,
     model_spec,
+    permission_mode,
+    auto_approve,
     status: "idle",
     turns: 0,
     input_tokens: 0,
@@ -330,7 +343,13 @@ export async function patchSession(id: string, req: PatchSessionRequest): Promis
   const s = session(id);
   if (req.agent_name !== undefined) s.agent_name = req.agent_name;
   if (req.model_spec !== undefined) s.model_spec = req.model_spec;
-  if (req.auto_approve !== undefined) s.auto_approve = req.auto_approve;
+  if (req.permission_mode !== undefined) {
+    s.permission_mode = req.permission_mode;
+    s.auto_approve = req.permission_mode === "full_access";
+  } else if (req.auto_approve !== undefined) {
+    s.auto_approve = req.auto_approve;
+    s.permission_mode = req.auto_approve ? "full_access" : "supervised";
+  }
 }
 
 export async function* streamTurn(

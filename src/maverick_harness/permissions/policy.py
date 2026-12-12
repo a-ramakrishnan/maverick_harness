@@ -1,7 +1,23 @@
 import re
 import shlex
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal, cast
+
+PermissionMode = Literal["supervised", "auto_edits", "full_access"]
+VALID_PERMISSION_MODES: frozenset[str] = frozenset(
+    {"supervised", "auto_edits", "full_access"}
+)
+
+
+def normalize_permission_mode(value: str | None) -> PermissionMode:
+    """Validate and return a PermissionMode, falling back to 'supervised' if None."""
+    if value is None:
+        return "supervised"
+    if value in VALID_PERMISSION_MODES:
+        return cast(PermissionMode, value)
+    raise ValueError(
+        f"Unknown permission_mode '{value}'. Expected one of: supervised, auto_edits, full_access."
+    )
 
 
 class Decision(StrEnum):
@@ -18,6 +34,11 @@ READ_ONLY_TOOL_NAMES = {
     "grep_search",
     "load_skill",
     "recall_output",
+}
+
+EDIT_TOOL_NAMES = {
+    "write_file",
+    "edit_file",
 }
 
 # Defense-in-depth denylist only. Pattern matching cannot stop every dangerous
@@ -119,26 +140,51 @@ def _has_destructive_rm(command: str) -> bool:
 
 
 class PermissionPolicy:
-    """Evaluates whether a tool call should be auto-allowed, prompted, or denied."""
+    """Evaluates whether a tool call should be auto-allowed, prompted, or denied.
+
+    Supports three modes:
+    - ``supervised``: ask before every mutating tool (edits and bash).
+    - ``auto_edits``: auto-approve ``write_file`` and ``edit_file``; ask before ``run_bash``.
+    - ``full_access``: auto-approve all tools except hard denies.
+
+    Hard deny rules always take precedence in every mode.
+    """
 
     def __init__(
         self,
         *,
+        mode: PermissionMode | None = None,
         auto_approve: bool = False,
         container_mode: bool = False,
         read_only_tools: set[str] | None = None,
+        edit_tools: set[str] | None = None,
     ) -> None:
-        self.auto_approve = auto_approve
+        if mode is not None:
+            self.mode: PermissionMode = normalize_permission_mode(mode)
+        else:
+            self.mode = "full_access" if auto_approve else "supervised"
         self.container_mode = container_mode
         self.read_only_tools = (
             set(read_only_tools)
             if read_only_tools is not None
             else set(READ_ONLY_TOOL_NAMES)
         )
+        self.edit_tools = (
+            set(edit_tools) if edit_tools is not None else set(EDIT_TOOL_NAMES)
+        )
+
+    @property
+    def auto_approve(self) -> bool:
+        """Backward-compatible boolean view: True iff mode is ``full_access``."""
+        return self.mode == "full_access"
+
+    @auto_approve.setter
+    def auto_approve(self, value: bool) -> None:
+        self.mode = "full_access" if value else "supervised"
 
     def evaluate(self, tool_name: str, args: dict[str, Any]) -> tuple[Decision, str]:
         """Return (Decision, reason) for a proposed tool call."""
-        # 1. Hard deny checks run FIRST (defense-in-depth, even when auto_approve=True)
+        # 1. Hard deny checks run FIRST (defense-in-depth, even in full_access mode)
         if tool_name == "run_bash":
             command = str(args.get("command", ""))
             if _has_destructive_rm(command):
@@ -160,8 +206,10 @@ class PermissionPolicy:
             return Decision.ALLOW, "Read-only tool."
 
         # 3. Mutating tools (write_file, edit_file, run_bash)
-        if self.auto_approve:
+        if self.mode == "full_access":
             return Decision.ALLOW, "Auto-approved."
+        if self.mode == "auto_edits" and tool_name in self.edit_tools:
+            return Decision.ALLOW, "Auto-approved file edit."
         return (
             Decision.ASK,
             f"Tool '{tool_name}' modifies workspace or executes shell commands.",

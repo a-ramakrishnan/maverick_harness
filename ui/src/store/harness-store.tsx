@@ -9,7 +9,14 @@ import {
 import { toast } from "sonner";
 
 import * as api from "@/api/client";
-import type { AgentName, ApprovalDecision, HarnessEvent, Sandbox, SessionInfo } from "@/api/client";
+import type {
+  AgentName,
+  ApprovalDecision,
+  HarnessEvent,
+  PermissionMode,
+  Sandbox,
+  SessionInfo,
+} from "@/api/client";
 import * as mock from "@/api/mock/engine";
 import { applyEvent } from "@/lib/harness/session";
 import { pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
@@ -18,6 +25,7 @@ export interface HarnessState {
   sessions: SessionInfo[];
   events: Record<string, TimelineEntry[]>;
   sandbox: Sandbox;
+  permissionMode: PermissionMode;
   autoApprove: boolean;
   traceSummaries: boolean;
   defaultModel: string;
@@ -36,6 +44,7 @@ function initialState(): HarnessState {
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
     sandbox: "local",
+    permissionMode: "supervised",
     autoApprove: false,
     traceSummaries: false,
     defaultModel: mockModels[0] ?? "",
@@ -121,6 +130,10 @@ export class HarnessStore {
               ? [health.default_model]
               : s.models,
         allowApiAutoApprove: health.allow_api_auto_approve,
+        permissionMode:
+          !health.allow_api_auto_approve && s.permissionMode === "full_access"
+            ? "supervised"
+            : s.permissionMode,
         autoApprove: health.allow_api_auto_approve ? s.autoApprove : false,
         connectionError: null,
       }));
@@ -169,13 +182,19 @@ export class HarnessStore {
     return this.controllers.has(id);
   }
 
-  async createSession(): Promise<SessionInfo | null> {
+  async createSession(opts?: { permission_mode?: PermissionMode }): Promise<SessionInfo | null> {
     try {
+      const requestedMode = opts?.permission_mode ?? this.state.permissionMode;
+      const effectiveMode: PermissionMode =
+        requestedMode === "full_access" && !this.state.allowApiAutoApprove
+          ? "supervised"
+          : requestedMode;
       const info = await api.createSession({
         agent_name: "build",
         ...(this.state.defaultModel ? { model_spec: this.state.defaultModel } : {}),
         sandbox: this.state.sandbox,
-        auto_approve: this.state.allowApiAutoApprove ? this.state.autoApprove : false,
+        permission_mode: effectiveMode,
+        auto_approve: effectiveMode === "full_access",
         trace_summaries: this.state.traceSummaries,
       });
       this.set((s) => ({
@@ -247,21 +266,55 @@ export class HarnessStore {
     }
   }
 
+  async setSessionPermissionMode(id: string, permission_mode: PermissionMode) {
+    if (permission_mode === "full_access" && !this.state.allowApiAutoApprove) {
+      toast.error("Full access is disabled by the server (start with --allow-api-auto-approve).");
+      return;
+    }
+    try {
+      await api.patchSession(id, { permission_mode });
+      this.updateInfo(id, (i) => ({
+        ...i,
+        permission_mode,
+        auto_approve: permission_mode === "full_access",
+      }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Cannot change permission mode";
+      toast.error(msg);
+    }
+  }
+
+  setDefaultPermissionMode(permissionMode: PermissionMode) {
+    if (permissionMode === "full_access" && !this.state.allowApiAutoApprove) {
+      toast.error("Full access is disabled by the server (start with --allow-api-auto-approve).");
+      return;
+    }
+    this.set((s) => ({
+      ...s,
+      permissionMode,
+      autoApprove: permissionMode === "full_access",
+    }));
+  }
+
   async setAutoApprove(autoApprove: boolean) {
     if (autoApprove && !this.state.allowApiAutoApprove) {
       toast.error("Auto-Approve is disabled by the server (start with --allow-api-auto-approve).");
       return;
     }
+    const permission_mode: PermissionMode = autoApprove ? "full_access" : "supervised";
     try {
       await Promise.all(
-        this.state.sessions.map((i) =>
-          api.patchSession(i.session_id, { auto_approve: autoApprove }),
-        ),
+        this.state.sessions.map((i) => api.patchSession(i.session_id, { permission_mode })),
       );
       this.set((s) => ({
         ...s,
+        permissionMode: permission_mode,
         autoApprove,
-        sessions: s.sessions.map((i) => ({ ...i, auto_approve: autoApprove })),
+        sessions: s.sessions.map((i) => ({
+          ...i,
+          permission_mode,
+          auto_approve: autoApprove,
+        })),
       }));
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Cannot change Auto-Approve";

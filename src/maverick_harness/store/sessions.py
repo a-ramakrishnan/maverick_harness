@@ -21,6 +21,11 @@ from typing import Any, Literal, cast
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 
+from maverick_harness.permissions.policy import (
+    VALID_PERMISSION_MODES,
+    PermissionMode,
+)
+
 SCHEMA_VERSION = 1
 DEFAULT_MAX_STORED_EVENTS = 500
 
@@ -58,7 +63,7 @@ class StoredSession:
     model_spec: str
     sandbox_type: Literal["local", "docker"]
     workspace_root: str
-    permission_mode: str = "supervised"
+    permission_mode: PermissionMode = "supervised"
     auto_approve: bool = False
     max_steps: int | None = None
     context_window: int | None = None
@@ -211,6 +216,12 @@ class SessionStore:
             if raw_status in {"idle", "running", "awaiting_approval", "error"}
             else "idle"
         )
+        raw_mode = str(row["permission_mode"])
+        perm_mode: PermissionMode = (
+            cast(PermissionMode, raw_mode)
+            if raw_mode in VALID_PERMISSION_MODES
+            else ("full_access" if bool(row["auto_approve"]) else "supervised")
+        )
         return StoredSession(
             session_id=str(row["session_id"]),
             title=str(row["title"]),
@@ -218,8 +229,8 @@ class SessionStore:
             model_spec=str(row["model_spec"]),
             sandbox_type=sandbox,
             workspace_root=str(row["workspace_root"]),
-            permission_mode=str(row["permission_mode"]),
-            auto_approve=bool(row["auto_approve"]),
+            permission_mode=perm_mode,
+            auto_approve=perm_mode == "full_access",
             max_steps=row["max_steps"],
             context_window=row["context_window"],
             max_context_tokens=row["max_context_tokens"],

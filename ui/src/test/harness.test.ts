@@ -60,6 +60,18 @@ describe("approval policy", () => {
     expect(needsApproval("run_bash", opts)).toBe(false);
     expect(needsApproval("edit_file", opts)).toBe(true);
   });
+
+  it("auto_edits approves write_file and edit_file but asks for run_bash", () => {
+    const opts = {
+      autoApprove: false,
+      permissionMode: "auto_edits" as const,
+      sessionAllowed: [],
+    };
+    expect(needsApproval("read_file", opts)).toBe(false);
+    expect(needsApproval("write_file", opts)).toBe(false);
+    expect(needsApproval("edit_file", opts)).toBe(false);
+    expect(needsApproval("run_bash", opts)).toBe(true);
+  });
 });
 
 describe("pinned rules", () => {
