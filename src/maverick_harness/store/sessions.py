@@ -1,0 +1,427 @@
+"""SQLite-backed session persistence for Mel Harness.
+
+Stores session metadata, UI event logs, and exact pydantic-ai conversation
+histories (serialized with ``ModelMessagesTypeAdapter`` so ``ThinkingPart``
+and provider metadata round-trip losslessly) in ``~/.maverick/sessions.db``
+with ``0700`` directory permissions and ``0600`` database file permissions.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, cast
+
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
+
+SCHEMA_VERSION = 1
+DEFAULT_MAX_STORED_EVENTS = 500
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def default_sessions_db_path() -> Path:
+    """Return the default per-user SQLite session database path (~/.maverick/sessions.db)."""
+    return Path.home() / ".maverick" / "sessions.db"
+
+
+def serialize_messages(messages: list[ModelMessage]) -> str:
+    """Serialize pydantic-ai ModelMessage history to JSON preserving thinking parts."""
+    if not messages:
+        return "[]"
+    return ModelMessagesTypeAdapter.dump_json(messages).decode("utf-8")
+
+
+def deserialize_messages(raw: str) -> list[ModelMessage]:
+    """Restore pydantic-ai ModelMessage history from JSON."""
+    if not raw or raw.strip() in {"", "[]"}:
+        return []
+    return list(ModelMessagesTypeAdapter.validate_json(raw))
+
+
+@dataclass
+class StoredSession:
+    """Persisted snapshot of a Mel Harness server session."""
+
+    session_id: str
+    title: str
+    agent_name: str
+    model_spec: str
+    sandbox_type: Literal["local", "docker"]
+    workspace_root: str
+    permission_mode: str = "supervised"
+    auto_approve: bool = False
+    max_steps: int | None = None
+    context_window: int | None = None
+    max_context_tokens: int | None = None
+    compaction_target_tokens: int | None = None
+    trace_summaries: bool = False
+    turns: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    requests: int = 0
+    compactions: int = 0
+    context_tokens: int = 0
+    status: Literal["idle", "running", "awaiting_approval", "error"] = "idle"
+    conversation_json: str = "[]"
+    created_at: str = ""
+    updated_at: str = ""
+
+
+def _migrate_v1(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            agent_name TEXT NOT NULL,
+            model_spec TEXT NOT NULL,
+            sandbox_type TEXT NOT NULL DEFAULT 'local',
+            workspace_root TEXT NOT NULL,
+            permission_mode TEXT NOT NULL DEFAULT 'supervised',
+            auto_approve INTEGER NOT NULL DEFAULT 0,
+            max_steps INTEGER,
+            context_window INTEGER,
+            max_context_tokens INTEGER,
+            compaction_target_tokens INTEGER,
+            trace_summaries INTEGER NOT NULL DEFAULT 0,
+            turns INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            requests INTEGER NOT NULL DEFAULT 0,
+            compactions INTEGER NOT NULL DEFAULT 0,
+            context_tokens INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'idle',
+            conversation_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS session_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            event_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_session_events_session_seq
+            ON session_events(session_id, seq);
+        """
+    )
+
+
+_MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
+    (1, _migrate_v1),
+]
+
+
+def _ensure_secure_db_file(db_path: Path) -> None:
+    """Create parent dir (0700) and DB file (0600) securely on POSIX systems."""
+    parent = db_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(parent, 0o700)
+        if not db_path.exists():
+            fd = os.open(db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+        os.chmod(db_path, 0o600)
+
+
+class SessionStore:
+    """Thread-safe SQLite store for Mel Harness sessions, UI events, and transcripts."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = (db_path or default_sessions_db_path()).expanduser().resolve()
+        self._lock = threading.Lock()
+        _ensure_secure_db_file(self.db_path)
+        self._init_schema()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA journal_mode = DELETE")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_version (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                )
+                """
+            )
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_version"
+            ).fetchone()
+            current = int(row["v"]) if row is not None else 0
+            for version, migrate_fn in _MIGRATIONS:
+                if version > current:
+                    migrate_fn(conn)
+                    conn.execute(
+                        "INSERT INTO schema_version (version, applied_at) VALUES (?, ?)",
+                        (version, _utc_now()),
+                    )
+        if os.name == "posix" and self.db_path.exists():
+            os.chmod(self.db_path, 0o600)
+
+    def schema_version(self) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_version"
+            ).fetchone()
+            return int(row["v"]) if row is not None else 0
+
+    @staticmethod
+    def _row_to_stored(row: sqlite3.Row) -> StoredSession:
+        raw_sandbox = str(row["sandbox_type"])
+        sandbox: Literal["local", "docker"] = (
+            "docker" if raw_sandbox == "docker" else "local"
+        )
+        raw_status = str(row["status"])
+        status: Literal["idle", "running", "awaiting_approval", "error"] = (
+            cast(
+                Literal["idle", "running", "awaiting_approval", "error"],
+                raw_status,
+            )
+            if raw_status in {"idle", "running", "awaiting_approval", "error"}
+            else "idle"
+        )
+        return StoredSession(
+            session_id=str(row["session_id"]),
+            title=str(row["title"]),
+            agent_name=str(row["agent_name"]),
+            model_spec=str(row["model_spec"]),
+            sandbox_type=sandbox,
+            workspace_root=str(row["workspace_root"]),
+            permission_mode=str(row["permission_mode"]),
+            auto_approve=bool(row["auto_approve"]),
+            max_steps=row["max_steps"],
+            context_window=row["context_window"],
+            max_context_tokens=row["max_context_tokens"],
+            compaction_target_tokens=row["compaction_target_tokens"],
+            trace_summaries=bool(row["trace_summaries"]),
+            turns=int(row["turns"]),
+            input_tokens=int(row["input_tokens"]),
+            output_tokens=int(row["output_tokens"]),
+            cache_read_tokens=int(row["cache_read_tokens"]),
+            requests=int(row["requests"]),
+            compactions=int(row["compactions"]),
+            context_tokens=int(row["context_tokens"]),
+            status=status,
+            conversation_json=str(row["conversation_json"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def save_session(self, record: StoredSession) -> None:
+        now = _utc_now()
+        created = record.created_at or now
+        updated = now
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, title, agent_name, model_spec, sandbox_type,
+                    workspace_root, permission_mode, auto_approve, max_steps,
+                    context_window, max_context_tokens, compaction_target_tokens,
+                    trace_summaries, turns, input_tokens, output_tokens,
+                    cache_read_tokens, requests, compactions, context_tokens,
+                    status, conversation_json, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                ON CONFLICT(session_id) DO UPDATE SET
+                    title = excluded.title,
+                    agent_name = excluded.agent_name,
+                    model_spec = excluded.model_spec,
+                    sandbox_type = excluded.sandbox_type,
+                    workspace_root = excluded.workspace_root,
+                    permission_mode = excluded.permission_mode,
+                    auto_approve = excluded.auto_approve,
+                    max_steps = excluded.max_steps,
+                    context_window = excluded.context_window,
+                    max_context_tokens = excluded.max_context_tokens,
+                    compaction_target_tokens = excluded.compaction_target_tokens,
+                    trace_summaries = excluded.trace_summaries,
+                    turns = excluded.turns,
+                    input_tokens = excluded.input_tokens,
+                    output_tokens = excluded.output_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    requests = excluded.requests,
+                    compactions = excluded.compactions,
+                    context_tokens = excluded.context_tokens,
+                    status = excluded.status,
+                    conversation_json = excluded.conversation_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    record.session_id,
+                    record.title,
+                    record.agent_name,
+                    record.model_spec,
+                    record.sandbox_type,
+                    record.workspace_root,
+                    record.permission_mode,
+                    int(record.auto_approve),
+                    record.max_steps,
+                    record.context_window,
+                    record.max_context_tokens,
+                    record.compaction_target_tokens,
+                    int(record.trace_summaries),
+                    record.turns,
+                    record.input_tokens,
+                    record.output_tokens,
+                    record.cache_read_tokens,
+                    record.requests,
+                    record.compactions,
+                    record.context_tokens,
+                    record.status,
+                    record.conversation_json,
+                    created,
+                    updated,
+                ),
+            )
+
+    def get_session(self, session_id: str) -> StoredSession | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            return self._row_to_stored(row) if row is not None else None
+
+    def list_sessions(self) -> list[StoredSession]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sessions ORDER BY created_at ASC, rowid ASC"
+            ).fetchall()
+            return [self._row_to_stored(r) for r in rows]
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM sessions WHERE session_id = ?", (session_id,)
+            )
+            return cur.rowcount > 0
+
+    def append_event(
+        self,
+        session_id: str,
+        event: dict[str, Any],
+        *,
+        max_events: int = DEFAULT_MAX_STORED_EVENTS,
+    ) -> None:
+        payload = json.dumps(event, ensure_ascii=False)
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS s FROM session_events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            next_seq = (int(row["s"]) if row is not None else 0) + 1
+            conn.execute(
+                """
+                INSERT INTO session_events (session_id, seq, event_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (session_id, next_seq, payload, now),
+            )
+            if max_events > 0:
+                conn.execute(
+                    """
+                    DELETE FROM session_events
+                    WHERE session_id = ?
+                      AND id NOT IN (
+                          SELECT id FROM session_events
+                          WHERE session_id = ?
+                          ORDER BY seq DESC, id DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (session_id, session_id, max_events),
+                )
+
+    def load_events(self, session_id: str) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_json FROM session_events
+                WHERE session_id = ?
+                ORDER BY seq ASC, id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    parsed = json.loads(str(r["event_json"]))
+                    if isinstance(parsed, dict):
+                        result.append(parsed)
+                except json.JSONDecodeError:
+                    continue
+            return result
+
+    def clear_events(self, session_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM session_events WHERE session_id = ?", (session_id,)
+            )
+
+    def replace_events(self, session_id: str, events: list[dict[str, Any]]) -> None:
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM session_events WHERE session_id = ?", (session_id,)
+            )
+            conn.executemany(
+                """
+                INSERT INTO session_events (session_id, seq, event_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                [
+                    (session_id, idx, json.dumps(ev, ensure_ascii=False), now)
+                    for idx, ev in enumerate(events, start=1)
+                ],
+            )
+
+    def save_conversation(self, session_id: str, messages: list[ModelMessage]) -> None:
+        raw = serialize_messages(messages)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET conversation_json = ?, updated_at = ? WHERE session_id = ?",
+                (raw, _utc_now(), session_id),
+            )
+
+    def load_conversation(self, session_id: str) -> list[ModelMessage]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT conversation_json FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return []
+            return deserialize_messages(str(row["conversation_json"]))
