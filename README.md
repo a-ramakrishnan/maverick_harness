@@ -138,6 +138,8 @@ npm run dev
 
 > **Security defaults:** `--serve` enforces loopback-only `Host` headers, exact CORS origins, Bearer authentication on all `/api/*` routes, and disables API-driven `auto_approve` / `allow_session` / shell eval `verify_command` unless you explicitly pass `--allow-api-auto-approve`. The signed-in URL puts the token in the `#token=...` fragment (never sent to the server) and the UI clears it from the address bar on load.
 
+> **Per-thread git worktrees (`use_worktree`):** Enable the **Worktree (new)** toggle in the Web UI (or pass `use_worktree: true` to `POST /api/sessions`) to isolate a thread in its own linked checkout under `~/.maverick/worktrees/<session_id>` on branch `mel/<session_id>` so parallel sessions never overwrite each other or the main working tree. Git records linked worktrees inside your main repository's `.git/worktrees/` directory; deleting a session removes its worktree only when clean (dirty worktrees are refused with HTTP `409`, never force-removed).
+
 > **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
 
 ### 3. Using Mel with T3 Code (ACP)

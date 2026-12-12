@@ -24,6 +24,16 @@ from maverick_harness.vcs.diffs import (
     parse_unified_diff,
     resolve_branch_base,
 )
+from maverick_harness.vcs.worktree import (
+    DirtyWorktreeError,
+    WorktreeError,
+    WorktreeInfo,
+    create_session_worktree,
+    default_worktrees_dir,
+    is_worktree_dirty,
+    remove_session_worktree,
+    validate_branch_name,
+)
 
 __all__ = [
     "CHECKPOINT_REF_PREFIX",
@@ -34,18 +44,26 @@ __all__ = [
     "DiffHunk",
     "DiffLine",
     "DiffScope",
+    "DirtyWorktreeError",
     "FileDiff",
     "OutsideChangesError",
     "RevertResult",
     "SessionDiff",
+    "WorktreeError",
+    "WorktreeInfo",
     "compute_session_diff",
     "create_checkpoint",
+    "create_session_worktree",
+    "default_worktrees_dir",
     "delete_session_checkpoints",
     "git_repo_root",
     "has_outside_changes",
     "is_git_repo",
+    "is_worktree_dirty",
     "list_checkpoints",
     "parse_unified_diff",
+    "remove_session_worktree",
     "resolve_branch_base",
     "revert_to_checkpoint",
+    "validate_branch_name",
 ]

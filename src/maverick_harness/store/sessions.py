@@ -26,7 +26,7 @@ from maverick_harness.permissions.policy import (
     PermissionMode,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_MAX_STORED_EVENTS = 500
 
 
@@ -63,6 +63,9 @@ class StoredSession:
     model_spec: str
     sandbox_type: Literal["local", "docker"]
     workspace_root: str
+    worktree_path: str = ""
+    worktree_repo_root: str = ""
+    worktree_branch: str = ""
     permission_mode: PermissionMode = "supervised"
     auto_approve: bool = False
     max_steps: int | None = None
@@ -167,9 +170,29 @@ def _migrate_v2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v3(conn: sqlite3.Connection) -> None:
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "worktree_path" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''"
+        )
+    if "worktree_repo_root" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN worktree_repo_root TEXT NOT NULL DEFAULT ''"
+        )
+    if "worktree_branch" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN worktree_branch TEXT NOT NULL DEFAULT ''"
+        )
+
+
 _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
+    (3, _migrate_v3),
 ]
 
 
@@ -269,6 +292,9 @@ class SessionStore:
             model_spec=str(row["model_spec"]),
             sandbox_type=sandbox,
             workspace_root=str(row["workspace_root"]),
+            worktree_path=str(row["worktree_path"]),
+            worktree_repo_root=str(row["worktree_repo_root"]),
+            worktree_branch=str(row["worktree_branch"]),
             permission_mode=perm_mode,
             auto_approve=perm_mode == "full_access",
             max_steps=row["max_steps"],
@@ -298,13 +324,14 @@ class SessionStore:
                 """
                 INSERT INTO sessions (
                     session_id, title, agent_name, model_spec, sandbox_type,
-                    workspace_root, permission_mode, auto_approve, max_steps,
+                    workspace_root, worktree_path, worktree_repo_root, worktree_branch,
+                    permission_mode, auto_approve, max_steps,
                     context_window, max_context_tokens, compaction_target_tokens,
                     trace_summaries, turns, input_tokens, output_tokens,
                     cache_read_tokens, requests, compactions, context_tokens,
                     status, conversation_json, created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     title = excluded.title,
@@ -312,6 +339,9 @@ class SessionStore:
                     model_spec = excluded.model_spec,
                     sandbox_type = excluded.sandbox_type,
                     workspace_root = excluded.workspace_root,
+                    worktree_path = excluded.worktree_path,
+                    worktree_repo_root = excluded.worktree_repo_root,
+                    worktree_branch = excluded.worktree_branch,
                     permission_mode = excluded.permission_mode,
                     auto_approve = excluded.auto_approve,
                     max_steps = excluded.max_steps,
@@ -337,6 +367,9 @@ class SessionStore:
                     record.model_spec,
                     record.sandbox_type,
                     record.workspace_root,
+                    record.worktree_path,
+                    record.worktree_repo_root,
+                    record.worktree_branch,
                     record.permission_mode,
                     int(record.auto_approve),
                     record.max_steps,

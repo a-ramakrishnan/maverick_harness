@@ -66,7 +66,7 @@ def test_session_store_permissions_schema_version_and_idempotency(
         rows = conn.execute(
             "SELECT version FROM schema_version ORDER BY version ASC"
         ).fetchall()
-    assert rows == [(1,), (2,)]
+    assert rows == [(1,), (2,), (3,)]
 
 
 def test_session_store_event_cap_replace_and_cascade_delete(tmp_path: Path) -> None:
