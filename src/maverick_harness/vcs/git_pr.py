@@ -522,37 +522,39 @@ def create_pull_request(
     draft: bool = False,
 ) -> PullRequestResult:
     """Create a GitHub pull request using the ``gh`` CLI via argument lists."""
-    clean_title = title.strip()
-    if not clean_title:
+    clean_title = title.strip().replace("\r", " ").replace("\n", " ")
+    if not clean_title or "\x00" in clean_title:
         raise GitPrError("Pull request title must not be empty.")
+    if "\x00" in body:
+        raise GitPrError("Pull request body contains invalid NUL bytes.")
 
     repo_root = git_repo_root(workspace_root)
     if repo_root is None:
         raise GitPrError(f"Workspace '{workspace_root}' is not a git repository.")
 
-    gh_bin = shutil.which("gh")
-    if gh_bin is None:
+    if shutil.which("gh") is None:
         raise GitPrError("GitHub CLI 'gh' is not installed or not on PATH.")
 
-    cmd = [gh_bin, "pr", "create", "--title", clean_title, "--body", body]
+    gh_args: list[str] = ["pr", "create", "--title", clean_title, "--body", body]
     clean_base = ""
     if base is not None and base.strip():
         clean_base = validate_branch_name(base.strip())
-        cmd.extend(["--base", clean_base])
+        gh_args.extend(["--base", clean_base])
     clean_head = ""
     if head is not None and head.strip():
         clean_head = validate_branch_name(head.strip())
-        cmd.extend(["--head", clean_head])
+        gh_args.extend(["--head", clean_head])
     if draft:
-        cmd.append("--draft")
+        gh_args.append("--draft")
 
     proc = subprocess.run(
-        cmd,
+        ["gh", *gh_args],
         cwd=str(repo_root),
         env=os.environ.copy(),
         capture_output=True,
         text=True,
         timeout=_GH_TIMEOUT_SECONDS,
+        shell=False,
         check=False,
     )
     if proc.returncode != 0:
