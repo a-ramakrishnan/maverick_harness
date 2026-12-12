@@ -152,6 +152,56 @@ export interface SessionDiff {
   raw_diff: string;
 }
 
+export interface GitStatusSummary {
+  is_git_repo: boolean;
+  branch: string;
+  base_branch: string;
+  has_changes: boolean;
+  changed_files: string[];
+  ahead_commits: number;
+  gh_available: boolean;
+}
+
+export interface DraftFileEntry {
+  path: string;
+  status: string;
+  selected: boolean;
+}
+
+export interface CommitDraft {
+  message: string;
+  pr_title: string;
+  pr_body: string;
+  branch: string;
+  base_branch: string;
+  current_branch?: string;
+  files: string[];
+  file_entries?: DraftFileEntry[];
+  excluded_secrets?: string[];
+  source: string;
+}
+
+export interface CommitResult {
+  commit_sha: string;
+  branch: string;
+  message: string;
+  files_committed: string[];
+}
+
+export interface PushResult {
+  remote: string;
+  branch: string;
+  output: string;
+}
+
+export interface PullRequestResult {
+  url: string;
+  title: string;
+  base: string;
+  head: string;
+  output: string;
+}
+
 /** Token fields on events are treated as the usage of that step, not running totals. */
 export type HarnessEvent =
   | {
@@ -552,6 +602,60 @@ export const getSessionDiff = (id: string, scope: DiffScope): Promise<SessionDif
         raw_diff: "",
       })
     : http(`/api/sessions/${id}/diff?scope=${encodeURIComponent(scope)}`);
+
+export const getSessionGitStatus = (id: string): Promise<GitStatusSummary> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        is_git_repo: true,
+        branch: "main",
+        base_branch: "main",
+        has_changes: false,
+        changed_files: [],
+        ahead_commits: 0,
+        gh_available: false,
+      })
+    : http(`/api/sessions/${id}/git/status`);
+
+export const draftSessionCommit = (
+  id: string,
+  opts?: { use_model?: boolean },
+): Promise<CommitDraft> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        message: "chore: update workspace",
+        pr_title: "chore: update workspace",
+        pr_body: "## Summary\n\n- Demo draft\n",
+        branch: "mel/demo-changes",
+        base_branch: "main",
+        current_branch: "main",
+        files: [],
+        file_entries: [],
+        excluded_secrets: [],
+        source: "heuristic",
+      })
+    : post(`/api/sessions/${id}/git/draft-commit`, { use_model: opts?.use_model ?? true });
+
+export const commitSessionChanges = (
+  id: string,
+  req: { message: string; confirmed: boolean; paths: string[]; branch?: string },
+): Promise<CommitResult> => post(`/api/sessions/${id}/git/commit`, req);
+
+export const pushSessionBranch = (
+  id: string,
+  req: { confirmed: boolean; remote?: string; branch?: string; allow_base_push?: boolean },
+): Promise<PushResult> => post(`/api/sessions/${id}/git/push`, req);
+
+export const openSessionPr = (
+  id: string,
+  req: {
+    title: string;
+    body: string;
+    base?: string;
+    head?: string;
+    draft?: boolean;
+    confirmed: boolean;
+  },
+): Promise<PullRequestResult> => post(`/api/sessions/${id}/git/pr`, req);
 
 export const getWorkspaceContext = (): Promise<WorkspaceContext> =>
   USE_MOCK_DATA ? Promise.resolve(mock.WORKSPACE_CONTEXT) : http("/api/workspace");

@@ -203,4 +203,92 @@ describe("ChatView stale approval banner guard", () => {
     const promptBox = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
     expect(promptBox.value).toBe("src/app.py:10 — ");
   });
+
+  it("opens Git/PR confirmation dialog with editable draft and commits only on confirm", async () => {
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    vi.spyOn(api, "getSessionDiff").mockResolvedValue({
+      scope: "uncommitted",
+      is_git_repo: true,
+      base_ref: "HEAD",
+      truncated: false,
+      raw_diff: "",
+      files: [],
+    });
+    vi.spyOn(api, "getSessionGitStatus").mockResolvedValue({
+      is_git_repo: true,
+      branch: "feat/demo",
+      base_branch: "main",
+      has_changes: true,
+      changed_files: ["M app.py"],
+      ahead_commits: 0,
+      gh_available: true,
+    });
+    vi.spyOn(api, "draftSessionCommit").mockResolvedValue({
+      message: "feat: initial draft",
+      pr_title: "Initial draft PR",
+      pr_body: "## Summary\n- demo",
+      branch: "mel/sess-1-app",
+      current_branch: "main",
+      base_branch: "main",
+      files: ["app.py", "notes_wip.txt"],
+      file_entries: [
+        { path: "app.py", status: "modified", selected: true },
+        { path: "notes_wip.txt", status: "added", selected: false },
+      ],
+      excluded_secrets: [".env.local"],
+      source: "model",
+    });
+    const commitSpy = vi.spyOn(api, "commitSessionChanges").mockResolvedValue({
+      commit_sha: "abc12345deadbeef",
+      branch: "mel/sess-1-app",
+      message: "feat: user edited",
+      files_committed: ["app.py"],
+    });
+
+    mockState = {
+      sessions: [makeSession("idle")],
+      events: { "sess-1": [] },
+      sandbox: "local",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Changes/i }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Commit or open PR" })).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Commit or open PR" }));
+
+    const msgInput = (await screen.findByLabelText("Commit message")) as HTMLInputElement;
+    expect(msgInput.value).toBe("feat: initial draft");
+    expect(commitSpy).not.toHaveBeenCalled();
+
+    // Session file is checked by default; unrelated file is unchecked; secret notice shown
+    const appBox = screen.getByLabelText("Include app.py") as HTMLInputElement;
+    const notesBox = screen.getByLabelText("Include notes_wip.txt") as HTMLInputElement;
+    expect(appBox.checked).toBe(true);
+    expect(notesBox.checked).toBe(false);
+    expect(screen.getByText(/\.env\.local/)).toBeInTheDocument();
+
+    fireEvent.change(msgInput, { target: { value: "feat: user edited" } });
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Commit/i }));
+
+    await waitFor(() =>
+      expect(commitSpy).toHaveBeenCalledWith("sess-1", {
+        message: "feat: user edited",
+        branch: "mel/sess-1-app",
+        paths: ["app.py"],
+        confirmed: true,
+      }),
+    );
+  });
 });

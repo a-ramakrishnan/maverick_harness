@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from pydantic_ai import Agent as PydanticAgent
 
 from maverick_harness.agent.factory import (
     DEFAULT_MODEL,
@@ -59,6 +60,15 @@ from maverick_harness.vcs.checkpoints import (
     revert_to_checkpoint,
 )
 from maverick_harness.vcs.diffs import DiffScope, compute_session_diff
+from maverick_harness.vcs.git_pr import (
+    GitPrError,
+    ProtectedBranchError,
+    build_draft_context,
+    commit_changes,
+    create_pull_request,
+    get_git_status_summary,
+    push_branch,
+)
 from maverick_harness.vcs.worktree import (
     DirtyWorktreeError,
     WorktreeError,
@@ -127,6 +137,33 @@ class ApprovalDecisionRequest(BaseModel):
 
 class RevertRequest(BaseModel):
     force: bool = False
+
+
+class DraftCommitRequest(BaseModel):
+    use_model: bool = True
+
+
+class GitCommitRequest(BaseModel):
+    message: str
+    confirmed: bool = False
+    branch: str | None = None
+    paths: list[str] = []
+
+
+class GitPushRequest(BaseModel):
+    confirmed: bool = False
+    remote: str = "origin"
+    branch: str | None = None
+    allow_base_push: bool = False
+
+
+class GitPrRequest(BaseModel):
+    title: str
+    body: str = ""
+    base: str | None = None
+    head: str | None = None
+    draft: bool = False
+    confirmed: bool = False
 
 
 class ProviderSettingsUpdate(BaseModel):
@@ -1004,6 +1041,152 @@ def create_app(
         except (CheckpointError, ValueError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return diff.to_dict()
+
+    def _session_workspace_path(session_id: str) -> Path:
+        live = sessions.get(session_id)
+        if live is not None:
+            ws_root = live.workspace_root
+        else:
+            stored = store.get_session(session_id)
+            if stored is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Session '{session_id}' not found."
+                )
+            ws_root = Path(stored.workspace_root)
+        if not ws_root.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Workspace directory no longer exists: {ws_root}",
+            )
+        return ws_root
+
+    @app.get("/api/sessions/{session_id}/git/status")
+    async def session_git_status(session_id: str) -> dict[str, Any]:
+        ws_root = _session_workspace_path(session_id)
+        return get_git_status_summary(ws_root).to_dict()
+
+    @app.post("/api/sessions/{session_id}/git/draft-commit")
+    async def draft_session_commit(
+        session_id: str,
+        req: DraftCommitRequest | None = None,
+    ) -> dict[str, Any]:
+        ws_root = _session_workspace_path(session_id)
+        try:
+            draft, snippet = build_draft_context(ws_root, session_id)
+        except (GitPrError, CheckpointError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        use_model = True if req is None else req.use_model
+        if use_model and snippet:
+            live = sessions.get(session_id)
+            if live is not None:
+                selected_files = [e.path for e in draft.file_entries if e.selected]
+                prompt_files = selected_files or draft.files
+                try:
+                    drafter = PydanticAgent(
+                        live.runner.agent.model,
+                        instructions=(
+                            "Given a git diff, respond with ONLY valid JSON having keys "
+                            '"message" (single concise conventional commit subject line), '
+                            '"pr_title" (concise PR title), and '
+                            '"pr_body" (brief markdown bullet summary). No markdown fences.'
+                        ),
+                    )
+                    res = await asyncio.wait_for(
+                        drafter.run(
+                            f"Changed files: {', '.join(prompt_files[:20])}\n\nDiff:\n{snippet}"
+                        ),
+                        timeout=15.0,
+                    )
+                    raw_text = str(res.output).strip()
+                    if raw_text.startswith("```"):
+                        raw_text = raw_text.strip("`").lstrip("json").strip()
+                    parsed = json.loads(raw_text)
+                    if isinstance(parsed, dict):
+                        msg = str(parsed.get("message", "")).strip()
+                        title = str(parsed.get("pr_title", "")).strip()
+                        body = str(parsed.get("pr_body", "")).strip()
+                        if msg:
+                            draft.message = msg
+                            draft.pr_title = title or msg
+                            if body:
+                                draft.pr_body = body
+                            draft.source = "model"
+                except Exception:  # noqa: BLE001
+                    # Gracefully fall back to deterministic heuristic draft
+                    draft.source = "heuristic"
+        return draft.to_dict()
+
+    @app.post("/api/sessions/{session_id}/git/commit")
+    async def commit_session_changes(
+        session_id: str, req: GitCommitRequest
+    ) -> dict[str, Any]:
+        ws_root = _session_workspace_path(session_id)
+        live = sessions.get(session_id)
+        if live is not None and live.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot commit while a turn is running.",
+            )
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit confirmation (confirmed=true) is required before committing.",
+            )
+        try:
+            res = commit_changes(
+                ws_root,
+                req.message,
+                paths=req.paths,
+                branch=req.branch,
+            )
+        except (GitPrError, CheckpointError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return res.to_dict()
+
+    @app.post("/api/sessions/{session_id}/git/push")
+    async def push_session_branch(
+        session_id: str, req: GitPushRequest
+    ) -> dict[str, Any]:
+        ws_root = _session_workspace_path(session_id)
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit confirmation (confirmed=true) is required before pushing.",
+            )
+        try:
+            res = push_branch(
+                ws_root,
+                remote=req.remote,
+                branch=req.branch,
+                allow_base_push=req.allow_base_push,
+            )
+        except ProtectedBranchError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        except (GitPrError, CheckpointError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return res.to_dict()
+
+    @app.post("/api/sessions/{session_id}/git/pr")
+    async def open_session_pr(session_id: str, req: GitPrRequest) -> dict[str, Any]:
+        ws_root = _session_workspace_path(session_id)
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Explicit confirmation (confirmed=true) is required before creating a pull request.",
+            )
+        try:
+            res = create_pull_request(
+                ws_root,
+                title=req.title,
+                body=req.body,
+                base=req.base,
+                head=req.head,
+                draft=req.draft,
+            )
+        except (GitPrError, CheckpointError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return res.to_dict()
 
     @app.post("/api/sessions/{session_id}/revert/{turn}")
     async def revert_session_turn(
