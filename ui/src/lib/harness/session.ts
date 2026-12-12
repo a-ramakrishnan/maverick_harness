@@ -11,7 +11,12 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
     case "ApprovalResolved":
       return { ...info, status: "running" };
     case "TurnStopped":
-      return { ...info, status: "idle" };
+      return {
+        ...info,
+        status: ev.reason === "steered" ? "running" : "idle",
+      };
+    case "QueueUpdated":
+      return { ...info, queued_prompts: ev.queued };
     case "ModelSwitched":
       return { ...info, model_spec: ev.model_spec };
     case "ContextCompacted":
@@ -27,7 +32,9 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
         ...info,
         status:
           ev.event_type === "AssistantReply"
-            ? "idle"
+            ? (info.queued_prompts?.length ?? 0) > 0
+              ? "running"
+              : "idle"
             : ev.event_type === "RunError"
               ? "error"
               : info.status,

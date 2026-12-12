@@ -11,7 +11,14 @@ from pydantic_ai import (
     UsageLimits,
 )
 from pydantic_ai.exceptions import ContentFilterError
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.usage import RunUsage
 
 from maverick_harness.agent.loop import CodingAgent
@@ -47,6 +54,77 @@ from maverick_harness.harness.events import (
 )
 
 MAX_IDENTICAL_TOOL_CALLS = 3
+
+
+def repair_dangling_tool_calls(
+    messages: list[ModelMessage],
+    *,
+    completed_returns: dict[str, ToolReturnPart] | None = None,
+    cancel_message: str = "Cancelled by user.",
+) -> list[ModelMessage]:
+    """Ensure every ToolCallPart in any ModelResponse has a matching ToolReturnPart."""
+    repaired: list[ModelMessage] = []
+    idx = 0
+    total = len(messages)
+    while idx < total:
+        msg = messages[idx]
+        if isinstance(msg, ModelResponse):
+            tool_calls = [p for p in msg.parts if isinstance(p, ToolCallPart)]
+            repaired.append(msg)
+            if tool_calls:
+                next_msg = messages[idx + 1] if idx + 1 < total else None
+                if isinstance(next_msg, ModelRequest):
+                    answered_ids = {
+                        p.tool_call_id
+                        for p in next_msg.parts
+                        if isinstance(p, (ToolReturnPart, RetryPromptPart))
+                        and p.tool_call_id
+                    }
+                    missing: list[ToolReturnPart] = []
+                    for call in tool_calls:
+                        if call.tool_call_id not in answered_ids:
+                            if (
+                                completed_returns
+                                and call.tool_call_id in completed_returns
+                            ):
+                                missing.append(completed_returns[call.tool_call_id])
+                            else:
+                                missing.append(
+                                    ToolReturnPart(
+                                        tool_name=call.tool_name,
+                                        content=cancel_message,
+                                        tool_call_id=call.tool_call_id,
+                                        outcome="interrupted",
+                                    )
+                                )
+                    if missing:
+                        repaired.append(ModelRequest(parts=[*next_msg.parts, *missing]))
+                    else:
+                        repaired.append(next_msg)
+                    idx += 2
+                    continue
+                synthesized = [
+                    (
+                        completed_returns[call.tool_call_id]
+                        if completed_returns and call.tool_call_id in completed_returns
+                        else ToolReturnPart(
+                            tool_name=call.tool_name,
+                            content=cancel_message,
+                            tool_call_id=call.tool_call_id,
+                            outcome="interrupted",
+                        )
+                    )
+                    for call in tool_calls
+                ]
+                repaired.append(ModelRequest(parts=synthesized))
+            idx += 1
+            continue
+        if isinstance(msg, ModelRequest) and not msg.parts:
+            idx += 1
+            continue
+        repaired.append(msg)
+        idx += 1
+    return repaired
 
 
 class _ContextLimitExceeded(Exception):
@@ -231,6 +309,12 @@ class HarnessRunner:
                 )
                 yield RulePinned(rules=new_pins, dropped=dropped)
 
+            # Repair any dangling tool calls left over from an interrupted turn
+            if self.agent.message_history:
+                self.agent.message_history = repair_dangling_tool_calls(
+                    self.agent.message_history
+                )
+
             # Between-turn compaction pass before starting the model loop
             try:
                 if self.agent.message_history:
@@ -243,6 +327,10 @@ class HarnessRunner:
             except _ContextLimitExceeded as e:
                 yield RunError(message=str(e))
                 return
+
+            pre_turn_history = list(self.agent.message_history)
+            pre_turn_len = len(pre_turn_history)
+            completed_returns: dict[str, ToolReturnPart] = {}
 
             def _mid_turn_processor(
                 messages: list[ModelMessage],
@@ -270,91 +358,109 @@ class HarnessRunner:
                     usage_limits=limits,
                     usage=run_usage,
                 ) as run:
-                    async for node in run:
-                        while pending_compactions:
-                            yield pending_compactions.pop(0)
-                        while self.agent.subagent_compactions:
-                            yield self.agent.subagent_compactions.pop(0)
-                        if Agent.is_call_tools_node(node):
-                            async with node.stream(run.ctx) as stream:
-                                async for event in stream:
-                                    if isinstance(event, FunctionToolCallEvent):
-                                        sig = (
-                                            event.part.tool_name,
-                                            event.part.args_as_json_str(),
-                                        )
-                                        recent_calls.append(sig)
-                                        if (
-                                            len(recent_calls)
-                                            >= MAX_IDENTICAL_TOOL_CALLS
-                                            and len(
-                                                set(
-                                                    recent_calls[
-                                                        -MAX_IDENTICAL_TOOL_CALLS:
-                                                    ]
-                                                )
+                    try:
+                        async for node in run:
+                            while pending_compactions:
+                                yield pending_compactions.pop(0)
+                            while self.agent.subagent_compactions:
+                                yield self.agent.subagent_compactions.pop(0)
+                            if Agent.is_call_tools_node(node):
+                                async with node.stream(run.ctx) as stream:
+                                    async for event in stream:
+                                        if isinstance(event, FunctionToolCallEvent):
+                                            sig = (
+                                                event.part.tool_name,
+                                                event.part.args_as_json_str(),
                                             )
-                                            == 1
-                                        ):
+                                            recent_calls.append(sig)
+                                            if (
+                                                len(recent_calls)
+                                                >= MAX_IDENTICAL_TOOL_CALLS
+                                                and len(
+                                                    set(
+                                                        recent_calls[
+                                                            -MAX_IDENTICAL_TOOL_CALLS:
+                                                        ]
+                                                    )
+                                                )
+                                                == 1
+                                            ):
+                                                in_t, out_t, cache_t, reqs = (
+                                                    self._total_usage(run_usage)
+                                                )
+                                                yield RunError(
+                                                    message=(
+                                                        f"Doom-loop detected: '{sig[0]}' was called "
+                                                        f"{MAX_IDENTICAL_TOOL_CALLS} times in a row with "
+                                                        "identical arguments."
+                                                    ),
+                                                    input_tokens=in_t,
+                                                    output_tokens=out_t,
+                                                    cache_read_tokens=cache_t,
+                                                    requests=reqs,
+                                                )
+                                                return
+
+                                            yield ToolCallStarted(
+                                                tool_name=sig[0],
+                                                args=sig[1],
+                                                tool_call_id=getattr(
+                                                    event.part, "tool_call_id", ""
+                                                )
+                                                or "",
+                                            )
+                                        elif isinstance(event, FunctionToolResultEvent):
+                                            if isinstance(event.part, ToolReturnPart):
+                                                completed_returns[
+                                                    event.part.tool_call_id
+                                                ] = event.part
+                                            content = str(event.part.content)
+                                            preview = (
+                                                content[:200] + "..."
+                                                if len(content) > 200
+                                                else content
+                                            )
                                             in_t, out_t, cache_t, reqs = (
                                                 self._total_usage(run_usage)
                                             )
-                                            yield RunError(
-                                                message=(
-                                                    f"Doom-loop detected: '{sig[0]}' was called "
-                                                    f"{MAX_IDENTICAL_TOOL_CALLS} times in a row with "
-                                                    "identical arguments."
+                                            yield ToolCallFinished(
+                                                tool_name=event.part.tool_name,
+                                                output_preview=preview,
+                                                full_output=(
+                                                    content
+                                                    if event.part.tool_name
+                                                    == "delegate_task"
+                                                    else None
+                                                ),
+                                                tool_call_id=getattr(
+                                                    event.part, "tool_call_id", ""
+                                                )
+                                                or "",
+                                                is_error=content.startswith(
+                                                    (
+                                                        "Error:",
+                                                        "Permission denied",
+                                                        "Denied:",
+                                                    )
                                                 ),
                                                 input_tokens=in_t,
                                                 output_tokens=out_t,
                                                 cache_read_tokens=cache_t,
                                                 requests=reqs,
                                             )
-                                            return
-
-                                        yield ToolCallStarted(
-                                            tool_name=sig[0],
-                                            args=sig[1],
-                                            tool_call_id=getattr(
-                                                event.part, "tool_call_id", ""
-                                            )
-                                            or "",
-                                        )
-                                    elif isinstance(event, FunctionToolResultEvent):
-                                        content = str(event.part.content)
-                                        preview = (
-                                            content[:200] + "..."
-                                            if len(content) > 200
-                                            else content
-                                        )
-                                        in_t, out_t, cache_t, reqs = self._total_usage(
-                                            run_usage
-                                        )
-                                        yield ToolCallFinished(
-                                            tool_name=event.part.tool_name,
-                                            output_preview=preview,
-                                            full_output=(
-                                                content
-                                                if event.part.tool_name
-                                                == "delegate_task"
-                                                else None
-                                            ),
-                                            tool_call_id=getattr(
-                                                event.part, "tool_call_id", ""
-                                            )
-                                            or "",
-                                            is_error=content.startswith(
-                                                (
-                                                    "Error:",
-                                                    "Permission denied",
-                                                    "Denied:",
-                                                )
-                                            ),
-                                            input_tokens=in_t,
-                                            output_tokens=out_t,
-                                            cache_read_tokens=cache_t,
-                                            requests=reqs,
-                                        )
+                    except asyncio.CancelledError:
+                        self.agent.sandbox.cancel_running()
+                        partial = run.all_messages()
+                        if any(
+                            isinstance(m, ModelResponse) for m in partial[pre_turn_len:]
+                        ):
+                            self.agent.message_history = repair_dangling_tool_calls(
+                                partial,
+                                completed_returns=completed_returns,
+                            )
+                        else:
+                            self.agent.message_history = pre_turn_history
+                        raise
 
                 while pending_compactions:
                     yield pending_compactions.pop(0)

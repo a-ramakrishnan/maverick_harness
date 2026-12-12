@@ -39,7 +39,10 @@ class LocalSandbox:
         self.allow_outside_workspace = allow_outside_workspace
         self.persistent = persistent
         self._proc: subprocess.Popen[bytes] | None = None
+        self._active_proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._cancelled = False
         self._was_restarted = False
 
     def _resolve_workdir(self, workdir: str) -> Path | str:
@@ -57,7 +60,7 @@ class LocalSandbox:
             return self._proc
         shell = shutil.which("bash") or "/bin/sh"
         argv = [shell, "--norc", "--noprofile"] if shell.endswith("bash") else [shell]
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -65,22 +68,33 @@ class LocalSandbox:
             cwd=self.workspace_root,
             start_new_session=True,
         )
-        return self._proc
+        with self._proc_lock:
+            self._proc = proc
+        return proc
 
-    def _kill_shell(self, *, mark_restarted: bool = False) -> None:
-        proc = self._proc
-        self._proc = None
-        if mark_restarted:
-            self._was_restarted = True
-        if proc is None:
-            return
+    def _kill_process_group(
+        self, proc: subprocess.Popen[bytes] | subprocess.Popen[str]
+    ) -> None:
         try:
             if proc.poll() is None:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except ProcessLookupError:
             pass
         except OSError:
-            proc.kill()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _kill_shell(self, *, mark_restarted: bool = False) -> None:
+        with self._proc_lock:
+            proc = self._proc
+            self._proc = None
+        if mark_restarted:
+            self._was_restarted = True
+        if proc is None:
+            return
+        self._kill_process_group(proc)
         for pipe in (proc.stdin, proc.stdout):
             if pipe is not None:
                 try:
@@ -91,6 +105,25 @@ class LocalSandbox:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             pass
+
+    def cancel_running(self) -> bool:
+        """Kill any currently running shell process group immediately."""
+        killed = False
+        with self._proc_lock:
+            active = self._active_proc
+            persistent_proc = self._proc
+            if active is not None and active.poll() is None:
+                self._cancelled = True
+                killed = True
+            if persistent_proc is not None and persistent_proc.poll() is None:
+                self._cancelled = True
+                self._was_restarted = True
+                killed = True
+        if active is not None and active.poll() is None:
+            self._kill_process_group(active)
+        if persistent_proc is not None and persistent_proc.poll() is None:
+            self._kill_process_group(persistent_proc)
+        return killed
 
     def _run_persistent(
         self,
@@ -111,6 +144,8 @@ class LocalSandbox:
                 restarted_prefix = f"{RESTART_NOTICE}\n"
                 self._was_restarted = False
 
+            with self._proc_lock:
+                self._cancelled = False
             proc = self._ensure_shell()
             assert proc.stdin is not None and proc.stdout is not None
 
@@ -162,6 +197,9 @@ class LocalSandbox:
                     chunk = os.read(out_fd, 65536)
                     if not chunk:
                         rc = proc.wait(timeout=2)
+                        with self._proc_lock:
+                            was_cancelled = self._cancelled
+                            self._cancelled = False
                         self._kill_shell(mark_restarted=True)
                         stderr_text = (
                             err_path.read_text(
@@ -170,6 +208,12 @@ class LocalSandbox:
                             if err_path.exists()
                             else ""
                         )
+                        if was_cancelled:
+                            return CommandResult(
+                                exit_code=137,
+                                stdout=buf.decode("utf-8", errors="replace").strip(),
+                                stderr="Command cancelled by user.",
+                            )
                         return CommandResult(
                             exit_code=rc,
                             stdout=buf.decode("utf-8", errors="replace").strip(),
@@ -220,22 +264,42 @@ class LocalSandbox:
         if isinstance(cwd, str):
             return CommandResult(exit_code=1, stderr=cwd)
 
+        proc: subprocess.Popen[str] | None = None
         try:
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 command,
                 shell=True,
                 cwd=cwd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout_seconds,
-                check=False,
+                start_new_session=True,
             )
+            with self._proc_lock:
+                self._cancelled = False
+                self._active_proc = proc
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            with self._proc_lock:
+                was_cancelled = self._cancelled
+                self._cancelled = False
+            if was_cancelled:
+                return CommandResult(
+                    exit_code=137,
+                    stdout=stdout.strip(),
+                    stderr="Command cancelled by user.",
+                )
             return CommandResult(
-                exit_code=result.returncode,
-                stdout=result.stdout.strip(),
-                stderr=result.stderr.strip(),
+                exit_code=proc.returncode,
+                stdout=stdout.strip(),
+                stderr=stderr.strip(),
             )
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                self._kill_process_group(proc)
+                try:
+                    proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
             return CommandResult(
                 exit_code=124,
                 stderr=f"Error: command timed out after {timeout_seconds}s: {command}",
@@ -243,8 +307,14 @@ class LocalSandbox:
             )
         except (OSError, ValueError) as e:
             return CommandResult(exit_code=1, stderr=f"Error executing command: {e}")
+        finally:
+            if proc is not None:
+                with self._proc_lock:
+                    if self._active_proc is proc:
+                        self._active_proc = None
 
     def close(self) -> None:
-        """Terminate the persistent shell process group if active."""
+        """Terminate any running command and the persistent shell process group if active."""
+        self.cancel_running()
         with self._lock:
             self._kill_shell(mark_restarted=False)

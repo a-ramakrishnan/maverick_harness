@@ -7,6 +7,9 @@ import { Route } from "@/routes/index";
 import type { HarnessState } from "@/store/harness-store";
 
 let mockState: HarnessState;
+const mockQueuePrompt = vi.fn();
+const mockSteerPrompt = vi.fn();
+const mockRemoveQueued = vi.fn();
 
 const makeSession = (status: SessionInfo["status"]): SessionInfo => ({
   session_id: "sess-1",
@@ -43,6 +46,9 @@ const staleApprovalEvents = [
 vi.mock("@/store/harness-store", () => ({
   useHarnessStore: () => ({
     sendPrompt: vi.fn(),
+    queuePrompt: mockQueuePrompt,
+    steerPrompt: mockSteerPrompt,
+    removeQueued: mockRemoveQueued,
     stop: vi.fn(),
     decide: vi.fn(),
     setAgent: vi.fn(),
@@ -290,5 +296,58 @@ describe("ChatView stale approval banner guard", () => {
         confirmed: true,
       }),
     );
+  });
+
+  it("offers Queue and Steer actions while busy and lists queued messages", () => {
+    mockQueuePrompt.mockClear();
+    mockSteerPrompt.mockClear();
+    mockRemoveQueued.mockClear();
+
+    mockState = {
+      sessions: [
+        {
+          ...makeSession("running"),
+          queued_prompts: [
+            {
+              queue_id: "q1",
+              prompt: "Run tests next",
+              created_at: "2026-12-12T10:00:00.000Z",
+            },
+          ],
+        },
+      ],
+      events: { "sess-1": [] },
+      sandbox: "local",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    expect(screen.getByText("Run tests next")).toBeInTheDocument();
+    const promptBox = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+
+    // Queue a message
+    fireEvent.change(promptBox, { target: { value: "Follow up later" } });
+    fireEvent.click(screen.getByRole("button", { name: "Queue message" }));
+    expect(mockQueuePrompt).toHaveBeenCalledWith("sess-1", "Follow up later");
+    expect(promptBox.value).toBe("");
+
+    // Steer the running turn
+    fireEvent.change(promptBox, { target: { value: "Change direction now" } });
+    fireEvent.click(screen.getByRole("button", { name: "Steer turn" }));
+    expect(mockSteerPrompt).toHaveBeenCalledWith("sess-1", "Change direction now");
+    expect(promptBox.value).toBe("");
+
+    // Remove a queued message
+    fireEvent.click(screen.getByRole("button", { name: "Remove queued message 1" }));
+    expect(mockRemoveQueued).toHaveBeenCalledWith("sess-1", "q1");
   });
 });

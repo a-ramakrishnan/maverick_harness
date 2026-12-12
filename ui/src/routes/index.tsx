@@ -101,6 +101,18 @@ function ChatView() {
     setDraft("");
   };
 
+  const queue = () => {
+    if (!draft.trim()) return;
+    void store.queuePrompt(id, draft);
+    setDraft("");
+  };
+
+  const steer = () => {
+    if (!draft.trim()) return;
+    void store.steerPrompt(id, draft);
+    setDraft("");
+  };
+
   const commentOnLine = (filePath: string, lineNumber: number) => {
     setDrafts((prev) => {
       const cur = prev[id] ?? "";
@@ -188,7 +200,11 @@ function ChatView() {
                 value={draft}
                 onChange={setDraft}
                 onSend={send}
+                onQueue={queue}
+                onSteer={steer}
                 onStop={() => store.stop(id)}
+                queuedPrompts={session.queued_prompts}
+                onRemoveQueued={(qid) => void store.removeQueued(id, qid)}
                 busy={busy}
                 model={session.model_spec}
                 focusTick={focusTick}
