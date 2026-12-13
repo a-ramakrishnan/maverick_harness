@@ -15,6 +15,7 @@ from maverick_harness.agent.factory import (
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.commands import TUI_COMMANDS
 from maverick_harness.context.compaction import (
     estimate_tokens,
     extract_pinned_instructions,
@@ -32,30 +33,6 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import PermissionPolicy
-
-TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
-    ("/help", "Show all commands with examples", "/help"),
-    (
-        "/status",
-        "Show model, context usage, compactions, tokens, and trace path",
-        "/status",
-    ),
-    ("/models", "List available installed/configured models", "/models"),
-    (
-        "/model",
-        "List models or switch model while keeping history",
-        "/model ollama:qwen3.5:4b",
-    ),
-    (
-        "/agent",
-        "Switch active persona (build, plan, explore, reviewer)",
-        "/agent explore",
-    ),
-    ("/compact", "Manually compact conversation history now", "/compact"),
-    ("/clear", "Clear conversation history and session counters", "/clear"),
-    ("/exit", "Exit the session and print usage totals", "/exit"),
-    ("/quit", "Alias for /exit", "/quit"),
-)
 
 
 def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approver:

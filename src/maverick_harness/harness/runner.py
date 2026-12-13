@@ -15,7 +15,11 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    PartDeltaEvent,
+    PartStartEvent,
     RetryPromptPart,
+    TextPart,
+    TextPartDelta,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -44,6 +48,7 @@ from maverick_harness.context.compaction import (
 from maverick_harness.context.transcript import TextItem
 from maverick_harness.harness.events import (
     AssistantReply,
+    AssistantTextDelta,
     ContextCompacted,
     HarnessEvent,
     RulePinned,
@@ -54,6 +59,12 @@ from maverick_harness.harness.events import (
 )
 
 MAX_IDENTICAL_TOOL_CALLS = 3
+
+
+def _can_stream(model: Any) -> bool:
+    from pydantic_ai.models.function import FunctionModel
+
+    return not (isinstance(model, FunctionModel) and model.stream_function is None)
 
 
 def repair_dangling_tool_calls(
@@ -149,9 +160,11 @@ class HarnessRunner:
         max_context_tokens: int | None = None,
         context_window: int | None = None,
         compaction_target_tokens: int | None = None,
+        stream_text: bool = False,
     ) -> None:
         self._agent = agent
         self._lock = asyncio.Lock()
+        self.stream_text = stream_text
         if context_window is not None:
             self._agent.context_window = context_window
         if max_context_tokens is not None:
@@ -358,6 +371,7 @@ class HarnessRunner:
                     usage_limits=limits,
                     usage=run_usage,
                 ) as run:
+                    emitted_text = False
                     try:
                         async for node in run:
                             while pending_compactions:
@@ -448,6 +462,29 @@ class HarnessRunner:
                                                 cache_read_tokens=cache_t,
                                                 requests=reqs,
                                             )
+                            elif (
+                                self.stream_text
+                                and Agent.is_model_request_node(node)
+                                and _can_stream(self.agent.model)
+                            ):
+                                async with node.stream(run.ctx) as request_stream:
+                                    first_in_request = True
+                                    async for ev in request_stream:
+                                        text = ""
+                                        if isinstance(
+                                            ev, PartStartEvent
+                                        ) and isinstance(ev.part, TextPart):
+                                            text = ev.part.content
+                                        elif isinstance(
+                                            ev, PartDeltaEvent
+                                        ) and isinstance(ev.delta, TextPartDelta):
+                                            text = ev.delta.content_delta
+                                        if text:
+                                            if first_in_request and emitted_text:
+                                                text = "\n\n" + text
+                                            first_in_request = False
+                                            emitted_text = True
+                                            yield AssistantTextDelta(text=text)
                     except asyncio.CancelledError:
                         self.agent.sandbox.cancel_running()
                         partial = run.all_messages()

@@ -17,6 +17,7 @@ from pydantic_ai.messages import (
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -352,6 +353,7 @@ def test_mel_acp_subprocess_stdout_has_only_jsonrpc(tmp_path: Path) -> None:
             "acp",
             "--model",
             "openai:gpt-6.1-terra",
+            "--yes",
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -407,6 +409,7 @@ def test_mel_acp_subprocess_stdout_has_only_jsonrpc(tmp_path: Path) -> None:
     assert msg3["params"]["update"]["sessionUpdate"] == "available_commands_update"
 
     assert not (fresh_home / ".maverick" / "safety_notice_seen").exists()
+    assert "--yes/--auto-approve are ignored in ACP mode" in stderr_out
 
 
 def test_acp_denied_tools_report_failed_and_rejects_broad_cwd_and_runtime_errors(
@@ -860,7 +863,7 @@ def test_acp_reports_available_models_and_commands_and_handles_slash_commands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from maverick_harness.agent.factory import list_available_models
-    from maverick_harness.tui.app import TUI_COMMANDS
+    from maverick_harness.commands import TUI_COMMANDS
 
     ws = tmp_path / "ws_a3"
     ws.mkdir()
@@ -994,3 +997,550 @@ def test_acp_version_matches_pyproject() -> None:
         "version"
     ]
     assert mel_version() == expected
+
+
+def test_acp_server_does_not_import_tui() -> None:
+    code = (
+        "import sys, maverick_harness.acp.server as _; "
+        "print(any(m.startswith('prompt_toolkit') for m in sys.modules))"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == "False"
+
+
+def test_acp_streams_text_deltas_in_order_without_duplicating_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator
+
+    ws = tmp_path / "ws_stream"
+    ws.mkdir()
+
+    def _sync_fallback(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="Hello world")])
+
+    async def _stream_fn(_m: list[ModelMessage], _i: AgentInfo) -> AsyncIterator[str]:
+        for piece in ("Hel", "lo ", "world"):
+            yield piece
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(_sync_fallback, stream_function=_stream_fn),
+    )
+
+    async def _run() -> tuple[s.PromptResponse, list[Any]]:
+        agent = MelAcpAgent()
+        client = _RecordingClient()
+        client_conn, agent_conn = await _wire_acp_pair(agent, client)
+        try:
+            await client_conn.initialize(protocol_version=1)
+            sess = await client_conn.new_session(cwd=str(ws))
+            resp = await client_conn.prompt(
+                session_id=sess.session_id,
+                prompt=[s.TextContentBlock(type="text", text="say hello")],
+            )
+            return resp, [u for _sid, u in client.updates]
+        finally:
+            await client_conn.close()
+            await agent_conn.close()
+            agent.close_all()
+
+    resp, updates = asyncio.run(_run())
+    assert resp.stop_reason == "end_turn"
+    chunks = [
+        u.content.text
+        for u in updates
+        if isinstance(u, s.AgentMessageChunk)
+        and isinstance(u.content, s.TextContentBlock)
+    ]
+    assert chunks == ["Hel", "lo ", "world"]
+
+
+def test_acp_streams_blank_line_between_separate_model_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator
+
+    from pydantic_ai.models.function import DeltaToolCall, DeltaToolCalls
+
+    ws = tmp_path / "ws_stream_steps"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("hello", encoding="utf-8")
+
+    step = 0
+
+    def _sync_fallback(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="fallback")])
+
+    async def _stream_fn(
+        _m: list[ModelMessage], _i: AgentInfo
+    ) -> AsyncIterator[str | DeltaToolCalls]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            yield "Let me look "
+            yield "at the file."
+            yield {
+                0: DeltaToolCall(
+                    name="read_file",
+                    json_args='{"path": "hello.txt"}',
+                    tool_call_id="tc_stream_read",
+                )
+            }
+        else:
+            yield "The file says "
+            yield "hello."
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(_sync_fallback, stream_function=_stream_fn),
+    )
+
+    async def _run() -> tuple[s.PromptResponse, list[Any]]:
+        agent = MelAcpAgent()
+        client = _RecordingClient()
+        client_conn, agent_conn = await _wire_acp_pair(agent, client)
+        try:
+            await client_conn.initialize(protocol_version=1)
+            sess = await client_conn.new_session(cwd=str(ws))
+            resp = await client_conn.prompt(
+                session_id=sess.session_id,
+                prompt=[s.TextContentBlock(type="text", text="read hello.txt")],
+            )
+            return resp, [u for _sid, u in client.updates]
+        finally:
+            await client_conn.close()
+            await agent_conn.close()
+            agent.close_all()
+
+    resp, updates = asyncio.run(_run())
+    assert resp.stop_reason == "end_turn"
+    chunks = [
+        u.content.text
+        for u in updates
+        if isinstance(u, s.AgentMessageChunk)
+        and isinstance(u.content, s.TextContentBlock)
+    ]
+    assert "".join(chunks) == "Let me look at the file.\n\nThe file says hello."
+
+
+def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws_allow_always"
+    ws.mkdir()
+
+    turn_calls: list[list[ToolCallPart]] = [
+        [
+            ToolCallPart(
+                tool_name="run_bash",
+                args={"command": "echo first"},
+                tool_call_id="tc_echo_1",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="run_bash",
+                args={"command": "echo second"},
+                tool_call_id="tc_echo_2",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="run_bash",
+                args={"command": "printf hello"},
+                tool_call_id="tc_printf_1",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="run_bash",
+                args={"command": "echo a && printf b"},
+                tool_call_id="tc_chained_1",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="run_bash",
+                args={"command": "sh -c 'x'"},
+                tool_call_id="tc_sh_1",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="run_bash",
+                args={"command": "env curl x"},
+                tool_call_id="tc_env_1",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="run_bash",
+                args={"command": "xargs rm"},
+                tool_call_id="tc_xargs_1",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="run_bash",
+                args={"command": "/bin/sh -c x"},
+                tool_call_id="tc_bin_sh_1",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="write_file",
+                args={"path": "f1.txt", "content": "1"},
+                tool_call_id="tc_w1",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="write_file",
+                args={"path": "f2.txt", "content": "2"},
+                tool_call_id="tc_w2",
+            )
+        ],
+    ]
+    call_idx = 0
+
+    def _model(messages: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+        nonlocal call_idx
+        if (
+            messages
+            and isinstance(messages[-1], ModelRequest)
+            and any(isinstance(p, UserPromptPart) for p in messages[-1].parts)
+        ):
+            parts = turn_calls[call_idx]
+            call_idx += 1
+            return ModelResponse(parts=list(parts))
+        return ModelResponse(parts=[TextPart(content="done")])
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(_model),
+    )
+
+    class _DynamicPermClient(_RecordingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.requests: list[tuple[str, list[s.PermissionOption]]] = []
+
+        async def request_permission(
+            self,
+            options: list[s.PermissionOption],
+            session_id: str,
+            tool_call: s.ToolCallUpdate,
+            **kwargs: Any,
+        ) -> s.RequestPermissionResponse:
+            del session_id, kwargs
+            self.requests.append((tool_call.tool_call_id, list(options)))
+            opt_ids = {o.option_id for o in options}
+            if tool_call.tool_call_id in {
+                "tc_sh_1",
+                "tc_env_1",
+                "tc_xargs_1",
+                "tc_bin_sh_1",
+            }:
+                return s.RequestPermissionResponse(
+                    outcome=s.AllowedOutcome(option_id="reject_once")
+                )
+            chosen = "allow_always" if "allow_always" in opt_ids else "allow_once"
+            return s.RequestPermissionResponse(
+                outcome=s.AllowedOutcome(option_id=chosen)
+            )
+
+    async def _run() -> _DynamicPermClient:
+        agent = MelAcpAgent()
+        client = _DynamicPermClient()
+        client_conn, agent_conn = await _wire_acp_pair(agent, client)
+        try:
+            await client_conn.initialize(protocol_version=1)
+            sess = await client_conn.new_session(cwd=str(ws))
+            for i in range(len(turn_calls)):
+                resp = await client_conn.prompt(
+                    session_id=sess.session_id,
+                    prompt=[s.TextContentBlock(type="text", text=f"step {i}")],
+                )
+                assert resp.stop_reason == "end_turn"
+            return client
+        finally:
+            await client_conn.close()
+            await agent_conn.close()
+            agent.close_all()
+
+    client = asyncio.run(_run())
+    asked_ids = [cid for cid, _opts in client.requests]
+    # Direct check on _always_allow_key including sudo (which PermissionPolicy hard-denies first)
+    from maverick_harness.acp.server import _always_allow_key
+
+    for blocked_cmd in (
+        "sh -c 'x'",
+        "env curl x",
+        "sudo ls",
+        "/bin/sh -c x",
+        "xargs rm",
+    ):
+        assert _always_allow_key("run_bash", {"command": blocked_cmd}) is None
+
+    # tc_echo_2 skipped (allowed by 'run_bash:echo'); tc_w2 skipped (allowed by 'write_file').
+    # tc_printf_1, chained commands, and command runners MUST still be asked!
+    assert asked_ids == [
+        "tc_echo_1",
+        "tc_printf_1",
+        "tc_chained_1",
+        "tc_sh_1",
+        "tc_env_1",
+        "tc_xargs_1",
+        "tc_bin_sh_1",
+        "tc_w1",
+    ]
+
+    by_id = dict(client.requests)
+    echo_always = next(o for o in by_id["tc_echo_1"] if o.option_id == "allow_always")
+    assert "'echo' commands" in echo_always.name
+    # Chained commands and command runners MUST NOT offer allow_always
+    for no_always_id in (
+        "tc_chained_1",
+        "tc_sh_1",
+        "tc_env_1",
+        "tc_xargs_1",
+        "tc_bin_sh_1",
+    ):
+        assert "allow_always" not in {o.option_id for o in by_id[no_always_id]}, (
+            f"Expected no allow_always for {no_always_id}"
+        )
+    assert "allow_always" in {o.option_id for o in by_id["tc_w1"]}
+    assert (ws / "f1.txt").read_text(encoding="utf-8") == "1"
+    assert (ws / "f2.txt").read_text(encoding="utf-8") == "2"
+
+
+def test_acp_slash_model_missing_key_reports_error_and_keeps_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws_missing_key"
+    ws.mkdir()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    )
+
+    async def _run() -> tuple[str, list[Any]]:
+        agent = MelAcpAgent(default_model="openai:gpt-6.1-terra")
+        client = _RecordingClient()
+        client_conn, agent_conn = await _wire_acp_pair(agent, client)
+        try:
+            await client_conn.initialize(protocol_version=1)
+            sess_resp = await client_conn.new_session(cwd=str(ws))
+            # Restore real create_model so switch_model checks ANTHROPIC_API_KEY
+            monkeypatch.undo()
+            monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+            resp = await client_conn.prompt(
+                session_id=sess_resp.session_id,
+                prompt=[
+                    s.TextContentBlock(
+                        type="text", text="/model anthropic:claude-opus-5-5"
+                    )
+                ],
+            )
+            assert resp.stop_reason == "end_turn"
+            current_spec = agent._sessions[sess_resp.session_id].runner.agent.model_spec
+            return current_spec, [u for _sid, u in client.updates]
+        finally:
+            await client_conn.close()
+            await agent_conn.close()
+            agent.close_all()
+
+    model_spec, updates = asyncio.run(_run())
+    texts = [
+        u.content.text
+        for u in updates
+        if isinstance(u, s.AgentMessageChunk)
+        and isinstance(u.content, s.TextContentBlock)
+    ]
+    combined = "\n".join(texts)
+    assert "Cannot switch model" in combined
+    assert "Missing ANTHROPIC_API_KEY" in combined
+    assert model_spec == "openai:gpt-6.1-terra"
+
+
+def test_acp_real_subprocess_prompt_cancel_kills_bash_and_reuses_session(
+    tmp_path: Path,
+) -> None:
+    import threading
+    import time
+
+    ws = tmp_path / "ws_subproc_cancel"
+    ws.mkdir()
+    fresh_home = tmp_path / "fresh_home_cancel"
+    fresh_home.mkdir()
+
+    env = os.environ.copy()
+    env["HOME"] = str(fresh_home)
+    env["OPENAI_API_KEY"] = "sk-dummy"
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("OPENROUTER_API_KEY", None)
+
+    stub_script = Path(__file__).resolve().parent / "acp_stub_agent.py"
+    proc = subprocess.Popen(
+        [sys.executable, str(stub_script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    assert (
+        proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    )
+
+    received: list[dict[str, Any]] = []
+    raw_lines: list[str] = []
+    read_cond = threading.Condition()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if not line.strip():
+                continue
+            raw_lines.append(line)
+            msg = json.loads(line)
+            with read_cond:
+                received.append(msg)
+                read_cond.notify_all()
+
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
+
+    def _send(payload: dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+
+    def _wait_for(
+        predicate: Any, *, timeout: float = 10.0, start_idx: int = 0
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        with read_cond:
+            while True:
+                for msg in received[start_idx:]:
+                    if predicate(msg):
+                        return msg
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for ACP message; got {received}"
+                    )
+                read_cond.wait(timeout=remaining)
+
+    try:
+        # 1. initialize
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": 1},
+            }
+        )
+        init_resp = _wait_for(lambda m: m.get("id") == 1)
+        assert init_resp["result"]["agentInfo"]["name"] == "mel-harness"
+
+        # 2. session/new
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"cwd": str(ws), "mcpServers": []},
+            }
+        )
+        sess_resp = _wait_for(lambda m: m.get("id") == 2)
+        session_id = sess_resp["result"]["sessionId"]
+
+        # 3. prompt bash:sleep 30 and approve once
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "bash:sleep 30"}],
+                },
+            }
+        )
+        perm_req = _wait_for(lambda m: m.get("method") == "session/request_permission")
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": perm_req["id"],
+                "result": {
+                    "outcome": {"outcome": "selected", "optionId": "allow_once"}
+                },
+            }
+        )
+
+        # 4. Wait ~1s for `sleep 30` to be running, then cancel
+        time.sleep(1.0)
+        cancel_sent = time.monotonic()
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": session_id},
+            }
+        )
+        cancel_resp = _wait_for(lambda m: m.get("id") == 3, timeout=3.0)
+        assert time.monotonic() - cancel_sent < 2.5
+        assert cancel_resp["result"]["stopReason"] == "cancelled"
+
+        # Confirm `sleep 30` process was killed
+        pgrep = subprocess.run(
+            ["pgrep", "-f", "sleep 30"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert pgrep.returncode != 0 and not pgrep.stdout.strip(), (
+            f"sleep 30 still running: {pgrep.stdout}"
+        )
+
+        # 5. Reuse session with a normal prompt
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{"type": "text", "text": "hi"}],
+                },
+            }
+        )
+        hi_resp = _wait_for(lambda m: m.get("id") == 4, timeout=5.0)
+        assert hi_resp["result"]["stopReason"] == "end_turn"
+
+        proc.stdin.close()
+        reader_thread.join(timeout=5.0)
+        stderr_out = proc.stderr.read()
+        rc = proc.wait(timeout=5.0)
+        assert rc == 0, f"stderr={stderr_out}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    assert raw_lines
+    for line in raw_lines:
+        parsed = json.loads(line)
+        assert parsed.get("jsonrpc") == "2.0"
