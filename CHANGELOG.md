@@ -5,6 +5,11 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
+- **ACP Thread Persistence, Safety & Server Polish:**
+  - `mel acp` persists sessions to `~/.maverick/acp_sessions.db` (separate from the web server's `sessions.db`, without exclusive locking) and implements ACP `session/list` and `session/load` with history replay so editors like Zed can reopen past Mel threads.
+  - `mel acp` exits with code 2 when stdin is not a pipe/socket, warns once in-session when started with no API keys, and tightens "Allow always" for `run_bash` (blocking versioned script runners like `python3.12`/`node20`, `.exe`/quoted bypasses, and scripts outside the workspace).
+  - Steering/cancelling while an async `write_file`/`edit_file` is mid-write now lets the thread finish and records its real `ToolReturnPart` instead of `"Cancelled by user."` (applies to the web server and ACP async approver paths; the terminal UI's sync path is unchanged).
+  - Offloaded mid-turn `ToolCallFinished` session persistence to `asyncio.to_thread` (only saving when history length changes), and backfilled `seq` from SQLite in `SessionStore.load_events` for legacy event rows.
 - **Session Recovery, Locking, Permissions & Checkpoint Hardening:**
   - Server restart hydration marks interrupted `running`/`awaiting_approval` turns with `TurnStopped(reason="server_restarted")` and preserves mid-turn conversation history (`HarnessRunner.live_messages`) across tool calls and approval waits.
   - `SessionStore` refuses databases created by a newer schema version and acquires an exclusive `<db>.lock` (`fcntl.flock`) so only one Mel server uses a database at a time.

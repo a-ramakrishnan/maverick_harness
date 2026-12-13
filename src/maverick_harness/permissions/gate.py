@@ -75,6 +75,7 @@ def wrap_tool_with_permission(
     tool_fn: Callable[..., Any],
     policy: PermissionPolicy,
     approver: Approver | None = None,
+    on_late_result: Callable[[str, dict[str, Any], Any], None] | None = None,
 ) -> Callable[..., Any]:
     """Wrap a sync or async tool function so every call passes through PermissionPolicy first."""
     is_async_tool = inspect.iscoroutinefunction(tool_fn)
@@ -91,7 +92,18 @@ def wrap_tool_with_permission(
                 return denied
             if is_async_tool:
                 return await tool_fn(*args, **kwargs)
-            return await asyncio.to_thread(tool_fn, *args, **kwargs)
+            fut = asyncio.ensure_future(asyncio.to_thread(tool_fn, *args, **kwargs))
+            try:
+                return await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                if tool_fn.__name__ in {"write_file", "edit_file"}:
+                    try:
+                        result = await fut  # the thread is already writing; let it land
+                    except Exception as e:  # noqa: BLE001
+                        result = f"Error: {e}"
+                    if on_late_result is not None:
+                        on_late_result(tool_fn.__name__, dict(kwargs), result)
+                raise
 
         return gated_async_tool
 
