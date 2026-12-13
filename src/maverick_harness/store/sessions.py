@@ -543,7 +543,7 @@ class SessionStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT event_json FROM session_events
+                SELECT seq, event_json FROM session_events
                 WHERE session_id = ?
                 ORDER BY seq ASC, id ASC
                 """,
@@ -554,6 +554,7 @@ class SessionStore:
                 try:
                     parsed = json.loads(str(r["event_json"]))
                     if isinstance(parsed, dict):
+                        parsed.setdefault("seq", int(r["seq"]))
                         result.append(parsed)
                 except json.JSONDecodeError:
                     continue

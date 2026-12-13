@@ -1433,6 +1433,8 @@ def acp_cmd(
     ignored_auto_approve: bool,
 ) -> None:
     """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
+    import stat
+
     from maverick_harness.acp.server import run_acp_stdio
 
     if ignored_yes or ignored_auto_approve:
@@ -1441,11 +1443,39 @@ def acp_cmd(
             "the client's permission mode decides.",
             err=True,
         )
+    try:
+        stdin_mode: int | None = os.fstat(sys.stdin.fileno()).st_mode
+    except (OSError, ValueError):
+        stdin_mode = None
+    if sys.stdin.isatty() or (
+        stdin_mode is not None
+        and not (stat.S_ISFIFO(stdin_mode) or stat.S_ISSOCK(stdin_mode))
+    ):
+        click.echo(
+            "mel acp is meant to be started by an editor over stdio "
+            "(stdin must be a pipe). See the README's Zed section.",
+            err=True,
+        )
+        sys.exit(2)
+
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
     err_console = Console(stderr=True)
     resolved_model = _resolve_startup_model(
         model, interactive=False, console=err_console
     )
+    no_keys = not any(
+        os.getenv(k)
+        for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")
+    )
+    notice = (
+        f"No API keys found, so Mel is using {resolved_model}. "
+        "Run `mel init` or put your keys in ~/.maverick/.env, then restart the agent."
+        if no_keys
+        else None
+    )
+    if notice:
+        click.echo(f"[warning] {notice}", err=True)
+
     asyncio.run(
         run_acp_stdio(
             default_model=resolved_model,
@@ -1453,6 +1483,7 @@ def acp_cmd(
             sandbox_type=cast(Literal["local", "docker"], sandbox_type),
             docker_image=docker_image,
             context_window=context_window,
+            startup_notice=notice,
         )
     )
 

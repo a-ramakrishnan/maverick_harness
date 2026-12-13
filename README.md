@@ -164,6 +164,7 @@ Optional flags:
 - `mel acp --sandbox docker` — run shell commands inside Docker while keeping T3 Code's diff/approval flow.
 
 Notes:
+- **API keys:** Editors start `mel acp` without your shell's environment and in the project folder, so put your keys in `~/.maverick/.env`.
 - **Permissions:** In ACP mode, Mel always delegates approval (`ASK`) decisions to the ACP client so the thread's permission mode (*Supervised*, *Auto-accept*, or *Full access*) controls approvals, while Mel's hard-deny rules stay enforced unconditionally.
 - **Slash commands:** `/compact`, `/clear`, `/status`, `/model`, and `/agent` are advertised over ACP (`available_commands_update`) and handled directly inside ACP sessions.
 - **Workspace isolation:** Each ACP session uses the working directory (`cwd`) sent by the client as its isolated `workspace_root`.

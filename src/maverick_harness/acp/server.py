@@ -1,10 +1,13 @@
 import asyncio
 import json
 import logging
+import re
+import shlex
 import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from pathlib import Path
@@ -12,6 +15,7 @@ from typing import Any, Literal, cast
 
 import acp
 from acp import schema as s
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
 from maverick_harness.agent.factory import DEFAULT_MODEL, list_available_models
 from maverick_harness.agent.loop import CodingAgent
@@ -37,6 +41,12 @@ from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.store.sessions import (
+    SessionStore,
+    StoredSession,
+    deserialize_messages,
+    serialize_messages,
+)
 from maverick_harness.tools.files import _is_secret_path, validate_workspace_root
 
 logger = logging.getLogger(__name__)
@@ -90,22 +100,43 @@ _NO_ALWAYS_PROGRAMS = frozenset(
         "ssh",
     }
 )
+_RUNNER_RE = re.compile(r"^(python|pypy|node|nodejs|ruby|perl|php|bun|deno|lua)[\d.]*$")
 
 
-def _always_allow_key(tool_name: str, args: dict[str, Any]) -> str | None:
+def default_acp_sessions_db_path() -> Path:
+    return Path.home() / ".maverick" / "acp_sessions.db"
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _always_allow_key(
+    tool_name: str, args: dict[str, Any], workspace_root: Path
+) -> str | None:
     """Key that 'Allow always' remembers; None means don't offer it."""
     if tool_name != "run_bash":
         return tool_name
     cmd = str(args.get("command", "")).strip()
     if not cmd or any(op in cmd for op in _SHELL_OPERATORS):
         return None  # chained or redirected commands: allow once only
-    first = cmd.split()[0]
-    if "=" in first:
-        return None  # inline env-var assignment prefix
-    program = Path(first).name
-    if program in _NO_ALWAYS_PROGRAMS:
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return None  # unbalanced quotes
+    if not words or "=" in words[0]:
         return None
-    return f"run_bash:{program}"
+    first = words[0]
+    name = Path(first).name.lower().removesuffix(".exe")
+    if name in _NO_ALWAYS_PROGRAMS or _RUNNER_RE.match(name):
+        return None
+    if "/" in first:
+        resolved_ws = workspace_root.resolve()
+        target = (resolved_ws / first).resolve()
+        if not target.is_relative_to(resolved_ws):
+            return None  # scripts outside the workspace: allow once only
+        return f"run_bash:./{target.relative_to(resolved_ws).as_posix()}"
+    return f"run_bash:{name}"
 
 
 def build_acp_available_commands() -> list[s.AvailableCommand]:
@@ -251,8 +282,12 @@ class _AcpSession:
     session_id: str
     workspace_root: Path
     runner: HarnessRunner
+    title: str = ""
+    turns: int = 0
+    created_at: str = field(default_factory=_utc_now)
     active_task: asyncio.Task[s.PromptResponse] | None = None
     commands_task: asyncio.Task[None] | None = None
+    notice_task: asyncio.Task[None] | None = None
     cancelled: bool = False
     always_allowed_tools: set[str] = field(default_factory=set)
     pending_args: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -273,13 +308,21 @@ class MelAcpAgent:
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         context_window: int | None = None,
         agent_builder: AgentBuilder | None = None,
+        startup_notice: str | None = None,
+        acp_db_path: Path | None = None,
     ) -> None:
         self._default_model = default_model
         self._agent_name = agent_name
-        self._sandbox_type = sandbox_type
+        self._sandbox_type: Literal["local", "docker"] = sandbox_type
         self._docker_image = docker_image
         self._context_window = context_window
         self._agent_builder = agent_builder or build_agent_from_spec
+        self._startup_notice = startup_notice
+        self._notice_sent = False
+        self._store = SessionStore(
+            db_path=acp_db_path or default_acp_sessions_db_path(),
+            exclusive_lock=False,
+        )
         self._conn: acp.Client | None = None
         self._sessions: dict[str, _AcpSession] = {}
 
@@ -296,7 +339,12 @@ class MelAcpAgent:
         del protocol_version, client_capabilities, client_info, kwargs
         return s.InitializeResponse(
             protocol_version=acp.PROTOCOL_VERSION,
-            agent_capabilities=s.AgentCapabilities(),
+            agent_capabilities=s.AgentCapabilities(
+                load_session=True,
+                session_capabilities=s.SessionCapabilities(
+                    list=s.SessionListCapabilities()
+                ),
+            ),
             agent_info=s.Implementation(
                 name="mel-harness",
                 title="Mel Harness",
@@ -320,7 +368,7 @@ class MelAcpAgent:
             if self._conn is None or not session_ref:
                 return False
             sess = session_ref[0]
-            key = _always_allow_key(tool_name, args)
+            key = _always_allow_key(tool_name, args, sess.workspace_root)
             if key is not None and key in sess.always_allowed_tools:
                 return True
 
@@ -432,7 +480,7 @@ class MelAcpAgent:
         ]
 
     async def _send_available_commands(self, session_id: str) -> None:
-        # Delay briefly so the SDK's _run_request task writes NewSessionResponse
+        # Delay briefly so the SDK's _run_request task writes NewSessionResponse/LoadSessionResponse
         # before the AvailableCommandsUpdate notification goes out on the wire.
         await asyncio.sleep(0.05)
         try:
@@ -445,32 +493,47 @@ class MelAcpAgent:
         except Exception as e:  # noqa: BLE001
             logger.debug("ACP available_commands update skipped: %s", e)
 
-    async def new_session(
-        self,
-        cwd: str,
-        additional_directories: list[str] | None = None,
-        mcp_servers: list[Any] | None = None,
-        system_prompt: Any = None,
-        config_options: list[Any] | None = None,
-        **kwargs: Any,
-    ) -> s.NewSessionResponse:
-        del additional_directories, mcp_servers, system_prompt, config_options, kwargs
-        if not cwd or not cwd.strip():
-            raise acp.RequestError.invalid_params({"cwd": "cwd is required"})
+    async def _send_startup_notice(self, session_id: str, text: str) -> None:
+        await asyncio.sleep(0.05)
         try:
-            workspace_root = validate_workspace_root(cwd)
-        except ValueError as e:
-            raise acp.RequestError.invalid_params({"cwd": str(e)}) from e
+            await self._send_update(
+                session_id,
+                s.AgentMessageChunk(
+                    session_update="agent_message_chunk",
+                    content=s.TextContentBlock(type="text", text=f"⚠️ {text}"),
+                ),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug("ACP startup notice skipped: %s", e)
 
-        session_id = f"acp-{uuid.uuid4().hex[:10]}"
+    def _schedule_post_open_updates(self, sess: _AcpSession) -> None:
+        if self._conn is None:
+            return
+        sess.commands_task = asyncio.create_task(
+            self._send_available_commands(sess.session_id)
+        )
+        if self._startup_notice and not self._notice_sent:
+            self._notice_sent = True
+            sess.notice_task = asyncio.create_task(
+                self._send_startup_notice(sess.session_id, self._startup_notice)
+            )
+
+    def _open_session(
+        self,
+        session_id: str,
+        workspace_root: Path,
+        model_spec: str,
+        *,
+        agent_name: str | None = None,
+    ) -> _AcpSession:
         session_ref: list[_AcpSession] = []
         sandbox = self._make_sandbox(workspace_root)
         # Always enforce auto_approve=False in ACP mode so the client's permission mode decides.
         policy = PermissionPolicy(auto_approve=False)
         try:
             agent = self._agent_builder(
-                self._agent_name,
-                model_spec=self._default_model,
+                agent_name or self._agent_name,
+                model_spec=model_spec,
                 policy=policy,
                 approver=self._make_acp_approver(session_ref),
                 sandbox=sandbox,
@@ -492,14 +555,164 @@ class MelAcpAgent:
         )
         session_ref.append(sess)
         self._sessions[session_id] = sess
-        if self._conn is not None:
-            sess.commands_task = asyncio.create_task(
-                self._send_available_commands(session_id)
-            )
+        return sess
+
+    async def _persist_session(self, sess: _AcpSession) -> None:
+        history_copy = list(sess.runner.agent.message_history)
+        record = StoredSession(
+            session_id=sess.session_id,
+            title=sess.title or "Untitled session",
+            agent_name=sess.runner.agent.agent_name,
+            model_spec=sess.runner.agent.model_spec,
+            sandbox_type=self._sandbox_type,
+            workspace_root=str(sess.workspace_root),
+            turns=sess.turns,
+            created_at=sess.created_at,
+        )
+
+        def _save() -> None:
+            record.conversation_json = serialize_messages(history_copy)
+            self._store.save_session(record)
+
+        await asyncio.to_thread(_save)
+
+    async def new_session(
+        self,
+        cwd: str,
+        additional_directories: list[str] | None = None,
+        mcp_servers: list[Any] | None = None,
+        system_prompt: Any = None,
+        config_options: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> s.NewSessionResponse:
+        del additional_directories, mcp_servers, system_prompt, config_options, kwargs
+        if not cwd or not cwd.strip():
+            raise acp.RequestError.invalid_params({"cwd": "cwd is required"})
+        try:
+            workspace_root = validate_workspace_root(cwd)
+        except ValueError as e:
+            raise acp.RequestError.invalid_params({"cwd": str(e)}) from e
+
+        session_id = f"acp-{uuid.uuid4().hex[:10]}"
+        sess = self._open_session(session_id, workspace_root, self._default_model)
+        self._schedule_post_open_updates(sess)
         return s.NewSessionResponse(
             session_id=session_id,
             config_options=list(self._session_config_options(sess)),
         )
+
+    async def load_session(
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: list[Any] | None = None,
+        additional_directories: list[str] | None = None,
+        system_prompt: Any = None,
+        config_options: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> s.LoadSessionResponse:
+        del mcp_servers, additional_directories, system_prompt, config_options, kwargs
+        stored = self._store.get_session(session_id)
+        if stored is None:
+            raise acp.RequestError.resource_not_found(session_id)
+        if not cwd or not cwd.strip():
+            raise acp.RequestError.invalid_params({"cwd": "cwd is required"})
+        try:
+            workspace_root = validate_workspace_root(cwd)
+        except ValueError as e:
+            raise acp.RequestError.invalid_params({"cwd": str(e)}) from e
+
+        existing = self._sessions.pop(session_id, None)
+        if existing is not None:
+            existing.runner.agent.close()
+
+        sess = self._open_session(
+            session_id,
+            workspace_root,
+            stored.model_spec or self._default_model,
+            agent_name=stored.agent_name or self._agent_name,
+        )
+        history = deserialize_messages(stored.conversation_json)
+        sess.runner.agent.message_history = history
+        sess.title = stored.title
+        sess.turns = stored.turns
+        if stored.created_at:
+            sess.created_at = stored.created_at
+
+        for msg in history:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if (
+                        isinstance(part, UserPromptPart)
+                        and isinstance(part.content, str)
+                        and part.content
+                    ):
+                        await self._send_update(
+                            session_id,
+                            s.UserMessageChunk(
+                                session_update="user_message_chunk",
+                                content=s.TextContentBlock(
+                                    type="text", text=part.content
+                                ),
+                            ),
+                        )
+            elif isinstance(msg, ModelResponse):
+                for part in msg.parts:
+                    if isinstance(part, TextPart) and part.content:
+                        await self._send_update(
+                            session_id,
+                            s.AgentMessageChunk(
+                                session_update="agent_message_chunk",
+                                content=s.TextContentBlock(
+                                    type="text", text=part.content
+                                ),
+                            ),
+                        )
+
+        self._schedule_post_open_updates(sess)
+        return s.LoadSessionResponse(
+            config_options=list(self._session_config_options(sess))
+        )
+
+    async def list_sessions(
+        self,
+        cwd: str | None = None,
+        cursor: str | None = None,
+        archived: Any = None,
+        **kwargs: Any,
+    ) -> s.ListSessionsResponse:
+        del cursor, archived, kwargs
+        all_stored = sorted(
+            self._store.list_sessions(),
+            key=lambda x: x.updated_at or x.created_at,
+            reverse=True,
+        )
+        target_cwd: Path | None = None
+        if cwd and cwd.strip():
+            try:
+                target_cwd = Path(cwd).expanduser().resolve()
+            except OSError:
+                target_cwd = None
+        items: list[s.SessionInfo] = []
+        for stored in all_stored:
+            if target_cwd is not None:
+                try:
+                    stored_cwd = Path(stored.workspace_root).expanduser().resolve()
+                except OSError:
+                    continue
+                if stored_cwd != target_cwd:
+                    continue
+            items.append(
+                s.SessionInfo(
+                    session_id=stored.session_id,
+                    cwd=stored.workspace_root,
+                    title=stored.title or None,
+                    updated_at=stored.updated_at or None,
+                )
+            )
+            if len(items) >= 50:
+                break
+        return s.ListSessionsResponse(sessions=items)
 
     async def set_config_option(
         self,
@@ -564,140 +777,154 @@ class MelAcpAgent:
         usage: s.Usage | None = None
         call_counter = 0
         streamed = False
+        if not sess.title and prompt_text.strip():
+            sess.title = prompt_text.strip().splitlines()[0][:60]
 
-        async for event in sess.runner.run_turn(prompt_text):
-            if isinstance(event, ToolCallStarted):
-                call_counter += 1
-                call_id = event.tool_call_id or f"{sess.session_id}-tc-{call_counter}"
-                sess.pending_call_ids.setdefault(event.tool_name, []).append(call_id)
-                parsed_args = _parse_args_json(event.args)
-                sess.pending_args[call_id] = parsed_args
-                kind = _tool_kind(event.tool_name)
-                diff = _build_edit_diff(
-                    event.tool_name, parsed_args, sess.workspace_root
-                )
-                content_blocks: list[Any] | None = None
-                if diff is not None:
-                    sess.pending_diffs[call_id] = diff
-                    content_blocks = [diff]
-                await self._send_update(
-                    sess.session_id,
-                    s.ToolCallStart(
-                        tool_call_id=call_id,
-                        title=_tool_title(event.tool_name, parsed_args),
-                        name=event.tool_name,
-                        kind=kind,
-                        status="in_progress",
-                        raw_input=parsed_args,
-                        content=content_blocks,
-                    ),
-                )
-            elif isinstance(event, ToolCallFinished):
-                queue = sess.pending_call_ids.get(event.tool_name)
-                if event.tool_call_id:
-                    call_id = event.tool_call_id
-                    if queue and call_id in queue:
-                        queue.remove(call_id)
-                elif queue:
-                    call_id = queue.pop(0)
-                else:
+        try:
+            async for event in sess.runner.run_turn(prompt_text):
+                if isinstance(event, ToolCallStarted):
                     call_counter += 1
-                    call_id = f"{sess.session_id}-tc-{call_counter}"
+                    call_id = (
+                        event.tool_call_id or f"{sess.session_id}-tc-{call_counter}"
+                    )
+                    sess.pending_call_ids.setdefault(event.tool_name, []).append(
+                        call_id
+                    )
+                    parsed_args = _parse_args_json(event.args)
+                    sess.pending_args[call_id] = parsed_args
+                    kind = _tool_kind(event.tool_name)
+                    diff = _build_edit_diff(
+                        event.tool_name, parsed_args, sess.workspace_root
+                    )
+                    content_blocks: list[Any] | None = None
+                    if diff is not None:
+                        sess.pending_diffs[call_id] = diff
+                        content_blocks = [diff]
+                    await self._send_update(
+                        sess.session_id,
+                        s.ToolCallStart(
+                            tool_call_id=call_id,
+                            title=_tool_title(event.tool_name, parsed_args),
+                            name=event.tool_name,
+                            kind=kind,
+                            status="in_progress",
+                            raw_input=parsed_args,
+                            content=content_blocks,
+                        ),
+                    )
+                elif isinstance(event, ToolCallFinished):
+                    queue = sess.pending_call_ids.get(event.tool_name)
+                    if event.tool_call_id:
+                        call_id = event.tool_call_id
+                        if queue and call_id in queue:
+                            queue.remove(call_id)
+                    elif queue:
+                        call_id = queue.pop(0)
+                    else:
+                        call_counter += 1
+                        call_id = f"{sess.session_id}-tc-{call_counter}"
 
-                output_text = event.full_output or event.output_preview
-                is_err = event.is_error or output_text.startswith(
-                    ("Error:", "Permission denied", "Denied:")
-                )
-                status: s.ToolCallStatus = "failed" if is_err else "completed"
-                content_list: list[Any] = []
-                sess.pending_args.pop(call_id, None)
-                sess.claimed_perm_ids.discard(call_id)
-                diff = sess.pending_diffs.pop(call_id, None)
-                if diff is not None:
-                    content_list.append(diff)
-                if output_text:
-                    content_list.append(
-                        s.ContentToolCallContent(
-                            content=s.TextContentBlock(type="text", text=output_text)
+                    output_text = event.full_output or event.output_preview
+                    is_err = event.is_error or output_text.startswith(
+                        ("Error:", "Permission denied", "Denied:")
+                    )
+                    status: s.ToolCallStatus = "failed" if is_err else "completed"
+                    content_list: list[Any] = []
+                    sess.pending_args.pop(call_id, None)
+                    sess.claimed_perm_ids.discard(call_id)
+                    diff = sess.pending_diffs.pop(call_id, None)
+                    if diff is not None:
+                        content_list.append(diff)
+                    if output_text:
+                        content_list.append(
+                            s.ContentToolCallContent(
+                                content=s.TextContentBlock(
+                                    type="text", text=output_text
+                                )
+                            )
                         )
-                    )
-                await self._send_update(
-                    sess.session_id,
-                    s.ToolCallProgress(
-                        tool_call_id=call_id,
-                        kind=_tool_kind(event.tool_name),
-                        status=status,
-                        content=content_list or None,
-                        raw_output=output_text,
-                    ),
-                )
-            elif isinstance(event, ContextCompacted):
-                desc = (
-                    f"{event.before_messages} -> {event.after_messages} msgs "
-                    f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens)"
-                )
-                await self._send_update(
-                    sess.session_id,
-                    s.SessionUpdateNotice(
-                        severity="info",
-                        title="Context compacted",
-                        description=desc,
-                    ),
-                )
-            elif isinstance(event, RulePinned):
-                await self._send_update(
-                    sess.session_id,
-                    s.SessionUpdateNotice(
-                        severity="info",
-                        title="Rule pinned",
-                        description="; ".join(event.rules),
-                    ),
-                )
-            elif isinstance(event, AssistantTextDelta):
-                if event.text:
-                    streamed = True
                     await self._send_update(
                         sess.session_id,
-                        s.AgentMessageChunk(
-                            content=s.TextContentBlock(type="text", text=event.text)
+                        s.ToolCallProgress(
+                            tool_call_id=call_id,
+                            kind=_tool_kind(event.tool_name),
+                            status=status,
+                            content=content_list or None,
+                            raw_output=output_text,
                         ),
                     )
-            elif isinstance(event, AssistantReply):
-                if event.text and not streamed:
+                elif isinstance(event, ContextCompacted):
+                    desc = (
+                        f"{event.before_messages} -> {event.after_messages} msgs "
+                        f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens)"
+                    )
                     await self._send_update(
                         sess.session_id,
-                        s.AgentMessageChunk(
-                            content=s.TextContentBlock(type="text", text=event.text)
+                        s.SessionUpdateNotice(
+                            severity="info",
+                            title="Context compacted",
+                            description=desc,
                         ),
                     )
-                usage = s.Usage(
-                    total_tokens=event.input_tokens + event.output_tokens,
-                    input_tokens=event.input_tokens,
-                    output_tokens=event.output_tokens,
-                    cached_read_tokens=event.cache_read_tokens,
-                )
-                stop_reason = "end_turn"
-            elif isinstance(event, RunError):
-                await self._send_update(
-                    sess.session_id,
-                    s.SessionUpdateNotice(
-                        severity="error",
-                        title="Run error",
-                        description=event.message,
-                    ),
-                )
-                usage = s.Usage(
-                    total_tokens=event.input_tokens + event.output_tokens,
-                    input_tokens=event.input_tokens,
-                    output_tokens=event.output_tokens,
-                    cached_read_tokens=event.cache_read_tokens,
-                )
-                mapped_reason = _stop_reason_for_error(event.message, event.kind)
-                if mapped_reason is None:
-                    raise acp.RequestError.internal_error({"message": event.message})
-                stop_reason = mapped_reason
+                elif isinstance(event, RulePinned):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="info",
+                            title="Rule pinned",
+                            description="; ".join(event.rules),
+                        ),
+                    )
+                elif isinstance(event, AssistantTextDelta):
+                    if event.text:
+                        streamed = True
+                        await self._send_update(
+                            sess.session_id,
+                            s.AgentMessageChunk(
+                                content=s.TextContentBlock(type="text", text=event.text)
+                            ),
+                        )
+                elif isinstance(event, AssistantReply):
+                    sess.turns += 1
+                    if event.text and not streamed:
+                        await self._send_update(
+                            sess.session_id,
+                            s.AgentMessageChunk(
+                                content=s.TextContentBlock(type="text", text=event.text)
+                            ),
+                        )
+                    usage = s.Usage(
+                        total_tokens=event.input_tokens + event.output_tokens,
+                        input_tokens=event.input_tokens,
+                        output_tokens=event.output_tokens,
+                        cached_read_tokens=event.cache_read_tokens,
+                    )
+                    stop_reason = "end_turn"
+                elif isinstance(event, RunError):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="error",
+                            title="Run error",
+                            description=event.message,
+                        ),
+                    )
+                    usage = s.Usage(
+                        total_tokens=event.input_tokens + event.output_tokens,
+                        input_tokens=event.input_tokens,
+                        output_tokens=event.output_tokens,
+                        cached_read_tokens=event.cache_read_tokens,
+                    )
+                    mapped_reason = _stop_reason_for_error(event.message, event.kind)
+                    if mapped_reason is None:
+                        raise acp.RequestError.internal_error(
+                            {"message": event.message}
+                        )
+                    stop_reason = mapped_reason
 
-        return s.PromptResponse(stop_reason=stop_reason, usage=usage)
+            return s.PromptResponse(stop_reason=stop_reason, usage=usage)
+        finally:
+            await self._persist_session(sess)
 
     async def _maybe_handle_slash_command(
         self, sess: _AcpSession, prompt_text: str
@@ -783,6 +1010,8 @@ class MelAcpAgent:
             raise acp.RequestError.resource_not_found(session_id)
         if sess.commands_task is not None and not sess.commands_task.done():
             await sess.commands_task
+        if sess.notice_task is not None and not sess.notice_task.done():
+            await sess.notice_task
         if sess.active_task is not None and not sess.active_task.done():
             raise acp.RequestError.invalid_request(
                 {"message": f"Session '{session_id}' already has an active turn."}
@@ -822,10 +1051,13 @@ class MelAcpAgent:
         for sess in list(self._sessions.values()):
             if sess.commands_task is not None and not sess.commands_task.done():
                 sess.commands_task.cancel()
+            if sess.notice_task is not None and not sess.notice_task.done():
+                sess.notice_task.cancel()
             if sess.active_task is not None and not sess.active_task.done():
                 sess.active_task.cancel()
             sess.runner.agent.close()
         self._sessions.clear()
+        self._store.close()
 
 
 async def run_acp_stdio(
@@ -836,6 +1068,8 @@ async def run_acp_stdio(
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     context_window: int | None = None,
     agent_builder: AgentBuilder | None = None,
+    startup_notice: str | None = None,
+    acp_db_path: Path | None = None,
 ) -> None:
     """Run MelAcpAgent over stdio with strict stdout isolation (all logs -> stderr)."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -849,6 +1083,8 @@ async def run_acp_stdio(
         docker_image=docker_image,
         context_window=context_window,
         agent_builder=agent_builder,
+        startup_notice=startup_notice,
+        acp_db_path=acp_db_path,
     )
     try:
         await acp.run_agent(

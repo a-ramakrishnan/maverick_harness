@@ -23,6 +23,17 @@ def _stub_model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse
         for part in messages[-1].parts:
             if isinstance(part, UserPromptPart) and isinstance(part.content, str):
                 text = part.content.strip()
+                if text == "history?":
+                    prior = [
+                        p.content
+                        for m in messages
+                        if isinstance(m, ModelRequest)
+                        for p in m.parts
+                        if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+                    ]
+                    return ModelResponse(
+                        parts=[TextPart(content="history:" + "|".join(prior))]
+                    )
                 if text.startswith("bash:"):
                     cmd = text[len("bash:") :].strip()
                     return ModelResponse(

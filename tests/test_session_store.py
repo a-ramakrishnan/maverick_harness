@@ -92,7 +92,7 @@ def test_session_store_event_cap_replace_and_cascade_delete(tmp_path: Path) -> N
     assert [e["n"] for e in events] == [3, 4, 5, 6, 7]
 
     store.replace_events("sess-1", [{"event_type": "OnlyOne", "n": 99}])
-    assert store.load_events("sess-1") == [{"event_type": "OnlyOne", "n": 99}]
+    assert store.load_events("sess-1") == [{"event_type": "OnlyOne", "n": 99, "seq": 1}]
 
     assert store.delete_session("sess-1") is True
     assert store.delete_session("sess-1") is False

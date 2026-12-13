@@ -297,6 +297,7 @@ class HarnessRunner:
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
             self.agent.summarizer_usage[:] = [0, 0, 0, 0]
             self.agent.subagent_compactions.clear()
+            self.agent.late_tool_results.clear()
 
             if self._last_request_model_spec != self.agent.model_spec:
                 self._last_request_input_tokens = 0
@@ -496,6 +497,31 @@ class HarnessRunner:
                     except asyncio.CancelledError:
                         self.agent.sandbox.cancel_running()
                         partial = run.all_messages()
+                        late = self.agent.late_tool_results
+                        for m in partial[pre_turn_len:]:
+                            if not isinstance(m, ModelResponse):
+                                continue
+                            for p in m.parts:
+                                if (
+                                    not isinstance(p, ToolCallPart)
+                                    or p.tool_call_id in completed_returns
+                                ):
+                                    continue
+                                for i, (name, kw, res) in enumerate(late):
+                                    if name == p.tool_name and kw == p.args_as_dict():
+                                        completed_returns[p.tool_call_id] = (
+                                            ToolReturnPart(
+                                                tool_name=name,
+                                                content=(
+                                                    f"{res}\n"
+                                                    "(The turn was stopped, but this call had already finished.)"
+                                                ),
+                                                tool_call_id=p.tool_call_id,
+                                            )
+                                        )
+                                        del late[i]
+                                        break
+                        late.clear()
                         if any(
                             isinstance(m, ModelResponse) for m in partial[pre_turn_len:]
                         ):

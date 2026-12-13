@@ -1286,7 +1286,7 @@ def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
         "/bin/sh -c x",
         "xargs rm",
     ):
-        assert _always_allow_key("run_bash", {"command": blocked_cmd}) is None
+        assert _always_allow_key("run_bash", {"command": blocked_cmd}, ws) is None
 
     # tc_echo_2 skipped (allowed by 'run_bash:echo'); tc_w2 skipped (allowed by 'write_file').
     # tc_printf_1, chained commands, and command runners MUST still be asked!

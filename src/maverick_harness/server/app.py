@@ -43,7 +43,6 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     RunError,
     ToolCallFinished,
-    ToolCallStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
@@ -339,6 +338,7 @@ class _ManagedSession:
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
     active_turn_task: asyncio.Task[bool] | None = None
     cancel_reason: Literal["", "cancelled", "steered"] = ""
+    last_saved_len: int = 0
 
     def queued_list(self) -> list[dict[str, str]]:
         return [q.to_dict() for q in self.queued_prompts]
@@ -1701,14 +1701,16 @@ def create_app(
                         record["context_tokens"] = sess.current_context_tokens()
                         record["context_window"] = sess.current_context_window()
                     _record_and_persist_event(sess, record)
-                    if isinstance(event, (ToolCallStarted, ToolCallFinished)):
-                        _persist_session(
-                            sess,
-                            conversation_override=(
-                                sess.runner.live_messages
-                                or sess.runner.agent.message_history
-                            ),
+                    if isinstance(event, ToolCallFinished):
+                        snapshot = list(
+                            sess.runner.live_messages
+                            or sess.runner.agent.message_history
                         )
+                        if len(snapshot) != sess.last_saved_len:
+                            sess.last_saved_len = len(snapshot)
+                            await asyncio.to_thread(
+                                _persist_session, sess, conversation_override=snapshot
+                            )
                     await queue.put(record)
             finally:
                 if sess.turns == turns_before and ran_tool:

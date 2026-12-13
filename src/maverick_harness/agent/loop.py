@@ -86,6 +86,7 @@ class CodingAgent:
         self.subagent_usage: list[int] = [0, 0, 0, 0]
         self.summarizer_usage: list[int] = [0, 0, 0, 0]
         self.subagent_compactions: list[Any] = []
+        self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
         self.output_store = OutputStore()
         resolved_root = (
             workspace_root
@@ -139,7 +140,14 @@ class CodingAgent:
         ]
         self._overhead_cache: tuple[TokenCounter, int] | None = None
         for tool_fn in tool_list:
-            gated = wrap_tool_with_permission(tool_fn, self.policy, approver)
+            gated = wrap_tool_with_permission(
+                tool_fn,
+                self.policy,
+                approver,
+                on_late_result=lambda n, k, r: self.late_tool_results.append(
+                    (n, k, str(r))
+                ),
+            )
             self._agent.tool_plain(gated)
 
     @property
