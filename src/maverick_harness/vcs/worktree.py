@@ -148,32 +148,40 @@ def remove_session_worktree(
     worktree_path: Path,
     *,
     branch_name: str | None = None,
-) -> bool:
+) -> tuple[bool, str]:
     """Safely remove a clean session worktree (refuses if dirty; never passes --force).
 
-    Returns True if a worktree was removed, False if it was already absent.
+    If the worktree folder was already deleted externally, prunes stale worktree
+    metadata from ``.git/worktrees/`` and attempts safe branch cleanup (``branch -d``).
+    Returns ``(removed_dir, note)``.
     """
-    if not worktree_path.exists():
-        return False
-
-    dirty, entries = is_worktree_dirty(worktree_path)
-    if dirty:
-        raise DirtyWorktreeError(worktree_path, entries)
-
     git_root = git_repo_root(repo_root) or repo_root
-    try:
-        # Deliberately NEVER pass --force
-        _run_git(["worktree", "remove", str(worktree_path)], cwd=git_root)
-    except CheckpointError as e:
-        raise WorktreeError(
-            f"Failed to remove git worktree '{worktree_path}': {e}"
-        ) from e
+    removed = False
+    if worktree_path.exists():
+        dirty, entries = is_worktree_dirty(worktree_path)
+        if dirty:
+            raise DirtyWorktreeError(worktree_path, entries)
+        try:
+            # Deliberately NEVER pass --force
+            _run_git(["worktree", "remove", str(worktree_path)], cwd=git_root)
+        except CheckpointError as e:
+            raise WorktreeError(
+                f"Failed to remove git worktree '{worktree_path}': {e}"
+            ) from e
+        removed = True
+    else:
+        _run_git(["worktree", "prune"], cwd=git_root, check=False)
 
+    note = ""
     # Clean up the temporary session branch only if safely merged (-d, never -D)
     if branch_name and branch_name.startswith("mel/"):
         try:
             safe_branch = validate_branch_name(branch_name)
-            _run_git(["branch", "-d", safe_branch], cwd=git_root, check=False)
+            proc = _run_git(["branch", "-d", safe_branch], cwd=git_root, check=False)
+            if proc.returncode != 0 and _resolve_ref(
+                git_root, f"refs/heads/{safe_branch}"
+            ):
+                note = f"Kept branch {safe_branch}: it has commits that aren't merged."
         except ValueError:
             pass
-    return True
+    return removed, note

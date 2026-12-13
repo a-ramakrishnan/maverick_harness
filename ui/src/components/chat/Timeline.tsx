@@ -341,7 +341,32 @@ export function TimelineCard({
           Model switched → <span className="text-foreground">{item.model_spec}</span>
         </Pill>
       );
-    case "stopped":
-      return <Pill className="border-border bg-card text-muted-foreground">Stopped by you</Pill>;
+    case "stopped": {
+      const label =
+        item.reason === "server_restarted"
+          ? "Stopped by server restart"
+          : item.reason === "steered"
+            ? "Steered to new message"
+            : "Stopped by you";
+      const dropped = item.dropped_queue ?? [];
+      if (dropped.length === 0) {
+        return <Pill className="border-border bg-card text-muted-foreground">{label}</Pill>;
+      }
+      const noun = dropped.length === 1 ? "queued message was" : "queued messages were";
+      return (
+        <div className="rounded-lg border border-warning/40 bg-warning/10 px-3.5 py-2.5 text-xs text-warning">
+          <p className="font-medium">
+            {label} · {dropped.length} {noun} dropped by the restart
+          </p>
+          <ul className="mt-1.5 list-disc space-y-0.5 pl-4 font-mono text-[11px] text-foreground/90">
+            {dropped.map((prompt, idx) => (
+              <li key={idx} className="break-words">
+                {prompt}
+              </li>
+            ))}
+          </ul>
+        </div>
+      );
+    }
   }
 }

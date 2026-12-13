@@ -282,7 +282,10 @@ def build_safe_draft_diff_snippet(
 
 
 def build_draft_context(
-    workspace_root: Path, session_id: str
+    workspace_root: Path,
+    session_id: str,
+    *,
+    agent_paths: set[str] | None = None,
 ) -> tuple[CommitDraft, str]:
     """Build a deterministic secret-free CommitDraft alongside a safe diff snippet for model drafting."""
     summary = get_git_status_summary(workspace_root)
@@ -297,12 +300,20 @@ def build_draft_context(
     )
     safe_uncommitted = [f for f in uncommitted.files if not _is_secret_file_diff(f)]
 
-    session_changed = _session_changed_paths(repo_root, session_id)
+    session_changed = (
+        None
+        if agent_paths is not None
+        else _session_changed_paths(repo_root, session_id)
+    )
     file_entries: list[DraftFileEntry] = [
         DraftFileEntry(
             path=f.path,
             status=f.status,
-            selected=(True if session_changed is None else f.path in session_changed),
+            selected=(
+                f.path in agent_paths
+                if agent_paths is not None
+                else (True if session_changed is None else f.path in session_changed)
+            ),
         )
         for f in safe_uncommitted
     ]
@@ -375,9 +386,14 @@ def build_draft_context(
     return draft, safe_snippet
 
 
-def build_heuristic_commit_draft(workspace_root: Path, session_id: str) -> CommitDraft:
+def build_heuristic_commit_draft(
+    workspace_root: Path,
+    session_id: str,
+    *,
+    agent_paths: set[str] | None = None,
+) -> CommitDraft:
     """Build a deterministic, secret-free commit message and PR title/body from the workspace diff."""
-    draft, _ = build_draft_context(workspace_root, session_id)
+    draft, _ = build_draft_context(workspace_root, session_id, agent_paths=agent_paths)
     return draft
 
 

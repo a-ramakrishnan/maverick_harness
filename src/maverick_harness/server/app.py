@@ -4,6 +4,7 @@ import os
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +65,7 @@ from maverick_harness.vcs.checkpoints import (
     OutsideChangesError,
     create_checkpoint,
     delete_session_checkpoints,
+    git_repo_root,
     revert_to_checkpoint,
 )
 from maverick_harness.vcs.diffs import DiffScope, compute_session_diff
@@ -86,6 +88,8 @@ from maverick_harness.vcs.worktree import (
 
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSION_EVENTS = 500
+MAX_QUEUED_PROMPTS = 20
+MAX_QUEUED_PROMPT_BYTES = 32_000
 STATIC_UI_DIR = Path(__file__).resolve().parent / "static"
 
 
@@ -99,6 +103,67 @@ def get_static_ui_dir(override: Path | None = None) -> Path | None:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _extract_dropped_queue(events: list[dict[str, Any]]) -> list[str]:
+    """Return queued prompts from the most recent QueueUpdated before any TurnStopped."""
+    for ev in reversed(events):
+        et = ev.get("event_type")
+        if et == "QueueUpdated":
+            raw_queued = ev.get("queued")
+            if not isinstance(raw_queued, list):
+                return []
+            prompts: list[str] = []
+            for item in raw_queued:
+                if isinstance(item, dict):
+                    p = item.get("prompt")
+                    if isinstance(p, str) and p.strip():
+                        prompts.append(p)
+                elif isinstance(item, str) and item.strip():
+                    prompts.append(item)
+            return prompts
+        if et == "TurnStopped":
+            return []
+    return []
+
+
+def _extract_agent_edited_paths(
+    events: list[dict[str, Any]],
+    workspace_root: Path,
+    repo_root: Path,
+) -> set[str]:
+    """Collect repo-relative POSIX paths touched by write_file/edit_file tool calls."""
+    paths: set[str] = set()
+    resolved_ws = workspace_root.resolve()
+    resolved_repo = repo_root.resolve()
+    for ev in events:
+        if ev.get("event_type") != "ToolCallStarted":
+            continue
+        if ev.get("tool_name") not in {"write_file", "edit_file"}:
+            continue
+        raw_args = ev.get("args")
+        parsed: Any = None
+        if isinstance(raw_args, dict):
+            parsed = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                parsed = json.loads(raw_args)
+            except json.JSONDecodeError:
+                continue
+        if not isinstance(parsed, dict):
+            continue
+        raw_path = parsed.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = resolved_ws / candidate
+        try:
+            rel = candidate.resolve().relative_to(resolved_repo)
+        except ValueError:
+            continue
+        paths.add(rel.as_posix())
+    return paths
 
 
 def _extract_hostname(host_header: str) -> str:
@@ -408,15 +473,20 @@ def create_app(
     # Mark any turns interrupted by an unclean shutdown/crash before this server started.
     for _crashed in store.list_sessions():
         if _crashed.status in {"running", "awaiting_approval"}:
+            _crashed_events = store.load_events(_crashed.session_id)
+            _dropped_queue = _extract_dropped_queue(_crashed_events)
             _max_seq = store.max_event_seq(_crashed.session_id)
+            _stop_event: dict[str, Any] = {
+                "ts": _utc_now(),
+                "event_type": "TurnStopped",
+                "reason": "server_restarted",
+                "seq": _max_seq + 1,
+            }
+            if _dropped_queue:
+                _stop_event["dropped_queue"] = _dropped_queue
             store.append_event(
                 _crashed.session_id,
-                {
-                    "ts": _utc_now(),
-                    "event_type": "TurnStopped",
-                    "reason": "server_restarted",
-                    "seq": _max_seq + 1,
-                },
+                _stop_event,
                 max_events=MAX_SESSION_EVENTS,
             )
             _crashed.status = "idle"
@@ -681,14 +751,15 @@ def create_app(
         session_ref.append(sess)
         sessions[stored.session_id] = sess
         if stored.status in {"running", "awaiting_approval"}:
-            _record_and_persist_event(
-                sess,
-                {
-                    "ts": _utc_now(),
-                    "event_type": "TurnStopped",
-                    "reason": "server_restarted",
-                },
-            )
+            dropped_queue = _extract_dropped_queue(loaded_events)
+            stop_event: dict[str, Any] = {
+                "ts": _utc_now(),
+                "event_type": "TurnStopped",
+                "reason": "server_restarted",
+            }
+            if dropped_queue:
+                stop_event["dropped_queue"] = dropped_queue
+            _record_and_persist_event(sess, stop_event)
             _persist_session(sess)
         return sess
 
@@ -842,11 +913,31 @@ def create_app(
         session_root = _resolve_workspace_root(req.workspace_root)
         wt_info: WorktreeInfo | None = None
         if req.use_worktree:
+            if req.sandbox == "docker":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Worktrees aren't supported with the Docker sandbox yet; use sandbox=local.",
+                )
             try:
                 wt_info = create_session_worktree(session_root, session_id)
             except (WorktreeError, ValueError) as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            session_root = wt_info.worktree_path
+            rel = session_root.resolve().relative_to(wt_info.repo_root.resolve())
+            session_root = (wt_info.worktree_path / rel).resolve()
+            if not session_root.is_dir():
+                with suppress(WorktreeError, DirtyWorktreeError):
+                    remove_session_worktree(
+                        wt_info.repo_root,
+                        wt_info.worktree_path,
+                        branch_name=wt_info.branch_name,
+                    )
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"'{rel.as_posix()}' isn't committed yet, so it isn't in the "
+                        "new worktree. Commit it first, or turn off Worktree."
+                    ),
+                )
         policy = PermissionPolicy(mode=requested_mode)
         sandbox = _make_sandbox(req.sandbox, session_root)
         try:
@@ -1058,10 +1149,12 @@ def create_app(
             sess.workspace_root if sess is not None else Path(stored.workspace_root)  # type: ignore[union-attr]
         )
 
-        # Refuse deleting a dirty worktree BEFORE removing the session or its records
-        if wt_path is not None and wt_path.exists():
+        # Refuse deleting a dirty worktree BEFORE removing the session or its records;
+        # also prune metadata and clean up the branch when the folder was deleted by hand.
+        wt_note = ""
+        if wt_path is not None:
             try:
-                remove_session_worktree(
+                _, wt_note = remove_session_worktree(
                     wt_repo_root or wt_path, wt_path, branch_name=wt_branch
                 )
             except DirtyWorktreeError as e:
@@ -1083,7 +1176,10 @@ def create_app(
                     fut.set_result(False)
             sess.runner.agent.close()
         store.delete_session(session_id)
-        return {"deleted": session_id}
+        resp: dict[str, str] = {"deleted": session_id}
+        if wt_note:
+            resp["note"] = wt_note
+        return resp
 
     @app.get("/api/sessions/{session_id}/checkpoints")
     async def list_session_checkpoints(session_id: str) -> list[dict[str, Any]]:
@@ -1156,50 +1252,56 @@ def create_app(
         req: DraftCommitRequest | None = None,
     ) -> dict[str, Any]:
         ws_root = _session_workspace_path(session_id)
+        live = sessions.get(session_id)
+        session_events = (
+            live.events if live is not None else store.load_events(session_id)
+        )
+        repo_root = git_repo_root(ws_root) or ws_root
+        agent_paths = _extract_agent_edited_paths(session_events, ws_root, repo_root)
         try:
-            draft, snippet = build_draft_context(ws_root, session_id)
+            draft, snippet = build_draft_context(
+                ws_root, session_id, agent_paths=agent_paths or None
+            )
         except (GitPrError, CheckpointError, ValueError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         use_model = True if req is None else req.use_model
-        if use_model and snippet:
-            live = sessions.get(session_id)
-            if live is not None:
-                selected_files = [e.path for e in draft.file_entries if e.selected]
-                prompt_files = selected_files or draft.files
-                try:
-                    drafter = PydanticAgent(
-                        live.runner.agent.model,
-                        instructions=(
-                            "Given a git diff, respond with ONLY valid JSON having keys "
-                            '"message" (single concise conventional commit subject line), '
-                            '"pr_title" (concise PR title), and '
-                            '"pr_body" (brief markdown bullet summary). No markdown fences.'
-                        ),
-                    )
-                    res = await asyncio.wait_for(
-                        drafter.run(
-                            f"Changed files: {', '.join(prompt_files[:20])}\n\nDiff:\n{snippet}"
-                        ),
-                        timeout=15.0,
-                    )
-                    raw_text = str(res.output).strip()
-                    if raw_text.startswith("```"):
-                        raw_text = raw_text.strip("`").lstrip("json").strip()
-                    parsed = json.loads(raw_text)
-                    if isinstance(parsed, dict):
-                        msg = str(parsed.get("message", "")).strip()
-                        title = str(parsed.get("pr_title", "")).strip()
-                        body = str(parsed.get("pr_body", "")).strip()
-                        if msg:
-                            draft.message = msg
-                            draft.pr_title = title or msg
-                            if body:
-                                draft.pr_body = body
-                            draft.source = "model"
-                except Exception:  # noqa: BLE001
-                    # Gracefully fall back to deterministic heuristic draft
-                    draft.source = "heuristic"
+        if use_model and snippet and live is not None:
+            selected_files = [e.path for e in draft.file_entries if e.selected]
+            prompt_files = selected_files or draft.files
+            try:
+                drafter = PydanticAgent(
+                    live.runner.agent.model,
+                    instructions=(
+                        "Given a git diff, respond with ONLY valid JSON having keys "
+                        '"message" (single concise conventional commit subject line), '
+                        '"pr_title" (concise PR title), and '
+                        '"pr_body" (brief markdown bullet summary). No markdown fences.'
+                    ),
+                )
+                res = await asyncio.wait_for(
+                    drafter.run(
+                        f"Changed files: {', '.join(prompt_files[:20])}\n\nDiff:\n{snippet}"
+                    ),
+                    timeout=15.0,
+                )
+                raw_text = str(res.output).strip()
+                if raw_text.startswith("```"):
+                    raw_text = raw_text.strip("`").lstrip("json").strip()
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    msg = str(parsed.get("message", "")).strip()
+                    title = str(parsed.get("pr_title", "")).strip()
+                    body = str(parsed.get("pr_body", "")).strip()
+                    if msg:
+                        draft.message = msg
+                        draft.pr_title = title or msg
+                        if body:
+                            draft.pr_body = body
+                        draft.source = "model"
+            except Exception:  # noqa: BLE001
+                # Gracefully fall back to deterministic heuristic draft
+                draft.source = "heuristic"
         return draft.to_dict()
 
     @app.post("/api/sessions/{session_id}/git/commit")
@@ -1459,14 +1561,14 @@ def create_app(
         return sess.runner.agent.sandbox.cancel_running()
 
     async def _emit_queue_updated(sess: _ManagedSession) -> None:
+        record: dict[str, Any] = {
+            "ts": _utc_now(),
+            "event_type": "QueueUpdated",
+            "queued": sess.queued_list(),
+        }
+        _record_and_persist_event(sess, record)
         if sess.event_queue is not None:
-            await sess.event_queue.put(
-                {
-                    "ts": _utc_now(),
-                    "event_type": "QueueUpdated",
-                    "queued": sess.queued_list(),
-                }
-            )
+            await sess.event_queue.put(record)
 
     @app.get("/api/sessions/{session_id}/queue")
     async def list_queued_prompts(session_id: str) -> dict[str, Any]:
@@ -1479,8 +1581,16 @@ def create_app(
         prompt = req.prompt.strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="Prompt must not be empty.")
+        if len(prompt.encode("utf-8")) > MAX_QUEUED_PROMPT_BYTES:
+            raise HTTPException(
+                status_code=413, detail="Queued message is too long (max 32 KB)."
+            )
         if not sess.active_turn:
             return {"status": "idle", "queued": sess.queued_list()}
+        if len(sess.queued_prompts) >= MAX_QUEUED_PROMPTS:
+            raise HTTPException(
+                status_code=429, detail="Queue is full (max 20 messages)."
+            )
         item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
         sess.queued_prompts.append(item)
         await _emit_queue_updated(sess)
@@ -1508,12 +1618,20 @@ def create_app(
         prompt = req.prompt.strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="Prompt must not be empty.")
+        if len(prompt.encode("utf-8")) > MAX_QUEUED_PROMPT_BYTES:
+            raise HTTPException(
+                status_code=413, detail="Queued message is too long (max 32 KB)."
+            )
         if not sess.active_turn:
             return {
                 "status": "idle",
                 "killed_command": False,
                 "queued": sess.queued_list(),
             }
+        if len(sess.queued_prompts) >= MAX_QUEUED_PROMPTS:
+            raise HTTPException(
+                status_code=429, detail="Queue is full (max 20 messages)."
+            )
         item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
         sess.queued_prompts.insert(0, item)
         killed = _cancel_active_turn(sess, reason="steered")
@@ -1555,10 +1673,13 @@ def create_app(
         async def _run_single_turn(prompt_text: str) -> bool:
             turn_had_error = False
             turns_before = sess.turns
+            ran_tool = False
             try:
                 async for event in sess.runner.run_turn(prompt_text):
                     if isinstance(event, ContextCompacted):
                         sess.compactions += 1
+                    elif isinstance(event, ToolCallFinished):
+                        ran_tool = True
                     elif isinstance(event, AssistantReply):
                         sess.turns += 1
                         sess.input_tokens += event.input_tokens
@@ -1590,6 +1711,8 @@ def create_app(
                         )
                     await queue.put(record)
             finally:
+                if sess.turns == turns_before and ran_tool:
+                    sess.turns += 1
                 if sess.turns > turns_before:
                     await _record_checkpoint(sess, sess.turns)
                 _persist_session(sess)

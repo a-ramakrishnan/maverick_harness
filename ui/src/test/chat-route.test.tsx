@@ -417,4 +417,81 @@ describe("ChatView stale approval banner guard", () => {
       screen.getByRole("button", { name: "Allow edits for this session" }),
     ).toBeInTheDocument();
   });
+
+  it("hides secret file contents in ChangesPanel", async () => {
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    vi.spyOn(api, "getSessionDiff").mockResolvedValue({
+      scope: "uncommitted",
+      is_git_repo: true,
+      base_ref: "HEAD",
+      truncated: false,
+      raw_diff: "",
+      files: [
+        {
+          path: ".env.local",
+          old_path: ".env.local",
+          status: "added",
+          binary: false,
+          secret: true,
+          additions: 2,
+          deletions: 0,
+          hunks: [],
+        },
+      ],
+    });
+
+    mockState = {
+      sessions: [makeSession("idle")],
+      events: { "sess-1": [] },
+      sandbox: "local",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Changes/i }));
+    await waitFor(() =>
+      expect(screen.getByText("Secret file changed (contents hidden)")).toBeInTheDocument(),
+    );
+  });
+
+  it("renders dropped queued messages on a restart TurnStopped event", () => {
+    mockState = {
+      sessions: [makeSession("idle")],
+      events: {
+        "sess-1": [
+          {
+            event_type: "TurnStopped",
+            ts: "2026-12-13T10:05:00.000Z",
+            reason: "server_restarted",
+            dropped_queue: ["Run lint next", "Summarize diff"],
+          },
+        ],
+      },
+      sandbox: "local",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    expect(screen.getByText(/2 queued messages were dropped by the restart/i)).toBeInTheDocument();
+    expect(screen.getByText("Run lint next")).toBeInTheDocument();
+    expect(screen.getByText("Summarize diff")).toBeInTheDocument();
+  });
 });

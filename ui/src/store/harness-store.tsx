@@ -203,7 +203,7 @@ export class HarnessStore {
         agent_name: "build",
         ...(this.state.defaultModel ? { model_spec: this.state.defaultModel } : {}),
         sandbox: this.state.sandbox,
-        use_worktree: this.state.useWorktree,
+        use_worktree: this.state.sandbox === "docker" ? false : this.state.useWorktree,
         permission_mode: effectiveMode,
         auto_approve: effectiveMode === "full_access",
         trace_summaries: this.state.traceSummaries,
@@ -408,10 +408,15 @@ export class HarnessStore {
   }
 
   setSandbox(sandbox: Sandbox) {
-    this.set((s) => ({ ...s, sandbox }));
+    this.set((s) => ({
+      ...s,
+      sandbox,
+      ...(sandbox === "docker" ? { useWorktree: false } : {}),
+    }));
   }
 
   setUseWorktree(useWorktree: boolean) {
+    if (useWorktree && this.state.sandbox === "docker") return;
     this.set((s) => ({ ...s, useWorktree }));
   }
 
@@ -425,7 +430,8 @@ export class HarnessStore {
       return false;
     }
     try {
-      await api.deleteSession(id);
+      const res = await api.deleteSession(id);
+      if (res.note) toast.info(res.note);
       this.set((s) => {
         const nextEvents = { ...s.events };
         delete nextEvents[id];

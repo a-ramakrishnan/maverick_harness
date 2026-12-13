@@ -116,4 +116,21 @@ describe("AppSidebar live connection & token", () => {
     expect(screen.getByLabelText("Context gauge")).toHaveAttribute("aria-valuenow", "50");
     expect(screen.getByText(/1 compact$/)).toBeInTheDocument();
   });
+
+  it("disables the Worktree switch when Docker sandbox is selected and explains HEAD behavior", () => {
+    mockState = { ...mockState, sandbox: "local", useWorktree: false };
+    const { rerender } = render(<AppSidebar />);
+    const wtSwitch = screen.getByRole("switch", { name: "Isolated Worktree (new sessions)" });
+    expect(wtSwitch).not.toBeDisabled();
+    expect(wtSwitch.closest("label")).toHaveAttribute(
+      "title",
+      expect.stringContaining("Starts from HEAD"),
+    );
+
+    mockState = { ...mockState, sandbox: "docker", useWorktree: true };
+    rerender(<AppSidebar />);
+    const disabledSwitch = screen.getByRole("switch", { name: "Isolated Worktree (new sessions)" });
+    expect(disabledSwitch).toBeDisabled();
+    expect(disabledSwitch).toHaveAttribute("aria-checked", "false");
+  });
 });
