@@ -6,7 +6,11 @@ import { classifyFailure } from "./trace";
 export type LocalEvent =
   | { event_type: "ModelSwitched"; ts: string; model_spec: string }
   | { event_type: "ApprovalResolved"; ts: string; call_id: string; decision: ApprovalDecision }
-  | { event_type: "TurnStopped"; ts: string; reason?: "cancelled" | "steered" };
+  | {
+      event_type: "TurnStopped";
+      ts: string;
+      reason?: "cancelled" | "steered" | "server_restarted";
+    };
 
 export type TimelineEntry = HarnessEvent | LocalEvent;
 

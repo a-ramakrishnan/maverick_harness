@@ -140,6 +140,12 @@ npm run dev
 
 > **Per-thread git worktrees (`use_worktree`):** Enable the **Worktree (new)** toggle in the Web UI (or pass `use_worktree: true` to `POST /api/sessions`) to isolate a thread in its own linked checkout under `~/.maverick/worktrees/<session_id>` on branch `mel/<session_id>` so parallel sessions never overwrite each other or the main working tree. Git records linked worktrees inside your main repository's `.git/worktrees/` directory; deleting a session removes its worktree only when clean (dirty worktrees are refused with HTTP `409`, never force-removed).
 
+> **Checkpoints:** Mel saves a snapshot after every turn under hidden git refs `refs/mel/checkpoints/<session>/<turn>` (and pre-revert backups under `refs/mel/pre-revert/<session>/<n>`) in the repo you're working in. A snapshot includes untracked files that aren't gitignored. Normal `git push` doesn't send these refs, but `git push --mirror` and some backup tools do. Deleting a session removes its refs. To remove all of them:
+>
+> ```bash
+> git for-each-ref --format='%(refname)' refs/mel/ | xargs -n1 git update-ref -d
+> ```
+
 > **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
 
 ### 3. Using Mel with T3 Code (ACP)

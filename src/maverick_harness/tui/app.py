@@ -32,7 +32,10 @@ from maverick_harness.harness.events import (
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.permissions.gate import Approver
-from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.permissions.policy import (
+    VALID_PERMISSION_MODES,
+    PermissionPolicy,
+)
 
 
 def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approver:
@@ -280,6 +283,25 @@ async def run_tui(
                 f"[cyan]Switched active agent to '{new_name}' "
                 f"(max_steps={runner.agent.max_steps}, fresh context).[/cyan]"
             )
+            continue
+        if user_input == "/mode" or user_input.startswith("/mode "):
+            parts = user_input.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                modes = ", ".join(sorted(VALID_PERMISSION_MODES))
+                console.print(
+                    f"[cyan]Permission mode:[/cyan] {runner.agent.policy.mode} "
+                    f"(available: {modes})"
+                )
+                continue
+            new_mode = parts[1].strip()
+            if new_mode not in VALID_PERMISSION_MODES:
+                modes = ", ".join(sorted(VALID_PERMISSION_MODES))
+                console.print(
+                    f"[yellow]Usage: /mode <mode>  (available: {modes})[/yellow]"
+                )
+                continue
+            runner.agent.policy.mode = new_mode  # type: ignore[assignment]
+            console.print(f"[cyan]Switched permission mode to '{new_mode}'.[/cyan]")
             continue
 
         console.print()

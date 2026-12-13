@@ -16,6 +16,7 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
         "Switch active persona (build, plan, explore, reviewer)",
         "/agent explore",
     ),
+    ("/mode", "Switch permission mode", "/mode auto_edits"),
     ("/compact", "Manually compact conversation history now", "/compact"),
     ("/clear", "Clear conversation history and session counters", "/clear"),
     ("/exit", "Exit the session and print usage totals", "/exit"),

@@ -98,7 +98,11 @@ function summarize(ev: HarnessEvent): string {
     case "AssistantReply":
       return ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? "";
     case "TurnStopped":
-      return ev.reason === "steered" ? "Turn steered by user" : "Turn stopped";
+      return ev.reason === "steered"
+        ? "Turn steered by user"
+        : ev.reason === "server_restarted"
+          ? "Turn stopped by server restart"
+          : "Turn stopped";
     case "QueueUpdated":
       return `${ev.queued.length} queued message(s)`;
     case "RunError":
