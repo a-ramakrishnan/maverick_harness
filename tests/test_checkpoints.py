@@ -148,8 +148,8 @@ def test_vcs_checkpoint_edit_revert_preserves_branch_index_and_ignored_files(
     assert (repo / ".env").read_text(encoding="utf-8") == "SECRET_KEEP=1\n"
     assert _git(repo, "rev-parse", "HEAD") == initial_head
 
-    # Ref cleanup removes all refs/mel/checkpoints/sess-abc/*
-    assert delete_session_checkpoints(repo, "sess-abc") == 1
+    # Ref cleanup removes all refs/mel/checkpoints/sess-abc/* and refs/mel/pre-revert/sess-abc/*
+    assert delete_session_checkpoints(repo, "sess-abc") == 3
     assert list_checkpoints(repo, "sess-abc") == []
     assert _git(repo, "for-each-ref", f"{CHECKPOINT_REF_PREFIX}/sess-abc/") == ""
 
@@ -290,6 +290,7 @@ def test_server_end_to_end_checkpoints_revert_truncation_and_cleanup(
     assert any("TURN_ONE" in json.dumps(e) for e in ev_after)
 
     # Rebuild app (restart!) and send Turn 3: model must see TURN_ONE and TURN_THREE, NOT TURN_TWO
+    app1.state.session_store.close()
     app2 = create_app(
         api_token=AUTH_TOKEN,
         agent_builder=_builder,
@@ -308,6 +309,7 @@ def test_server_end_to_end_checkpoints_revert_truncation_and_cleanup(
     assert not any("TURN_TWO" in t for t in turn3_seen_prompts)
 
     # Delete session on a third restarted app (unhydrated) -> git checkpoint refs are cleaned up!
+    app2.state.session_store.close()
     app3 = create_app(
         api_token=AUTH_TOKEN,
         agent_builder=_builder,

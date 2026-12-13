@@ -54,7 +54,7 @@ from maverick_harness.harness.trace import (
     default_trace_path,
     find_latest_trace,
 )
-from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -785,6 +785,12 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help="Auto-approve mutating tools (write/edit/bash). Hard-deny rules still apply.",
 )
 @click.option(
+    "--permission-mode",
+    type=click.Choice(["supervised", "auto_edits", "full_access"]),
+    default=None,
+    help="How much to ask before acting. --auto-approve is the same as full_access.",
+)
+@click.option(
     "--yes",
     "-y",
     is_flag=True,
@@ -936,6 +942,7 @@ def main(
     summarizer_model: str | None,
     trace_summaries: bool,
     auto_approve: bool,
+    permission_mode: str | None,
     yes: bool,
     profile: str,
     prompt: str | None,
@@ -990,6 +997,20 @@ def main(
             f"Cannot combine {' and '.join(active_modes)}; choose only one mode."
         )
 
+    if (
+        auto_approve
+        and permission_mode is not None
+        and permission_mode != "full_access"
+    ):
+        raise click.UsageError(
+            f"Cannot combine --auto-approve with --permission-mode {permission_mode}."
+        )
+    resolved_permission_mode: PermissionMode = (
+        "full_access"
+        if auto_approve
+        else cast(PermissionMode, permission_mode or "supervised")
+    )
+
     console = Console()
 
     if doctor:
@@ -998,6 +1019,7 @@ def main(
     if profile == "safe":
         sandbox_type = "docker"
         auto_approve = False
+        resolved_permission_mode = "supervised"
         console.print(
             "[bold green]Profile: safe[/bold green] "
             "(sandbox=docker, approvals=ask, subagents=read-only)"
@@ -1007,6 +1029,7 @@ def main(
         import uvicorn
 
         from maverick_harness.server.app import create_app, get_static_ui_dir
+        from maverick_harness.store.sessions import DatabaseLockedError
 
         try:
             _check_port_available(host, port)
@@ -1017,15 +1040,19 @@ def main(
         serve_default_model = _resolve_startup_model(
             model, interactive=False, console=console
         )
-        app = create_app(
-            traces_dir=trace,
-            allow_api_auto_approve=allow_api_auto_approve,
-            default_model=serve_default_model,
-            default_context_window=context_window,
-            default_compaction_target=compaction_target,
-            default_summarizer=summarizer,
-            default_trace_summaries=trace_summaries,
-        )
+        try:
+            app = create_app(
+                traces_dir=trace,
+                allow_api_auto_approve=allow_api_auto_approve,
+                default_model=serve_default_model,
+                default_context_window=context_window,
+                default_compaction_target=compaction_target,
+                default_summarizer=summarizer,
+                default_trace_summaries=trace_summaries,
+            )
+        except DatabaseLockedError as e:
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
         has_static_ui = get_static_ui_dir() is not None
         if has_static_ui:
             ui_url = f"http://{host}:{port}/#token={app.state.api_token}"
@@ -1073,6 +1100,7 @@ def main(
         try:
             uvicorn.run(app, host=host, port=port)
         finally:
+            app.state.session_store.close()
             if ui_proc is not None and ui_proc.poll() is None:
                 ui_proc.terminate()
                 try:
@@ -1153,7 +1181,11 @@ def main(
     _maybe_show_first_run_safety_notice(
         console, sandbox_type=sandbox_type, container_mode=container_mode
     )
-    if auto_approve and sandbox_type == "local" and not container_mode:
+    if (
+        resolved_permission_mode == "full_access"
+        and sandbox_type == "local"
+        and not container_mode
+    ):
         try:
             _confirm_local_auto_approve(console, interactive=is_interactive, yes=yes)
         except RuntimeError as e:
@@ -1193,7 +1225,9 @@ def main(
     except RuntimeError as e:
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
-    policy = PermissionPolicy(auto_approve=auto_approve, container_mode=container_mode)
+    policy = PermissionPolicy(
+        mode=resolved_permission_mode, container_mode=container_mode
+    )
 
     if prompt is not None:
         ctx_warning = check_ollama_context_mismatch(
@@ -1229,7 +1263,7 @@ def main(
             agent.close()
         sys.exit(code)
 
-    approver = None if auto_approve else make_terminal_approver(console, policy)
+    approver = make_terminal_approver(console, policy)
     try:
         agent = build_agent_from_spec(
             agent_name,

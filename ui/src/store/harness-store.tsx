@@ -301,6 +301,22 @@ export class HarnessStore {
     if (!pending) return;
     try {
       await api.submitApproval(id, pending.call_id, decision);
+      if (decision === "allow_session") {
+        const isEdit = pending.tool_name === "write_file" || pending.tool_name === "edit_file";
+        this.updateInfo(id, (i) => {
+          const cur = i.permission_mode ?? (i.auto_approve ? "full_access" : "supervised");
+          const nextMode: PermissionMode = isEdit
+            ? cur === "supervised"
+              ? "auto_edits"
+              : cur
+            : "full_access";
+          return {
+            ...i,
+            permission_mode: nextMode,
+            auto_approve: nextMode === "full_access",
+          };
+        });
+      }
       this.append(id, {
         event_type: "ApprovalResolved",
         ts: now(),

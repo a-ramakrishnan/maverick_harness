@@ -177,6 +177,7 @@ def test_server_permission_modes_api_guard_and_sqlite_persistence(
 
     # 2. Restart app with allow_api_auto_approve=True -> auto_edits survived,
     #    and we can create/patch a second session to full_access
+    app1.state.session_store.close()
     app2 = create_app(
         api_token=AUTH_TOKEN,
         agent_builder=_builder,
@@ -209,6 +210,7 @@ def test_server_permission_modes_api_guard_and_sqlite_persistence(
     assert patched_full.json()["auto_approve"] is True
 
     # 3. Restart app again with allow_api_auto_approve=True: BOTH modes persist accurately
+    app2.state.session_store.close()
     app3 = create_app(
         api_token=AUTH_TOKEN,
         agent_builder=_builder,

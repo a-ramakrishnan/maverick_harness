@@ -240,6 +240,7 @@ def test_two_worktree_sessions_edit_same_file_independently_and_guard_delete(
         client1.post(f"/api/sessions/{sid1}/revert/0", headers=AUTH_HEADERS).status_code
         == 200
     )
+    app1.state.session_store.close()
     app2 = create_app(
         api_token=AUTH_TOKEN,
         agent_builder=_builder,

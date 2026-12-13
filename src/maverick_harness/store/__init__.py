@@ -1,5 +1,6 @@
 from maverick_harness.store.sessions import (
     SCHEMA_VERSION,
+    DatabaseLockedError,
     SessionStore,
     StoredCheckpoint,
     StoredSession,
@@ -10,6 +11,7 @@ from maverick_harness.store.sessions import (
 
 __all__ = [
     "SCHEMA_VERSION",
+    "DatabaseLockedError",
     "SessionStore",
     "StoredCheckpoint",
     "StoredSession",

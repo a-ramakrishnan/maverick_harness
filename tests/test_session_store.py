@@ -184,6 +184,7 @@ def test_server_persists_sessions_events_and_thinking_parts_across_restart(
         assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
 
     # 2. Rebuild a brand-new FastAPI app against the exact same SQLite DB
+    app1.state.session_store.close()
     active_turn["mode"] = "turn2"
     app2 = create_app(
         api_token=AUTH_TOKEN,
@@ -247,6 +248,7 @@ def test_server_persists_sessions_events_and_thinking_parts_across_restart(
     assert listed2[0]["turns"] == 2
 
     # 4. Delete session on a third restarted app (before hydration) and verify DB rows are gone
+    app2.state.session_store.close()
     app3 = create_app(
         api_token=AUTH_TOKEN,
         agent_builder=_builder,
@@ -331,6 +333,7 @@ def test_server_reset_patch_and_auto_approve_downgrade_on_restart(
         )
 
     # Restart WITHOUT allow_api_auto_approve: auto_approve must downgrade to False, status -> idle
+    app1.state.session_store.close()
     app2 = create_app(
         api_token=AUTH_TOKEN,
         agent_builder=_builder,
@@ -350,6 +353,7 @@ def test_server_reset_patch_and_auto_approve_downgrade_on_restart(
     assert reset_resp.status_code == 200
     assert reset_resp.json()["turns"] == 0
 
+    app2.state.session_store.close()
     app3 = create_app(
         api_token=AUTH_TOKEN,
         agent_builder=_builder,

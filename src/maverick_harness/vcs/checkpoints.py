@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CHECKPOINT_REF_PREFIX = "refs/mel/checkpoints"
+PRE_REVERT_REF_PREFIX = "refs/mel/pre-revert"
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _GIT_TIMEOUT_SECONDS = 30
 
@@ -63,6 +64,7 @@ class RevertResult:
     deleted_files: list[str]
     restored_files: list[str]
     removed_refs: int
+    pre_revert_ref: str = ""
 
 
 def _validate_session_id(session_id: str) -> str:
@@ -247,6 +249,49 @@ def _parse_diff_tree_name_status_z(raw: str) -> list[tuple[str, str]]:
     return pairs
 
 
+def _workspace_pathspec(workspace_root: Path, repo_root: Path) -> str:
+    """Return a repo-relative git pathspec limiting diffs/reverts to workspace_root."""
+    rel = workspace_root.resolve().relative_to(repo_root.resolve())
+    rel_posix = rel.as_posix()
+    return "." if rel_posix in {"", "."} else rel_posix
+
+
+def _save_pre_revert_snapshot(repo_root: Path, session_id: str, tree_sha: str) -> str:
+    """Save current tree to refs/mel/pre-revert/<session_id>/<n> and return the ref name."""
+    prefix = f"{PRE_REVERT_REF_PREFIX}/{session_id}/"
+    proc = _run_git(
+        ["--no-optional-locks", "for-each-ref", "--format=%(refname)", prefix],
+        cwd=repo_root,
+        check=False,
+    )
+    max_num = 0
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            suffix = line.strip().removeprefix(prefix)
+            if suffix.isdigit():
+                max_num = max(max_num, int(suffix))
+    next_num = max_num + 1
+    ref = f"{prefix}{next_num}"
+    identity_env = {
+        "GIT_AUTHOR_NAME": os.environ.get("GIT_AUTHOR_NAME", "Mel Harness"),
+        "GIT_AUTHOR_EMAIL": os.environ.get("GIT_AUTHOR_EMAIL", "mel@local"),
+        "GIT_COMMITTER_NAME": os.environ.get("GIT_COMMITTER_NAME", "Mel Harness"),
+        "GIT_COMMITTER_EMAIL": os.environ.get("GIT_COMMITTER_EMAIL", "mel@local"),
+    }
+    commit_sha = _run_git(
+        [
+            "commit-tree",
+            tree_sha,
+            "-m",
+            f"mel pre-revert snapshot {session_id} #{next_num}",
+        ],
+        cwd=repo_root,
+        env=identity_env,
+    ).stdout.strip()
+    _run_git(["update-ref", ref, commit_sha], cwd=repo_root)
+    return ref
+
+
 def has_outside_changes(
     workspace_root: Path, session_id: str
 ) -> tuple[bool, list[str]]:
@@ -261,6 +306,7 @@ def has_outside_changes(
     current_tree = _snapshot_worktree_tree_sha(repo_root)
     if current_tree == latest.tree_sha:
         return False, []
+    pathspec = _workspace_pathspec(workspace_root, repo_root)
     proc = _run_git(
         [
             "--no-optional-locks",
@@ -271,6 +317,8 @@ def has_outside_changes(
             "--no-commit-id",
             latest.tree_sha,
             current_tree,
+            "--",
+            pathspec,
         ],
         cwd=repo_root,
     )
@@ -344,6 +392,7 @@ def revert_to_checkpoint(
 
     latest = existing[-1]
     current_tree = _snapshot_worktree_tree_sha(repo_root)
+    pathspec = _workspace_pathspec(workspace_root, repo_root)
     if not force and current_tree != latest.tree_sha:
         diff_out = _run_git(
             [
@@ -355,6 +404,8 @@ def revert_to_checkpoint(
                 "--no-commit-id",
                 latest.tree_sha,
                 current_tree,
+                "--",
+                pathspec,
             ],
             cwd=repo_root,
         ).stdout
@@ -362,6 +413,7 @@ def revert_to_checkpoint(
         if outside:
             raise OutsideChangesError(outside)
 
+    pre_revert_ref = _save_pre_revert_snapshot(repo_root, sid, current_tree)
     deleted_files: list[str] = []
     restored_files: list[str] = []
 
@@ -377,6 +429,8 @@ def revert_to_checkpoint(
                 "--no-renames",
                 target.tree_sha,
                 current_tree,
+                "--",
+                pathspec,
             ],
             cwd=repo_root,
         ).stdout
@@ -390,11 +444,12 @@ def revert_to_checkpoint(
             else:
                 to_restore.append(rel_path)
 
+        prune_stop = workspace_root.resolve()
         for rel_path, candidate in to_delete:
             # File or symlink did not exist at target_turn -> remove it itself (never follow symlink)
             if candidate.is_symlink() or candidate.is_file():
                 candidate.unlink(missing_ok=True)
-                _prune_empty_parents(candidate, repo_root)
+                _prune_empty_parents(candidate, prune_stop)
             deleted_files.append(rel_path)
 
         restored_files.extend(to_restore)
@@ -423,11 +478,12 @@ def revert_to_checkpoint(
         deleted_files=deleted_files,
         restored_files=restored_files,
         removed_refs=removed_refs,
+        pre_revert_ref=pre_revert_ref,
     )
 
 
 def delete_session_checkpoints(workspace_root: Path, session_id: str) -> int:
-    """Delete all refs/mel/checkpoints/<session_id>/* refs for a session."""
+    """Delete all refs/mel/checkpoints/<session_id>/* and refs/mel/pre-revert/<session_id>/* refs."""
     sid = _validate_session_id(session_id)
     repo_root = git_repo_root(workspace_root)
     if repo_root is None:
@@ -438,4 +494,17 @@ def delete_session_checkpoints(workspace_root: Path, session_id: str) -> int:
         proc = _run_git(["update-ref", "-d", cp.ref], cwd=repo_root, check=False)
         if proc.returncode == 0:
             deleted += 1
+    pre_prefix = f"{PRE_REVERT_REF_PREFIX}/{sid}/"
+    pre_proc = _run_git(
+        ["--no-optional-locks", "for-each-ref", "--format=%(refname)", pre_prefix],
+        cwd=repo_root,
+        check=False,
+    )
+    if pre_proc.returncode == 0:
+        for line in pre_proc.stdout.splitlines():
+            ref = line.strip()
+            if ref:
+                proc = _run_git(["update-ref", "-d", ref], cwd=repo_root, check=False)
+                if proc.returncode == 0:
+                    deleted += 1
     return deleted

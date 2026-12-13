@@ -1,5 +1,6 @@
 from maverick_harness.vcs.checkpoints import (
     CHECKPOINT_REF_PREFIX,
+    PRE_REVERT_REF_PREFIX,
     CheckpointError,
     CheckpointInfo,
     CheckpointNotFoundError,
@@ -55,6 +56,7 @@ from maverick_harness.vcs.worktree import (
 
 __all__ = [
     "CHECKPOINT_REF_PREFIX",
+    "PRE_REVERT_REF_PREFIX",
     "VALID_DIFF_SCOPES",
     "CheckpointError",
     "CheckpointInfo",

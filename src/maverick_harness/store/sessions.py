@@ -8,16 +8,23 @@ with ``0700`` directory permissions and ``0600`` database file permissions.
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 
@@ -26,8 +33,14 @@ from maverick_harness.permissions.policy import (
     PermissionMode,
 )
 
+logger = logging.getLogger(__name__)
+
 SCHEMA_VERSION = 3
 DEFAULT_MAX_STORED_EVENTS = 500
+
+
+class DatabaseLockedError(RuntimeError):
+    """Raised when another Mel server already holds the exclusive lock on sessions.db."""
 
 
 def _utc_now() -> str:
@@ -211,11 +224,66 @@ def _ensure_secure_db_file(db_path: Path) -> None:
 class SessionStore:
     """Thread-safe SQLite store for Mel Harness sessions, UI events, and transcripts."""
 
-    def __init__(self, db_path: Path | None = None) -> None:
+    def __init__(
+        self, db_path: Path | None = None, *, exclusive_lock: bool = False
+    ) -> None:
         self.db_path = (db_path or default_sessions_db_path()).expanduser().resolve()
         self._lock = threading.Lock()
+        self._lock_fd: int | None = None
         _ensure_secure_db_file(self.db_path)
-        self._init_schema()
+        if exclusive_lock:
+            self.acquire_lock()
+        try:
+            self._init_schema()
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def lock_path(self) -> Path:
+        return Path(f"{self.db_path}.lock")
+
+    def acquire_lock(self) -> None:
+        """Acquire a non-blocking exclusive process lock on <db_path>.lock."""
+        if self._lock_fd is not None:
+            return
+        if _fcntl is None:  # pragma: no cover - Windows
+            logger.warning(
+                "File locking is not supported on this platform; skipping %s.",
+                self.lock_path,
+            )
+            return
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except OSError as e:
+            os.close(fd)
+            if e.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}:
+                raise DatabaseLockedError(
+                    f"Another Mel server is already using {self.db_path}. "
+                    "Stop it, or start this one with a different HOME."
+                ) from e
+            raise
+        self._lock_fd = fd
+
+    def close(self) -> None:
+        """Release the exclusive database lock if held."""
+        fd = self._lock_fd
+        self._lock_fd = None
+        if fd is not None:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        with suppress(OSError, AttributeError):
+            self.close()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -247,6 +315,11 @@ class SessionStore:
                 "SELECT COALESCE(MAX(version), 0) AS v FROM schema_version"
             ).fetchone()
             current = int(row["v"]) if row is not None else 0
+            if current > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"{self.db_path} was created by a newer Mel (schema {current}, "
+                    f"this Mel supports {SCHEMA_VERSION}). Upgrade Mel or move the file."
+                )
             for version, migrate_fn in _MIGRATIONS:
                 if version > current:
                     migrate_fn(conn)
@@ -421,12 +494,21 @@ class SessionStore:
     ) -> None:
         payload = json.dumps(event, ensure_ascii=False)
         now = _utc_now()
+        raw_seq = event.get("seq")
+        explicit_seq = (
+            raw_seq
+            if isinstance(raw_seq, int) and not isinstance(raw_seq, bool)
+            else None
+        )
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) AS s FROM session_events WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-            next_seq = (int(row["s"]) if row is not None else 0) + 1
+            if explicit_seq is not None:
+                next_seq = explicit_seq
+            else:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) AS s FROM session_events WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                next_seq = (int(row["s"]) if row is not None else 0) + 1
             conn.execute(
                 """
                 INSERT INTO session_events (session_id, seq, event_json, created_at)
@@ -448,6 +530,14 @@ class SessionStore:
                     """,
                     (session_id, session_id, max_events),
                 )
+
+    def max_event_seq(self, session_id: str) -> int:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS s FROM session_events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            return int(row["s"]) if row is not None else 0
 
     def load_events(self, session_id: str) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -487,7 +577,15 @@ class SessionStore:
                 VALUES (?, ?, ?, ?)
                 """,
                 [
-                    (session_id, idx, json.dumps(ev, ensure_ascii=False), now)
+                    (
+                        session_id,
+                        int(ev["seq"])
+                        if isinstance(ev.get("seq"), int)
+                        and not isinstance(ev.get("seq"), bool)
+                        else idx,
+                        json.dumps(ev, ensure_ascii=False),
+                        now,
+                    )
                     for idx, ev in enumerate(events, start=1)
                 ],
             )

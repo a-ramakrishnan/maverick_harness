@@ -12,6 +12,11 @@ export function ApprovalBanner({
   onDecide: (decision: ApprovalDecision) => void;
   allowSession?: boolean;
 }) {
+  const isEditTool = approval.tool_name === "write_file" || approval.tool_name === "edit_file";
+  const allowSessionLabel = isEditTool
+    ? "Allow edits for this session"
+    : "Allow everything for this session";
+
   return (
     <section
       aria-label="Approval required"
@@ -35,9 +40,13 @@ export function ApprovalBanner({
           size="sm"
           variant="outline"
           className="h-8 text-xs"
+          disabled={!allowSession}
+          title={
+            allowSession ? "" : "Disabled unless the server starts with --allow-api-auto-approve"
+          }
           onClick={() => onDecide("allow_session")}
         >
-          Always Allow (Session)
+          {allowSessionLabel}
         </Button>
         <Button
           size="sm"

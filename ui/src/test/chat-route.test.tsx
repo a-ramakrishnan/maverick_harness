@@ -373,4 +373,48 @@ describe("ChatView stale approval banner guard", () => {
     expect(folderLabel).toBeInTheDocument();
     expect(folderLabel.closest("[title]")).toHaveAttribute("title", "/tmp/proj");
   });
+
+  it("labels allow-session approval button differently for edits vs shell commands", () => {
+    const baseState = {
+      sessions: [makeSession("awaiting_approval")],
+      sandbox: "local" as const,
+      useWorktree: false,
+      permissionMode: "supervised" as const,
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: true,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+
+    mockState = { ...baseState, events: { "sess-1": staleApprovalEvents } };
+    const { unmount } = render(<ChatView />);
+    expect(
+      screen.getByRole("button", { name: "Allow everything for this session" }),
+    ).toBeInTheDocument();
+    unmount();
+
+    mockState = {
+      ...baseState,
+      events: {
+        "sess-1": [
+          {
+            event_type: "ApprovalRequired" as const,
+            ts: "2026-12-13T10:00:01.000Z",
+            call_id: "appr_edit",
+            tool_name: "write_file",
+            args: { path: "a.py" },
+            reason: "Tool 'write_file' requires user approval.",
+          },
+        ],
+      },
+    };
+    render(<ChatView />);
+    expect(
+      screen.getByRole("button", { name: "Allow edits for this session" }),
+    ).toBeInTheDocument();
+  });
 });

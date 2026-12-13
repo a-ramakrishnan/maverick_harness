@@ -120,6 +120,7 @@ export interface RevertResponse {
   reverted_to_turn: number;
   deleted_files: string[];
   restored_files: string[];
+  pre_revert_ref?: string;
 }
 
 export type DiffScope = "turn" | "uncommitted" | "branch";
@@ -270,7 +271,7 @@ export type HarnessEvent =
   | {
       event_type: "TurnStopped";
       ts: string;
-      reason?: "cancelled" | "steered";
+      reason?: "cancelled" | "steered" | "server_restarted";
     }
   | {
       event_type: "QueueUpdated";

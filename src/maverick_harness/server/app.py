@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from pydantic_ai import Agent as PydanticAgent
+from pydantic_ai.messages import ModelMessage
 
 from maverick_harness.agent.factory import (
     DEFAULT_MODEL,
@@ -36,7 +37,13 @@ from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
 from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.replay import analyze_trace, load_trace
 from maverick_harness.evals.runner import EvalRunner, load_eval_suite
-from maverick_harness.harness.events import AssistantReply, ContextCompacted, RunError
+from maverick_harness.harness.events import (
+    AssistantReply,
+    ContextCompacted,
+    RunError,
+    ToolCallFinished,
+    ToolCallStarted,
+)
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
@@ -261,6 +268,7 @@ class _ManagedSession:
     created_at: str = field(default_factory=_utc_now)
     checkpoints: list[int] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
+    next_seq: int = 1
     pending_approvals: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
@@ -271,6 +279,8 @@ class _ManagedSession:
         return [q.to_dict() for q in self.queued_prompts]
 
     def record_event(self, event: dict[str, Any]) -> None:
+        event["seq"] = self.next_seq
+        self.next_seq += 1
         self.events.append(event)
         if len(self.events) > MAX_SESSION_EVENTS:
             del self.events[: len(self.events) - MAX_SESSION_EVENTS]
@@ -336,6 +346,7 @@ def create_app(
     static_ui_dir: Path | None = None,
     session_store: SessionStore | None = None,
     sessions_db_path: Path | None = None,
+    acquire_db_lock: bool = True,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     app = FastAPI(
@@ -388,14 +399,43 @@ def create_app(
     )
 
     sessions: dict[str, _ManagedSession] = {}
-    store = session_store or SessionStore(db_path=sessions_db_path)
+    store = session_store or SessionStore(
+        db_path=sessions_db_path, exclusive_lock=acquire_db_lock
+    )
+    if session_store is not None and acquire_db_lock:
+        store.acquire_lock()
     app.state.session_store = store
+    # Mark any turns interrupted by an unclean shutdown/crash before this server started.
+    for _crashed in store.list_sessions():
+        if _crashed.status in {"running", "awaiting_approval"}:
+            _max_seq = store.max_event_seq(_crashed.session_id)
+            store.append_event(
+                _crashed.session_id,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "TurnStopped",
+                    "reason": "server_restarted",
+                    "seq": _max_seq + 1,
+                },
+                max_events=MAX_SESSION_EVENTS,
+            )
+            _crashed.status = "idle"
+            store.save_session(_crashed)
     traces_root = (traces_dir or Path("traces")).resolve()
     server_workspace_root = (default_workspace_root or Path.cwd()).resolve()
     builder = agent_builder or build_agent_from_spec
 
-    def _persist_session(sess: _ManagedSession) -> None:
+    def _persist_session(
+        sess: _ManagedSession,
+        *,
+        conversation_override: list[ModelMessage] | None = None,
+    ) -> None:
         mode = sess.runner.agent.policy.mode
+        history = (
+            conversation_override
+            if conversation_override is not None
+            else sess.runner.agent.message_history
+        )
         store.save_session(
             StoredSession(
                 session_id=sess.session_id,
@@ -424,7 +464,7 @@ def create_app(
                 compactions=sess.compactions,
                 context_tokens=sess.current_context_tokens(),
                 status=sess.status,
-                conversation_json=serialize_messages(sess.runner.agent.message_history),
+                conversation_json=serialize_messages(history),
                 created_at=sess.created_at,
             )
         )
@@ -433,9 +473,11 @@ def create_app(
         sess.record_event(event)
         store.append_event(sess.session_id, event, max_events=MAX_SESSION_EVENTS)
 
-    def _record_checkpoint(sess: _ManagedSession, turn: int) -> None:
+    async def _record_checkpoint(sess: _ManagedSession, turn: int) -> None:
         try:
-            cp = create_checkpoint(sess.workspace_root, sess.session_id, turn)
+            cp = await asyncio.to_thread(
+                create_checkpoint, sess.workspace_root, sess.session_id, turn
+            )
         except (CheckpointError, ValueError):
             return
         if cp is None:
@@ -445,7 +487,7 @@ def create_app(
                 session_id=sess.session_id,
                 turn=turn,
                 commit_sha=cp.commit_sha,
-                event_count=len(sess.events),
+                event_count=sess.next_seq - 1,
                 conversation_json=serialize_messages(sess.runner.agent.message_history),
                 input_tokens=sess.input_tokens,
                 output_tokens=sess.output_tokens,
@@ -533,6 +575,12 @@ def create_app(
                 "reason": f"Tool '{tool_name}' requires user approval.",
             }
             _record_and_persist_event(sess, record)
+            _persist_session(
+                sess,
+                conversation_override=(
+                    sess.runner.live_messages or sess.runner.agent.message_history
+                ),
+            )
             if sess.event_queue is not None:
                 await sess.event_queue.put(record)
             try:
@@ -593,6 +641,10 @@ def create_app(
             if stored.status in {"running", "awaiting_approval"}
             else stored.status
         )
+        loaded_events = store.load_events(stored.session_id)
+        stored_checkpoints = store.list_checkpoints(stored.session_id)
+        max_event_seq = store.max_event_seq(stored.session_id)
+        max_cp_seq = max((c.event_count for c in stored_checkpoints), default=0)
         sess = _ManagedSession(
             session_id=stored.session_id,
             title=stored.title,
@@ -616,8 +668,9 @@ def create_app(
             requests=stored.requests,
             compactions=stored.compactions,
             created_at=stored.created_at or _utc_now(),
-            checkpoints=[c.turn for c in store.list_checkpoints(stored.session_id)],
-            events=store.load_events(stored.session_id),
+            checkpoints=[c.turn for c in stored_checkpoints],
+            events=loaded_events,
+            next_seq=max(max_event_seq, max_cp_seq) + 1,
             runner=HarnessRunner(
                 agent,
                 max_context_tokens=stored.max_context_tokens,
@@ -627,6 +680,16 @@ def create_app(
         )
         session_ref.append(sess)
         sessions[stored.session_id] = sess
+        if stored.status in {"running", "awaiting_approval"}:
+            _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "TurnStopped",
+                    "reason": "server_restarted",
+                },
+            )
+            _persist_session(sess)
         return sess
 
     def _get_session(session_id: str) -> _ManagedSession:
@@ -850,7 +913,7 @@ def create_app(
         session_ref.append(sess)
         sessions[session_id] = sess
         _persist_session(sess)
-        _record_checkpoint(sess, 0)
+        await _record_checkpoint(sess, 0)
         return sess.to_info()
 
     @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
@@ -1229,8 +1292,12 @@ def create_app(
             )
         force = bool(req.force) if req is not None else False
         try:
-            result = revert_to_checkpoint(
-                sess.workspace_root, session_id, turn, force=force
+            result = await asyncio.to_thread(
+                revert_to_checkpoint,
+                sess.workspace_root,
+                session_id,
+                turn,
+                force=force,
             )
         except CheckpointNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
@@ -1243,8 +1310,17 @@ def create_app(
             stored_cp.conversation_json
         )
         sess.runner.agent.output_store.clear()
-        truncated_events = sess.events[: stored_cp.event_count]
+        truncated_events = [
+            e for e in sess.events if int(e.get("seq", 0)) <= stored_cp.event_count
+        ]
         sess.events = truncated_events
+        sess.next_seq = (
+            max(
+                (int(e.get("seq", 0)) for e in truncated_events),
+                default=stored_cp.event_count,
+            )
+            + 1
+        )
         store.replace_events(session_id, truncated_events)
         store.delete_checkpoints_after(session_id, turn)
         sess.turns = turn
@@ -1262,6 +1338,7 @@ def create_app(
             "reverted_to_turn": turn,
             "deleted_files": result.deleted_files,
             "restored_files": result.restored_files,
+            "pre_revert_ref": result.pre_revert_ref,
         }
 
     @app.post("/api/sessions/{session_id}/compact")
@@ -1304,6 +1381,7 @@ def create_app(
             )
         sess.runner.reset()
         sess.events.clear()
+        sess.next_seq = 1
         store.clear_events(session_id)
         try:
             delete_session_checkpoints(sess.workspace_root, session_id)
@@ -1319,7 +1397,7 @@ def create_app(
         sess.compactions = 0
         sess.status = "idle"
         _persist_session(sess)
-        _record_checkpoint(sess, 0)
+        await _record_checkpoint(sess, 0)
         return sess.to_info()
 
     @app.post("/api/sessions/{session_id}/approvals/{call_id}")
@@ -1338,7 +1416,21 @@ def create_app(
                 status_code=404, detail=f"No pending approval '{call_id}'."
             )
         if req.decision == "allow_session":
-            sess.runner.agent.policy.auto_approve = True
+            policy = sess.runner.agent.policy
+            tool = next(
+                (
+                    str(e.get("tool_name", ""))
+                    for e in reversed(sess.events)
+                    if e.get("event_type") == "ApprovalRequired"
+                    and e.get("call_id") == call_id
+                ),
+                "",
+            )
+            if tool in {"write_file", "edit_file"}:
+                if policy.mode == "supervised":
+                    policy.mode = "auto_edits"
+            else:
+                policy.mode = "full_access"
             _persist_session(sess)
         allowed = req.decision in {"allow", "allow_session"}
         fut.set_result(allowed)
@@ -1488,10 +1580,18 @@ def create_app(
                         record["context_tokens"] = sess.current_context_tokens()
                         record["context_window"] = sess.current_context_window()
                     _record_and_persist_event(sess, record)
+                    if isinstance(event, (ToolCallStarted, ToolCallFinished)):
+                        _persist_session(
+                            sess,
+                            conversation_override=(
+                                sess.runner.live_messages
+                                or sess.runner.agent.message_history
+                            ),
+                        )
                     await queue.put(record)
             finally:
                 if sess.turns > turns_before:
-                    _record_checkpoint(sess, sess.turns)
+                    await _record_checkpoint(sess, sess.turns)
                 _persist_session(sess)
             return turn_had_error
 

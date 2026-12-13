@@ -175,6 +175,7 @@ class HarnessRunner:
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
         self.last_compaction_report: CompactionReport | None = None
+        self.live_messages: list[ModelMessage] | None = None
 
     @property
     def agent(self) -> CodingAgent:
@@ -349,6 +350,7 @@ class HarnessRunner:
                 messages: list[ModelMessage],
             ) -> list[ModelMessage]:
                 nonlocal prev_cumulative_input
+                self.live_messages = list(messages)
                 cur_cumulative = run_usage.input_tokens or 0
                 if cur_cumulative > prev_cumulative_input:
                     self._last_request_input_tokens = (
@@ -415,6 +417,9 @@ class HarnessRunner:
                                                 )
                                                 return
 
+                                            self.live_messages = list(
+                                                run.all_messages()
+                                            )
                                             yield ToolCallStarted(
                                                 tool_name=sig[0],
                                                 args=sig[1],
@@ -436,6 +441,9 @@ class HarnessRunner:
                                             )
                                             in_t, out_t, cache_t, reqs = (
                                                 self._total_usage(run_usage)
+                                            )
+                                            self.live_messages = list(
+                                                run.all_messages()
                                             )
                                             yield ToolCallFinished(
                                                 tool_name=event.part.tool_name,
@@ -580,6 +588,7 @@ class HarnessRunner:
                 )
             finally:
                 self.agent._history_processor = None
+                self.live_messages = None
 
     def compact_now(self) -> tuple[int, int]:
         """Manually shorten oversized tool outputs and compact history. Returns (before, after)."""
