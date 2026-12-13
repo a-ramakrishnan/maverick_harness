@@ -1,4 +1,4 @@
-import { Eraser, GitBranch, Package, PanelRight, Undo2 } from "lucide-react";
+import { Eraser, Folder, GitBranch, Package, PanelRight, Undo2 } from "lucide-react";
 
 import type { AgentName, PermissionMode, SessionInfo } from "@/api/client";
 import { ModelSelect, MonoSelect } from "@/components/common/MonoSelect";
@@ -55,6 +55,20 @@ export function ControlBar({
             <span className="capitalize">{session.status.replaceAll("_", " ")}</span>
             <span aria-hidden>·</span>
             <span>{session.turns} turns</span>
+            {session.workspace_root && (
+              <>
+                <span aria-hidden>·</span>
+                <span
+                  className="inline-flex max-w-[28ch] items-center gap-1 truncate font-mono text-[10.5px]"
+                  title={session.workspace_root}
+                >
+                  <Folder className="size-3 shrink-0" />
+                  <span className="truncate">
+                    {session.workspace_root.split("/").filter(Boolean).pop()}
+                  </span>
+                </span>
+              </>
+            )}
             {session.use_worktree && session.worktree_branch && (
               <>
                 <span aria-hidden>·</span>
