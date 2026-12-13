@@ -1694,7 +1694,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-client-protocol", specifier = ">=0.12.1" },
+    { name = "agent-client-protocol", specifier = ">=1.1,<2" },
     { name = "click", specifier = ">=8.5.1" },
     { name = "fastapi", specifier = ">=0.166.0" },
     { name = "harbor", extras = ["modal"], marker = "extra == 'bench'", specifier = ">=0.28.0" },

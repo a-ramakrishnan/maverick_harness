@@ -1401,7 +1401,12 @@ def acp_cmd(
     """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
     from maverick_harness.acp.server import run_acp_stdio
 
-    del ignored_yes, ignored_auto_approve
+    if ignored_yes or ignored_auto_approve:
+        click.echo(
+            "Note: --yes/--auto-approve are ignored in ACP mode; "
+            "the client's permission mode decides.",
+            err=True,
+        )
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
     err_console = Console(stderr=True)
     resolved_model = _resolve_startup_model(

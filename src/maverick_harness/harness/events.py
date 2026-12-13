@@ -36,6 +36,12 @@ class ToolCallFinished(BaseModel):
     requests: int = 0
 
 
+class AssistantTextDelta(BaseModel):
+    """A piece of the assistant's reply text, streamed as it is generated."""
+
+    text: str
+
+
 class AssistantReply(BaseModel):
     """Emitted with the agent's final response and usage metrics for the turn."""
 
@@ -78,6 +84,7 @@ HarnessEvent = (
     | RulePinned
     | ToolCallStarted
     | ToolCallFinished
+    | AssistantTextDelta
     | AssistantReply
     | ContextCompacted
     | RunError

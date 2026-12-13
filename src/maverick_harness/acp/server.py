@@ -18,12 +18,14 @@ from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.commands import TUI_COMMANDS
 from maverick_harness.context.compaction import (
     estimate_tokens,
     extract_pinned_instructions,
 )
 from maverick_harness.harness.events import (
     AssistantReply,
+    AssistantTextDelta,
     ContextCompacted,
     RulePinned,
     RunError,
@@ -36,7 +38,6 @@ from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.files import _is_secret_path, validate_workspace_root
-from maverick_harness.tui.app import TUI_COMMANDS
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,56 @@ _COMMAND_INPUT_HINTS: dict[str, str] = {
     "model": "<provider:model>",
     "agent": "<build|plan|explore|reviewer>",
 }
+_SHELL_OPERATORS = (";", "&", "|", "<", ">", "$", "`", "\n")
+_NO_ALWAYS_PROGRAMS = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "ksh",
+        "env",
+        "xargs",
+        "sudo",
+        "doas",
+        "eval",
+        "exec",
+        "command",
+        "builtin",
+        "source",
+        ".",
+        "nohup",
+        "nice",
+        "timeout",
+        "time",
+        "watch",
+        "python",
+        "python3",
+        "node",
+        "perl",
+        "ruby",
+        "awk",
+        "find",
+        "ssh",
+    }
+)
+
+
+def _always_allow_key(tool_name: str, args: dict[str, Any]) -> str | None:
+    """Key that 'Allow always' remembers; None means don't offer it."""
+    if tool_name != "run_bash":
+        return tool_name
+    cmd = str(args.get("command", "")).strip()
+    if not cmd or any(op in cmd for op in _SHELL_OPERATORS):
+        return None  # chained or redirected commands: allow once only
+    first = cmd.split()[0]
+    if "=" in first:
+        return None  # inline env-var assignment prefix
+    program = Path(first).name
+    if program in _NO_ALWAYS_PROGRAMS:
+        return None
+    return f"run_bash:{program}"
 
 
 def build_acp_available_commands() -> list[s.AvailableCommand]:
@@ -269,7 +320,8 @@ class MelAcpAgent:
             if self._conn is None or not session_ref:
                 return False
             sess = session_ref[0]
-            if tool_name in sess.always_allowed_tools:
+            key = _always_allow_key(tool_name, args)
+            if key is not None and key in sess.always_allowed_tools:
                 return True
 
             queued = sess.pending_call_ids.get(tool_name, [])
@@ -307,17 +359,27 @@ class MelAcpAgent:
                     name="Allow once",
                     kind="allow_once",
                 ),
-                s.PermissionOption(
-                    option_id="allow_always",
-                    name="Allow always (this session)",
-                    kind="allow_always",
-                ),
+            ]
+            if key is not None:
+                always_name = (
+                    f"Allow always: '{key.split(':', 1)[1]}' commands (this session)"
+                    if tool_name == "run_bash"
+                    else "Allow always (this session)"
+                )
+                options.append(
+                    s.PermissionOption(
+                        option_id="allow_always",
+                        name=always_name,
+                        kind="allow_always",
+                    )
+                )
+            options.append(
                 s.PermissionOption(
                     option_id="reject_once",
                     name="Reject",
                     kind="reject_once",
-                ),
-            ]
+                )
+            )
             try:
                 resp = await self._conn.request_permission(
                     session_id=sess.session_id,
@@ -331,7 +393,8 @@ class MelAcpAgent:
             outcome = resp.outcome
             if isinstance(outcome, s.AllowedOutcome):
                 if outcome.option_id == "allow_always":
-                    sess.always_allowed_tools.add(tool_name)
+                    if key is not None:
+                        sess.always_allowed_tools.add(key)
                     return True
                 return outcome.option_id == "allow_once"
             return False
@@ -419,7 +482,9 @@ class MelAcpAgent:
             sandbox.close()
             raise acp.RequestError.internal_error({"message": str(e)}) from e
 
-        runner = HarnessRunner(agent, context_window=self._context_window)
+        runner = HarnessRunner(
+            agent, context_window=self._context_window, stream_text=True
+        )
         sess = _AcpSession(
             session_id=session_id,
             workspace_root=workspace_root,
@@ -498,6 +563,7 @@ class MelAcpAgent:
         stop_reason: s.StopReason = "end_turn"
         usage: s.Usage | None = None
         call_counter = 0
+        streamed = False
 
         async for event in sess.runner.run_turn(prompt_text):
             if isinstance(event, ToolCallStarted):
@@ -587,8 +653,17 @@ class MelAcpAgent:
                         description="; ".join(event.rules),
                     ),
                 )
-            elif isinstance(event, AssistantReply):
+            elif isinstance(event, AssistantTextDelta):
                 if event.text:
+                    streamed = True
+                    await self._send_update(
+                        sess.session_id,
+                        s.AgentMessageChunk(
+                            content=s.TextContentBlock(type="text", text=event.text)
+                        ),
+                    )
+            elif isinstance(event, AssistantReply):
+                if event.text and not streamed:
                     await self._send_update(
                         sess.session_id,
                         s.AgentMessageChunk(
