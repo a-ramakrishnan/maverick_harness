@@ -288,6 +288,21 @@ def context_window_for_model(
     if provider in {"ollama", "lmstudio"}:
         return 32_000
     if provider == "anthropic" or model_name.startswith("anthropic/"):
+        name = model_name.removeprefix("anthropic/").replace(".", "-")
+        if name.startswith(
+            (
+                "claude-fable",
+                "claude-mythos",
+                "claude-opus-5",
+                "claude-opus-4-8",
+                "claude-opus-4-7",
+                "claude-opus-4-6",
+                "claude-sonnet-5",
+                "claude-sonnet-4-6",
+                "claude-haiku-5-5",
+            )
+        ):
+            return 1_000_000
         return 200_000
     if model_name.startswith("google/") or "gemini" in model_name:
         return 256_000

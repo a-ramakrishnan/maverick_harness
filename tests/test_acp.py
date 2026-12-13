@@ -981,3 +981,16 @@ def test_acp_reports_available_models_and_commands_and_handles_slash_commands(
         if isinstance(opt, s.SessionConfigOptionSelect) and opt.id == "agent"
     )
     assert agent_opt.current_value == "explore"
+
+
+def test_acp_version_matches_pyproject() -> None:
+    import tomllib
+    from pathlib import Path
+
+    from maverick_harness.acp.server import mel_version
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
+    assert mel_version() == expected

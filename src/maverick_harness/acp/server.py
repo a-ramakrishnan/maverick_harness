@@ -5,6 +5,8 @@ import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -37,6 +39,14 @@ from maverick_harness.tools.files import _is_secret_path, validate_workspace_roo
 from maverick_harness.tui.app import TUI_COMMANDS
 
 logger = logging.getLogger(__name__)
+
+
+def mel_version() -> str:
+    try:
+        return _package_version("maverick-harness")
+    except PackageNotFoundError:
+        return "0.0.0+unknown"
+
 
 AgentBuilder = Callable[..., CodingAgent]
 
@@ -239,7 +249,7 @@ class MelAcpAgent:
             agent_info=s.Implementation(
                 name="mel-harness",
                 title="Mel Harness",
-                version="0.2.0",
+                version=mel_version(),
             ),
         )
 

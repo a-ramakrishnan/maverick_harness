@@ -1452,3 +1452,17 @@ def test_shrunk_history_ignores_stale_real_token_count(
     events = asyncio.run(_run_shrunk())
     assert not any(isinstance(e, RunError) for e in events)
     assert any(isinstance(e, AssistantReply) and e.text == "Shrunk ok" for e in events)
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("anthropic:claude-opus-5-5", 1_000_000),
+        ("anthropic:claude-sonnet-5-5", 1_000_000),
+        ("anthropic:claude-haiku-4-5", 200_000),
+    ],
+)
+def test_anthropic_context_windows(spec: str, expected: int) -> None:
+    from maverick_harness.context.compaction import context_window_for_model
+
+    assert context_window_for_model(spec) == expected

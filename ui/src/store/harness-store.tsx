@@ -1,11 +1,4 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { createContext, useContext, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 
 import * as api from "@/api/client";
@@ -496,13 +489,7 @@ export class HarnessStore {
   }
 }
 
-const HarnessContext = createContext<HarnessStore | null>(null);
-
-export function HarnessProvider({ children }: { children: ReactNode }) {
-  const [store] = useState(() => new HarnessStore());
-  useEffect(() => store.start(), [store]);
-  return <HarnessContext.Provider value={store}>{children}</HarnessContext.Provider>;
-}
+export const HarnessContext = createContext<HarnessStore | null>(null);
 
 export function useHarnessStore(): HarnessStore {
   const store = useContext(HarnessContext);

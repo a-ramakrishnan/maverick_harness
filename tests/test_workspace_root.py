@@ -282,3 +282,24 @@ def test_swarm_runner_and_server_sessions_honor_workspace_root(
     )
     assert patched.status_code == 200
     assert patched.json()["workspace_root"] == str(root_b.resolve())
+
+
+def test_load_skill_reads_session_root_not_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from maverick_harness.tools.registry import get_tools
+
+    root = tmp_path / "proj"
+    skill_dir = root / ".maverick" / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: Demo skill\n---\nDEMO BODY\n", encoding="utf-8"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    tools = get_tools(read_only=True, workspace_root=root)
+    load_skill = next(t for t in tools if t.__name__ == "load_skill")
+    assert "DEMO BODY" in load_skill("demo")
+    assert "not found" in load_skill("missing")

@@ -14,7 +14,7 @@ import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
 import { AppSidebar } from "../components/shell/AppSidebar";
 import { THEME_INIT_SCRIPT } from "../components/shell/ThemeToggle";
-import { HarnessProvider } from "../store/harness-store";
+import { HarnessProvider } from "../store/HarnessProvider";
 
 function NotFoundComponent() {
   return (

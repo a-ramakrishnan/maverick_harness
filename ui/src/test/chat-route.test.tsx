@@ -350,4 +350,27 @@ describe("ChatView stale approval banner guard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove queued message 1" }));
     expect(mockRemoveQueued).toHaveBeenCalledWith("sess-1", "q1");
   });
+
+  it("shows the session workspace folder name in the header with full path tooltip", () => {
+    mockState = {
+      sessions: [{ ...makeSession("idle"), workspace_root: "/tmp/proj" }],
+      events: { "sess-1": [] },
+      sandbox: "local",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    const folderLabel = screen.getByText("proj");
+    expect(folderLabel).toBeInTheDocument();
+    expect(folderLabel.closest("[title]")).toHaveAttribute("title", "/tmp/proj");
+  });
 });
