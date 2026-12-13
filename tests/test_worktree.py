@@ -99,12 +99,9 @@ def test_vcs_worktree_create_dirty_refusal_and_clean_removal(tmp_path: Path) -> 
 
     # Restore clean state -> removal succeeds and cleans up the merged mel/ branch
     (wt.worktree_path / "shared.txt").write_text("original\n", encoding="utf-8")
-    assert (
-        remove_session_worktree(
-            wt.repo_root, wt.worktree_path, branch_name=wt.branch_name
-        )
-        is True
-    )
+    assert remove_session_worktree(
+        wt.repo_root, wt.worktree_path, branch_name=wt.branch_name
+    ) == (True, "")
     assert not wt.worktree_path.exists()
     assert "mel/sess-wt-1" not in _git(repo, "branch", "--list")
 

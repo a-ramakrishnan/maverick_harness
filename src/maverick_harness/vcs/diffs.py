@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from maverick_harness.tools.files import _is_secret_path
 from maverick_harness.vcs.checkpoints import (
     _GIT_TIMEOUT_SECONDS,
     _resolve_ref,
@@ -37,8 +38,21 @@ MAX_FILE_DIFF_CHARS = 64_000
 MAX_FILE_DIFF_LINES = 2_000
 MAX_TOTAL_HUNK_CHARS = 256_000
 
-_DIFF_HEADER_RE = re.compile(r'^diff --git (?:"?a/(.*?)"?) (?:"?b/(.*?)"?)$')
+_DIFF_HEADER_RE = re.compile(
+    r'^diff --git ("a/(?:[^"\\]|\\.)*"|a/.*?) ("b/(?:[^"\\]|\\.)*"|b/.*)$'
+)
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_C_ESCAPES: dict[str, int] = {
+    "a": 7,
+    "b": 8,
+    "t": 9,
+    "n": 10,
+    "v": 11,
+    "f": 12,
+    "r": 13,
+    '"': 34,
+    "\\": 92,
+}
 
 _GENERATED_BASENAMES: frozenset[str] = frozenset(
     {
@@ -88,6 +102,7 @@ class FileDiff:
     binary: bool = False
     too_large: bool = False
     generated: bool = False
+    secret: bool = False
     additions: int = 0
     deletions: int = 0
     hunks: list[DiffHunk] = field(default_factory=list)
@@ -107,9 +122,28 @@ class SessionDiff:
 
 
 def _strip_git_quotes(raw: str) -> str:
-    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
-        return raw[1:-1]
-    return raw
+    if not (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'):
+        return raw
+    body, out, i = raw[1:-1], bytearray(), 0
+    while i < len(body):
+        if body[i] == "\\" and i + 1 < len(body):
+            octal = body[i + 1 : i + 4]
+            if len(octal) == 3 and all(c in "01234567" for c in octal):
+                out.append(int(octal, 8))
+                i += 4
+                continue
+            if body[i + 1] in _C_ESCAPES:
+                out.append(_C_ESCAPES[body[i + 1]])
+                i += 2
+                continue
+        out += body[i].encode("utf-8")
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _extract_diff_header_path(token: str, prefix: str) -> str:
+    decoded = _strip_git_quotes(token)
+    return decoded.removeprefix(prefix)
 
 
 def parse_unified_diff(raw_diff: str) -> list[FileDiff]:
@@ -123,12 +157,16 @@ def parse_unified_diff(raw_diff: str) -> list[FileDiff]:
     old_lineno = 0
     new_lineno = 0
 
-    for line in raw_diff.splitlines():
+    lines = raw_diff.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for line in lines:
+        line = line.removesuffix("\r")
         if line.startswith("diff --git "):
             m = _DIFF_HEADER_RE.match(line)
             if m:
-                old_p = _strip_git_quotes(m.group(1))
-                new_p = _strip_git_quotes(m.group(2))
+                old_p = _extract_diff_header_path(m.group(1), "a/")
+                new_p = _extract_diff_header_path(m.group(2), "b/")
             else:
                 parts = line.split(" ")
                 old_p = parts[2][2:] if len(parts) > 2 else ""
@@ -247,6 +285,8 @@ def _collect_file_inventory(repo_root: Path, left: str, right: str) -> list[File
 
     ns_proc = _run_git(
         [
+            "-c",
+            "core.quotePath=false",
             "--no-optional-locks",
             "diff",
             "--name-status",
@@ -302,6 +342,8 @@ def _collect_file_inventory(repo_root: Path, left: str, right: str) -> list[File
 
     num_proc = _run_git(
         [
+            "-c",
+            "core.quotePath=false",
             "--no-optional-locks",
             "diff",
             "--numstat",
@@ -365,14 +407,24 @@ def _stream_patch_for_paths(
     by_path: dict[str, FileDiff] = {}
     path_args: list[str] = []
     for f in targets:
+        if _is_secret_path(Path(f.path)) or (
+            bool(f.old_path) and _is_secret_path(Path(f.old_path))
+        ):
+            f.secret = True
+            continue  # never diff secret files; keep hunks empty and omit from raw_diff
         by_path[f.path] = f
         path_args.append(f.path)
         if f.old_path != f.path:
             path_args.append(f.old_path)
 
+    if not path_args:
+        return [], remaining_budget, False
+
     proc = subprocess.Popen(
         [
             "git",
+            "-c",
+            "core.quotePath=false",
             "--no-optional-locks",
             "diff",
             "--unified=3",
@@ -388,8 +440,6 @@ def _stream_patch_for_paths(
         env=os.environ.copy(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
     )
     assert proc.stdout is not None
 
@@ -422,11 +472,12 @@ def _stream_patch_for_paths(
         kept_patches.append(patch_text)
 
     try:
-        for line in proc.stdout:
+        for raw in proc.stdout:  # bytes; splits strictly on \n (preserves \r and \x0c)
+            line = raw.decode("utf-8", errors="replace")
             if line.startswith("diff --git "):
                 _flush_current()
                 m = _DIFF_HEADER_RE.match(line.rstrip("\r\n"))
-                new_p = _strip_git_quotes(m.group(2)) if m else ""
+                new_p = _extract_diff_header_path(m.group(2), "b/") if m else ""
                 cur_entry = by_path.get(new_p)
                 cur_lines = [line]
                 cur_chars = len(line)
@@ -478,6 +529,11 @@ def _populate_file_hunks(
     any_truncated = False
 
     for f in files:
+        if _is_secret_path(Path(f.path)) or (
+            bool(f.old_path) and _is_secret_path(Path(f.old_path))
+        ):
+            f.secret = True
+            continue
         if f.binary:
             continue
         if f.additions + f.deletions > max_file_lines:

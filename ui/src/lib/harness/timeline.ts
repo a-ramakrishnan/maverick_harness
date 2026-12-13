@@ -10,6 +10,7 @@ export type LocalEvent =
       event_type: "TurnStopped";
       ts: string;
       reason?: "cancelled" | "steered" | "server_restarted";
+      dropped_queue?: string[];
     };
 
 export type TimelineEntry = HarnessEvent | LocalEvent;
@@ -61,7 +62,13 @@ export type TimelineItem =
   | { kind: "error"; id: string; ts: string; failure: FailureKind; message: string }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
-  | { kind: "stopped"; id: string; ts: string };
+  | {
+      kind: "stopped";
+      id: string;
+      ts: string;
+      reason?: "cancelled" | "steered" | "server_restarted";
+      dropped_queue?: string[];
+    };
 
 export function isToolError(output: string): boolean {
   return /^\s*(error|\[denied\]|traceback)/i.test(output);
@@ -186,8 +193,17 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         break;
       case "TurnStopped":
         stopRunning();
-        items.push({ kind: "stopped", id, ts: ev.ts });
+        items.push({
+          kind: "stopped",
+          id,
+          ts: ev.ts,
+          ...(ev.reason ? { reason: ev.reason } : {}),
+          ...(ev.dropped_queue && ev.dropped_queue.length > 0
+            ? { dropped_queue: ev.dropped_queue }
+            : {}),
+        });
         break;
+      case "QueueUpdated":
       case "ApprovalRequired":
       case "ApprovalResolved":
         break;

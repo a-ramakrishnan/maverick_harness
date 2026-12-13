@@ -146,6 +146,7 @@ export interface FileDiff {
   binary: boolean;
   too_large?: boolean;
   generated?: boolean;
+  secret?: boolean;
   additions: number;
   deletions: number;
   hunks: DiffHunk[];
@@ -272,6 +273,7 @@ export type HarnessEvent =
       event_type: "TurnStopped";
       ts: string;
       reason?: "cancelled" | "steered" | "server_restarted";
+      dropped_queue?: string[];
     }
   | {
       event_type: "QueueUpdated";
@@ -586,10 +588,10 @@ export const resetSession = (id: string): Promise<void> =>
     ? mock.resetSession(id)
     : post<unknown>(`/api/sessions/${id}/reset`).then(() => undefined);
 
-export const deleteSession = (id: string): Promise<void> =>
+export const deleteSession = (id: string): Promise<{ deleted: string; note?: string }> =>
   USE_MOCK_DATA
-    ? Promise.resolve()
-    : http<unknown>(`/api/sessions/${id}`, { method: "DELETE" }).then(() => undefined);
+    ? Promise.resolve({ deleted: id })
+    : http<{ deleted: string; note?: string }>(`/api/sessions/${id}`, { method: "DELETE" });
 
 export const queueSessionPrompt = (
   id: string,

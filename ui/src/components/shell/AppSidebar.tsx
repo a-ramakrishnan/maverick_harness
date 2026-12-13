@@ -365,15 +365,23 @@ export function AppSidebar() {
             </div>
           </div>
           <label
-            className="flex items-center justify-between gap-2"
-            title="Create each new session in an isolated git worktree under ~/.maverick/worktrees/"
+            className={cn(
+              "flex items-center justify-between gap-2",
+              sandbox === "docker" && "opacity-60",
+            )}
+            title={
+              sandbox === "docker"
+                ? "Worktrees aren't supported with Docker yet; switch sandbox to local."
+                : "Starts from HEAD (no uncommitted changes or gitignored files like .env, node_modules, or .venv)."
+            }
           >
             <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               <GitBranch className="size-3" /> Worktree{" "}
               <span className="text-[10px] opacity-70">(new)</span>
             </span>
             <Switch
-              checked={useWorktree}
+              checked={sandbox === "docker" ? false : useWorktree}
+              disabled={sandbox === "docker"}
               onCheckedChange={(v) => store.setUseWorktree(v)}
               aria-label="Isolated Worktree (new sessions)"
             />

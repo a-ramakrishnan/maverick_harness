@@ -232,6 +232,12 @@ export function GitPrDialog({
                     );
                   })}
                 </div>
+                <p className="text-[10.5px] leading-snug text-muted-foreground">
+                  Files edited via <span className="font-mono">write_file</span>/
+                  <span className="font-mono">edit_file</span> are pre-selected. Files changed by
+                  shell commands (for example <span className="font-mono">sed -i</span>) appear
+                  unticked so you can review them first.
+                </p>
               </div>
             )}
 
