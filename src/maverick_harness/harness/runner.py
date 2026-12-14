@@ -278,6 +278,7 @@ class HarnessRunner:
                 summary_chars=report.summary_chars,
                 summary_text=report.summary_text,
                 agent_name=self.agent.agent_name,
+                still_over_budget=report.still_over_budget,
             )
             result_msgs = to_pydantic_messages(compacted)
         else:

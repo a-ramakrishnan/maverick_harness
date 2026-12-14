@@ -69,6 +69,7 @@ class ContextCompacted(BaseModel):
     summary_chars: int = 0
     summary_text: str = ""
     agent_name: str = ""
+    still_over_budget: bool = False
 
 
 class RunError(BaseModel):

@@ -290,7 +290,7 @@ def test_maverick_evals_all_compaction_recall_cases_offline(
         assert cid in by_id
         assert by_id[cid].min_compactions >= 1
         assert by_id[cid].max_context_tokens is not None
-        assert 4_000 <= by_id[cid].max_context_tokens <= 8_000
+        assert 4_000 <= by_id[cid].max_context_tokens <= 14_000
 
     def fake_factory(task: SwarmTask) -> CodingAgent:
         is_ro = task.agent_name == "explore"
@@ -311,17 +311,44 @@ def test_maverick_evals_all_compaction_recall_cases_offline(
             )
 
             if task.id == "compaction-pin-recall":
-                paths = [
-                    "src/maverick_harness/context/compaction.py",
-                    "src/maverick_harness/harness/runner.py",
-                    "src/maverick_harness/permissions/policy.py",
+                reads: list[dict[str, object]] = [
+                    {
+                        "path": "src/maverick_harness/context/compaction.py",
+                        "start_line": 1,
+                        "end_line": 300,
+                    },
+                    {
+                        "path": "src/maverick_harness/context/compaction.py",
+                        "start_line": 301,
+                        "end_line": 650,
+                    },
+                    {
+                        "path": "src/maverick_harness/context/compaction.py",
+                        "start_line": 651,
+                        "end_line": 1000,
+                    },
+                    {
+                        "path": "src/maverick_harness/context/compaction.py",
+                        "start_line": 1001,
+                        "end_line": 1400,
+                    },
+                    {
+                        "path": "src/maverick_harness/harness/runner.py",
+                        "start_line": 1,
+                        "end_line": 300,
+                    },
+                    {
+                        "path": "src/maverick_harness/permissions/policy.py",
+                        "start_line": 1,
+                        "end_line": 220,
+                    },
                 ]
-                if step <= len(paths):
+                if step <= len(reads):
                     return ModelResponse(
                         parts=[
                             ToolCallPart(
                                 tool_name="read_file",
-                                args={"path": paths[step - 1]},
+                                args=reads[step - 1],
                                 tool_call_id=f"pin_rf_{step}",
                             )
                         ]

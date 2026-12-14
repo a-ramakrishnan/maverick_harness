@@ -914,10 +914,10 @@ def test_per_tool_check_results_lint_pass_does_not_hide_pytest_failure() -> None
     assert p2.check_results["ruff"] == "passed"
     assert any("pytest" in e for e in p2.open_errors)
 
-    # Eval suite compaction-pin-recall carries max_context_tokens=5500
+    # Eval suite compaction-pin-recall carries max_context_tokens=12000
     cases = load_eval_suite(Path("tasks/maverick_evals.json"))
     recall_case = next(c for c in cases if c.id == "compaction-pin-recall")
-    assert 5000 <= (recall_case.max_context_tokens or 0) <= 6000
+    assert 10_000 <= (recall_case.max_context_tokens or 0) <= 14_000
 
 
 def test_step1_eval_limit_and_hard_context_limit(
