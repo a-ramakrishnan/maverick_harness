@@ -1463,16 +1463,27 @@ def acp_cmd(
     resolved_model = _resolve_startup_model(
         model, interactive=False, console=err_console
     )
-    no_keys = not any(
-        os.getenv(k)
-        for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")
-    )
-    notice = (
-        f"No API keys found, so Mel is using {resolved_model}. "
-        "Run `mel init` or put your keys in ~/.maverick/.env, then restart the agent."
-        if no_keys
-        else None
-    )
+    key_for_provider = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+    }
+    notice: str | None = None
+    if model is None:
+        # Mel chose the model: warn if that happened because no keys were found.
+        if not any(os.getenv(k) for k in key_for_provider.values()):
+            notice = (
+                f"No API keys found, so Mel is using {resolved_model}. "
+                "Run `mel init` or put your keys in ~/.maverick/.env, then restart the agent."
+            )
+    else:
+        provider = resolved_model.split(":", 1)[0]
+        needed = key_for_provider.get(provider)
+        if needed and not os.getenv(needed):
+            notice = (
+                f"{needed} isn't set, so {resolved_model} won't work. "
+                "Put it in ~/.maverick/.env, then restart the agent."
+            )
     if notice:
         click.echo(f"[warning] {notice}", err=True)
 

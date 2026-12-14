@@ -7,7 +7,7 @@ import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from pathlib import Path
@@ -323,6 +323,11 @@ class MelAcpAgent:
             db_path=acp_db_path or default_acp_sessions_db_path(),
             exclusive_lock=False,
         )
+        cutoff = (datetime.now(UTC) - timedelta(days=90)).isoformat()
+        for old in self._store.list_sessions():
+            ts = old.updated_at or old.created_at
+            if ts and ts < cutoff:
+                self._store.delete_session(old.session_id)
         self._conn: acp.Client | None = None
         self._sessions: dict[str, _AcpSession] = {}
 
@@ -342,7 +347,8 @@ class MelAcpAgent:
             agent_capabilities=s.AgentCapabilities(
                 load_session=True,
                 session_capabilities=s.SessionCapabilities(
-                    list=s.SessionListCapabilities()
+                    list=s.SessionListCapabilities(),
+                    delete=s.SessionDeleteCapabilities(),
                 ),
             ),
             agent_info=s.Implementation(
@@ -714,6 +720,23 @@ class MelAcpAgent:
                 break
         return s.ListSessionsResponse(sessions=items)
 
+    async def delete_session(
+        self, session_id: str, **kwargs: Any
+    ) -> s.DeleteSessionResponse:
+        del kwargs
+        sess = self._sessions.pop(session_id, None)
+        if sess is not None:
+            if sess.commands_task is not None and not sess.commands_task.done():
+                sess.commands_task.cancel()
+            if sess.notice_task is not None and not sess.notice_task.done():
+                sess.notice_task.cancel()
+            if sess.active_task is not None and not sess.active_task.done():
+                sess.cancelled = True
+                sess.active_task.cancel()
+            sess.runner.agent.close()
+        await asyncio.to_thread(self._store.delete_session, session_id)
+        return s.DeleteSessionResponse()
+
     async def set_config_option(
         self,
         config_id: str,
@@ -762,6 +785,7 @@ class MelAcpAgent:
             raise acp.RequestError.invalid_params(
                 {"config_id": f"Unknown config option '{config_id}'."}
             )
+        await self._persist_session(sess)
         return s.SetSessionConfigOptionResponse(
             config_options=list(self._session_config_options(sess))
         )
@@ -941,6 +965,8 @@ class MelAcpAgent:
             reply = f"Compacted context: ~{before:,} -> ~{after:,} tokens."
         elif cmd == "/clear":
             sess.runner.reset()
+            sess.title = ""
+            sess.turns = 0
             reply = "Conversation history cleared."
         elif cmd == "/status":
             transcript = from_pydantic_messages(sess.runner.agent.message_history)
@@ -996,6 +1022,8 @@ class MelAcpAgent:
             sess.session_id,
             s.AgentMessageChunk(content=s.TextContentBlock(type="text", text=reply)),
         )
+        if cmd in {"/compact", "/clear"} or (cmd == "/model" and arg):
+            await self._persist_session(sess)
         return s.PromptResponse(stop_reason="end_turn")
 
     async def prompt(
