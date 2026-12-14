@@ -1861,7 +1861,10 @@ def create_app(
             if not root.is_dir():
                 continue
             for p in root.glob("*.jsonl"):
-                if p.name in seen_names or not p.is_file():
+                if p.name in seen_names:
+                    continue
+                resolved = p.resolve()
+                if not resolved.is_relative_to(root) or not resolved.is_file():
                     continue
                 seen_names.add(p.name)
                 candidates.append(p)

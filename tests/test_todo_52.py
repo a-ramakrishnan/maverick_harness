@@ -160,3 +160,30 @@ def test_52_only_bare_jsonl_trace_files_are_served(
         ).status_code
         == 404
     )
+
+
+def test_52_symlink_pointing_outside_traces_dir_is_not_listed_or_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    monkeypatch.chdir(project_dir)
+
+    outside = tmp_path / "outside.jsonl"
+    _write_trace(outside, text="outside secret")
+
+    home_traces = Path.home() / ".maverick" / "traces"
+    home_traces.mkdir(parents=True, exist_ok=True)
+    _write_trace(home_traces / "good.jsonl", text="inside")
+    (home_traces / "escape.jsonl").symlink_to(outside)
+
+    client = _make_client(tmp_path, traces_dir=None)
+
+    listed = client.get("/api/traces", headers=AUTH_HEADERS)
+    assert listed.status_code == 200
+    assert [item["name"] for item in listed.json()] == ["good.jsonl"]
+
+    assert (
+        client.get("/api/traces/escape.jsonl/analyze", headers=AUTH_HEADERS).status_code
+        == 404
+    )
