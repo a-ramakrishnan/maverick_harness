@@ -15,17 +15,31 @@ It brings together **live mid-session model switching** across cloud and local L
 >
 > **Project Showcase:** [a-ramakrishnan.github.io/maverick_harness](https://a-ramakrishnan.github.io/maverick_harness/)
 
-![Mel Harness Web UI demo: prompt, edit approval, elapsed timer, context gauge, and Changes diff panel](docs/images/demo.gif)
+### Demo (Dark & Light Mode)
+
+| Dark Mode | Light Mode |
+|---|---|
+| ![Mel Harness Web UI demo in dark mode: prompt, edit approval, elapsed timer, context gauge, and Changes diff panel](docs/images/demo.gif) | ![Mel Harness Web UI demo in light mode: prompt, edit approval, elapsed timer, context gauge, and Changes diff panel](docs/images/demo-light.gif) |
 
 ### Screenshots
 
-| Interactive Approvals & Live Turn Timer | Changes Panel, Rollback & Context Gauge |
+**Interactive Approvals & Live Turn Timer**
+
+| Dark Mode | Light Mode |
 |---|---|
-| ![Chat timeline with edit_file approval banner and live waiting timer](docs/images/approval-chat.png) | ![Changes panel unified diff, completed turn metrics, revert checkpoint, and context gauge](docs/images/changes-panel.png) |
+| ![Chat timeline with edit_file approval banner and live waiting timer (dark mode)](docs/images/approval-chat.png) | ![Chat timeline with edit_file approval banner and live waiting timer (light mode)](docs/images/approval-chat-light.png) |
+
+**Changes Panel, Rollback & Context Gauge**
+
+| Dark Mode | Light Mode |
+|---|---|
+| ![Changes panel unified diff, completed turn metrics, revert checkpoint, and context gauge (dark mode)](docs/images/changes-panel.png) | ![Changes panel unified diff, completed turn metrics, revert checkpoint, and context gauge (light mode)](docs/images/changes-panel-light.png) |
 
 **Permission Modes, Queued Messages & Live Turn Steering**
 
-![Per-thread permission modes, live Thinking timer, queued follow-up messages, and Queue/Steer/Stop controls](docs/images/permissions-queue-steer.png)
+| Dark Mode | Light Mode |
+|---|---|
+| ![Per-thread permission modes, live Thinking timer, queued follow-up messages, and Queue/Steer/Stop controls (dark mode)](docs/images/permissions-queue-steer.png) | ![Per-thread permission modes, live Thinking timer, queued follow-up messages, and Queue/Steer/Stop controls (light mode)](docs/images/permissions-queue-steer-light.png) |
 
 ---
 
