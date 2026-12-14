@@ -256,6 +256,7 @@ export type HarnessEvent =
       summary_chars?: number;
       summary_text?: string;
       agent_name?: string;
+      still_over_budget?: boolean;
     }
   | {
       event_type: "AssistantReply";

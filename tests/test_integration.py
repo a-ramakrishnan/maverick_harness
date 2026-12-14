@@ -104,7 +104,10 @@ def test_runner_mid_turn_compaction_end_to_end(
     """Verify HarnessRunner compacts run.ctx.state.message_history mid-turn via agent.iter()."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
-    (tmp_path / "big.txt").write_text("A" * 4000 + "\n", encoding="utf-8")
+    (tmp_path / "big.txt").write_text(
+        "\n".join(f"line {i:03d}: " + "A" * 70 for i in range(1, 61)) + "\n",
+        encoding="utf-8",
+    )
 
     call_count = 0
     seen_lengths: list[int] = []
@@ -121,7 +124,7 @@ def test_runner_mid_turn_compaction_end_to_end(
                         args={
                             "path": "big.txt",
                             "start_line": 1,
-                            "end_line": call_count,
+                            "end_line": 50 + call_count,
                         },
                         tool_call_id=f"call_{call_count}",
                     )
@@ -149,7 +152,8 @@ def test_runner_mid_turn_compaction_end_to_end(
     assert len(compacted_events) >= 1, (
         "Expected mid-turn ContextCompacted event to fire!"
     )
-    assert compacted_events[0].after_messages < compacted_events[0].before_messages
+    assert compacted_events[0].tokens_after < compacted_events[0].tokens_before
+    assert any(e.after_messages < e.before_messages for e in compacted_events)
     assert len(replies) == 1
     assert replies[0].text == "Finished reading."
     # Uncompacted 10-tool-call run reaches 1 + 2*10 = 21 messages on call 11.

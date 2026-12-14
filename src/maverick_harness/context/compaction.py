@@ -31,6 +31,12 @@ MAX_EARLIER_REQUESTS_TOTAL_CHARS = 4_000
 
 OLDER_TOOL_RESULT_MAX_CHARS = 8_000  # ~2k tokens
 LATEST_TOOL_RESULT_MAX_CHARS = 32_000  # ~8k tokens
+ADAPTIVE_TOOL_RESULT_CAPS = (4_000, 2_000, 1_200)  # chars per kept tool result
+TIGHT_CONTEXT_NOTE = (
+    "- [note] Context is too small for the latest tool output, so it was cut. "
+    "Don't re-read files already listed above; use recall_output('<id>') for one "
+    "result at a time, and answer from this summary when you can."
+)
 MIN_COMPACTION_REDUCTION_RATIO = 0.10
 MAX_TOKEN_SCALE = 3.0
 
@@ -1171,6 +1177,7 @@ class CompactionReport:
     summary_sha256: str = ""
     summary_chars: int = 0
     summary_text: str = ""
+    still_over_budget: bool = False
 
 
 def maybe_compact_with_report(
@@ -1334,12 +1341,52 @@ def maybe_compact_with_report(
             else:
                 stages.append({"stage": "llm_summarizer_fallback", "tokens_saved": 0})
 
+    # Step C: If still over goal_tokens, tighten caps on kept tool outputs adaptively
+    if _scaled(candidate) > goal_tokens:
+        for cap in ADAPTIVE_TOOL_RESULT_CAPS:
+            before_cap = _scaled(candidate)
+            shrunk = shorten_tool_outputs(
+                candidate,
+                max_tokens=msg_budget + overhead_tokens,
+                overhead_tokens=overhead_tokens,
+                older_limit_chars=cap,
+                latest_limit_chars=cap,
+                store=store,
+            )
+            after_cap = _scaled(shrunk)
+            if after_cap < before_cap:
+                stages.append(
+                    {
+                        "stage": f"shrink_kept_tool_outputs_{cap}",
+                        "tokens_saved": before_cap - after_cap,
+                    }
+                )
+                candidate = shrunk
+            if _scaled(candidate) <= goal_tokens:
+                break
+
     effective_after = _scaled(candidate)
     meaningful_drop = effective_before > 0 and effective_after <= effective_before * (
         1.0 - MIN_COMPACTION_REDUCTION_RATIO
     )
     now_fits = effective_after <= max_tokens and effective_before > max_tokens
     did_compact = meaningful_drop or now_fits
+    still_over_budget = did_compact and effective_after > max_tokens
+
+    if still_over_budget and candidate and candidate[0].role == "request":
+        head_text = "\n".join(
+            str(p.content) for p in candidate[0].parts if isinstance(p, TextItem)
+        )
+        sections = parse_summary_block(head_text)
+        if sections is not None:
+            if TIGHT_CONTEXT_NOTE not in sections.history_entries:
+                sections.history_entries.append(TIGHT_CONTEXT_NOTE)
+            new_head = TranscriptMessage(
+                role="request",
+                parts=[TextItem(content=render_summary_block(sections))],
+            )
+            candidate = [new_head, *candidate[1:]]
+            effective_after = _scaled(candidate)
 
     summary_sha256 = ""
     summary_chars = 0
@@ -1366,6 +1413,7 @@ def maybe_compact_with_report(
         summary_sha256=summary_sha256,
         summary_chars=summary_chars,
         summary_text=summary_text,
+        still_over_budget=still_over_budget,
     )
     return (candidate, report) if did_compact else (messages, report)
 
