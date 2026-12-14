@@ -4,7 +4,12 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
+- **Turn Timer & Metrics:** Live elapsed timer and token counts while a turn runs; duration and tokens (including cached) on Web UI reply and error cards; live ticking timer and turn duration in the terminal UI; `duration_ms` recorded on `AssistantReply` and `RunError` events and traces.
+- **ACP History Replay & Lifecycle:** Reopened Zed threads now replay tool calls with their status, truncated output, and `edit_file` diffs, plus a `_(stopped)_` note for stopped turns with no reply; persists ACP sessions after slash commands and config changes, implements `session/delete`, prunes threads untouched for 90 days, and scopes missing-key warnings to auto-selected or missing-key cloud models.
+- **README & Visual Docs:** Added the About section and matching dark- and light-mode walkthrough GIFs and UI screenshots under `docs/images/`.
 - **ACP Thread Persistence, Safety & Server Polish:**
   - `mel acp` persists sessions to `~/.maverick/acp_sessions.db` (separate from the web server's `sessions.db`, without exclusive locking) and implements ACP `session/list` and `session/load` with history replay so editors like Zed can reopen past Mel threads.
   - `mel acp` exits with code 2 when stdin is not a pipe/socket, warns once in-session when started with no API keys, and tightens "Allow always" for `run_bash` (blocking versioned script runners like `python3.12`/`node20`, `.exe`/quoted bypasses, and scripts outside the workspace).
@@ -26,6 +31,9 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 - **ACP stdio agent (`mel acp`):** Added the `mel` CLI entry point, `agent-client-protocol>=0.12.1`, and `src/maverick_harness/acp/server.py` supporting `initialize`, `session/new` (per-session `workspace_root`), `session/prompt`, `session/cancel`, streamed tool-call diffs, ACP `session/request_permission` bridge (with hard-deny enforcement and `--yes` ignored), advertised `list_available_models()` config options & slash commands (`/compact`, `/clear`, `/status`, `/model`, `/agent`), and T3 Code setup docs in `README.md`.
 - **Per-session `workspace_root`:** Threaded `workspace_root` through file/skill tools, Local/Docker sandboxes, `CodingAgent`, delegated subagents, `SwarmRunner`, `EvalRunner`, TUI, and server `/api/sessions` & `/api/workspace`.
 - **Native `anthropic:` provider:** Added `pydantic-ai-slim[anthropic]` support (`anthropic:claude-opus-5-5` and `anthropic:claude-sonnet-5-5` defaults) with prompt caching enabled (`anthropic_cache=True`), 8 retries, pricing entries, CLI/doctor/init/Harbor support, and Anthropic API Key management in the Web UI Provider Keys modal.
+
+### Fixed
+- **Web UI Token & Step Totals:** Stopped double-counting cumulative per-turn `ToolCallFinished` totals on reply cards, the live turn timer, session totals, and the Traces page.
 
 ## [0.2.0] - 2026-12-11
 
