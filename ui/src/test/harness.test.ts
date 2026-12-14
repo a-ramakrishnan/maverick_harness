@@ -7,7 +7,7 @@ import { collectPins } from "@/lib/harness/pins";
 import { applyEvent } from "@/lib/harness/session";
 import { buildTimeline, pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
 import { analyzeTrace, parseJsonl } from "@/lib/harness/trace";
-import { cachedPct } from "@/lib/harness/usage";
+import { cachedPct, sumUsage } from "@/lib/harness/usage";
 import { HarnessStore } from "@/store/harness-store";
 
 const zero = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, requests: 0 };
@@ -99,6 +99,74 @@ describe("usage", () => {
   it("reports the cached share of input tokens as a whole percent", () => {
     expect(cachedPct(48200, 45308)).toBe(94);
     expect(cachedPct(0, 0)).toBe(0);
+  });
+
+  it("counts one final total per turn (using last ToolCallFinished on TurnStopped)", () => {
+    const events: TimelineEntry[] = [
+      // Turn 1: 2 tool calls + final reply (running totals: 100 -> 200 -> 300)
+      turn("first"),
+      { event_type: "ToolCallStarted", ts, tool_name: "read_file", args: "{}" },
+      {
+        event_type: "ToolCallFinished",
+        ts,
+        tool_name: "read_file",
+        output_preview: "ok",
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_read_tokens: 0,
+        requests: 1,
+      },
+      { event_type: "ToolCallStarted", ts, tool_name: "edit_file", args: "{}" },
+      {
+        event_type: "ToolCallFinished",
+        ts,
+        tool_name: "edit_file",
+        output_preview: "ok",
+        input_tokens: 200,
+        output_tokens: 25,
+        cache_read_tokens: 40,
+        requests: 2,
+      },
+      {
+        event_type: "AssistantReply",
+        ts,
+        text: "done",
+        input_tokens: 300,
+        output_tokens: 50,
+        cache_read_tokens: 90,
+        requests: 3,
+      },
+      // Turn 2: stopped after two tool calls with no reply (running totals: 150 -> 250)
+      turn("stopped turn"),
+      { event_type: "ToolCallStarted", ts, tool_name: "run_bash", args: "{}" },
+      {
+        event_type: "ToolCallFinished",
+        ts,
+        tool_name: "run_bash",
+        output_preview: "ok",
+        input_tokens: 150,
+        output_tokens: 15,
+        cache_read_tokens: 20,
+        requests: 1,
+      },
+      { event_type: "ToolCallStarted", ts, tool_name: "run_bash", args: "{}" },
+      {
+        event_type: "ToolCallFinished",
+        ts,
+        tool_name: "run_bash",
+        output_preview: "ok",
+        input_tokens: 250,
+        output_tokens: 30,
+        cache_read_tokens: 60,
+        requests: 2,
+      },
+      { event_type: "TurnStopped", ts, reason: "cancelled" },
+    ];
+    const u = sumUsage(events);
+    expect(u.input_tokens).toBe(550);
+    expect(u.output_tokens).toBe(80);
+    expect(u.cache_read_tokens).toBe(150);
+    expect(u.requests).toBe(5);
   });
 });
 

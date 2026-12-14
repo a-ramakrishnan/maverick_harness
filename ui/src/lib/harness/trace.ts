@@ -62,24 +62,44 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     output_tokens: 0,
     tool_frequency: [],
   };
+  let pendingTurn: {
+    input_tokens: number;
+    cache_read_tokens: number;
+    output_tokens: number;
+  } | null = null;
+  const commitTurn = (t: {
+    input_tokens: number;
+    cache_read_tokens: number;
+    output_tokens: number;
+  }) => {
+    analysis.input_tokens += t.input_tokens;
+    analysis.cache_read_tokens += t.cache_read_tokens;
+    analysis.output_tokens += t.output_tokens;
+    pendingTurn = null;
+  };
   for (const ev of events) {
-    if (ev.event_type === "ToolCallStarted") {
+    if (ev.event_type === "TurnStarted") {
+      if (pendingTurn) commitTurn(pendingTurn);
+    } else if (ev.event_type === "ToolCallStarted") {
       analysis.total_tool_calls += 1;
       counts.set(ev.tool_name, (counts.get(ev.tool_name) ?? 0) + 1);
     } else if (ev.event_type === "ContextCompacted") {
       analysis.compactions += 1;
-    } else if (
-      ev.event_type === "ToolCallFinished" ||
-      ev.event_type === "AssistantReply" ||
-      ev.event_type === "RunError"
-    ) {
-      analysis.input_tokens += ev.input_tokens;
-      analysis.cache_read_tokens += ev.cache_read_tokens;
-      analysis.output_tokens += ev.output_tokens;
+    } else if (ev.event_type === "ToolCallFinished") {
+      pendingTurn = {
+        input_tokens: ev.input_tokens,
+        cache_read_tokens: ev.cache_read_tokens,
+        output_tokens: ev.output_tokens,
+      };
+    } else if (ev.event_type === "AssistantReply" || ev.event_type === "RunError") {
+      commitTurn(ev);
       // A later successful reply does not undo a failure: the run still failed once.
       if (ev.event_type === "RunError") analysis.failure_kind = classifyFailure(ev.message);
+    } else if (ev.event_type === "TurnStopped") {
+      if (pendingTurn) commitTurn(pendingTurn);
     }
   }
+  if (pendingTurn) commitTurn(pendingTurn);
   analysis.tool_frequency = [...counts]
     .map(([tool_name, count]) => ({ tool_name, count }))
     .sort((a, b) => b.count - a.count);

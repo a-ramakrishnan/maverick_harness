@@ -11,12 +11,14 @@ export type Step =
 type Finished = Extract<HarnessEvent, { event_type: "ToolCallFinished" }>;
 
 export function usageFor(index: number, output: string) {
-  const input_tokens = 5200 + ((index * 437) % 1900);
+  // Emit cumulative per-turn running totals matching HarnessRunner's event semantics.
+  const step = Math.max(1, index);
+  const input_tokens = step * 5200 + ((step * 437) % 1900);
   return {
     input_tokens,
-    cache_read_tokens: Math.round(input_tokens * (0.9 + ((index * 7) % 8) / 100)),
-    output_tokens: 60 + Math.min(900, Math.round(output.length / 3)),
-    requests: 1,
+    cache_read_tokens: Math.round(input_tokens * (0.9 + ((step * 7) % 8) / 100)),
+    output_tokens: step * 120 + Math.min(900, Math.round(output.length / 3)),
+    requests: step,
   };
 }
 
@@ -38,7 +40,6 @@ export const finished = (
   output_preview: step.output.slice(0, 200),
   full_output: step.output,
   ...usageFor(index, ""),
-  output_tokens: 40 + ((index * 53) % 160),
 });
 
 /** Plays a script instantly, with fixed timestamps: used for seeded history and traces. */
@@ -55,11 +56,14 @@ export function playScript(
   const events: HarnessEvent[] = [
     { event_type: "TurnStarted", ts: new Date(t).toISOString(), ...turn },
   ];
-  steps.forEach((step, i) => {
+  let modelStep = 0;
+  steps.forEach((step) => {
     if (step.kind === "tool") {
-      events.push(started(step, tick(2)), finished(step, i, tick(3)));
+      modelStep += 1;
+      events.push(started(step, tick(2)), finished(step, modelStep, tick(3)));
     } else if (step.kind === "finish") {
-      events.push(finished(step, i, tick(3)));
+      modelStep += 1;
+      events.push(finished(step, modelStep, tick(3)));
     } else if (step.kind === "compact") {
       events.push({
         event_type: "ContextCompacted",
@@ -70,11 +74,12 @@ export function playScript(
         tokens_after: 18_000,
       });
     } else if (step.kind === "reply") {
+      modelStep += 1;
       events.push({
         event_type: "AssistantReply",
         ts: tick(4),
         text: step.text,
-        ...usageFor(i, step.text),
+        ...usageFor(modelStep, step.text),
       });
     } else {
       events.push({

@@ -26,6 +26,8 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
         compactions: (info.compactions ?? 0) + 1,
       };
     case "ToolCallFinished":
+      // ToolCallFinished carries intermediate running totals; wait for the turn's final event.
+      return info;
     case "AssistantReply":
     case "RunError":
       return {
@@ -35,21 +37,15 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
             ? (info.queued_prompts?.length ?? 0) > 0
               ? "running"
               : "idle"
-            : ev.event_type === "RunError"
-              ? "error"
-              : info.status,
+            : "error",
         input_tokens: info.input_tokens + ev.input_tokens,
         output_tokens: info.output_tokens + ev.output_tokens,
         cache_read_tokens: info.cache_read_tokens + ev.cache_read_tokens,
         requests: info.requests + ev.requests,
         context_tokens:
-          ev.event_type !== "ToolCallFinished" && ev.context_tokens !== undefined
-            ? ev.context_tokens
-            : (info.context_tokens ?? 0),
+          ev.context_tokens !== undefined ? ev.context_tokens : (info.context_tokens ?? 0),
         context_window:
-          ev.event_type !== "ToolCallFinished" && ev.context_window !== undefined
-            ? ev.context_window
-            : (info.context_window ?? 0),
+          ev.context_window !== undefined ? ev.context_window : (info.context_window ?? 0),
       };
     default:
       return info;
