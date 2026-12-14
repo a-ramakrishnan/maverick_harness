@@ -612,4 +612,101 @@ describe("ChatView stale approval banner guard", () => {
       vi.useRealTimers();
     }
   });
+
+  it("uses running totals without double-counting across tool calls, timer, reply card, and usage panel (#51)", () => {
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    const baseEvents = [
+      {
+        event_type: "TurnStarted" as const,
+        ts: "2026-12-14T10:00:00.000Z",
+        prompt: "Inspect and edit",
+        agent_name: "build",
+        model_spec: "openai:gpt-6.1-terra",
+      },
+      {
+        event_type: "ToolCallStarted" as const,
+        ts: "2026-12-14T10:00:00.200Z",
+        tool_name: "read_file",
+        args: '{"path":"a.py"}',
+      },
+      {
+        event_type: "ToolCallFinished" as const,
+        ts: "2026-12-14T10:00:00.500Z",
+        tool_name: "read_file",
+        output_preview: "ok",
+        input_tokens: 100,
+        output_tokens: 20,
+        cache_read_tokens: 0,
+        requests: 1,
+      },
+      {
+        event_type: "ToolCallStarted" as const,
+        ts: "2026-12-14T10:00:00.800Z",
+        tool_name: "edit_file",
+        args: '{"path":"a.py"}',
+      },
+      {
+        event_type: "ToolCallFinished" as const,
+        ts: "2026-12-14T10:00:01.200Z",
+        tool_name: "edit_file",
+        output_preview: "edited",
+        input_tokens: 200,
+        output_tokens: 45,
+        cache_read_tokens: 50,
+        requests: 2,
+      },
+    ];
+
+    const ChatView = Route.options.component!;
+
+    // 1. Mid-turn (after the 200-token tool call): live timer shows 200 in (not 300)
+    mockState = {
+      sessions: [makeSession("running")],
+      events: { "sess-1": baseEvents },
+      sandbox: "local",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+    const { unmount } = render(<ChatView />);
+    const timer = screen.getByRole("status", { name: "Turn elapsed timer" });
+    expect(timer).toHaveTextContent("200 in / 45 out");
+    unmount();
+
+    // 2. Finished turn (reply reports running total 300 in / 3 steps):
+    //    reply card AND session usage panel both show 300 (not 600) and 3 steps (not 6).
+    mockState = {
+      ...mockState,
+      sessions: [makeSession("idle")],
+      events: {
+        "sess-1": [
+          ...baseEvents,
+          {
+            event_type: "AssistantReply" as const,
+            ts: "2026-12-14T10:00:02.000Z",
+            text: "All edits applied.",
+            model_spec: "openai:gpt-6.1-terra",
+            input_tokens: 300,
+            output_tokens: 70,
+            cache_read_tokens: 120,
+            requests: 3,
+            duration_ms: 2000,
+          },
+        ],
+      },
+    };
+    render(<ChatView />);
+
+    expect(screen.getByText(/300 in \(120 cached\) \/ 70 out/)).toBeInTheDocument();
+    expect(screen.getAllByText("3 steps").length).toBeGreaterThanOrEqual(1);
+    const inputRow = screen.getByText("Input tokens").closest("div");
+    expect(inputRow).toHaveTextContent("300");
+    const stepsRow = screen.getByText("Total steps").closest("div");
+    expect(stepsRow).toHaveTextContent("3");
+  });
 });

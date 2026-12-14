@@ -110,8 +110,6 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
   const items: TimelineItem[] = [];
   let model: string | null = null;
   let turnStartMs: number | null = null;
-  // Usage since the turn began, shown under the assistant's reply.
-  let turn = { steps: 0, input: 0, output: 0, cacheRead: 0 };
 
   const stopRunning = () => {
     for (const item of items) {
@@ -127,7 +125,6 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
       case "TurnStarted":
         if (ev.model_spec) model = ev.model_spec;
         turnStartMs = parseTsMs(ev.ts);
-        turn = { steps: 0, input: 0, output: 0, cacheRead: 0 };
         items.push({ kind: "user", id, ts: ev.ts, prompt: ev.prompt, agent_name: ev.agent_name });
         break;
       case "ToolCallStarted":
@@ -155,10 +152,6 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         break;
       case "ToolCallFinished": {
         const output = ev.full_output ?? ev.output_preview;
-        turn.steps += ev.requests;
-        turn.input += ev.input_tokens;
-        turn.output += ev.output_tokens;
-        turn.cacheRead += ev.cache_read_tokens;
         const status: ToolStatus = isToolError(output) ? "error" : "ok";
         const open = items.find(
           (item): item is Extract<TimelineItem, { kind: "tool" | "delegation" }> =>
@@ -190,17 +183,17 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         break;
       case "AssistantReply": {
         const duration_ms = resolveDurationMs(ev.duration_ms, turnStartMs, ev.ts);
-        const cache_read_tokens = turn.cacheRead + ev.cache_read_tokens;
+        // AssistantReply carries the turn's final cumulative totals.
         items.push({
           kind: "assistant",
           id,
           ts: ev.ts,
           text: ev.text,
           model_spec: model,
-          steps: turn.steps + ev.requests,
-          input_tokens: turn.input + ev.input_tokens,
-          output_tokens: turn.output + ev.output_tokens,
-          ...(cache_read_tokens > 0 ? { cache_read_tokens } : {}),
+          steps: ev.requests,
+          input_tokens: ev.input_tokens,
+          output_tokens: ev.output_tokens,
+          ...(ev.cache_read_tokens > 0 ? { cache_read_tokens: ev.cache_read_tokens } : {}),
           ...(duration_ms !== undefined ? { duration_ms } : {}),
         });
         turnStartMs = null;
@@ -209,18 +202,15 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
       case "RunError": {
         stopRunning();
         const duration_ms = resolveDurationMs(ev.duration_ms, turnStartMs, ev.ts);
-        const input_tokens = turn.input + ev.input_tokens;
-        const output_tokens = turn.output + ev.output_tokens;
-        const cache_read_tokens = turn.cacheRead + ev.cache_read_tokens;
         items.push({
           kind: "error",
           id,
           ts: ev.ts,
           failure: classifyFailure(ev.message),
           message: ev.message,
-          ...(input_tokens > 0 ? { input_tokens } : {}),
-          ...(output_tokens > 0 ? { output_tokens } : {}),
-          ...(cache_read_tokens > 0 ? { cache_read_tokens } : {}),
+          ...(ev.input_tokens > 0 ? { input_tokens: ev.input_tokens } : {}),
+          ...(ev.output_tokens > 0 ? { output_tokens: ev.output_tokens } : {}),
+          ...(ev.cache_read_tokens > 0 ? { cache_read_tokens: ev.cache_read_tokens } : {}),
           ...(duration_ms !== undefined ? { duration_ms } : {}),
         });
         turnStartMs = null;
@@ -296,9 +286,10 @@ export function activeTurnMetrics(events: readonly TimelineEntry[]): {
   for (let i = startIdx + 1; i < events.length; i++) {
     const ev = events[i];
     if (ev && ev.event_type === "ToolCallFinished") {
-      steps += ev.requests;
-      inputTokens += ev.input_tokens;
-      outputTokens += ev.output_tokens;
+      // ToolCallFinished already holds the turn's running totals; use the latest one.
+      steps = ev.requests;
+      inputTokens = ev.input_tokens;
+      outputTokens = ev.output_tokens;
     }
   }
   return { startedAtMs, steps, inputTokens, outputTokens };

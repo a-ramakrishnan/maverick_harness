@@ -15,7 +15,16 @@ from typing import Any, Literal, cast
 
 import acp
 from acp import schema as s
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 
 from maverick_harness.agent.factory import DEFAULT_MODEL, list_available_models
 from maverick_harness.agent.loop import CodingAgent
@@ -101,6 +110,9 @@ _NO_ALWAYS_PROGRAMS = frozenset(
     }
 )
 _RUNNER_RE = re.compile(r"^(python|pypy|node|nodejs|ruby|perl|php|bun|deno|lua)[\d.]*$")
+
+
+_REPLAY_OUTPUT_CHARS = 2000
 
 
 def default_acp_sessions_db_path() -> Path:
@@ -645,6 +657,29 @@ class MelAcpAgent:
         if stored.created_at:
             sess.created_at = stored.created_at
 
+        await self._replay_history(session_id, history)
+
+        self._schedule_post_open_updates(sess)
+        return s.LoadSessionResponse(
+            config_options=list(self._session_config_options(sess))
+        )
+
+    async def _replay_history(
+        self, session_id: str, history: list[ModelMessage]
+    ) -> None:
+        """Send a saved conversation to the client the way it looked live."""
+        # Results by call id, so each call can be shown with its outcome.
+        results: dict[str, ToolReturnPart | RetryPromptPart] = {}
+        for msg in history:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if (
+                        isinstance(part, (ToolReturnPart, RetryPromptPart))
+                        and part.tool_call_id
+                    ):
+                        results[part.tool_call_id] = part
+
+        turn_had_output = True  # nothing to separate before the first prompt
         for msg in history:
             if isinstance(msg, ModelRequest):
                 for part in msg.parts:
@@ -653,6 +688,16 @@ class MelAcpAgent:
                         and isinstance(part.content, str)
                         and part.content
                     ):
+                        if not turn_had_output:
+                            await self._send_update(
+                                session_id,
+                                s.AgentMessageChunk(
+                                    session_update="agent_message_chunk",
+                                    content=s.TextContentBlock(
+                                        type="text", text="_(stopped)_"
+                                    ),
+                                ),
+                            )
                         await self._send_update(
                             session_id,
                             s.UserMessageChunk(
@@ -662,6 +707,7 @@ class MelAcpAgent:
                                 ),
                             ),
                         )
+                        turn_had_output = False
             elif isinstance(msg, ModelResponse):
                 for part in msg.parts:
                     if isinstance(part, TextPart) and part.content:
@@ -674,10 +720,74 @@ class MelAcpAgent:
                                 ),
                             ),
                         )
+                        turn_had_output = True
+                    elif isinstance(part, ToolCallPart):
+                        await self._replay_tool_call(
+                            session_id, part, results.get(part.tool_call_id)
+                        )
+                        turn_had_output = True
 
-        self._schedule_post_open_updates(sess)
-        return s.LoadSessionResponse(
-            config_options=list(self._session_config_options(sess))
+    async def _replay_tool_call(
+        self,
+        session_id: str,
+        call: ToolCallPart,
+        result: ToolReturnPart | RetryPromptPart | None,
+    ) -> None:
+        args = call.args_as_dict()
+        call_id = call.tool_call_id or f"{session_id}-replay-{uuid.uuid4().hex[:8]}"
+        kind = _tool_kind(call.tool_name)
+        # edit_file's args hold both sides of the edit. write_file's diff would read
+        # today's file as the "old" text, which is wrong for history, so skip it.
+        diff = (
+            _build_edit_diff(
+                call.tool_name, args, self._sessions[session_id].workspace_root
+            )
+            if call.tool_name == "edit_file"
+            else None
+        )
+        await self._send_update(
+            session_id,
+            s.ToolCallStart(
+                tool_call_id=call_id,
+                title=_tool_title(call.tool_name, args),
+                name=call.tool_name,
+                kind=kind,
+                status="in_progress",
+                raw_input=args,
+                content=[diff] if diff is not None else None,
+            ),
+        )
+
+        if result is None:
+            output = "No result was recorded."
+            status: s.ToolCallStatus = "failed"
+        elif isinstance(result, RetryPromptPart):
+            output = str(result.content)
+            status = "failed"
+        else:
+            output = str(result.content)
+            failed = result.outcome != "success" or output.startswith(
+                ("Error:", "Permission denied", "Denied:", "Cancelled by user.")
+            )
+            status = "failed" if failed else "completed"
+        if len(output) > _REPLAY_OUTPUT_CHARS:
+            output = output[:_REPLAY_OUTPUT_CHARS] + "\n… (truncated)"
+
+        content: list[Any] = [diff] if diff is not None else []
+        content.append(
+            s.ContentToolCallContent(
+                content=s.TextContentBlock(type="text", text=output)
+            )
+        )
+        await self._send_update(
+            session_id,
+            s.ToolCallProgress(
+                tool_call_id=call_id,
+                kind=kind,
+                status=status,
+                content=content,
+                raw_output=output,
+            ),
         )
 
     async def list_sessions(
