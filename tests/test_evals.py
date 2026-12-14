@@ -379,13 +379,30 @@ def test_maverick_evals_all_compaction_recall_cases_offline(
                     )
                 if step == 4:
                     return ModelResponse(parts=[TextPart(content="Acknowledged.")])
-                if step == 5:
+                t3_reads: list[dict[str, object]] = [
+                    {
+                        "path": "src/maverick_harness/server/app.py",
+                        "start_line": 1,
+                        "end_line": 350,
+                    },
+                    {
+                        "path": "src/maverick_harness/server/app.py",
+                        "start_line": 351,
+                        "end_line": 700,
+                    },
+                    {
+                        "path": "src/maverick_harness/server/app.py",
+                        "start_line": 701,
+                        "end_line": 1050,
+                    },
+                ]
+                if step <= 4 + len(t3_reads):
                     return ModelResponse(
                         parts=[
                             ToolCallPart(
                                 tool_name="read_file",
-                                args={"path": "src/maverick_harness/server/app.py"},
-                                tool_call_id="fact_rf_5",
+                                args=t3_reads[step - 5],
+                                tool_call_id=f"fact_rf_{step}",
                             )
                         ]
                     )
