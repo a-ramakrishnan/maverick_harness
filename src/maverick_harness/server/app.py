@@ -20,6 +20,7 @@ from pydantic_ai.messages import ModelMessage
 from maverick_harness.agent.factory import (
     DEFAULT_MODEL,
     SUPPORTED_PROVIDERS,
+    default_traces_dir,
     detect_local_ollama_models,
     list_available_models,
     mask_secret,
@@ -491,7 +492,14 @@ def create_app(
             )
             _crashed.status = "idle"
             store.save_session(_crashed)
-    traces_root = (traces_dir or Path("traces")).resolve()
+    if traces_dir is not None:
+        traces_roots = [traces_dir.resolve()]
+    else:
+        raw_roots = [
+            default_traces_dir().resolve(),
+            (Path.cwd() / "traces").resolve(),
+        ]
+        traces_roots = list(dict.fromkeys(raw_roots))
     server_workspace_root = (default_workspace_root or Path.cwd()).resolve()
     builder = agent_builder or build_agent_from_spec
 
@@ -1847,10 +1855,21 @@ def create_app(
 
     @app.get("/api/traces")
     async def list_traces() -> list[dict[str, Any]]:
-        if not traces_root.exists():
-            return []
+        candidates: list[Path] = []
+        seen_names: set[str] = set()
+        for root in traces_roots:
+            if not root.is_dir():
+                continue
+            for p in root.glob("*.jsonl"):
+                if p.name in seen_names:
+                    continue
+                resolved = p.resolve()
+                if not resolved.is_relative_to(root) or not resolved.is_file():
+                    continue
+                seen_names.add(p.name)
+                candidates.append(p)
         files = sorted(
-            traces_root.glob("*.jsonl"),
+            candidates,
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -1867,8 +1886,22 @@ def create_app(
 
     @app.get("/api/traces/{trace_name}/analyze")
     async def inspect_trace(trace_name: str) -> dict[str, Any]:
-        target = (traces_root / trace_name).resolve()
-        if not target.is_relative_to(traces_root) or not target.exists():
+        if (
+            not trace_name.endswith(".jsonl")
+            or "/" in trace_name
+            or "\\" in trace_name
+            or Path(trace_name).name != trace_name
+        ):
+            raise HTTPException(
+                status_code=404, detail=f"Trace '{trace_name}' not found."
+            )
+        target: Path | None = None
+        for root in traces_roots:
+            candidate = (root / trace_name).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file():
+                target = candidate
+                break
+        if target is None:
             raise HTTPException(
                 status_code=404, detail=f"Trace '{trace_name}' not found."
             )

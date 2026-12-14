@@ -1042,7 +1042,6 @@ def main(
         )
         try:
             app = create_app(
-                traces_dir=trace,
                 allow_api_auto_approve=allow_api_auto_approve,
                 default_model=serve_default_model,
                 default_context_window=context_window,
