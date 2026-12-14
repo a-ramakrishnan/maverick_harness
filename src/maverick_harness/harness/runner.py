@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -289,6 +290,11 @@ class HarnessRunner:
     async def run_turn(self, user_prompt: str) -> AsyncIterator[HarnessEvent]:
         """Run one user turn and yield live tool & reply events."""
         async with self._lock:
+            turn_start = time.monotonic()
+
+            def _elapsed_ms() -> int:
+                return max(0, round((time.monotonic() - turn_start) * 1000))
+
             limits = UsageLimits(request_limit=self.agent.max_steps)
             run_usage = RunUsage()
             prev_cumulative_input = 0
@@ -340,7 +346,9 @@ class HarnessRunner:
                     if pre_ev is not None:
                         yield pre_ev
             except _ContextLimitExceeded as e:
-                yield RunError(message=str(e))
+                yield RunError(
+                    message=str(e), kind="max_tokens", duration_ms=_elapsed_ms()
+                )
                 return
 
             pre_turn_history = list(self.agent.message_history)
@@ -559,6 +567,7 @@ class HarnessRunner:
                         output_tokens=out_t,
                         cache_read_tokens=cache_t,
                         requests=reqs,
+                        duration_ms=_elapsed_ms(),
                     )
 
             except _ContextLimitExceeded as e:
@@ -574,6 +583,7 @@ class HarnessRunner:
                     output_tokens=out_t,
                     cache_read_tokens=cache_t,
                     requests=reqs,
+                    duration_ms=_elapsed_ms(),
                 )
             except UsageLimitExceeded:
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
@@ -584,6 +594,7 @@ class HarnessRunner:
                     output_tokens=out_t,
                     cache_read_tokens=cache_t,
                     requests=reqs,
+                    duration_ms=_elapsed_ms(),
                 )
             except ContentFilterError as e:
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
@@ -594,6 +605,7 @@ class HarnessRunner:
                     output_tokens=out_t,
                     cache_read_tokens=cache_t,
                     requests=reqs,
+                    duration_ms=_elapsed_ms(),
                 )
             except Exception as e:  # noqa: BLE001
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
@@ -611,6 +623,7 @@ class HarnessRunner:
                     output_tokens=out_t,
                     cache_read_tokens=cache_t,
                     requests=reqs,
+                    duration_ms=_elapsed_ms(),
                 )
             finally:
                 self.agent._history_processor = None

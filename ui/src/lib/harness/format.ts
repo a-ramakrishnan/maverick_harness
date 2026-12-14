@@ -5,9 +5,17 @@ export function formatTokens(n: number): string {
 }
 
 export function formatDuration(ms: number): string {
-  return ms >= 60_000
-    ? `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`
-    : `${(ms / 1000).toFixed(1)}s`;
+  const safe = Math.max(0, ms);
+  if (safe >= 60_000) {
+    let mins = Math.floor(safe / 60_000);
+    let secs = Math.round((safe % 60_000) / 1000);
+    if (secs === 60) {
+      mins += 1;
+      secs = 0;
+    }
+    return `${mins}m ${secs}s`;
+  }
+  return `${(safe / 1000).toFixed(1)}s`;
 }
 
 /** HH:MM:SS in UTC, so server and browser render the same text. */

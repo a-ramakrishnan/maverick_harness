@@ -268,6 +268,7 @@ export type HarnessEvent =
       requests: number;
       context_tokens?: number;
       context_window?: number;
+      duration_ms?: number;
     }
   | {
       event_type: "TurnStopped";
@@ -290,6 +291,7 @@ export type HarnessEvent =
       requests: number;
       context_tokens?: number;
       context_window?: number;
+      duration_ms?: number;
     };
 
 export type Sandbox = SessionInfo["sandbox"];

@@ -1,3 +1,6 @@
+import asyncio
+import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,28 @@ from maverick_harness.permissions.policy import (
     VALID_PERMISSION_MODES,
     PermissionPolicy,
 )
+
+
+def format_duration(ms: int) -> str:
+    """Format elapsed milliseconds as e.g. '4.2s' or '1m 12s'."""
+    if ms >= 60_000:
+        mins = ms // 60_000
+        secs = round((ms % 60_000) / 1000)
+        if secs == 60:
+            mins += 1
+            secs = 0
+        return f"{mins}m {secs}s"
+    return f"{max(0, ms) / 1000:.1f}s"
+
+
+async def _tick_thinking_status(
+    status: Any, started_at: float, active_flag: list[bool]
+) -> None:
+    while True:
+        await asyncio.sleep(0.1)
+        if active_flag[0]:
+            elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            status.update(f"[cyan]Thinking... {format_duration(elapsed_ms)}[/cyan]")
 
 
 def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approver:
@@ -305,14 +330,20 @@ async def run_tui(
             continue
 
         console.print()
-        status = console.status("[cyan]Thinking...[/cyan]", spinner="dots")
+        turn_t0 = time.monotonic()
+        status = console.status("[cyan]Thinking... 0.0s[/cyan]", spinner="dots")
+        status_active = [True]
         status.start()
+        timer_task = asyncio.create_task(
+            _tick_thinking_status(status, turn_t0, status_active)
+        )
         try:
             async for event in runner.run_turn(user_input):
                 if tracer:
                     tracer.log_event(event)
                 if isinstance(event, TurnStarted):
                     continue
+                status_active[0] = False
                 status.stop()
                 if isinstance(event, ToolCallStarted):
                     console.print(
@@ -328,12 +359,18 @@ async def run_tui(
                     console.print(
                         f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]"
                     )
+                    status_active[0] = True
                     status.start()
                 elif isinstance(event, AssistantReply):
                     total_in += event.input_tokens
                     total_out += event.output_tokens
                     total_cache += event.cache_read_tokens
                     total_requests += event.requests
+                    elapsed_ms = (
+                        event.duration_ms
+                        if event.duration_ms > 0
+                        else int((time.monotonic() - turn_t0) * 1000)
+                    )
                     active_model = event.model_spec or runner.agent.model_spec
                     turn_cost = estimate_cost_usd(
                         active_model,
@@ -349,7 +386,8 @@ async def run_tui(
                     else:
                         cost_str = " • cost unknown"
                     subtitle = (
-                        f"[dim]{event.model_spec} • steps: {event.requests} • "
+                        f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
+                        f"steps: {event.requests} • "
                         f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
                         f"{event.output_tokens:,} out{cost_str}[/dim]"
                     )
@@ -368,6 +406,7 @@ async def run_tui(
                         console.print(
                             f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
                         )
+                    status_active[0] = True
                     status.start()
                 elif isinstance(event, ContextCompacted):
                     total_compactions += 1
@@ -392,8 +431,23 @@ async def run_tui(
                         f"{event.before_messages} -> {event.after_messages} msgs "
                         f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
                     )
+                    status_active[0] = True
                     status.start()
                 elif isinstance(event, RunError):
-                    console.print(f"[bold red]Error:[/bold red] {event.message}")
+                    elapsed_ms = (
+                        event.duration_ms
+                        if event.duration_ms > 0
+                        else int((time.monotonic() - turn_t0) * 1000)
+                    )
+                    console.print(
+                        f"[bold red]Error:[/bold red] {event.message}\n"
+                        f"  [dim]{format_duration(elapsed_ms)} • "
+                        f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
+                        f"{event.output_tokens:,} out[/dim]"
+                    )
         finally:
+            status_active[0] = False
+            timer_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await timer_task
             status.stop()

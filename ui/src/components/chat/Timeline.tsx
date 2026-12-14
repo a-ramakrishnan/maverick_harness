@@ -4,6 +4,7 @@ import {
   Check,
   ChevronRight,
   CircleSlash,
+  Clock,
   Loader2,
   Package,
   Pin,
@@ -11,12 +12,18 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { Markdown } from "@/components/common/Markdown";
 import { AgentTag, FailureTag, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
-import { formatTime, formatTokens, prettyJson, summarizeArgs } from "@/lib/harness/format";
+import {
+  formatDuration,
+  formatTime,
+  formatTokens,
+  prettyJson,
+  summarizeArgs,
+} from "@/lib/harness/format";
 import { shortModel } from "@/lib/harness/models";
 import { pinRule } from "@/lib/harness/pins";
 import type { TimelineItem, ToolStatus } from "@/lib/harness/timeline";
@@ -238,14 +245,34 @@ function AssistantCard({
         <Markdown>{item.text}</Markdown>
       </div>
       <div className="flex flex-wrap items-center gap-x-2 border-t border-border/60 pt-2 font-mono text-[10px] text-muted-foreground">
-        {item.model_spec && <span>{shortModel(item.model_spec)}</span>}
-        <span aria-hidden>·</span>
+        {item.model_spec && (
+          <>
+            <span>{shortModel(item.model_spec)}</span>
+            <span aria-hidden>·</span>
+          </>
+        )}
+        {item.duration_ms !== undefined && (
+          <>
+            <span
+              className="inline-flex items-center gap-1 tabular-nums"
+              title="Elapsed turn duration"
+            >
+              <Clock className="size-3" />
+              {formatDuration(item.duration_ms)}
+            </span>
+            <span aria-hidden>·</span>
+          </>
+        )}
         <span>
           {item.steps} step{item.steps === 1 ? "" : "s"}
         </span>
         <span aria-hidden>·</span>
         <span>
-          {formatTokens(item.input_tokens)} in / {formatTokens(item.output_tokens)} out
+          {formatTokens(item.input_tokens)} in
+          {item.cache_read_tokens && item.cache_read_tokens > 0
+            ? ` (${formatTokens(item.cache_read_tokens)} cached)`
+            : ""}{" "}
+          / {formatTokens(item.output_tokens)} out
         </span>
         {checkpointTurn !== undefined && onRevert && (
           <Button
@@ -267,6 +294,8 @@ function AssistantCard({
 }
 
 function ErrorCard({ item }: { item: Extract<TimelineItem, { kind: "error" }> }) {
+  const hasStats =
+    item.duration_ms !== undefined || (item.input_tokens ?? 0) > 0 || (item.output_tokens ?? 0) > 0;
   return (
     <div
       role="alert"
@@ -283,6 +312,78 @@ function ErrorCard({ item }: { item: Extract<TimelineItem, { kind: "error" }> })
       <p className="mt-1.5 font-mono text-[12px] leading-relaxed text-foreground/90">
         {item.message}
       </p>
+      {hasStats && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-2 border-t border-destructive/20 pt-2 font-mono text-[10px] text-muted-foreground">
+          {item.duration_ms !== undefined && (
+            <span className="inline-flex items-center gap-1 tabular-nums">
+              <Clock className="size-3" />
+              {formatDuration(item.duration_ms)}
+            </span>
+          )}
+          {item.duration_ms !== undefined &&
+            ((item.input_tokens ?? 0) > 0 || (item.output_tokens ?? 0) > 0) && (
+              <span aria-hidden>·</span>
+            )}
+          {((item.input_tokens ?? 0) > 0 || (item.output_tokens ?? 0) > 0) && (
+            <span>
+              {formatTokens(item.input_tokens ?? 0)} in
+              {item.cache_read_tokens && item.cache_read_tokens > 0
+                ? ` (${formatTokens(item.cache_read_tokens)} cached)`
+                : ""}{" "}
+              / {formatTokens(item.output_tokens ?? 0)} out
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function RunningTurnTimer({
+  status,
+  startedAtMs,
+  inputTokens,
+  outputTokens,
+}: {
+  status: "running" | "awaiting_approval";
+  startedAtMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+}) {
+  const [fallbackStartMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const anchorMs = startedAtMs ?? fallbackStartMs;
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 100);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const elapsedMs = Math.max(0, nowMs - anchorMs);
+
+  return (
+    <div
+      role="status"
+      aria-label="Turn elapsed timer"
+      className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-card/80 px-3.5 py-2 font-mono text-[11px] text-muted-foreground shadow-xs"
+    >
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-info" />
+      <span className="text-foreground">
+        {status === "awaiting_approval" ? "Waiting for approval…" : "Thinking…"}
+      </span>
+      <span aria-hidden>·</span>
+      <span className="inline-flex items-center gap-1 tabular-nums text-foreground">
+        <Clock className="size-3 text-muted-foreground" />
+        {formatDuration(elapsedMs)}
+      </span>
+      {(inputTokens > 0 || outputTokens > 0) && (
+        <>
+          <span aria-hidden>·</span>
+          <span>
+            {formatTokens(inputTokens)} in / {formatTokens(outputTokens)} out
+          </span>
+        </>
+      )}
     </div>
   );
 }

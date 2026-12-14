@@ -51,6 +51,7 @@ class AssistantReply(BaseModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     requests: int = 0
+    duration_ms: int = 0
 
 
 class ContextCompacted(BaseModel):
@@ -77,6 +78,7 @@ class RunError(BaseModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     requests: int = 0
+    duration_ms: int = 0
 
 
 HarnessEvent = (

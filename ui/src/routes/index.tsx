@@ -7,9 +7,9 @@ import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
 import { Inspector } from "@/components/chat/Inspector";
-import { TimelineCard } from "@/components/chat/Timeline";
+import { RunningTurnTimer, TimelineCard } from "@/components/chat/Timeline";
 import { collectPins } from "@/lib/harness/pins";
-import { buildTimeline, pendingApproval } from "@/lib/harness/timeline";
+import { activeTurnMetrics, buildTimeline, pendingApproval } from "@/lib/harness/timeline";
 import { sumUsage } from "@/lib/harness/usage";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
@@ -65,6 +65,7 @@ function ChatView() {
   );
   const pins = useMemo(() => collectPins(events), [events]);
   const usage = useMemo(() => sumUsage(events), [events]);
+  const liveTurn = useMemo(() => activeTurnMetrics(events), [events]);
 
   useEffect(() => {
     if (window.innerWidth < 1100) setInspectorOpen(false);
@@ -183,6 +184,15 @@ function ChatView() {
                     );
                   });
                 })()
+              )}
+              {busy && (
+                <RunningTurnTimer
+                  key={`${id}-${liveTurn.startedAtMs ?? "active"}`}
+                  status={session.status === "awaiting_approval" ? "awaiting_approval" : "running"}
+                  startedAtMs={liveTurn.startedAtMs}
+                  inputTokens={liveTurn.inputTokens}
+                  outputTokens={liveTurn.outputTokens}
+                />
               )}
               <div ref={endRef} />
             </div>

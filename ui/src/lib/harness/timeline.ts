@@ -58,8 +58,20 @@ export type TimelineItem =
       steps: number;
       input_tokens: number;
       output_tokens: number;
+      cache_read_tokens?: number;
+      duration_ms?: number;
     }
-  | { kind: "error"; id: string; ts: string; failure: FailureKind; message: string }
+  | {
+      kind: "error";
+      id: string;
+      ts: string;
+      failure: FailureKind;
+      message: string;
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_read_tokens?: number;
+      duration_ms?: number;
+    }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
   | {
@@ -74,12 +86,32 @@ export function isToolError(output: string): boolean {
   return /^\s*(error|\[denied\]|traceback)/i.test(output);
 }
 
+function parseTsMs(ts: string): number | null {
+  const parsed = Date.parse(ts);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function resolveDurationMs(
+  evDurationMs: number | undefined,
+  turnStartMs: number | null,
+  evTs: string,
+): number | undefined {
+  if (evDurationMs !== undefined && evDurationMs > 0) return evDurationMs;
+  if (turnStartMs !== null) {
+    const endMs = parseTsMs(evTs);
+    if (endMs !== null && endMs >= turnStartMs) return endMs - turnStartMs;
+  }
+  if (evDurationMs !== undefined && evDurationMs >= 0) return evDurationMs;
+  return undefined;
+}
+
 /** Folds the raw event stream into the cards the chat timeline shows. */
 export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] {
   const items: TimelineItem[] = [];
   let model: string | null = null;
+  let turnStartMs: number | null = null;
   // Usage since the turn began, shown under the assistant's reply.
-  let turn = { steps: 0, input: 0, output: 0 };
+  let turn = { steps: 0, input: 0, output: 0, cacheRead: 0 };
 
   const stopRunning = () => {
     for (const item of items) {
@@ -94,7 +126,8 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
     switch (ev.event_type) {
       case "TurnStarted":
         if (ev.model_spec) model = ev.model_spec;
-        turn = { steps: 0, input: 0, output: 0 };
+        turnStartMs = parseTsMs(ev.ts);
+        turn = { steps: 0, input: 0, output: 0, cacheRead: 0 };
         items.push({ kind: "user", id, ts: ev.ts, prompt: ev.prompt, agent_name: ev.agent_name });
         break;
       case "ToolCallStarted":
@@ -125,6 +158,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         turn.steps += ev.requests;
         turn.input += ev.input_tokens;
         turn.output += ev.output_tokens;
+        turn.cacheRead += ev.cache_read_tokens;
         const status: ToolStatus = isToolError(output) ? "error" : "ok";
         const open = items.find(
           (item): item is Extract<TimelineItem, { kind: "tool" | "delegation" }> =>
@@ -154,7 +188,9 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           ...(ev.agent_name ? { agent_name: ev.agent_name } : {}),
         });
         break;
-      case "AssistantReply":
+      case "AssistantReply": {
+        const duration_ms = resolveDurationMs(ev.duration_ms, turnStartMs, ev.ts);
+        const cache_read_tokens = turn.cacheRead + ev.cache_read_tokens;
         items.push({
           kind: "assistant",
           id,
@@ -164,18 +200,32 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           steps: turn.steps + ev.requests,
           input_tokens: turn.input + ev.input_tokens,
           output_tokens: turn.output + ev.output_tokens,
+          ...(cache_read_tokens > 0 ? { cache_read_tokens } : {}),
+          ...(duration_ms !== undefined ? { duration_ms } : {}),
         });
+        turnStartMs = null;
         break;
-      case "RunError":
+      }
+      case "RunError": {
         stopRunning();
+        const duration_ms = resolveDurationMs(ev.duration_ms, turnStartMs, ev.ts);
+        const input_tokens = turn.input + ev.input_tokens;
+        const output_tokens = turn.output + ev.output_tokens;
+        const cache_read_tokens = turn.cacheRead + ev.cache_read_tokens;
         items.push({
           kind: "error",
           id,
           ts: ev.ts,
           failure: classifyFailure(ev.message),
           message: ev.message,
+          ...(input_tokens > 0 ? { input_tokens } : {}),
+          ...(output_tokens > 0 ? { output_tokens } : {}),
+          ...(cache_read_tokens > 0 ? { cache_read_tokens } : {}),
+          ...(duration_ms !== undefined ? { duration_ms } : {}),
         });
+        turnStartMs = null;
         break;
+      }
       case "RulePinned":
         if (ev.rules.length > 0) {
           items.push({
@@ -210,6 +260,48 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
     }
   });
   return items;
+}
+
+/** Start timestamp and intermediate usage for the currently running turn, if any. */
+export function activeTurnMetrics(events: readonly TimelineEntry[]): {
+  startedAtMs: number | null;
+  steps: number;
+  inputTokens: number;
+  outputTokens: number;
+} {
+  let startIdx = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (
+      ev.event_type === "AssistantReply" ||
+      ev.event_type === "RunError" ||
+      ev.event_type === "TurnStopped"
+    ) {
+      break;
+    }
+    if (ev.event_type === "TurnStarted") {
+      startIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1) {
+    return { startedAtMs: null, steps: 0, inputTokens: 0, outputTokens: 0 };
+  }
+  const startEv = events[startIdx];
+  const startedAtMs = startEv ? parseTsMs(startEv.ts) : null;
+  let steps = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  for (let i = startIdx + 1; i < events.length; i++) {
+    const ev = events[i];
+    if (ev && ev.event_type === "ToolCallFinished") {
+      steps += ev.requests;
+      inputTokens += ev.input_tokens;
+      outputTokens += ev.output_tokens;
+    }
+  }
+  return { startedAtMs, steps, inputTokens, outputTokens };
 }
 
 /** The approval the session is waiting on, or null. */

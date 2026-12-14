@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
@@ -493,5 +493,123 @@ describe("ChatView stale approval banner guard", () => {
     expect(screen.getByText(/2 queued messages were dropped by the restart/i)).toBeInTheDocument();
     expect(screen.getByText("Run lint next")).toBeInTheDocument();
     expect(screen.getByText("Summarize diff")).toBeInTheDocument();
+  });
+
+  it("displays elapsed duration and token counts on assistant and error cards", () => {
+    mockState = {
+      sessions: [makeSession("idle")],
+      events: {
+        "sess-1": [
+          {
+            event_type: "TurnStarted",
+            ts: "2026-12-14T10:00:00.000Z",
+            prompt: "Explain",
+            agent_name: "build",
+            model_spec: "openai:gpt-6.1-terra",
+          },
+          {
+            event_type: "AssistantReply",
+            ts: "2026-12-14T10:00:04.200Z",
+            text: "All done.",
+            model_spec: "openai:gpt-6.1-terra",
+            input_tokens: 1200,
+            output_tokens: 340,
+            cache_read_tokens: 400,
+            requests: 2,
+            duration_ms: 4200,
+          },
+          {
+            event_type: "TurnStarted",
+            ts: "2026-12-14T10:01:00.000Z",
+            prompt: "Fail",
+            agent_name: "build",
+            model_spec: "openai:gpt-6.1-terra",
+          },
+          {
+            event_type: "RunError",
+            ts: "2026-12-14T10:01:02.500Z",
+            message: "runtime_error: upstream timeout",
+            input_tokens: 500,
+            output_tokens: 120,
+            cache_read_tokens: 0,
+            requests: 1,
+            duration_ms: 2500,
+          },
+        ],
+      },
+      sandbox: "local",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    expect(screen.getByText("4.2s")).toBeInTheDocument();
+    expect(screen.getByText(/1\.2k in \(400 cached\) \/ 340 out/)).toBeInTheDocument();
+    expect(screen.getByText("2.5s")).toBeInTheDocument();
+    expect(screen.getByText(/500 in \/ 120 out/)).toBeInTheDocument();
+  });
+
+  it("shows a live ticking timer and intermediate tokens while a turn is running", () => {
+    vi.useFakeTimers();
+    const startIso = "2026-12-14T10:00:00.000Z";
+    vi.setSystemTime(new Date(startIso));
+    try {
+      mockState = {
+        sessions: [makeSession("running")],
+        events: {
+          "sess-1": [
+            {
+              event_type: "TurnStarted",
+              ts: startIso,
+              prompt: "Run checks",
+              agent_name: "build",
+              model_spec: "openai:gpt-6.1-terra",
+            },
+            {
+              event_type: "ToolCallFinished",
+              ts: "2026-12-14T10:00:00.100Z",
+              tool_name: "read_file",
+              output_preview: "ok",
+              input_tokens: 300,
+              output_tokens: 80,
+              cache_read_tokens: 0,
+              requests: 1,
+            },
+          ],
+        },
+        sandbox: "local",
+        useWorktree: false,
+        permissionMode: "supervised",
+        autoApprove: false,
+        traceSummaries: false,
+        defaultModel: "openai:gpt-6.1-terra",
+        models: ["openai:gpt-6.1-terra"],
+        allowApiAutoApprove: false,
+        connectionError: null,
+      };
+
+      const ChatView = Route.options.component!;
+      render(<ChatView />);
+
+      const timer = screen.getByRole("status", { name: "Turn elapsed timer" });
+      expect(timer).toHaveTextContent("Thinking…");
+      expect(timer).toHaveTextContent("0.0s");
+      expect(timer).toHaveTextContent("300 in / 80 out");
+
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(timer).toHaveTextContent("1.5s");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
