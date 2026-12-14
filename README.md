@@ -254,7 +254,7 @@ npm run build
 - [x] **Track 0:** Live mid-session model switching, multi-provider factory, portable history sanitizer, hardened persistent shell.
 - [x] **Control Plane (`v2.0-ui`):** Secured `--serve` FastAPI API + live React/TanStack Control Plane UI.
 - [x] **Track 2 (`v0.3.0`):** Provider Keys UI + native `anthropic:` provider, ACP stdio server (`mel acp`) with thread persistence & tool-call replay, SQLite saved sessions, per-thread permission modes, isolated `git worktree` per session, hidden checkpoints & rollback, Changes diff view & Git/PR dialog, queued messages & live turn steering, and live turn timer.
-- [ ] **Track 1 (OpenWorker):** MCP client (`.maverick/mcp.json`), declarative worker profiles (`.maverick/workers/*.toml`), trace redaction & pluggable policy evaluators.
+- [ ] **Track 1 (OpenWorker):** MCP client (`.maverick/mcp.json`), declarative worker profiles (`.maverick/workers/*.toml`), and pluggable policy evaluators.
 - [ ] **Track 3:** Domain-specific harness extensions built cleanly on top of the domain-agnostic core.
 
 ---
