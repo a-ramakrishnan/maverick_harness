@@ -7,7 +7,7 @@
 
 ## About
 
-**Mel Harness** is an open-source, transparent **AI coding agent harness** built from scratch in Python on `pydantic-ai`, paired with an embedded **local Web UI** (`--serve`), an **interactive terminal UI (TUI)**, and an **Agent Client Protocol (ACP)** stdio server (`mel acp`) for editors like **Zed** and **T3 Code**.
+**Mel Harness** is an open-source, transparent **AI coding agent harness** built from scratch in Python on `pydantic-ai`, paired with an embedded **local Web UI** (`--serve`), an **interactive terminal UI (TUI)**, and an **Agent Client Protocol (ACP)** stdio server (`mel acp`) for editors like **Zed** (and other ACP clients).
 
 It brings together **live mid-session model switching** across cloud and local LLMs (**OpenAI**, **Anthropic**, **OpenRouter**, **Ollama**, **LM Studio**), **per-thread permission modes** (`Supervised`, `Auto-edits`, `Full access`) with hard-deny safety rules, **Docker sandboxing**, **isolated git worktrees**, **hidden git checkpoints & rollback**, **unified diff review & PR drafting**, **queued messages & live turn steering**, **adaptive context compaction** with `!PIN` rule preservation, **multi-agent Swarm execution**, and **offline trace replay & Terminal-Bench/Harbor evals**.
 
@@ -176,26 +176,34 @@ npm run dev
 
 > **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
 
-### 3. Using Mel with T3 Code (ACP)
+### 3. Using Mel in an editor (ACP)
 
-Mel works with **T3 Code** (and any other Agent Client Protocol v1 client such as Zed) over stdio via `mel acp` (or `maverick-harness acp`).
+Mel runs as an **Agent Client Protocol (ACP)** stdio agent via `mel acp` (or `maverick-harness acp`). It is tested with **Zed**; other ACP v1 clients (such as T3 Code) should work as well.
 
-1. Install Mel Harness so `mel` is on your `PATH` (`uv tool install git+https://github.com/a-ramakrishnan/maverick_harness`) and configure a provider via `mel init` (or start Ollama locally).
-2. In T3 Code, open **Settings → Providers → Local ACP command** and set:
+1. Install Mel Harness so `mel` is on your `PATH` (`uv tool install git+https://github.com/a-ramakrishnan/maverick_harness`) and save your API keys to `~/.maverick/.env` via `mel init` (or start Ollama locally).
+2. Add Mel as a custom agent server in Zed's `settings.json` (`~/.config/zed/settings.json`):
 
-```text
-mel acp
+```json
+{
+  "agent_servers": {
+    "Mel": {
+      "type": "custom",
+      "command": "mel",
+      "args": ["acp"]
+    }
+  }
+}
 ```
 
-Optional flags:
-- `mel acp --model ollama:qwen3.5:4b` — pin a specific startup model (you can also switch models live via the ACP model picker or `/model <provider:model>`).
-- `mel acp --sandbox docker` — run shell commands inside Docker while keeping T3 Code's diff/approval flow.
+Optional flags (pass in `"args"`):
+- `["acp", "--model", "ollama:qwen3.5:4b"]` — pin a specific startup model (you can also switch models live via the ACP model picker or `/model <provider:model>`).
+- `["acp", "--sandbox", "docker"]` — run shell commands inside Docker while keeping your editor's diff and approval flow.
 
 Notes:
 - **API keys:** Editors start `mel acp` without your shell's environment and in the project folder, so put your keys in `~/.maverick/.env`.
-- **Permissions:** In ACP mode, Mel always delegates approval (`ASK`) decisions to the ACP client so the thread's permission mode (*Supervised*, *Auto-accept*, or *Full access*) controls approvals, while Mel's hard-deny rules stay enforced unconditionally.
+- **Permissions:** In ACP mode, Mel always delegates approval (`ASK`) decisions to the editor so the thread's permission mode controls approvals, while Mel's hard-deny rules stay enforced unconditionally.
 - **Slash commands:** `/compact`, `/clear`, `/status`, `/model`, and `/agent` are advertised over ACP (`available_commands_update`) and handled directly inside ACP sessions.
-- **Workspace isolation:** Each ACP session uses the working directory (`cwd`) sent by the client as its isolated `workspace_root`.
+- **Saved threads & workspace isolation:** Each ACP session uses the editor's `cwd` as its isolated `workspace_root`, persists threads to `~/.maverick/acp_sessions.db` (separate from the Web UI's `sessions.db`), and supports `session/list`, `session/load` (with tool-call replay), and `session/delete`.
 
 ### 4. Swarm, Evals & Trace Analysis
 
@@ -245,8 +253,8 @@ npm run build
 - [x] **Baseline (`v1.0-terminal-bench`):** ReAct loop, sandboxes, compaction + `!PIN`, skills, subagents, Swarm, Evals, offline replay, Harbor `ATIF-v1.8`.
 - [x] **Track 0:** Live mid-session model switching, multi-provider factory, portable history sanitizer, hardened persistent shell.
 - [x] **Control Plane (`v2.0-ui`):** Secured `--serve` FastAPI API + live React/TanStack Control Plane UI.
-- [ ] **Track 2 (T3 Code):** Provider Keys management from UI + `anthropic:` provider, isolated `git worktree` per session/worker, per-turn checkpoints, Diff & Rollback UI panel.
-- [ ] **Track 1 (OpenWorker):** Durable SQLite/JSONL `SessionStore`, MCP client (`.maverick/mcp.json`), declarative worker profiles (`.maverick/workers/*.toml`), trace redaction & pluggable policy evaluators.
+- [x] **Track 2 (`v0.3.0`):** Provider Keys UI + native `anthropic:` provider, ACP stdio server (`mel acp`) with thread persistence & tool-call replay, SQLite saved sessions, per-thread permission modes, isolated `git worktree` per session, hidden checkpoints & rollback, Changes diff view & Git/PR dialog, queued messages & live turn steering, and live turn timer.
+- [ ] **Track 1 (OpenWorker):** MCP client (`.maverick/mcp.json`), declarative worker profiles (`.maverick/workers/*.toml`), trace redaction & pluggable policy evaluators.
 - [ ] **Track 3:** Domain-specific harness extensions built cleanly on top of the domain-agnostic core.
 
 ---
