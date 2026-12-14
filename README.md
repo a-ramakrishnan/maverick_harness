@@ -5,13 +5,27 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**Mel Harness** is a transparent, domain-agnostic coding agent harness built from scratch in Python on top of `pydantic-ai`, paired with a secured local Control Plane API (`--serve`) and a React/Vite web workspace (`ui/`).
+## About
 
-Designed to be **model-switchable mid-conversation** across cloud and local providers, pilot-tested on **Terminal-Bench 2.0 & 4.1**, and architected with clean boundaries between the agent loop, sandboxes, permission gates, observability, and UI.
+**Mel Harness** is an open-source, transparent **AI coding agent harness** built from scratch in Python on `pydantic-ai`, paired with an embedded **local Web UI** (`--serve`), an **interactive terminal UI (TUI)**, and an **Agent Client Protocol (ACP)** stdio server (`mel acp`) for editors like **Zed** and **T3 Code**.
 
-> **Naming:** **Mel Harness** is the project name; the repository (`maverick_harness`), Python package (`maverick_harness`), and CLI command (`maverick-harness`) keep their original `maverick` identifiers for compatibility.
+It brings together **live mid-session model switching** across cloud and local LLMs (**OpenAI**, **Anthropic**, **OpenRouter**, **Ollama**, **LM Studio**), **per-thread permission modes** (`Supervised`, `Auto-edits`, `Full access`) with hard-deny safety rules, **Docker sandboxing**, **isolated git worktrees**, **hidden git checkpoints & rollback**, **unified diff review & PR drafting**, **queued messages & live turn steering**, **adaptive context compaction** with `!PIN` rule preservation, **multi-agent Swarm execution**, and **offline trace replay & Terminal-Bench/Harbor evals**.
+
+> **Naming:** **Mel Harness** is the project name; the repository (`maverick_harness`), Python package (`maverick_harness`), and CLI commands (`mel`, `maverick-harness`) keep the `maverick` package identifiers for compatibility.
 >
 > **Project Showcase:** [a-ramakrishnan.github.io/maverick_harness](https://a-ramakrishnan.github.io/maverick_harness/)
+
+![Mel Harness Web UI demo: prompt, edit approval, elapsed timer, context gauge, and Changes diff panel](docs/images/demo.gif)
+
+### Screenshots
+
+| Interactive Approvals & Live Turn Timer | Changes Panel, Rollback & Context Gauge |
+|---|---|
+| ![Chat timeline with edit_file approval banner and live waiting timer](docs/images/approval-chat.png) | ![Changes panel unified diff, completed turn metrics, revert checkpoint, and context gauge](docs/images/changes-panel.png) |
+
+**Permission Modes, Queued Messages & Live Turn Steering**
+
+![Per-thread permission modes, live Thinking timer, queued follow-up messages, and Queue/Steer/Stop controls](docs/images/permissions-queue-steer.png)
 
 ---
 
