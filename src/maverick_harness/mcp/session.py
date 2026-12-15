@@ -326,3 +326,32 @@ class McpSession:
         for conn in reversed(connected):
             with suppress(Exception):
                 await conn.exit_stack.aclose()
+
+
+def format_mcp_status(
+    statuses: Sequence[McpServerStatus],
+    sandbox_type: str = "local",
+    *,
+    include_tools: bool = False,
+) -> list[str]:
+    """Format MCP server statuses as plain text lines shared by CLI, TUI, ACP, and doctor."""
+    lines: list[str] = []
+    is_docker = sandbox_type == "docker"
+    for st in statuses:
+        host_note = " (runs on this machine)" if (is_docker and st.runs_on_host) else ""
+        if st.state == "connected":
+            noun = "tool" if st.tool_count == 1 else "tools"
+            lines.append(f"- {st.name}: connected ({st.tool_count} {noun}){host_note}")
+        elif st.state == "skipped":
+            reason = st.reason or "skipped"
+            lines.append(f"- {st.name}: skipped — {reason}{host_note}")
+        else:
+            reason = st.reason or "failed"
+            lines.append(f"- {st.name}: failed — {reason}{host_note}")
+
+        if st.dropped_tools:
+            lines.append(f"  dropped: {'; '.join(st.dropped_tools)}")
+        if include_tools and st.state == "connected":
+            tools_text = ", ".join(st.tools) if st.tools else "(none)"
+            lines.append(f"  tools: {tools_text}")
+    return lines

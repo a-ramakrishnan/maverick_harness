@@ -104,7 +104,7 @@ def test_48_clear_model_agent_delete_persist_across_restart(
         finally:
             await c1.close()
             await a1.close()
-            agent1.close_all()
+            await agent1.close_all()
 
         # 2. Restart with agent #2 on the same acp_db_path
         agent2 = MelAcpAgent(default_model="openai:gpt-6.1-terra", acp_db_path=db_path)
@@ -169,7 +169,7 @@ def test_48_clear_model_agent_delete_persist_across_restart(
         finally:
             await c2.close()
             await a2.close()
-            agent2.close_all()
+            await agent2.close_all()
 
     asyncio.run(_run())
 
@@ -222,7 +222,7 @@ def test_48_prunes_threads_older_than_90_days(tmp_path: Path) -> None:
         assert "acp-old-100d" not in ids
         assert "acp-recent-1d" in ids
     finally:
-        agent.close_all()
+        asyncio.run(agent.close_all())
 
 
 # ---------------------------------------------------------------------------

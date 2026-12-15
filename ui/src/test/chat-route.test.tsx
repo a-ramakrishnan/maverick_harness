@@ -709,4 +709,61 @@ describe("ChatView stale approval banner guard", () => {
     const stepsRow = screen.getByText("Total steps").closest("div");
     expect(stepsRow).toHaveTextContent("3");
   });
+
+  it("renders MCP server statuses and Docker host notice in the Inspector sidebar", () => {
+    mockState = {
+      sessions: [
+        {
+          ...makeSession("idle"),
+          sandbox: "docker",
+          mcp_servers: [
+            {
+              name: "github",
+              state: "connected",
+              reason: "",
+              source: "user",
+              transport: "stdio",
+              read_only: false,
+              runs_on_host: true,
+              tool_count: 3,
+              tools: ["github_list", "github_get", "github_create"],
+              dropped_tools: [],
+            },
+            {
+              name: "broken",
+              state: "skipped",
+              reason: "Missing environment variable(s): SECRET_KEY.",
+              source: "user",
+              transport: "http",
+              read_only: false,
+              runs_on_host: false,
+              tool_count: 0,
+              tools: [],
+              dropped_tools: [],
+            },
+          ],
+        },
+      ],
+      events: { "sess-1": [] },
+      sandbox: "docker",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    expect(screen.getByText("MCP Servers")).toBeInTheDocument();
+    expect(screen.getByText("github")).toBeInTheDocument();
+    expect(screen.getByText("3 tools")).toBeInTheDocument();
+    expect(screen.getByText("Runs on this machine")).toBeInTheDocument();
+    expect(screen.getByText("broken")).toBeInTheDocument();
+    expect(screen.getByText("Missing environment variable(s): SECRET_KEY.")).toBeInTheDocument();
+  });
 });

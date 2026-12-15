@@ -7,6 +7,7 @@ from typing import Any
 from prompt_toolkit import PromptSession
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -34,7 +35,7 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
-from maverick_harness.mcp.session import McpSession
+from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import (
@@ -193,6 +194,17 @@ async def run_tui(
                 f" (~${total_cost_usd:.4f})" if total_cost_usd is not None else ""
             )
             trace_text = str(trace_path) if trace_path else "disabled (--no-trace)"
+            mcp_lines = (
+                format_mcp_status(mcp_session.status(), runner.agent.sandbox.name)
+                if mcp_session is not None
+                else []
+            )
+            mcp_block = (
+                "\n[dim]MCP servers:[/dim]\n"
+                + "\n".join(rich_escape(line) for line in mcp_lines)
+                if mcp_lines
+                else "\n[dim]MCP servers:[/dim] (none)"
+            )
             console.print(
                 Panel.fit(
                     f"[dim]Agent:[/dim] {runner.agent.agent_name}   "
@@ -206,8 +218,32 @@ async def run_tui(
                     f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
                     f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
                     f"[dim]Trace:[/dim] {trace_text}\n"
-                    f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}",
+                    f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
+                    f"{mcp_block}",
                     title="[bold cyan]Session Status[/bold cyan]",
+                    border_style="cyan",
+                )
+            )
+            continue
+        if user_input == "/mcp":
+            mcp_lines = (
+                format_mcp_status(
+                    mcp_session.status(),
+                    runner.agent.sandbox.name,
+                    include_tools=True,
+                )
+                if mcp_session is not None
+                else []
+            )
+            body = (
+                "\n".join(rich_escape(line) for line in mcp_lines)
+                if mcp_lines
+                else "No MCP servers configured."
+            )
+            console.print(
+                Panel.fit(
+                    body,
+                    title="[bold cyan]MCP Servers[/bold cyan]",
                     border_style="cyan",
                 )
             )

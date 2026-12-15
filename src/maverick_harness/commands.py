@@ -5,6 +5,7 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
         "Show model, context usage, compactions, tokens, and trace path",
         "/status",
     ),
+    ("/mcp", "Show configured MCP servers and their available tools", "/mcp"),
     ("/models", "List available installed/configured models", "/models"),
     (
         "/model",

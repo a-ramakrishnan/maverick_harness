@@ -1,11 +1,12 @@
 import asyncio
+import inspect
 import json
 import logging
 import re
 import shlex
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError
@@ -46,6 +47,13 @@ from maverick_harness.harness.events import (
     ToolCallStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.mcp.config import (
+    convert_acp_mcp_servers,
+    format_mcp_config_warnings,
+    merge_mcp_config_with_acp,
+    resolve_mcp_config,
+)
+from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
@@ -70,7 +78,14 @@ def mel_version() -> str:
 
 AgentBuilder = Callable[..., CodingAgent]
 
-ACP_COMMAND_NAMES: tuple[str, ...] = ("compact", "clear", "status", "model", "agent")
+ACP_COMMAND_NAMES: tuple[str, ...] = (
+    "compact",
+    "clear",
+    "status",
+    "mcp",
+    "model",
+    "agent",
+)
 _COMMAND_INPUT_HINTS: dict[str, str] = {
     "model": "<provider:model>",
     "agent": "<build|plan|explore|reviewer>",
@@ -294,6 +309,7 @@ class _AcpSession:
     session_id: str
     workspace_root: Path
     runner: HarnessRunner
+    mcp_session: McpSession | None = None
     title: str = ""
     turns: int = 0
     created_at: str = field(default_factory=_utc_now)
@@ -322,6 +338,9 @@ class MelAcpAgent:
         agent_builder: AgentBuilder | None = None,
         startup_notice: str | None = None,
         acp_db_path: Path | None = None,
+        mcp_config_path: Path | None = None,
+        mcp_enabled: bool = True,
+        mcp_client_overrides: Mapping[str, Any] | None = None,
     ) -> None:
         self._default_model = default_model
         self._agent_name = agent_name
@@ -331,6 +350,10 @@ class MelAcpAgent:
         self._agent_builder = agent_builder or build_agent_from_spec
         self._startup_notice = startup_notice
         self._notice_sent = False
+        self._mcp_config_path = mcp_config_path
+        self._mcp_enabled = mcp_enabled
+        self._mcp_client_overrides = dict(mcp_client_overrides or {})
+        self._mcp_warnings_shown: set[str] = set()
         self._store = SessionStore(
             db_path=acp_db_path or default_acp_sessions_db_path(),
             exclusive_lock=False,
@@ -358,6 +381,7 @@ class MelAcpAgent:
             protocol_version=acp.PROTOCOL_VERSION,
             agent_capabilities=s.AgentCapabilities(
                 load_session=True,
+                mcp_capabilities=s.McpCapabilities(http=True, sse=True),
                 session_capabilities=s.SessionCapabilities(
                     list=s.SessionListCapabilities(),
                     delete=s.SessionDeleteCapabilities(),
@@ -536,30 +560,78 @@ class MelAcpAgent:
                 self._send_startup_notice(sess.session_id, self._startup_notice)
             )
 
-    def _open_session(
+    def _builder_accepts_mcp_session(self) -> bool:
+        try:
+            params = inspect.signature(self._agent_builder).parameters
+        except (TypeError, ValueError):
+            return False
+        return "mcp_session" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _build_agent(
+        self,
+        agent_name: str,
+        *,
+        mcp_session: McpSession | None = None,
+        **kwargs: Any,
+    ) -> CodingAgent:
+        if mcp_session is not None and self._builder_accepts_mcp_session():
+            return self._agent_builder(agent_name, mcp_session=mcp_session, **kwargs)
+        return self._agent_builder(agent_name, **kwargs)
+
+    async def _open_session(
         self,
         session_id: str,
         workspace_root: Path,
         model_spec: str,
         *,
         agent_name: str | None = None,
+        mcp_servers: list[Any] | None = None,
     ) -> _AcpSession:
         session_ref: list[_AcpSession] = []
         sandbox = self._make_sandbox(workspace_root)
         # Always enforce auto_approve=False in ACP mode so the client's permission mode decides.
         policy = PermissionPolicy(auto_approve=False)
+        approver = self._make_acp_approver(session_ref)
+
+        mcp_cfg = resolve_mcp_config(
+            workspace_root=workspace_root,
+            mcp_config_path=self._mcp_config_path,
+            mcp_enabled=self._mcp_enabled,
+        )
+        for warning in format_mcp_config_warnings(mcp_cfg):
+            if warning not in self._mcp_warnings_shown:
+                self._mcp_warnings_shown.add(warning)
+                print(f"[warning] {warning}", file=sys.stderr)
+        if self._mcp_enabled and mcp_servers:
+            acp_entries = convert_acp_mcp_servers(
+                mcp_servers, workspace_root=workspace_root
+            )
+            mcp_cfg = merge_mcp_config_with_acp(mcp_cfg, acp_entries)
+
+        mcp_session = McpSession.from_config(
+            mcp_cfg,
+            policy=policy,
+            approver=approver,
+            allow_project_servers=False,
+            client_overrides=self._mcp_client_overrides,
+        )
+        await mcp_session.connect()
         try:
-            agent = self._agent_builder(
+            agent = self._build_agent(
                 agent_name or self._agent_name,
                 model_spec=model_spec,
                 policy=policy,
-                approver=self._make_acp_approver(session_ref),
+                approver=approver,
                 sandbox=sandbox,
                 workspace_root=workspace_root,
                 autonomous=False,
                 context_window=self._context_window,
+                mcp_session=mcp_session,
             )
         except (ValueError, RuntimeError) as e:
+            await mcp_session.aclose()
             sandbox.close()
             raise acp.RequestError.internal_error({"message": str(e)}) from e
 
@@ -570,6 +642,7 @@ class MelAcpAgent:
             session_id=session_id,
             workspace_root=workspace_root,
             runner=runner,
+            mcp_session=mcp_session,
         )
         session_ref.append(sess)
         self._sessions[session_id] = sess
@@ -603,7 +676,7 @@ class MelAcpAgent:
         config_options: list[Any] | None = None,
         **kwargs: Any,
     ) -> s.NewSessionResponse:
-        del additional_directories, mcp_servers, system_prompt, config_options, kwargs
+        del additional_directories, system_prompt, config_options, kwargs
         if not cwd or not cwd.strip():
             raise acp.RequestError.invalid_params({"cwd": "cwd is required"})
         try:
@@ -612,7 +685,12 @@ class MelAcpAgent:
             raise acp.RequestError.invalid_params({"cwd": str(e)}) from e
 
         session_id = f"acp-{uuid.uuid4().hex[:10]}"
-        sess = self._open_session(session_id, workspace_root, self._default_model)
+        sess = await self._open_session(
+            session_id,
+            workspace_root,
+            self._default_model,
+            mcp_servers=mcp_servers,
+        )
         self._schedule_post_open_updates(sess)
         return s.NewSessionResponse(
             session_id=session_id,
@@ -629,7 +707,7 @@ class MelAcpAgent:
         config_options: list[Any] | None = None,
         **kwargs: Any,
     ) -> s.LoadSessionResponse:
-        del mcp_servers, additional_directories, system_prompt, config_options, kwargs
+        del additional_directories, system_prompt, config_options, kwargs
         stored = self._store.get_session(session_id)
         if stored is None:
             raise acp.RequestError.resource_not_found(session_id)
@@ -642,13 +720,16 @@ class MelAcpAgent:
 
         existing = self._sessions.pop(session_id, None)
         if existing is not None:
+            if existing.mcp_session is not None:
+                await existing.mcp_session.aclose()
             existing.runner.agent.close()
 
-        sess = self._open_session(
+        sess = await self._open_session(
             session_id,
             workspace_root,
             stored.model_spec or self._default_model,
             agent_name=stored.agent_name or self._agent_name,
+            mcp_servers=mcp_servers,
         )
         history = deserialize_messages(stored.conversation_json)
         sess.runner.agent.message_history = history
@@ -843,6 +924,8 @@ class MelAcpAgent:
             if sess.active_task is not None and not sess.active_task.done():
                 sess.cancelled = True
                 sess.active_task.cancel()
+            if sess.mcp_session is not None:
+                await sess.mcp_session.aclose()
             sess.runner.agent.close()
         await asyncio.to_thread(self._store.delete_session, session_id)
         return s.DeleteSessionResponse()
@@ -875,20 +958,26 @@ class MelAcpAgent:
                 )
             old_agent = sess.runner.agent
             sandbox = self._make_sandbox(sess.workspace_root)
+            new_policy = PermissionPolicy(auto_approve=False)
+            new_approver = self._make_acp_approver([sess])
             try:
-                new_agent = self._agent_builder(
+                new_agent = self._build_agent(
                     val_str,
                     model_spec=old_agent.model_spec,
-                    policy=PermissionPolicy(auto_approve=False),
-                    approver=self._make_acp_approver([sess]),
+                    policy=new_policy,
+                    approver=new_approver,
                     sandbox=sandbox,
                     workspace_root=sess.workspace_root,
                     autonomous=False,
                     context_window=old_agent.context_window,
+                    mcp_session=sess.mcp_session,
                 )
             except (ValueError, RuntimeError) as e:
                 sandbox.close()
                 raise acp.RequestError.internal_error({"message": str(e)}) from e
+            if sess.mcp_session is not None:
+                sess.mcp_session.set_policy(new_policy)
+                sess.mcp_session.set_approver(new_approver)
             sess.runner.agent = new_agent
             old_agent.close()
         else:
@@ -1091,6 +1180,20 @@ class MelAcpAgent:
                 f"Workspace: {sess.workspace_root} | "
                 f"Pinned rules: {len(pins)}"
             )
+            mcp_statuses = sess.mcp_session.status() if sess.mcp_session else []
+            mcp_lines = format_mcp_status(mcp_statuses, self._sandbox_type)
+            if mcp_lines:
+                reply += "\nMCP servers:\n" + "\n".join(mcp_lines)
+        elif cmd == "/mcp":
+            mcp_statuses = sess.mcp_session.status() if sess.mcp_session else []
+            mcp_lines = format_mcp_status(
+                mcp_statuses, self._sandbox_type, include_tools=True
+            )
+            reply = (
+                "MCP servers:\n" + "\n".join(mcp_lines)
+                if mcp_lines
+                else "No MCP servers configured."
+            )
         elif cmd == "/model":
             if not arg:
                 models = list_available_models(sess.runner.agent.model_spec)
@@ -1185,7 +1288,7 @@ class MelAcpAgent:
         if sess.active_task is not None and not sess.active_task.done():
             sess.active_task.cancel()
 
-    def close_all(self) -> None:
+    async def close_all(self) -> None:
         for sess in list(self._sessions.values()):
             if sess.commands_task is not None and not sess.commands_task.done():
                 sess.commands_task.cancel()
@@ -1193,6 +1296,8 @@ class MelAcpAgent:
                 sess.notice_task.cancel()
             if sess.active_task is not None and not sess.active_task.done():
                 sess.active_task.cancel()
+            if sess.mcp_session is not None:
+                await sess.mcp_session.aclose()
             sess.runner.agent.close()
         self._sessions.clear()
         self._store.close()
@@ -1208,6 +1313,8 @@ async def run_acp_stdio(
     agent_builder: AgentBuilder | None = None,
     startup_notice: str | None = None,
     acp_db_path: Path | None = None,
+    mcp_config_path: Path | None = None,
+    mcp_enabled: bool = True,
 ) -> None:
     """Run MelAcpAgent over stdio with strict stdout isolation (all logs -> stderr)."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -1223,11 +1330,13 @@ async def run_acp_stdio(
         agent_builder=agent_builder,
         startup_notice=startup_notice,
         acp_db_path=acp_db_path,
+        mcp_config_path=mcp_config_path,
+        mcp_enabled=mcp_enabled,
     )
     try:
         await acp.run_agent(
             cast(acp.Agent, agent), input_stream=writer, output_stream=reader
         )
     finally:
-        agent.close_all()
+        await agent.close_all()
         sys.stdout = orig_stdout

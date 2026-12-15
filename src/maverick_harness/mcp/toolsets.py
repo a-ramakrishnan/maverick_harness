@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fastmcp.client.transports import (
@@ -183,6 +186,15 @@ def extract_mcp_tool_schema(prefixed_name: str, mcp_tool: Any) -> dict[str, Any]
     }
 
 
+def _stdio_log_file() -> Path | None:
+    """Return os.devnull when sys.stderr lacks a real OS file descriptor."""
+    try:
+        sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        return Path(os.devnull)
+    return None
+
+
 def _build_transport(entry: McpServerEntry) -> Any:
     if entry.transport == "stdio":
         if not entry.command:
@@ -195,6 +207,7 @@ def _build_transport(entry: McpServerEntry) -> Any:
             env=dict(entry.env) if entry.env else None,
             cwd=entry.cwd,
             keep_alive=False,
+            log_file=_stdio_log_file(),
         )
     if entry.transport == "sse":
         if not entry.url:

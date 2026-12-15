@@ -83,6 +83,19 @@ export interface QueuedPrompt {
   created_at: string;
 }
 
+export interface McpServerStatus {
+  name: string;
+  state: "connected" | "skipped" | "failed";
+  reason: string;
+  source: "user" | "project" | "explicit" | "acp";
+  transport: "stdio" | "http" | "sse";
+  read_only: boolean;
+  runs_on_host: boolean;
+  tool_count: number;
+  tools: string[];
+  dropped_tools: string[];
+}
+
 export interface SessionInfo {
   session_id: string;
   title: string;
@@ -105,6 +118,7 @@ export interface SessionInfo {
   compactions?: number;
   checkpoints?: number[];
   queued_prompts?: QueuedPrompt[];
+  mcp_servers?: McpServerStatus[];
 }
 
 export interface CheckpointRecord {

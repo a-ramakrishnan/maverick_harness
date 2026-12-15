@@ -3,6 +3,7 @@ import inspect
 import json
 import os
 import secrets
+import sys
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -48,7 +49,10 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
-from maverick_harness.mcp.config import load_mcp_config
+from maverick_harness.mcp.config import (
+    format_mcp_config_warnings,
+    resolve_mcp_config,
+)
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
 from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
@@ -295,6 +299,7 @@ class SessionInfo(BaseModel):
     stripped_parts: int = 0
     checkpoints: list[int] = []
     queued_prompts: list[dict[str, str]] = []
+    mcp_servers: list[dict[str, Any]] = []
 
 
 @dataclass
@@ -395,6 +400,11 @@ class _ManagedSession:
             stripped_parts=stripped_parts,
             checkpoints=list(self.checkpoints),
             queued_prompts=self.queued_list(),
+            mcp_servers=(
+                [s.to_dict() for s in self.mcp_session.status()]
+                if self.mcp_session is not None
+                else []
+            ),
         )
 
 
@@ -418,10 +428,19 @@ def create_app(
     session_store: SessionStore | None = None,
     sessions_db_path: Path | None = None,
     acquire_db_lock: bool = True,
+    mcp_config_path: Path | None = None,
+    mcp_enabled: bool = True,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     sessions: dict[str, _ManagedSession] = {}
     hydrating_locks: dict[str, asyncio.Lock] = {}
+    mcp_warnings_shown: set[str] = set()
+
+    def _emit_mcp_warnings(cfg: Any) -> None:
+        for warning in format_mcp_config_warnings(cfg):
+            if warning not in mcp_warnings_shown:
+                mcp_warnings_shown.add(warning)
+                print(f"[warning] {warning}", file=sys.stderr)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -489,6 +508,8 @@ def create_app(
         store.acquire_lock()
     app.state.session_store = store
     app.state.hydrating_locks = hydrating_locks
+    app.state.mcp_config_path = mcp_config_path
+    app.state.mcp_enabled = mcp_enabled
     # Mark any turns interrupted by an unclean shutdown/crash before this server started.
     for _crashed in store.list_sessions():
         if _crashed.status in {"running", "awaiting_approval"}:
@@ -519,6 +540,14 @@ def create_app(
         ]
         traces_roots = list(dict.fromkeys(raw_roots))
     server_workspace_root = (default_workspace_root or Path.cwd()).resolve()
+    # Emit any MCP config file warnings once at startup (never fatal).
+    _emit_mcp_warnings(
+        resolve_mcp_config(
+            workspace_root=server_workspace_root,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+        )
+    )
     builder = agent_builder or build_agent_from_spec
 
     def _builder_accepts_mcp_session() -> bool:
@@ -734,7 +763,12 @@ def create_app(
         policy = PermissionPolicy(mode=effective_mode)
         sandbox = _make_sandbox(stored.sandbox_type, session_root)
         approver_cb = _make_async_approver(session_ref)
-        mcp_cfg = load_mcp_config(workspace_root=session_root)
+        mcp_cfg = resolve_mcp_config(
+            workspace_root=session_root,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+        )
+        _emit_mcp_warnings(mcp_cfg)
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,
@@ -952,6 +986,11 @@ def create_app(
                 result.append(live.to_info())
         return result
 
+    @app.get("/api/sessions/{session_id}", response_model=SessionInfo)
+    async def get_session(session_id: str) -> SessionInfo:
+        sess = await _get_session(session_id)
+        return sess.to_info()
+
     @app.get("/api/sessions/{session_id}/events")
     async def get_session_events(session_id: str) -> list[dict[str, Any]]:
         live = sessions.get(session_id)
@@ -1012,7 +1051,12 @@ def create_app(
         policy = PermissionPolicy(mode=requested_mode)
         sandbox = _make_sandbox(req.sandbox, session_root)
         approver_cb = _make_async_approver(session_ref)
-        mcp_cfg = load_mcp_config(workspace_root=session_root)
+        mcp_cfg = resolve_mcp_config(
+            workspace_root=session_root,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+        )
+        _emit_mcp_warnings(mcp_cfg)
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,
@@ -1905,6 +1949,8 @@ def create_app(
             read_only=req.read_only,
             sandbox_type=req.sandbox,
             workspace_root=swarm_root,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
         )
         report = await swarm.run_all(req.tasks)
         return report.model_dump()
@@ -1934,6 +1980,8 @@ def create_app(
             max_concurrency=req.concurrency,
             read_only=req.read_only,
             workspace=server_workspace_root,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
         )
         report = await runner.run(cases)
         return report.model_dump()

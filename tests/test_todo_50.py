@@ -83,7 +83,7 @@ def _load_replayed_updates(
             await agent.load_session(cwd=str(ws), session_id=session_id, mcp_servers=[])
             return [u for _sid, u in conn.updates]
         finally:
-            agent.close_all()
+            await agent.close_all()
 
     return asyncio.run(_run())
 

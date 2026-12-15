@@ -7,11 +7,13 @@ import sys
 import threading
 import time
 import webbrowser
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Literal, cast
 
 import click
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from maverick_harness.agent.factory import (
@@ -54,8 +56,16 @@ from maverick_harness.harness.trace import (
     default_trace_path,
     find_latest_trace,
 )
-from maverick_harness.mcp.config import load_mcp_config
-from maverick_harness.mcp.session import McpSession
+from maverick_harness.mcp.config import (
+    McpConfigLoadResult,
+    format_mcp_config_warnings,
+    resolve_mcp_config,
+)
+from maverick_harness.mcp.session import (
+    McpServerStatus,
+    McpSession,
+    format_mcp_status,
+)
 from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
@@ -110,6 +120,8 @@ async def _run_swarm_cli(
     traces_dir: Path | None,
     swarm_output: Path | None,
     console: Console,
+    mcp_config_path: Path | None = None,
+    mcp_enabled: bool = True,
 ) -> int:
     """Run a batch of SwarmTasks concurrently and render a Rich summary table."""
     try:
@@ -132,6 +144,15 @@ async def _run_swarm_cli(
             "use --concurrency 1 or read-only agents to avoid file clashes.[/yellow]"
         )
 
+    for warning in format_mcp_config_warnings(
+        resolve_mcp_config(
+            workspace_root=Path.cwd(),
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+        )
+    ):
+        click.echo(f"[warning] {warning}", err=True)
+
     swarm = SwarmRunner(
         default_model=model,
         max_concurrency=concurrency,
@@ -146,6 +167,8 @@ async def _run_swarm_cli(
         sandbox_type=sandbox_type,
         docker_image=docker_image,
         traces_dir=traces_dir,
+        mcp_config_path=mcp_config_path,
+        mcp_enabled=mcp_enabled,
     )
     report = await swarm.run_all(tasks)
 
@@ -207,6 +230,8 @@ async def _run_eval_cli(
     traces_dir: Path | None,
     eval_output: Path | None,
     console: Console,
+    mcp_config_path: Path | None = None,
+    mcp_enabled: bool = True,
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
     try:
@@ -223,6 +248,15 @@ async def _run_eval_cli(
     if ctx_warning:
         console.print(f"[bold yellow]Warning:[/bold yellow] {ctx_warning}")
 
+    for warning in format_mcp_config_warnings(
+        resolve_mcp_config(
+            workspace_root=Path.cwd(),
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+        )
+    ):
+        click.echo(f"[warning] {warning}", err=True)
+
     runner = EvalRunner(
         suite_name=eval_file.stem,
         default_model=model,
@@ -238,6 +272,8 @@ async def _run_eval_cli(
         sandbox_type=sandbox_type,
         docker_image=docker_image,
         traces_dir=traces_dir,
+        mcp_config_path=mcp_config_path,
+        mcp_enabled=mcp_enabled,
     )
     report = await runner.run(cases)
 
@@ -501,7 +537,33 @@ def _check_docker_ready(*, interactive: bool) -> None:
         )
 
 
-def _run_doctor(console: Console) -> int:
+async def _probe_mcp_servers_for_doctor(
+    cfg: McpConfigLoadResult, *, timeout_seconds: float = 5.0
+) -> list[McpServerStatus]:
+    """Connect each ready MCP server briefly, collect live statuses, and disconnect."""
+    short_entries = [
+        dataclass_replace(entry, timeout=min(entry.timeout, timeout_seconds))
+        if entry.status == "ready"
+        else entry
+        for entry in cfg.servers
+    ]
+    mcp_session = McpSession(
+        short_entries,
+        policy=PermissionPolicy(mode="supervised"),
+        approver=None,
+        config_errors=cfg.errors,
+        allow_project_servers=False,
+    )
+    async with mcp_session:
+        return mcp_session.status()
+
+
+def _run_doctor(
+    console: Console,
+    *,
+    mcp_config_path: Path | None = None,
+    mcp_enabled: bool = True,
+) -> int:
     """Check Python/uv, provider keys, Ollama & context_length, Docker, and built Web UI."""
     from maverick_harness.server.app import get_static_ui_dir
 
@@ -656,6 +718,35 @@ def _run_doctor(console: Console) -> int:
             "[yellow]WARN[/yellow]",
             "Not built (optional; run `cd ui && npm install && npm run build:static`)",
         )
+
+    if not mcp_enabled:
+        table.add_row("MCP servers", "[dim]Disabled[/dim]", "Disabled via --no-mcp")
+    else:
+        mcp_cfg = resolve_mcp_config(
+            workspace_root=Path.cwd(),
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=True,
+        )
+        mcp_warnings = format_mcp_config_warnings(mcp_cfg)
+        if not mcp_cfg.servers and not mcp_warnings:
+            table.add_row(
+                "MCP servers",
+                "[dim]None[/dim]",
+                "No MCP servers configured (~/.maverick/mcp.json)",
+            )
+        else:
+            statuses = (
+                asyncio.run(_probe_mcp_servers_for_doctor(mcp_cfg))
+                if mcp_cfg.servers
+                else []
+            )
+            detail_lines = [*mcp_warnings, *format_mcp_status(statuses, "local")]
+            all_ok = not mcp_warnings and all(s.state == "connected" for s in statuses)
+            table.add_row(
+                "MCP servers",
+                "[green]OK[/green]" if all_ok else "[yellow]WARN[/yellow]",
+                "\n".join(rich_escape(line) for line in detail_lines),
+            )
 
     console.print(table)
     return 1 if has_blocker else 0
@@ -932,6 +1023,20 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     default=False,
     help="Allow auto_approve, allow_session, and eval verify_command over --serve API.",
 )
+@click.option(
+    "--mcp-config",
+    "mcp_config",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Use only this MCP config JSON file instead of ~/.maverick/mcp.json.",
+)
+@click.option(
+    "--no-mcp",
+    "no_mcp",
+    is_flag=True,
+    default=False,
+    help="Disable all MCP servers for this run.",
+)
 def main(
     ctx: click.Context,
     agent_name: str,
@@ -965,6 +1070,8 @@ def main(
     host: str,
     port: int,
     allow_api_auto_approve: bool,
+    mcp_config: Path | None,
+    no_mcp: bool,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     if ctx.invoked_subcommand is not None:
@@ -999,6 +1106,9 @@ def main(
             f"Cannot combine {' and '.join(active_modes)}; choose only one mode."
         )
 
+    if mcp_config is not None and no_mcp:
+        raise click.UsageError("Cannot combine --mcp-config with --no-mcp.")
+
     if (
         auto_approve
         and permission_mode is not None
@@ -1016,7 +1126,9 @@ def main(
     console = Console()
 
     if doctor:
-        sys.exit(_run_doctor(console))
+        sys.exit(
+            _run_doctor(console, mcp_config_path=mcp_config, mcp_enabled=not no_mcp)
+        )
 
     if profile == "safe":
         sandbox_type = "docker"
@@ -1050,6 +1162,8 @@ def main(
                 default_compaction_target=compaction_target,
                 default_summarizer=summarizer,
                 default_trace_summaries=trace_summaries,
+                mcp_config_path=mcp_config,
+                mcp_enabled=not no_mcp,
             )
         except DatabaseLockedError as e:
             click.echo(f"[error] {e}", err=True)
@@ -1138,6 +1252,8 @@ def main(
                 traces_dir=trace,
                 eval_output=eval_output,
                 console=console,
+                mcp_config_path=mcp_config,
+                mcp_enabled=not no_mcp,
             )
         )
         sys.exit(code)
@@ -1170,6 +1286,8 @@ def main(
                 traces_dir=trace,
                 swarm_output=swarm_output,
                 console=console,
+                mcp_config_path=mcp_config,
+                mcp_enabled=not no_mcp,
             )
         )
         sys.exit(code)
@@ -1238,7 +1356,13 @@ def main(
             click.echo(f"[warning] {ctx_warning}", err=True)
 
         async def _run_headless_with_mcp() -> int:
-            mcp_cfg = load_mcp_config(workspace_root=Path.cwd())
+            mcp_cfg = resolve_mcp_config(
+                workspace_root=Path.cwd(),
+                mcp_config_path=mcp_config,
+                mcp_enabled=not no_mcp,
+            )
+            for warning in format_mcp_config_warnings(mcp_cfg):
+                click.echo(f"[warning] {warning}", err=True)
             mcp_session = McpSession.from_config(
                 mcp_cfg,
                 policy=policy,
@@ -1280,7 +1404,13 @@ def main(
     approver = make_terminal_approver(console, policy)
 
     async def _run_tui_with_mcp() -> None:
-        mcp_cfg = load_mcp_config(workspace_root=Path.cwd())
+        mcp_cfg = resolve_mcp_config(
+            workspace_root=Path.cwd(),
+            mcp_config_path=mcp_config,
+            mcp_enabled=not no_mcp,
+        )
+        for warning in format_mcp_config_warnings(mcp_cfg):
+            click.echo(f"[warning] {warning}", err=True)
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,
@@ -1325,9 +1455,25 @@ def main(
 
 
 @main.command("doctor")
-def doctor_cmd() -> None:
-    """Check Python, uv, API keys, Ollama, Docker, and Web UI readiness."""
-    sys.exit(_run_doctor(Console()))
+@click.option(
+    "--mcp-config",
+    "mcp_config",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Use only this MCP config JSON file instead of ~/.maverick/mcp.json.",
+)
+@click.option(
+    "--no-mcp",
+    "no_mcp",
+    is_flag=True,
+    default=False,
+    help="Skip MCP server checks.",
+)
+def doctor_cmd(mcp_config: Path | None, no_mcp: bool) -> None:
+    """Check Python, uv, API keys, Ollama, Docker, MCP servers, and Web UI readiness."""
+    if mcp_config is not None and no_mcp:
+        raise click.UsageError("Cannot combine --mcp-config with --no-mcp.")
+    sys.exit(_run_doctor(Console(), mcp_config_path=mcp_config, mcp_enabled=not no_mcp))
 
 
 @main.command("init")
@@ -1449,6 +1595,20 @@ def replay_cmd(
     default=False,
     hidden=True,
 )
+@click.option(
+    "--mcp-config",
+    "mcp_config",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Use only this MCP config JSON file instead of ~/.maverick/mcp.json.",
+)
+@click.option(
+    "--no-mcp",
+    "no_mcp",
+    is_flag=True,
+    default=False,
+    help="Disable all MCP servers for this ACP session.",
+)
 def acp_cmd(
     agent_name: str,
     model: str | None,
@@ -1457,11 +1617,16 @@ def acp_cmd(
     context_window: int | None,
     ignored_yes: bool,
     ignored_auto_approve: bool,
+    mcp_config: Path | None,
+    no_mcp: bool,
 ) -> None:
     """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
     import stat
 
     from maverick_harness.acp.server import run_acp_stdio
+
+    if mcp_config is not None and no_mcp:
+        raise click.UsageError("Cannot combine --mcp-config with --no-mcp.")
 
     if ignored_yes or ignored_auto_approve:
         click.echo(
@@ -1521,6 +1686,8 @@ def acp_cmd(
             docker_image=docker_image,
             context_window=context_window,
             startup_notice=notice,
+            mcp_config_path=mcp_config,
+            mcp_enabled=not no_mcp,
         )
     )
 

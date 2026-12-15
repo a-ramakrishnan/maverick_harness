@@ -21,11 +21,13 @@ import json
 import os
 import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
+
+from dotenv import dotenv_values
 
 from maverick_harness.agent import factory as _agent_factory
 
@@ -39,6 +41,7 @@ McpTrustMode = Literal["default", "read_only_hints"]
 McpConfigStatus = Literal["ready", "skipped"]
 
 _SERVER_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+_INVALID_NAME_CHAR_RE = re.compile(r"[^A-Za-z0-9_-]")
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
@@ -699,6 +702,18 @@ def _read_config_file(
     return entries, None
 
 
+def _default_mcp_env() -> dict[str, str]:
+    """Build an env mapping from ~/.maverick/.env + os.environ without mutating os.environ."""
+    env_map: dict[str, str] = {}
+    user_env = _agent_factory.default_user_env_path()
+    if user_env.is_file():
+        for k, v in dotenv_values(user_env).items():
+            if k and v is not None:
+                env_map[k] = v
+    env_map.update(os.environ)
+    return env_map
+
+
 def load_mcp_config(
     *,
     workspace_root: Path | None = None,
@@ -714,11 +729,7 @@ def load_mcp_config(
       ``<workspace_root>/.maverick/mcp.json``; a project server with the same name
       replaces the user server.
     """
-    if env is None:
-        _agent_factory.load_harness_env()
-        env_map: Mapping[str, str] = os.environ
-    else:
-        env_map = env
+    env_map: Mapping[str, str] = _default_mcp_env() if env is None else env
     result = McpConfigLoadResult()
     merged: dict[str, McpServerEntry] = {}
 
@@ -783,3 +794,176 @@ def load_mcp_config(
 
     result.servers = list(merged.values())
     return result
+
+
+def resolve_mcp_config(
+    *,
+    workspace_root: Path | None = None,
+    mcp_config_path: Path | None = None,
+    mcp_enabled: bool = True,
+    env: Mapping[str, str] | None = None,
+    check_command_exists: bool = True,
+) -> McpConfigLoadResult:
+    """Resolve MCP config according to CLI/server flags (--mcp-config / --no-mcp).
+
+    - When ``mcp_enabled`` is False (``--no-mcp``), returns an empty result without reading files.
+    - When ``mcp_config_path`` is set (``--mcp-config PATH``), loads only that file.
+    - Otherwise loads ``~/.maverick/mcp.json`` + ``<workspace>/.maverick/mcp.json``.
+    """
+    if not mcp_enabled:
+        return McpConfigLoadResult()
+    return load_mcp_config(
+        workspace_root=workspace_root,
+        explicit_config_path=mcp_config_path,
+        env=env,
+        check_command_exists=check_command_exists,
+    )
+
+
+def format_mcp_config_warnings(config_result: McpConfigLoadResult) -> list[str]:
+    """Return human-readable startup warning strings for any MCP config file errors."""
+    return [
+        f"MCP config warning ({err.path}): {err.message}"
+        for err in config_result.errors
+    ]
+
+
+def _get_field(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _kv_pairs_to_dict(items: Any) -> dict[str, str]:
+    """Convert ACP EnvVariable/HttpHeader lists (or plain dicts) into a dict[str, str]."""
+    if items is None:
+        return {}
+    if isinstance(items, Mapping):
+        return {str(k): str(v) for k, v in items.items()}
+    out: dict[str, str] = {}
+    if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+        for item in items:
+            name = _get_field(item, "name")
+            value = _get_field(item, "value")
+            if isinstance(name, str) and name:
+                out[name] = "" if value is None else str(value)
+    return out
+
+
+def clean_acp_server_name(raw_name: str, seen: set[str]) -> str:
+    """Sanitize a client-supplied MCP server name to [A-Za-z0-9_-]{1,32} and deduplicate."""
+    base = _INVALID_NAME_CHAR_RE.sub("_", raw_name or "")
+    if not base:
+        base = "mcp_server"
+    base = base[:32]
+    candidate = base
+    n = 2
+    while candidate in seen:
+        suffix = f"_{n}"
+        candidate = f"{base[: 32 - len(suffix)]}{suffix}"
+        n += 1
+    seen.add(candidate)
+    return candidate
+
+
+def convert_acp_mcp_servers(
+    acp_servers: Sequence[Any] | None,
+    *,
+    workspace_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    check_command_exists: bool = True,
+) -> list[McpServerEntry]:
+    """Convert ACP MCP server descriptors (Zed/editor) into validated McpServerEntry items."""
+    if not acp_servers:
+        return []
+    env_map: Mapping[str, str] = _default_mcp_env() if env is None else env
+
+    entries: list[McpServerEntry] = []
+    seen_names: set[str] = set()
+    for srv in acp_servers:
+        raw_name = str(_get_field(srv, "name", "") or "")
+        clean_name = clean_acp_server_name(raw_name, seen_names)
+        srv_type = _get_field(srv, "type")
+        cls_name = type(srv).__name__
+
+        if srv_type == "acp" or cls_name in {"AcpMcpServer", "McpServerAcp"}:
+            entries.append(
+                _skipped(
+                    clean_name,
+                    "runs through the editor; not supported",
+                    source="acp",
+                    source_path=None,
+                    transport="stdio",
+                )
+            )
+            continue
+
+        if srv_type in {"http", "sse"} or cls_name in {
+            "HttpMcpServer",
+            "McpServerHttp",
+            "SseMcpServer",
+            "McpServerSse",
+        }:
+            transport_str = (
+                str(srv_type).lower()
+                if isinstance(srv_type, str) and srv_type
+                else ("sse" if "Sse" in cls_name else "http")
+            )
+            raw_obj: dict[str, Any] = {
+                "type": transport_str,
+                "url": _get_field(srv, "url"),
+                "headers": _kv_pairs_to_dict(_get_field(srv, "headers")),
+            }
+            entries.append(
+                parse_mcp_server_entry(
+                    clean_name,
+                    raw_obj,
+                    source="acp",
+                    source_path=None,
+                    workspace_root=workspace_root,
+                    env=env_map,
+                    check_command_exists=check_command_exists,
+                )
+            )
+            continue
+
+        # Default: stdio (McpServerStdio has command/args/env and no type field)
+        raw_args = _get_field(srv, "args", [])
+        raw_stdio: dict[str, Any] = {
+            "type": "stdio",
+            "command": _get_field(srv, "command"),
+            "args": list(raw_args)
+            if isinstance(raw_args, Sequence) and not isinstance(raw_args, (str, bytes))
+            else [],
+            "env": _kv_pairs_to_dict(_get_field(srv, "env")),
+        }
+        entries.append(
+            parse_mcp_server_entry(
+                clean_name,
+                raw_stdio,
+                source="acp",
+                source_path=None,
+                workspace_root=workspace_root,
+                env=env_map,
+                check_command_exists=check_command_exists,
+            )
+        )
+
+    return entries
+
+
+def merge_mcp_config_with_acp(
+    base: McpConfigLoadResult,
+    acp_entries: Sequence[McpServerEntry],
+) -> McpConfigLoadResult:
+    """Merge ACP-supplied MCP servers onto a loaded config; ACP servers win on name clashes."""
+    merged: dict[str, McpServerEntry] = {e.name: e for e in base.servers}
+    for entry in acp_entries:
+        merged[entry.name] = entry
+    return McpConfigLoadResult(
+        servers=list(merged.values()),
+        errors=list(base.errors),
+        user_config_path=base.user_config_path,
+        project_config_path=base.project_config_path,
+        explicit_config_path=base.explicit_config_path,
+    )
