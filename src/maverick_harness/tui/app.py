@@ -34,6 +34,8 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
+from maverick_harness.mcp.session import McpSession
+from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import (
     VALID_PERMISSION_MODES,
@@ -81,10 +83,16 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
             .lower()
         )
         if answer == "a":
-            policy.auto_approve = True
-            console.print(
-                "[dim]Auto-approve enabled for the rest of this session.[/dim]"
-            )
+            if tool_name not in BUILTIN_TOOL_NAMES:
+                policy.allowed_tools.add(tool_name)
+                console.print(
+                    f"[dim]Always allowing '{tool_name}' for the rest of this session.[/dim]"
+                )
+            else:
+                policy.auto_approve = True
+                console.print(
+                    "[dim]Auto-approve enabled for the rest of this session.[/dim]"
+                )
             return True
         return answer in {"y", "yes"}
 
@@ -97,6 +105,7 @@ async def run_tui(
     read_only: bool = False,
     max_steps_override: int | None = None,
     trace_path: Path | None = None,
+    mcp_session: McpSession | None = None,
     console: Console | None = None,
 ) -> None:
     """Interactive terminal REPL connected to the headless HarnessRunner."""
@@ -288,6 +297,9 @@ async def run_tui(
                 if runner.agent.policy.auto_approve
                 else make_terminal_approver(console, runner.agent.policy)
             )
+            if mcp_session is not None:
+                mcp_session.set_policy(runner.agent.policy)
+                mcp_session.set_approver(approver)
             runner.agent = build_agent_from_spec(
                 new_name,
                 model_spec=runner.agent.model_spec,
@@ -303,6 +315,7 @@ async def run_tui(
                 compaction_target_tokens=runner.agent.compaction_target_tokens,
                 summarizer=runner.agent.summarizer,
                 trace_summaries=runner.agent.trace_summaries,
+                mcp_session=mcp_session,
             )
             console.print(
                 f"[cyan]Switched active agent to '{new_name}' "
