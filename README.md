@@ -233,6 +233,7 @@ Mel reads the standard `mcpServers` JSON format (compatible with Claude Desktop,
       "env": {
         "LOG_LEVEL": "${MCP_LOG_LEVEL:-info}"
       },
+      "tools": ["read_text_file", "list_directory", "search_files"],
       "read_only": true,
       "timeout": 30
     },
@@ -252,7 +253,7 @@ Mel reads the standard `mcpServers` JSON format (compatible with Claude Desktop,
 - **Environment variables:** `${VAR}` and `${VAR:-default}` are expanded using `~/.maverick/.env` and your process environment (without leaking values into status output or prompts). A missing `${VAR}` skips that server with a clear reason rather than failing the run.
 - **Per-server Mel options:**
   - `tools`: allow list of tool names to expose from that server.
-  - `read_only`: when `true`, read-only agents (`plan`, `explore`, `reviewer`) can use the server (default `false`).
+  - `read_only`: when `true`, you declare every exposed tool on this server only reads, so read-only agents (`plan`, `explore`, `reviewer`) receive all of them (combine with `tools` on read/write servers to expose only reading tools; default `false`).
   - `trust`: `"default"` (always ask according to the session's permission mode) or `"read_only_hints"` (honour the server's own `readOnlyHint` annotations so read-only calls can run without prompting).
   - `timeout`: startup/request timeout in seconds (default `30`).
   - `disabled`: set `true` to keep an entry in the file without connecting it.
