@@ -301,7 +301,45 @@ Mel evaluates every tool call in strict precedence order:
 
 **Approving a floor prompt:** In the terminal UI (`a`), Web UI (`Allow for session`), and Zed (`mel acp`), floor prompts are strictly **approve-once** — they never upgrade the session's permission mode or add the tool to the always-allow list.
 
-**Unattended runs:** Because headless `--prompt`, evals, swarm tasks, and mutating subagents have no interactive user to prompt, **hard-floor actions are denied even in `full_access` / `--auto-approve` mode**, returning the floor's reason.
+**Unattended runs:** Because headless `--prompt`, evals, swarm tasks, and mutating subagents have no interactive user to prompt, **hard-floor and evaluator `ask` actions are denied even in `full_access` / `--auto-approve` mode**, returning the floor or evaluator reason.
+
+#### Policy rules (`policy.toml` & plugins)
+
+Projects, users, and installed domain packages can layer stricter-only permission rules on top of Mel's built-in policy — **rules can only tighten** (`allow → ask → deny`), never loosen:
+
+- **Rules files (data, no repo code executed):**
+  - User rules: `~/.maverick/policy.toml`
+  - Project rules: `<repo>/.maverick/policy.toml`
+- **Installed package plugins:** entry-point group `maverick_harness.policy_evaluators`.
+- **Embedded Python:** `PermissionPolicy(evaluators=...)`, `policy.add_evaluator(name, fn)`, or `build_policy(...)`.
+
+```toml
+# <repo>/.maverick/policy.toml (or ~/.maverick/policy.toml)
+[[rules]]
+name = "deny-prod-psql"
+tools = ["run_bash"]
+command_regex = "psql .*prod"
+decision = "deny"
+reason = "Never run psql against production."
+
+[[rules]]
+name = "ask-migrations"
+tools = ["write_file", "edit_file"]
+paths = ["migrations/**"]
+modes = ["full_access", "auto_edits"]
+decision = "ask"
+reason = "Schema migrations require manual review."
+
+[[rules]]
+name = "ask-external"
+risk = ["external"]
+decision = "ask"
+reason = "External tools always require approval."
+```
+
+- **Supported rule fields:** `name` (required), `decision` (`"ask"` or `"deny"` — `"allow"` is rejected), `reason`, and any combination of `tools` (glob patterns such as `"github_*"`), `risk` (`read`, `write_local`, `exec`, `egress`, `external`), `paths` (workspace-relative globs such as `"migrations/**"`), `command_regex` (for `run_bash`), and `modes` (`supervised`, `auto_edits`, `full_access`).
+- **Fail-closed guarantees:** An invalid TOML file, unknown field, `decision = "allow"`, bad regex, or broken entry-point plugin fails closed — every non-read tool asks for one-time approval (`read_file` stays allowed) and `/status` + `mel doctor` display a warning.
+- **Once-only & inheritance:** Evaluator `ask` prompts are once-only (just like hard floors) across Terminal UI, Web UI, Zed, and trusted read-only MCP tools; delegated subagents inherit the parent's risk registry and evaluators.
 
 ---
 

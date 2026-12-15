@@ -25,7 +25,11 @@ from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.approval import ApprovalState, approval_state_for_config
 from maverick_harness.mcp.config import resolve_mcp_config
 from maverick_harness.mcp.session import McpSession
-from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
+from maverick_harness.permissions.policy import (
+    PermissionMode,
+    PermissionPolicy,
+    build_policy,
+)
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -181,7 +185,7 @@ class SwarmRunner:
             else self.workspace_root
         )
         if task.permission_mode is not None:
-            return PermissionPolicy(
+            return build_policy(
                 mode=task.permission_mode,
                 container_mode=self.container_mode,
                 workspace_root=effective_root,
@@ -189,7 +193,7 @@ class SwarmRunner:
         effective_auto = (
             task.auto_approve if task.auto_approve is not None else self.auto_approve
         )
-        return PermissionPolicy(
+        return build_policy(
             auto_approve=effective_auto,
             container_mode=self.container_mode,
             workspace_root=effective_root,

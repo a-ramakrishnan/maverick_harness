@@ -79,7 +79,8 @@ from maverick_harness.mcp.session import (
     McpSession,
     format_mcp_status,
 )
-from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
+from maverick_harness.permissions.evaluators import format_policy_status
+from maverick_harness.permissions.policy import PermissionMode, build_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -647,7 +648,7 @@ async def _probe_mcp_servers_for_doctor(
     ]
     mcp_session = McpSession(
         short_entries,
-        policy=PermissionPolicy(mode="supervised", workspace_root=workspace_root),
+        policy=build_policy(mode="supervised", workspace_root=workspace_root),
         approver=None,
         config_errors=cfg.errors,
         project_approval=project_approval,
@@ -861,6 +862,24 @@ def _run_doctor(
                 "[green]OK[/green]" if all_ok else "[yellow]WARN[/yellow]",
                 "\n".join(rich_escape(line) for line in detail_lines),
             )
+
+    policy_check = build_policy(mode="supervised", workspace_root=Path.cwd())
+    policy_lines = format_policy_status(policy_check.evaluators, policy_check.warnings)
+    if not policy_lines:
+        table.add_row(
+            "Policy rules",
+            "[dim]Default[/dim]",
+            "Built-in risk model & hard floors (no ~/.maverick/policy.toml or project rules)",
+        )
+    else:
+        has_policy_err = bool(policy_check.warnings) or any(
+            ev.broken for ev in policy_check.evaluators
+        )
+        table.add_row(
+            "Policy rules",
+            "[red]WARN[/red]" if has_policy_err else "[green]OK[/green]",
+            "\n".join(rich_escape(line) for line in policy_lines),
+        )
 
     console.print(table)
     return 1 if has_blocker else 0
@@ -1477,11 +1496,13 @@ def main(
     except RuntimeError as e:
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
-    policy = PermissionPolicy(
+    policy = build_policy(
         mode=resolved_permission_mode,
         container_mode=container_mode,
         workspace_root=Path.cwd(),
     )
+    for policy_warn in policy.warnings:
+        click.echo(f"[warning] {policy_warn}", err=True)
 
     if prompt is not None:
         ctx_warning = check_ollama_context_mismatch(

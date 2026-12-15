@@ -260,9 +260,15 @@ def build_raw_mcp_toolset(
         )
 
         if trusted_readonly:
-            decision, reason = policy.evaluate(prefixed_name, tool_args)
-            if decision is Decision.DENY:
-                return f"Permission denied for '{prefixed_name}': {reason}"
+            result = policy.evaluate_detailed(prefixed_name, tool_args)
+            if result.decision is Decision.DENY:
+                return f"Permission denied for '{prefixed_name}': {result.reason}"
+            if result.decision is Decision.ASK and result.source != "mode":
+                denied = await _check_permission_async(
+                    prefixed_name, tool_args, policy, approver
+                )
+                if denied is not None:
+                    return denied
         else:
             denied = await _check_permission_async(
                 prefixed_name, tool_args, policy, approver

@@ -1,10 +1,21 @@
 import os
 import re
 import shlex
-from enum import StrEnum
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, cast
+from typing import Any, cast
 
+from maverick_harness.permissions.evaluators import (
+    Decision,
+    NamedPolicyEvaluator,
+    PermissionMode,
+    PolicyContext,
+    PolicyEvaluatorFn,
+    PolicyResult,
+    apply_evaluators,
+    load_entry_point_evaluators,
+    load_policy_files,
+)
 from maverick_harness.permissions.risk import (
     BUILTIN_TOOL_RISK,
     DEFAULT_UNKNOWN_RISK,
@@ -12,7 +23,6 @@ from maverick_harness.permissions.risk import (
     ToolRiskRegistry,
 )
 
-PermissionMode = Literal["supervised", "auto_edits", "full_access"]
 VALID_PERMISSION_MODES: frozenset[str] = frozenset(
     {"supervised", "auto_edits", "full_access"}
 )
@@ -27,14 +37,6 @@ def normalize_permission_mode(value: str | None) -> PermissionMode:
     raise ValueError(
         f"Unknown permission_mode '{value}'. Expected one of: supervised, auto_edits, full_access."
     )
-
-
-class Decision(StrEnum):
-    """Outcome of evaluating a tool call against the permission policy."""
-
-    ALLOW = "allow"
-    ASK = "ask"
-    DENY = "deny"
 
 
 READ_ONLY_TOOL_NAMES: set[str] = {
@@ -342,6 +344,9 @@ class PermissionPolicy:
         allowed_tools: set[str] | None = None,
         risk_registry: ToolRiskRegistry | None = None,
         workspace_root: Path | None = None,
+        evaluators: Sequence[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]]
+        | None = None,
+        warnings: Sequence[str] | None = None,
     ) -> None:
         if mode is not None:
             self.mode: PermissionMode = normalize_permission_mode(mode)
@@ -366,6 +371,36 @@ class PermissionPolicy:
         )
         self.workspace_root: Path | None = (
             workspace_root.resolve() if workspace_root is not None else None
+        )
+        self._evaluators: list[NamedPolicyEvaluator] = []
+        if evaluators:
+            for item in evaluators:
+                if isinstance(item, NamedPolicyEvaluator):
+                    self._evaluators.append(item)
+                else:
+                    ev_name, ev_fn = item
+                    self.add_evaluator(ev_name, ev_fn)
+        self.warnings: list[str] = list(warnings) if warnings else []
+
+    @property
+    def evaluators(self) -> tuple[NamedPolicyEvaluator, ...]:
+        """Read-only tuple of active policy evaluators."""
+        return tuple(self._evaluators)
+
+    def add_evaluator(
+        self,
+        name: str,
+        fn: PolicyEvaluatorFn,
+        *,
+        origin: str = "python",
+        detail: str = "",
+    ) -> None:
+        """Attach a stricter-only policy evaluator callable to this policy."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Evaluator name must be a non-empty string.")
+        self._evaluators.append(
+            NamedPolicyEvaluator(name=clean_name, fn=fn, origin=origin, detail=detail)
         )
 
     def classify(self, tool_name: str) -> RiskClass:
@@ -399,15 +434,19 @@ class PermissionPolicy:
     def auto_approve(self, value: bool) -> None:
         self.mode = "full_access" if value else "supervised"
 
-    def evaluate(self, tool_name: str, args: dict[str, Any]) -> tuple[Decision, str]:
-        """Return (Decision, reason) for a proposed tool call."""
+    def _evaluate_builtin(self, tool_name: str, args: dict[str, Any]) -> PolicyResult:
+        risk = self.classify(tool_name)
+
         # 1. Hard deny checks run FIRST (defense-in-depth, even in full_access mode)
         if tool_name == "run_bash":
             command = str(args.get("command", ""))
             if _has_destructive_rm(command):
-                return (
-                    Decision.DENY,
-                    "Blocked dangerous shell command (destructive recursive rm).",
+                return PolicyResult(
+                    decision=Decision.DENY,
+                    reason="Blocked dangerous shell command (destructive recursive rm).",
+                    risk_class=risk,
+                    source="hard_deny",
+                    once_only=False,
                 )
             patterns = (
                 ALWAYS_DENY_BASH_PATTERNS
@@ -416,37 +455,138 @@ class PermissionPolicy:
             )
             for pattern, label in patterns:
                 if pattern.search(command):
-                    return Decision.DENY, f"Blocked dangerous shell command ({label})."
+                    return PolicyResult(
+                        decision=Decision.DENY,
+                        reason=f"Blocked dangerous shell command ({label}).",
+                        risk_class=risk,
+                        source="hard_deny",
+                        once_only=False,
+                    )
 
         # 2. Hard floors run BEFORE read-allow, allowed_tools, and mode checks
         floor_reason = self.hard_floor_reason(tool_name, args)
         if floor_reason is not None:
-            return Decision.ASK, floor_reason
+            return PolicyResult(
+                decision=Decision.ASK,
+                reason=floor_reason,
+                risk_class=risk,
+                source="hard_floor",
+                once_only=True,
+            )
 
         # 3. Allow read-class tools
-        risk = self.classify(tool_name)
         if risk is RiskClass.READ:
-            return Decision.ALLOW, f"Risk class '{risk.value}': read-only tool."
+            return PolicyResult(
+                decision=Decision.ALLOW,
+                reason=f"Risk class '{risk.value}': read-only tool.",
+                risk_class=risk,
+                source="read",
+                once_only=False,
+            )
 
         # 4. Per-tool session allowances
         if tool_name in self.allowed_tools:
-            return (
-                Decision.ALLOW,
-                f"Risk class '{risk.value}': allowed for this session.",
+            return PolicyResult(
+                decision=Decision.ALLOW,
+                reason=f"Risk class '{risk.value}': allowed for this session.",
+                risk_class=risk,
+                source="allowed_tools",
+                once_only=False,
             )
 
         # 5. Mode table by risk class
         if self.mode == "full_access":
-            return (
-                Decision.ALLOW,
-                f"Risk class '{risk.value}': auto-approved in 'full_access' mode.",
+            return PolicyResult(
+                decision=Decision.ALLOW,
+                reason=f"Risk class '{risk.value}': auto-approved in 'full_access' mode.",
+                risk_class=risk,
+                source="mode",
+                once_only=False,
             )
         if self.mode == "auto_edits" and risk is RiskClass.WRITE_LOCAL:
-            return (
-                Decision.ALLOW,
-                f"Risk class '{risk.value}': auto-approved in 'auto_edits' mode.",
+            return PolicyResult(
+                decision=Decision.ALLOW,
+                reason=f"Risk class '{risk.value}': auto-approved in 'auto_edits' mode.",
+                risk_class=risk,
+                source="mode",
+                once_only=False,
             )
-        return (
-            Decision.ASK,
-            f"Risk class '{risk.value}': tool '{tool_name}' requires approval in '{self.mode}' mode.",
+        return PolicyResult(
+            decision=Decision.ASK,
+            reason=f"Risk class '{risk.value}': tool '{tool_name}' requires approval in '{self.mode}' mode.",
+            risk_class=risk,
+            source="mode",
+            once_only=False,
         )
+
+    def evaluate_detailed(self, tool_name: str, args: dict[str, Any]) -> PolicyResult:
+        """Evaluate a tool call and return a full :class:`PolicyResult`."""
+        base = self._evaluate_builtin(tool_name, args)
+        if not self._evaluators or base.decision is Decision.DENY:
+            return base
+        ctx = PolicyContext(
+            tool_name=tool_name,
+            args=args,
+            risk_class=base.risk_class,
+            mode=self.mode,
+            workspace_root=self.workspace_root,
+            base_decision=base.decision,
+            base_reason=base.reason,
+            base_source=base.source,
+        )
+        return apply_evaluators(base, ctx, self._evaluators)
+
+    def evaluate(self, tool_name: str, args: dict[str, Any]) -> tuple[Decision, str]:
+        """Return (Decision, reason) for a proposed tool call."""
+        res = self.evaluate_detailed(tool_name, args)
+        return res.decision, res.reason
+
+
+def build_policy(
+    *,
+    mode: PermissionMode | None = None,
+    auto_approve: bool = False,
+    container_mode: bool = False,
+    workspace_root: Path | None = None,
+    read_only_tools: set[str] | None = None,
+    edit_tools: set[str] | None = None,
+    allowed_tools: set[str] | None = None,
+    risk_registry: ToolRiskRegistry | None = None,
+    evaluators: Sequence[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]]
+    | None = None,
+    load_files: bool = True,
+    load_plugins: bool = True,
+    user_policy_path: Path | None = None,
+) -> PermissionPolicy:
+    """Build a PermissionPolicy with TOML rules files, entry-point plugins, and Python evaluators."""
+    loaded_evaluators: list[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]] = []
+    loaded_warnings: list[str] = []
+
+    if load_files:
+        file_res = load_policy_files(
+            workspace_root=workspace_root,
+            user_policy_path=user_policy_path,
+        )
+        loaded_evaluators.extend(file_res.evaluators)
+        loaded_warnings.extend(file_res.warnings)
+
+    if load_plugins:
+        plugin_res = load_entry_point_evaluators()
+        loaded_evaluators.extend(plugin_res.evaluators)
+        loaded_warnings.extend(plugin_res.warnings)
+
+    if evaluators:
+        loaded_evaluators.extend(evaluators)
+
+    return PermissionPolicy(
+        mode=mode,
+        auto_approve=auto_approve,
+        container_mode=container_mode,
+        read_only_tools=read_only_tools,
+        edit_tools=edit_tools,
+        allowed_tools=allowed_tools,
+        risk_registry=risk_registry,
+        workspace_root=workspace_root,
+        evaluators=loaded_evaluators,
+        warnings=loaded_warnings,
+    )

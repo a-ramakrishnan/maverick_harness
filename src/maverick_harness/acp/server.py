@@ -61,7 +61,8 @@ from maverick_harness.mcp.config import (
     resolve_mcp_config,
 )
 from maverick_harness.mcp.session import McpSession, format_mcp_status
-from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.permissions.evaluators import format_policy_status
+from maverick_harness.permissions.policy import build_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -419,15 +420,15 @@ class MelAcpAgent:
                 return False
             sess = session_ref[0]
             policy = sess.runner.agent.policy
-            floor_reason = policy.hard_floor_reason(tool_name, args)
-            is_hard_floor = floor_reason is not None
+            eval_res = policy.evaluate_detailed(tool_name, args)
+            is_once_only = eval_res.once_only
             key = (
                 None
-                if is_hard_floor
+                if is_once_only
                 else _always_allow_key(tool_name, args, sess.workspace_root)
             )
             if (
-                not is_hard_floor
+                not is_once_only
                 and key is not None
                 and key in sess.always_allowed_tools
             ):
@@ -454,7 +455,7 @@ class MelAcpAgent:
             # Always build the diff directly from the approver's own arguments.
             diff = _build_edit_diff(tool_name, args, sess.workspace_root)
             base_title = _tool_title(tool_name, args)
-            title = f"{base_title} — {floor_reason}" if floor_reason else base_title
+            title = f"{base_title} — {eval_res.reason}" if is_once_only else base_title
             tool_update = s.ToolCallUpdate(
                 tool_call_id=call_id,
                 title=title,
@@ -613,7 +614,7 @@ class MelAcpAgent:
         session_ref: list[_AcpSession] = []
         sandbox = self._make_sandbox(workspace_root)
         # Always enforce auto_approve=False in ACP mode so the client's permission mode decides.
-        policy = PermissionPolicy(auto_approve=False, workspace_root=workspace_root)
+        policy = build_policy(auto_approve=False, workspace_root=workspace_root)
         approver = self._make_acp_approver(session_ref)
 
         mcp_cfg = resolve_mcp_config(
@@ -983,7 +984,7 @@ class MelAcpAgent:
                 )
             old_agent = sess.runner.agent
             sandbox = self._make_sandbox(sess.workspace_root)
-            new_policy = PermissionPolicy(
+            new_policy = build_policy(
                 auto_approve=False, workspace_root=sess.workspace_root
             )
             new_approver = self._make_acp_approver([sess])
@@ -1211,6 +1212,12 @@ class MelAcpAgent:
             mcp_lines = format_mcp_status(mcp_statuses, self._sandbox_type)
             if mcp_lines:
                 reply += "\nMCP servers:\n" + "\n".join(mcp_lines)
+            policy_lines = format_policy_status(
+                sess.runner.agent.policy.evaluators,
+                sess.runner.agent.policy.warnings,
+            )
+            if policy_lines:
+                reply += "\nPolicy rules:\n" + "\n".join(policy_lines)
         elif cmd == "/mcp":
             mcp_statuses = sess.mcp_session.status() if sess.mcp_session else []
             mcp_lines = format_mcp_status(

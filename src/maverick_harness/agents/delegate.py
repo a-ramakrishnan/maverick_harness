@@ -22,7 +22,7 @@ from maverick_harness.harness.events import (
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.permissions.gate import Approver
-from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.permissions.policy import PermissionPolicy, build_policy
 from maverick_harness.sandbox.base import SandboxBackend
 
 MAX_DELEGATE_OUTPUT_CHARS = 6_000
@@ -45,6 +45,7 @@ def make_delegate_tool(
     mcp_session: McpSession | None = None,
     toolsets: Sequence[AbstractToolset[Any]] | None = None,
     read_only_toolsets: Sequence[AbstractToolset[Any]] | None = None,
+    parent_policy: PermissionPolicy | Callable[[], PermissionPolicy] | None = None,
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
@@ -91,11 +92,24 @@ def make_delegate_tool(
         )
         sub_prompt = f"{base_prompt}\nRole instructions ({spec.name}):\n{spec.role_instructions}\n"
 
-        sub_policy = PermissionPolicy(
-            auto_approve=not spec.read_only and allow_mutating_subagents,
-            container_mode=container_mode,
-            workspace_root=effective_root,
+        resolved_parent_policy = (
+            parent_policy() if callable(parent_policy) else parent_policy
         )
+        if resolved_parent_policy is not None:
+            sub_policy = PermissionPolicy(
+                auto_approve=not spec.read_only and allow_mutating_subagents,
+                container_mode=container_mode,
+                workspace_root=effective_root,
+                risk_registry=resolved_parent_policy.risk_registry.clone(),
+                evaluators=list(resolved_parent_policy.evaluators),
+                warnings=list(resolved_parent_policy.warnings),
+            )
+        else:
+            sub_policy = build_policy(
+                auto_approve=not spec.read_only and allow_mutating_subagents,
+                container_mode=container_mode,
+                workspace_root=effective_root,
+            )
         if mcp_session is not None:
             sub_toolsets: Sequence[AbstractToolset[Any]] | None = (
                 mcp_session.toolsets_for(read_only=spec.read_only)
@@ -205,7 +219,7 @@ def build_agent_from_spec(
         if workspace_root is not None
         else getattr(sandbox, "workspace_root", None)
     )
-    effective_policy = policy or PermissionPolicy(
+    effective_policy = policy or build_policy(
         auto_approve=False, workspace_root=effective_root
     )
 
@@ -281,6 +295,9 @@ def build_agent_from_spec(
                 trace_summaries=_current_trace_summaries,
                 mcp_session=mcp_session,
                 toolsets=effective_toolsets or None,
+                parent_policy=(
+                    lambda: parent_ref[0].policy if parent_ref else effective_policy
+                ),
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
             )

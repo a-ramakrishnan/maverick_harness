@@ -37,6 +37,7 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
+from maverick_harness.permissions.evaluators import format_policy_status
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import (
     VALID_PERMISSION_MODES,
@@ -70,26 +71,31 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
     """Create a synchronous [y/N/a] Rich approval callback for the TUI."""
 
     def approve(tool_name: str, args: dict[str, Any]) -> bool:
-        floor_reason = policy.hard_floor_reason(tool_name, args)
+        eval_res = policy.evaluate_detailed(tool_name, args)
+        is_once_only = eval_res.once_only
         details = "\n".join(f"  {k}: {str(v)[:160]}" for k, v in args.items())
-        reason_line = f"[bold red]{floor_reason}[/bold red]\n" if floor_reason else ""
+        reason_line = (
+            f"[bold red]{rich_escape(eval_res.reason)}[/bold red]\n"
+            if is_once_only
+            else ""
+        )
         console.print(
             Panel(
                 f"{reason_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
                 title="[bold yellow]Approval Required[/bold yellow]",
-                border_style="red" if floor_reason else "yellow",
+                border_style="red" if is_once_only else "yellow",
             )
         )
         prompt_text = (
-            "[bold yellow]Allow once? [y/N] (hard floor — cannot always allow): [/bold yellow]"
-            if floor_reason
+            "[bold yellow]Allow once? [y/N] (once-only policy prompt — cannot always allow): [/bold yellow]"
+            if is_once_only
             else "[bold yellow]Allow? [y/N/a (always)]: [/bold yellow]"
         )
         answer = console.input(prompt_text).strip().lower()
         if answer == "a":
-            if floor_reason:
+            if is_once_only:
                 console.print(
-                    "[dim]Hard floor: approved once only (session mode and always-allow list unchanged).[/dim]"
+                    "[dim]Once-only policy prompt: approved once only (session mode and always-allow list unchanged).[/dim]"
                 )
                 return True
             if tool_name not in BUILTIN_TOOL_NAMES:
@@ -213,6 +219,16 @@ async def run_tui(
                 if mcp_lines
                 else "\n[dim]MCP servers:[/dim] (none)"
             )
+            policy_lines = format_policy_status(
+                runner.agent.policy.evaluators,
+                runner.agent.policy.warnings,
+            )
+            policy_block = (
+                "\n[dim]Policy rules:[/dim]\n"
+                + "\n".join(rich_escape(line) for line in policy_lines)
+                if policy_lines
+                else "\n[dim]Policy rules:[/dim] (default)"
+            )
             console.print(
                 Panel.fit(
                     f"[dim]Agent:[/dim] {runner.agent.agent_name}   "
@@ -227,7 +243,8 @@ async def run_tui(
                     f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
                     f"[dim]Trace:[/dim] {trace_text}\n"
                     f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
-                    f"{mcp_block}",
+                    f"{mcp_block}"
+                    f"{policy_block}",
                     title="[bold cyan]Session Status[/bold cyan]",
                     border_style="cyan",
                 )

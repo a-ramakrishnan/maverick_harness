@@ -16,17 +16,17 @@ def _check_permission_sync(
     approver: Approver | None,
 ) -> str | None:
     """Return a denial message string if blocked, or None if execution is allowed."""
-    decision, reason = policy.evaluate(tool_name, kwargs)
+    result = policy.evaluate_detailed(tool_name, kwargs)
 
-    if decision is Decision.DENY:
-        return f"Permission denied for '{tool_name}': {reason}"
+    if result.decision is Decision.DENY:
+        return f"Permission denied for '{tool_name}': {result.reason}"
 
-    if decision is Decision.ASK:
+    if result.decision is Decision.ASK:
         if approver is None:
-            if policy.hard_floor_reason(tool_name, kwargs) is not None:
+            if result.once_only:
                 return (
-                    f"Permission denied for '{tool_name}': {reason} "
-                    "(unattended runs cannot approve hard floors)."
+                    f"Permission denied for '{tool_name}': {result.reason} "
+                    "(unattended runs cannot approve once-only policy prompts)."
                 )
             return (
                 f"Permission denied for '{tool_name}': approval required "
@@ -53,17 +53,17 @@ async def _check_permission_async(
     approver: Approver | None,
 ) -> str | None:
     """Async version of _check_permission supporting both sync and async approvers."""
-    decision, reason = policy.evaluate(tool_name, kwargs)
+    result = policy.evaluate_detailed(tool_name, kwargs)
 
-    if decision is Decision.DENY:
-        return f"Permission denied for '{tool_name}': {reason}"
+    if result.decision is Decision.DENY:
+        return f"Permission denied for '{tool_name}': {result.reason}"
 
-    if decision is Decision.ASK:
+    if result.decision is Decision.ASK:
         if approver is None:
-            if policy.hard_floor_reason(tool_name, kwargs) is not None:
+            if result.once_only:
                 return (
-                    f"Permission denied for '{tool_name}': {reason} "
-                    "(unattended runs cannot approve hard floors)."
+                    f"Permission denied for '{tool_name}': {result.reason} "
+                    "(unattended runs cannot approve once-only policy prompts)."
                 )
             return (
                 f"Permission denied for '{tool_name}': approval required "
