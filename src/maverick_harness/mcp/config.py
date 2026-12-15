@@ -128,6 +128,7 @@ class McpConfigLoadResult:
     user_config_path: Path | None = None
     project_config_path: Path | None = None
     explicit_config_path: Path | None = None
+    replaced_user_servers: dict[str, McpServerEntry] = field(default_factory=dict)
 
     @property
     def ready_servers(self) -> list[McpServerEntry]:
@@ -136,6 +137,16 @@ class McpConfigLoadResult:
     @property
     def skipped_servers(self) -> list[McpServerEntry]:
         return [s for s in self.servers if s.status == "skipped"]
+
+    @property
+    def project_servers(self) -> list[McpServerEntry]:
+        return [s for s in self.servers if s.source == "project"]
+
+    @property
+    def ready_project_servers(self) -> list[McpServerEntry]:
+        return [
+            s for s in self.servers if s.source == "project" and s.status == "ready"
+        ]
 
 
 def _expand_env_vars(text: str, env_map: Mapping[str, str]) -> tuple[str, list[str]]:
@@ -790,6 +801,9 @@ def load_mcp_config(
             if proj_err is not None:
                 result.errors.append(proj_err)
             for entry in proj_entries:
+                prev = merged.get(entry.name)
+                if prev is not None and prev.source == "user":
+                    result.replaced_user_servers[entry.name] = prev
                 merged[entry.name] = entry
 
     result.servers = list(merged.values())
@@ -958,12 +972,15 @@ def merge_mcp_config_with_acp(
 ) -> McpConfigLoadResult:
     """Merge ACP-supplied MCP servers onto a loaded config; ACP servers win on name clashes."""
     merged: dict[str, McpServerEntry] = {e.name: e for e in base.servers}
+    replaced = dict(base.replaced_user_servers)
     for entry in acp_entries:
         merged[entry.name] = entry
+        replaced.pop(entry.name, None)
     return McpConfigLoadResult(
         servers=list(merged.values()),
         errors=list(base.errors),
         user_config_path=base.user_config_path,
         project_config_path=base.project_config_path,
         explicit_config_path=base.explicit_config_path,
+        replaced_user_servers=replaced,
     )

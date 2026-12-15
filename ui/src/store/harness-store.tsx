@@ -458,6 +458,26 @@ export class HarnessStore {
     }
   }
 
+  async resolveProjectMcpApproval(id: string, decision: "approve" | "decline") {
+    if (this.isBusy(id)) {
+      toast.error("Cannot change project MCP approval while a turn is running.");
+      return;
+    }
+    try {
+      const updated = await api.resolveProjectMcpApproval(id, decision);
+      this.set((s) => ({
+        ...s,
+        sessions: s.sessions.map((i) => (i.session_id === id ? updated : i)),
+      }));
+      toast.success(
+        decision === "approve" ? "Approved project MCP config." : "Declined project MCP config.",
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to update MCP approval";
+      toast.error(msg);
+    }
+  }
+
   async revert(id: string, turn: number, opts?: { force?: boolean }): Promise<boolean> {
     if (this.isBusy(id)) {
       toast.error("Cannot revert while a turn is running.");

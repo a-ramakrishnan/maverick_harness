@@ -47,6 +47,12 @@ from maverick_harness.harness.events import (
     ToolCallStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.mcp.approval import (
+    ApprovalState,
+    approval_state,
+    build_project_approval_summary,
+    record_project_approval,
+)
 from maverick_harness.mcp.config import (
     convert_acp_mcp_servers,
     format_mcp_config_warnings,
@@ -310,6 +316,7 @@ class _AcpSession:
     workspace_root: Path
     runner: HarnessRunner
     mcp_session: McpSession | None = None
+    project_mcp_prompted: bool = False
     title: str = ""
     turns: int = 0
     created_at: str = field(default_factory=_utc_now)
@@ -610,11 +617,20 @@ class MelAcpAgent:
             )
             mcp_cfg = merge_mcp_config_with_acp(mcp_cfg, acp_entries)
 
+        proj_approval: ApprovalState | None = (
+            approval_state(mcp_cfg.project_config_path, workspace_root)
+            if (
+                mcp_cfg.project_config_path is not None
+                and mcp_cfg.project_config_path.is_file()
+            )
+            else None
+        )
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,
             approver=approver,
-            allow_project_servers=False,
+            project_approval=proj_approval,
+            interactive_project_approval=True,
             client_overrides=self._mcp_client_overrides,
         )
         await mcp_session.connect()
@@ -1239,6 +1255,100 @@ class MelAcpAgent:
             await self._persist_session(sess)
         return s.PromptResponse(stop_reason="end_turn")
 
+    async def _maybe_prompt_project_mcp(self, sess: _AcpSession) -> None:
+        """Ask once via request_permission before the first prompt if a project mcp.json awaits approval."""
+        if sess.project_mcp_prompted or self._conn is None or sess.mcp_session is None:
+            return
+        if not sess.mcp_session.has_pending_project_approval:
+            return
+        proj_path = sess.mcp_session.project_config_path
+        if proj_path is None or not proj_path.is_file():
+            return
+
+        sess.project_mcp_prompted = True
+        summary = build_project_approval_summary(proj_path, sess.workspace_root)
+        tool_update = s.ToolCallUpdate(
+            tool_call_id=f"{sess.session_id}-mcp-project-approval",
+            title="Approve project MCP config (.maverick/mcp.json)",
+            name="mcp_project_config",
+            kind="other",
+            status="pending",
+            raw_input={
+                "config_path": str(proj_path),
+                "servers": [srv.name for srv in summary.servers],
+            },
+            content=[
+                s.ContentToolCallContent(
+                    content=s.TextContentBlock(type="text", text=summary.format_text())
+                )
+            ],
+        )
+        options = [
+            s.PermissionOption(
+                option_id="approve",
+                name="Approve project MCP config",
+                kind="allow_always",
+            ),
+            s.PermissionOption(
+                option_id="not_now",
+                name="Not now (ask next session)",
+                kind="reject_once",
+            ),
+            s.PermissionOption(
+                option_id="decline",
+                name="Decline (remember until changed)",
+                kind="reject_always",
+            ),
+        ]
+        try:
+            resp = await self._conn.request_permission(
+                session_id=sess.session_id,
+                tool_call=tool_update,
+                options=options,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("ACP project MCP approval request failed: %s", e)
+            return
+
+        outcome = resp.outcome
+        if isinstance(outcome, s.AllowedOutcome):
+            opt_id = outcome.option_id
+            if opt_id in {"approve", "allow_always", "allow_once"}:
+                record_project_approval(proj_path, sess.workspace_root, "approved")
+                pending = sess.mcp_session.pending_project_entries
+                await sess.mcp_session.add_entries(pending)
+                old_agent = sess.runner.agent
+                saved_history = list(old_agent.message_history)
+                new_sandbox = self._make_sandbox(sess.workspace_root)
+                new_policy = old_agent.policy
+                new_approver = self._make_acp_approver([sess])
+                try:
+                    new_agent = self._build_agent(
+                        old_agent.agent_name,
+                        model_spec=old_agent.model_spec,
+                        policy=new_policy,
+                        approver=new_approver,
+                        sandbox=new_sandbox,
+                        workspace_root=sess.workspace_root,
+                        autonomous=False,
+                        context_window=old_agent.context_window,
+                        mcp_session=sess.mcp_session,
+                    )
+                except (ValueError, RuntimeError) as e:
+                    new_sandbox.close()
+                    logger.warning(
+                        "Failed to rebuild ACP agent after project MCP approval: %s", e
+                    )
+                    return
+                new_agent.message_history = saved_history
+                sess.mcp_session.set_policy(new_policy)
+                sess.mcp_session.set_approver(new_approver)
+                sess.runner.agent = new_agent
+                old_agent.close()
+            elif opt_id in {"decline", "reject_always"}:
+                record_project_approval(proj_path, sess.workspace_root, "declined")
+                sess.mcp_session.decline_pending_project_servers()
+
     async def prompt(
         self,
         session_id: str,
@@ -1262,6 +1372,7 @@ class MelAcpAgent:
         slash_resp = await self._maybe_handle_slash_command(sess, prompt_text)
         if slash_resp is not None:
             return slash_resp
+        await self._maybe_prompt_project_mcp(sess)
         sess.cancelled = False
         task = asyncio.create_task(self._run_prompt_turn(sess, prompt_text))
         sess.active_task = task

@@ -1,7 +1,12 @@
 import { Check, FileDiff, FolderGit2, Minus, Pin, Plug, SlidersHorizontal } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
-import { workspaceContext, type McpServerStatus, type Sandbox } from "@/api/client";
+import {
+  workspaceContext,
+  type McpServerStatus,
+  type ProjectMcpApprovalSummary,
+  type Sandbox,
+} from "@/api/client";
 import { ChangesPanel } from "@/components/chat/ChangesPanel";
 import { BarList } from "@/components/common/BarList";
 import { Tag } from "@/components/common/Tag";
@@ -41,6 +46,9 @@ export function Inspector({
   pins,
   usage,
   mcpServers = [],
+  projectMcpApproval = null,
+  busy = false,
+  onResolveProjectMcp,
   sandbox = "local",
   onCommentLine,
 }: {
@@ -49,6 +57,9 @@ export function Inspector({
   pins: string[];
   usage: Usage;
   mcpServers?: McpServerStatus[] | undefined;
+  projectMcpApproval?: ProjectMcpApprovalSummary | null | undefined;
+  busy?: boolean | undefined;
+  onResolveProjectMcp?: ((decision: "approve" | "decline") => void) | undefined;
   sandbox?: Sandbox | undefined;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
@@ -167,6 +178,84 @@ export function Inspector({
           </Panel>
 
           <Panel title="MCP Servers" count={mcpServers.length}>
+            {projectMcpApproval && (
+              <div className="mb-3 space-y-2 rounded-md border border-warning/40 bg-warning/10 p-2.5 text-xs">
+                <p className="font-medium text-foreground">
+                  {projectMcpApproval.state === "changed"
+                    ? "Project MCP config changed"
+                    : "Project MCP awaiting approval"}
+                </p>
+                <p className="truncate font-mono text-[10px] text-muted-foreground">
+                  {projectMcpApproval.config_path}
+                </p>
+                <ul className="space-y-1.5">
+                  {projectMcpApproval.servers
+                    .filter((s) => !s.disabled)
+                    .map((s) => (
+                      <li key={s.name} className="space-y-0.5 text-[11px]">
+                        <div className="font-mono font-medium">
+                          {s.name} ({s.transport})
+                        </div>
+                        {s.command_display && (
+                          <div className="break-all font-mono text-[10px] text-muted-foreground">
+                            {s.command_display}
+                          </div>
+                        )}
+                        {s.url_display && (
+                          <div className="break-all font-mono text-[10px] text-muted-foreground">
+                            {s.url_display}
+                          </div>
+                        )}
+                        {s.env_vars.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {s.env_vars.map((v) => (
+                              <Tag
+                                key={v}
+                                tone={s.sensitive_env_vars.includes(v) ? "danger" : "neutral"}
+                              >
+                                {v}
+                              </Tag>
+                            ))}
+                          </div>
+                        )}
+                        {s.runs_on_host && (
+                          <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                            Runs on this machine
+                          </div>
+                        )}
+                        {s.dynamic_runner_warning && (
+                          <div className="text-[10px] text-destructive">
+                            {s.dynamic_runner_warning}
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                </ul>
+                {onResolveProjectMcp && (
+                  <div className="flex items-center gap-1.5 pt-1">
+                    <Button
+                      size="sm"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onResolveProjectMcp("approve")}
+                      className="h-7 flex-1 text-xs"
+                    >
+                      Approve
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onResolveProjectMcp("decline")}
+                      className="h-7 flex-1 text-xs"
+                    >
+                      Decline
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
             {mcpServers.length === 0 ? (
               <p className="text-xs text-muted-foreground">No MCP servers configured.</p>
             ) : (
@@ -186,12 +275,16 @@ export function Inspector({
                             ? "success"
                             : srv.state === "failed"
                               ? "danger"
-                              : "neutral"
+                              : srv.state === "pending_approval"
+                                ? "warning"
+                                : "neutral"
                         }
                       >
                         {srv.state === "connected"
                           ? `${srv.tool_count} ${srv.tool_count === 1 ? "tool" : "tools"}`
-                          : srv.state}
+                          : srv.state === "pending_approval"
+                            ? "awaiting approval"
+                            : srv.state}
                       </Tag>
                     </div>
                     {srv.reason && (

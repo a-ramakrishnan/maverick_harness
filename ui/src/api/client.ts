@@ -85,7 +85,7 @@ export interface QueuedPrompt {
 
 export interface McpServerStatus {
   name: string;
-  state: "connected" | "skipped" | "failed";
+  state: "connected" | "skipped" | "failed" | "pending_approval";
   reason: string;
   source: "user" | "project" | "explicit" | "acp";
   transport: "stdio" | "http" | "sse";
@@ -94,6 +94,26 @@ export interface McpServerStatus {
   tool_count: number;
   tools: string[];
   dropped_tools: string[];
+}
+
+export interface ProjectMcpServerPromptInfo {
+  name: string;
+  transport: string;
+  command_display: string;
+  url_display: string;
+  env_vars: string[];
+  sensitive_env_vars: string[];
+  runs_on_host: boolean;
+  dynamic_runner_warning: string;
+  disabled: boolean;
+}
+
+export interface ProjectMcpApprovalSummary {
+  config_path: string;
+  workspace_root: string;
+  state: "approved" | "declined" | "unknown" | "changed";
+  fingerprint: string;
+  servers: ProjectMcpServerPromptInfo[];
 }
 
 export interface SessionInfo {
@@ -119,6 +139,7 @@ export interface SessionInfo {
   checkpoints?: number[];
   queued_prompts?: QueuedPrompt[];
   mcp_servers?: McpServerStatus[];
+  project_mcp_approval?: ProjectMcpApprovalSummary | null;
 }
 
 export interface CheckpointRecord {
@@ -729,6 +750,11 @@ export const openSessionPr = (
     confirmed: boolean;
   },
 ): Promise<PullRequestResult> => post(`/api/sessions/${id}/git/pr`, req);
+
+export const resolveProjectMcpApproval = (
+  id: string,
+  decision: "approve" | "decline",
+): Promise<SessionInfo> => post(`/api/sessions/${id}/mcp/project-approval`, { decision });
 
 export const getWorkspaceContext = (): Promise<WorkspaceContext> =>
   USE_MOCK_DATA ? Promise.resolve(mock.WORKSPACE_CONTEXT) : http("/api/workspace");

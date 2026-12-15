@@ -229,6 +229,9 @@ function ChatView() {
             pins={pins}
             usage={usage}
             mcpServers={session.mcp_servers ?? []}
+            projectMcpApproval={session.project_mcp_approval ?? null}
+            busy={busy}
+            onResolveProjectMcp={(decision) => void store.resolveProjectMcpApproval(id, decision)}
             sandbox={session.sandbox}
             onCommentLine={commentOnLine}
           />

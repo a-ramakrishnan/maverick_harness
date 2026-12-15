@@ -10,6 +10,7 @@ let mockState: HarnessState;
 const mockQueuePrompt = vi.fn();
 const mockSteerPrompt = vi.fn();
 const mockRemoveQueued = vi.fn();
+const mockResolveProjectMcpApproval = vi.fn();
 
 const makeSession = (status: SessionInfo["status"]): SessionInfo => ({
   session_id: "sess-1",
@@ -57,6 +58,7 @@ vi.mock("@/store/harness-store", () => ({
     compact: vi.fn(),
     revert: vi.fn(),
     clear: vi.fn(),
+    resolveProjectMcpApproval: mockResolveProjectMcpApproval,
   }),
   useHarnessState: () => mockState,
 }));
@@ -765,5 +767,74 @@ describe("ChatView stale approval banner guard", () => {
     expect(screen.getByText("Runs on this machine")).toBeInTheDocument();
     expect(screen.getByText("broken")).toBeInTheDocument();
     expect(screen.getByText("Missing environment variable(s): SECRET_KEY.")).toBeInTheDocument();
+  });
+
+  it("renders project MCP approval banner with Approve and Decline buttons", () => {
+    mockResolveProjectMcpApproval.mockReset();
+    mockState = {
+      sessions: [
+        {
+          ...makeSession("idle"),
+          mcp_servers: [
+            {
+              name: "proj_srv",
+              state: "pending_approval",
+              reason: "Project MCP config awaiting approval.",
+              source: "project",
+              transport: "stdio",
+              read_only: false,
+              runs_on_host: true,
+              tool_count: 0,
+              tools: [],
+              dropped_tools: [],
+            },
+          ],
+          project_mcp_approval: {
+            config_path: "/tmp/repo/.maverick/mcp.json",
+            workspace_root: "/tmp/repo",
+            state: "unknown",
+            fingerprint: "abc123",
+            servers: [
+              {
+                name: "proj_srv",
+                transport: "stdio",
+                command_display: "npx -y @example/mcp",
+                url_display: "",
+                env_vars: ["OPENAI_API_KEY"],
+                sensitive_env_vars: ["OPENAI_API_KEY"],
+                runs_on_host: true,
+                dynamic_runner_warning:
+                  "Runs via 'npx', which can download and run new code without changing mcp.json.",
+                disabled: false,
+              },
+            ],
+          },
+        },
+      ],
+      events: { "sess-1": [] },
+      sandbox: "local",
+      useWorktree: false,
+      permissionMode: "supervised",
+      autoApprove: false,
+      traceSummaries: false,
+      defaultModel: "openai:gpt-6.1-terra",
+      models: ["openai:gpt-6.1-terra"],
+      allowApiAutoApprove: false,
+      connectionError: null,
+    };
+
+    const ChatView = Route.options.component!;
+    render(<ChatView />);
+
+    expect(screen.getByText("Project MCP awaiting approval")).toBeInTheDocument();
+    expect(screen.getByText("awaiting approval")).toBeInTheDocument();
+    expect(screen.getByText("OPENAI_API_KEY")).toBeInTheDocument();
+    expect(screen.getByText(/Runs via 'npx'/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    expect(mockResolveProjectMcpApproval).toHaveBeenCalledWith("sess-1", "approve");
+
+    fireEvent.click(screen.getByRole("button", { name: "Decline" }));
+    expect(mockResolveProjectMcpApproval).toHaveBeenCalledWith("sess-1", "decline");
   });
 });

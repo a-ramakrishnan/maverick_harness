@@ -56,9 +56,19 @@ from maverick_harness.harness.trace import (
     default_trace_path,
     find_latest_trace,
 )
+from maverick_harness.mcp.approval import (
+    ApprovalState,
+    approval_state,
+    build_project_approval_summary,
+    list_project_approvals,
+    record_project_approval,
+    revoke_project_approval,
+)
 from maverick_harness.mcp.config import (
     McpConfigLoadResult,
+    default_user_mcp_config_path,
     format_mcp_config_warnings,
+    project_mcp_config_path,
     resolve_mcp_config,
 )
 from maverick_harness.mcp.session import (
@@ -537,10 +547,63 @@ def _check_docker_ready(*, interactive: bool) -> None:
         )
 
 
+def _resolve_project_approval_for_cli(
+    mcp_cfg: McpConfigLoadResult,
+    workspace_root: Path,
+    *,
+    interactive: bool,
+    auto_approve: bool,
+    console: Console,
+) -> ApprovalState | None:
+    """Resolve project MCP approval state; prompts ONLY in interactive non-auto-approve TUI."""
+    proj_path = mcp_cfg.project_config_path
+    if proj_path is None or not proj_path.is_file():
+        return None
+    state = approval_state(proj_path, workspace_root)
+    if state in {"approved", "declined"}:
+        return state
+    if not mcp_cfg.ready_project_servers:
+        return state
+    if not interactive or auto_approve:
+        return state
+
+    summary = build_project_approval_summary(proj_path, workspace_root)
+    console.print()
+    console.print(f"[bold yellow]{rich_escape(summary.format_text())}[/bold yellow]")
+    try:
+        ans = (
+            console.input(
+                "[bold]Approve project MCP servers? "
+                "[a]pprove / [n]ot now / [d]ecline (default: n): [/bold]"
+            )
+            .strip()
+            .lower()
+        )
+    except (EOFError, KeyboardInterrupt):
+        ans = "n"
+    if ans in {"a", "approve", "y", "yes"}:
+        record_project_approval(proj_path, workspace_root, "approved")
+        console.print("[green]Approved project MCP config.[/green]")
+        return "approved"
+    if ans in {"d", "decline"}:
+        record_project_approval(proj_path, workspace_root, "declined")
+        console.print(
+            "[dim]Declined project MCP config (remembered until the file changes).[/dim]"
+        )
+        return "declined"
+    console.print("[dim]Skipped project MCP servers for this session.[/dim]")
+    return state
+
+
 async def _probe_mcp_servers_for_doctor(
-    cfg: McpConfigLoadResult, *, timeout_seconds: float = 5.0
+    cfg: McpConfigLoadResult,
+    *,
+    workspace_root: Path,
+    project_approval: ApprovalState | None = None,
+    timeout_seconds: float = 5.0,
 ) -> list[McpServerStatus]:
     """Connect each ready MCP server briefly, collect live statuses, and disconnect."""
+    del workspace_root
     short_entries = [
         dataclass_replace(entry, timeout=min(entry.timeout, timeout_seconds))
         if entry.status == "ready"
@@ -552,7 +615,10 @@ async def _probe_mcp_servers_for_doctor(
         policy=PermissionPolicy(mode="supervised"),
         approver=None,
         config_errors=cfg.errors,
-        allow_project_servers=False,
+        project_approval=project_approval,
+        interactive_project_approval=False,
+        replaced_user_servers=cfg.replaced_user_servers,
+        project_config_path=cfg.project_config_path,
     )
     async with mcp_session:
         return mcp_session.status()
@@ -722,13 +788,22 @@ def _run_doctor(
     if not mcp_enabled:
         table.add_row("MCP servers", "[dim]Disabled[/dim]", "Disabled via --no-mcp")
     else:
+        cwd = Path.cwd()
         mcp_cfg = resolve_mcp_config(
-            workspace_root=Path.cwd(),
+            workspace_root=cwd,
             mcp_config_path=mcp_config_path,
             mcp_enabled=True,
         )
         mcp_warnings = format_mcp_config_warnings(mcp_cfg)
-        if not mcp_cfg.servers and not mcp_warnings:
+        proj_approval: ApprovalState | None = (
+            approval_state(mcp_cfg.project_config_path, cwd)
+            if (
+                mcp_cfg.project_config_path is not None
+                and mcp_cfg.project_config_path.is_file()
+            )
+            else None
+        )
+        if not mcp_cfg.servers and not mcp_warnings and proj_approval is None:
             table.add_row(
                 "MCP servers",
                 "[dim]None[/dim]",
@@ -736,11 +811,22 @@ def _run_doctor(
             )
         else:
             statuses = (
-                asyncio.run(_probe_mcp_servers_for_doctor(mcp_cfg))
+                asyncio.run(
+                    _probe_mcp_servers_for_doctor(
+                        mcp_cfg,
+                        workspace_root=cwd,
+                        project_approval=proj_approval,
+                    )
+                )
                 if mcp_cfg.servers
                 else []
             )
-            detail_lines = [*mcp_warnings, *format_mcp_status(statuses, "local")]
+            detail_lines = [*mcp_warnings]
+            if proj_approval is not None and mcp_cfg.project_config_path is not None:
+                detail_lines.append(
+                    f"Project config ({mcp_cfg.project_config_path}): approval={proj_approval}"
+                )
+            detail_lines.extend(format_mcp_status(statuses, "local"))
             all_ok = not mcp_warnings and all(s.state == "connected" for s in statuses)
             table.add_row(
                 "MCP servers",
@@ -1356,18 +1442,27 @@ def main(
             click.echo(f"[warning] {ctx_warning}", err=True)
 
         async def _run_headless_with_mcp() -> int:
+            cwd = Path.cwd()
             mcp_cfg = resolve_mcp_config(
-                workspace_root=Path.cwd(),
+                workspace_root=cwd,
                 mcp_config_path=mcp_config,
                 mcp_enabled=not no_mcp,
             )
             for warning in format_mcp_config_warnings(mcp_cfg):
                 click.echo(f"[warning] {warning}", err=True)
+            proj_approval = _resolve_project_approval_for_cli(
+                mcp_cfg,
+                cwd,
+                interactive=False,
+                auto_approve=auto_approve,
+                console=console,
+            )
             mcp_session = McpSession.from_config(
                 mcp_cfg,
                 policy=policy,
                 approver=None,
-                allow_project_servers=False,
+                project_approval=proj_approval,
+                interactive_project_approval=False,
             )
             async with mcp_session:
                 agent = build_agent_from_spec(
@@ -1404,18 +1499,27 @@ def main(
     approver = make_terminal_approver(console, policy)
 
     async def _run_tui_with_mcp() -> None:
+        cwd = Path.cwd()
         mcp_cfg = resolve_mcp_config(
-            workspace_root=Path.cwd(),
+            workspace_root=cwd,
             mcp_config_path=mcp_config,
             mcp_enabled=not no_mcp,
         )
         for warning in format_mcp_config_warnings(mcp_cfg):
             click.echo(f"[warning] {warning}", err=True)
+        proj_approval = _resolve_project_approval_for_cli(
+            mcp_cfg,
+            cwd,
+            interactive=True,
+            auto_approve=auto_approve or resolved_permission_mode == "full_access",
+            console=console,
+        )
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,
             approver=approver,
-            allow_project_servers=False,
+            project_approval=proj_approval,
+            interactive_project_approval=False,
         )
         async with mcp_session:
             agent = build_agent_from_spec(
@@ -1690,6 +1794,102 @@ def acp_cmd(
             mcp_enabled=not no_mcp,
         )
     )
+
+
+@main.group("mcp")
+def mcp_group() -> None:
+    """Inspect and manage MCP server configurations and project approvals."""
+
+
+@mcp_group.command("status")
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder to inspect (defaults to current working directory).",
+)
+def mcp_status_cmd(workspace: Path | None) -> None:
+    """Show user and project MCP configs, approval states, and configured servers."""
+    ws = (workspace or Path.cwd()).resolve()
+    user_path = default_user_mcp_config_path()
+    proj_path = project_mcp_config_path(ws)
+    cfg = resolve_mcp_config(workspace_root=ws)
+
+    click.echo(
+        f"User config:    {user_path} ({'present' if user_path.is_file() else 'not found'})"
+    )
+    if proj_path.is_file():
+        st = approval_state(proj_path, ws)
+        click.echo(f"Project config: {proj_path} (approval: {st})")
+    else:
+        click.echo(f"Project config: {proj_path} (not found)")
+
+    for warning in format_mcp_config_warnings(cfg):
+        click.echo(f"[warning] {warning}", err=True)
+
+    if cfg.servers:
+        click.echo("Servers:")
+        for entry in cfg.servers:
+            extra = f" — {entry.reason}" if entry.reason else ""
+            tr = entry.transport or "unknown"
+            click.echo(
+                f"  - {entry.name} [{entry.source}, {tr}]: {entry.status}{extra}"
+            )
+    else:
+        click.echo("Servers: (none)")
+
+    stored = list_project_approvals()
+    if stored:
+        click.echo("Stored project approvals:")
+        for path_str, rec in sorted(stored.items()):
+            click.echo(
+                f"  - {path_str}: {rec.get('decision', 'unknown')} "
+                f"(updated {rec.get('updated_at', 'unknown')})"
+            )
+
+
+@mcp_group.command("approve")
+@click.argument("config_path", type=click.Path(path_type=Path), required=False)
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder for relative script hashing (defaults to current directory).",
+)
+def mcp_approve_cmd(config_path: Path | None, workspace: Path | None) -> None:
+    """Inspect a project .maverick/mcp.json and approve its fingerprint."""
+    ws = (workspace or Path.cwd()).resolve()
+    target = (config_path or project_mcp_config_path(ws)).resolve()
+    if not target.is_file():
+        click.echo(f"[error] Project MCP config not found: {target}", err=True)
+        sys.exit(1)
+
+    summary = build_project_approval_summary(target, ws)
+    click.echo(summary.format_text())
+    if click.confirm("Approve this project MCP config?", default=False):
+        record_project_approval(target, ws, "approved")
+        click.echo(f"Approved: {target}")
+    else:
+        click.echo("Not approved.")
+
+
+@mcp_group.command("revoke")
+@click.argument("config_path", type=click.Path(path_type=Path), required=False)
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder containing .maverick/mcp.json (defaults to current directory).",
+)
+def mcp_revoke_cmd(config_path: Path | None, workspace: Path | None) -> None:
+    """Remove a stored approval or decline for a project .maverick/mcp.json."""
+    ws = (workspace or Path.cwd()).resolve()
+    target = (config_path or project_mcp_config_path(ws)).resolve()
+    removed = revoke_project_approval(target)
+    if removed:
+        click.echo(f"Revoked approval for: {target}")
+    else:
+        click.echo(f"No stored approval found for: {target}")
 
 
 if __name__ == "__main__":

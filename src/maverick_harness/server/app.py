@@ -5,7 +5,7 @@ import os
 import secrets
 import sys
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -49,6 +49,12 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
+from maverick_harness.mcp.approval import (
+    ApprovalState,
+    approval_state,
+    build_project_approval_summary,
+    record_project_approval,
+)
 from maverick_harness.mcp.config import (
     format_mcp_config_warnings,
     resolve_mcp_config,
@@ -215,6 +221,10 @@ class ApprovalDecisionRequest(BaseModel):
     decision: Literal["allow", "allow_session", "deny"]
 
 
+class ProjectMcpApprovalRequest(BaseModel):
+    decision: Literal["approve", "decline"]
+
+
 class RevertRequest(BaseModel):
     force: bool = False
 
@@ -300,6 +310,7 @@ class SessionInfo(BaseModel):
     checkpoints: list[int] = []
     queued_prompts: list[dict[str, str]] = []
     mcp_servers: list[dict[str, Any]] = []
+    project_mcp_approval: dict[str, Any] | None = None
 
 
 @dataclass
@@ -377,6 +388,17 @@ class _ManagedSession:
         )
 
     def to_info(self, *, stripped_parts: int = 0) -> SessionInfo:
+        project_approval_info: dict[str, Any] | None = None
+        if (
+            self.mcp_session is not None
+            and self.mcp_session.has_pending_project_approval
+            and self.mcp_session.project_config_path is not None
+            and self.mcp_session.project_config_path.is_file()
+        ):
+            project_approval_info = build_project_approval_summary(
+                self.mcp_session.project_config_path,
+                self.workspace_root,
+            ).to_dict()
         return SessionInfo(
             session_id=self.session_id,
             title=self.title,
@@ -405,6 +427,7 @@ class _ManagedSession:
                 if self.mcp_session is not None
                 else []
             ),
+            project_mcp_approval=project_approval_info,
         )
 
 
@@ -430,6 +453,7 @@ def create_app(
     acquire_db_lock: bool = True,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
+    mcp_client_overrides: Mapping[str, Any] | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     sessions: dict[str, _ManagedSession] = {}
@@ -769,11 +793,21 @@ def create_app(
             mcp_enabled=mcp_enabled,
         )
         _emit_mcp_warnings(mcp_cfg)
+        proj_approval: ApprovalState | None = (
+            approval_state(mcp_cfg.project_config_path, session_root)
+            if (
+                mcp_cfg.project_config_path is not None
+                and mcp_cfg.project_config_path.is_file()
+            )
+            else None
+        )
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,
             approver=approver_cb,
-            allow_project_servers=False,
+            project_approval=proj_approval,
+            interactive_project_approval=True,
+            client_overrides=mcp_client_overrides,
         )
         await mcp_session.connect()
         try:
@@ -1057,11 +1091,21 @@ def create_app(
             mcp_enabled=mcp_enabled,
         )
         _emit_mcp_warnings(mcp_cfg)
+        proj_approval: ApprovalState | None = (
+            approval_state(mcp_cfg.project_config_path, session_root)
+            if (
+                mcp_cfg.project_config_path is not None
+                and mcp_cfg.project_config_path.is_file()
+            )
+            else None
+        )
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,
             approver=approver_cb,
-            allow_project_servers=False,
+            project_approval=proj_approval,
+            interactive_project_approval=True,
+            client_overrides=mcp_client_overrides,
         )
         await mcp_session.connect()
         try:
@@ -1635,6 +1679,74 @@ def create_app(
         sess.status = "idle"
         _persist_session(sess)
         await _record_checkpoint(sess, 0)
+        return sess.to_info()
+
+    @app.post(
+        "/api/sessions/{session_id}/mcp/project-approval",
+        response_model=SessionInfo,
+    )
+    async def resolve_project_mcp_approval(
+        session_id: str, req: ProjectMcpApprovalRequest
+    ) -> SessionInfo:
+        sess = await _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot change project MCP approval while a turn is running.",
+            )
+        if sess.mcp_session is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No MCP session available for this session.",
+            )
+        proj_path = sess.mcp_session.project_config_path
+        if proj_path is None or not proj_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="No project MCP config found for this session.",
+            )
+        if req.decision == "decline":
+            record_project_approval(proj_path, sess.workspace_root, "declined")
+            sess.mcp_session.decline_pending_project_servers()
+            return sess.to_info()
+
+        record_project_approval(proj_path, sess.workspace_root, "approved")
+        pending = sess.mcp_session.pending_project_entries
+        if not pending:
+            reloaded = resolve_mcp_config(
+                workspace_root=sess.workspace_root,
+                mcp_config_path=mcp_config_path,
+                mcp_enabled=mcp_enabled,
+            )
+            pending = reloaded.ready_project_servers
+        await sess.mcp_session.add_entries(pending)
+
+        old_agent = sess.runner.agent
+        saved_history = list(old_agent.message_history)
+        new_sandbox = _make_sandbox(sess.sandbox_type, sess.workspace_root)
+        new_approver = _make_async_approver([sess])
+        sess.mcp_session.set_policy(old_agent.policy)
+        sess.mcp_session.set_approver(new_approver)
+        try:
+            new_agent = _build_session_agent(
+                old_agent.agent_name,
+                model_spec=old_agent.model_spec,
+                max_steps_override=sess.max_steps_override,
+                policy=old_agent.policy,
+                approver=new_approver,
+                sandbox=new_sandbox,
+                workspace_root=sess.workspace_root,
+                autonomous=False,
+                mcp_session=sess.mcp_session,
+            )
+        except (ValueError, RuntimeError) as e:
+            new_sandbox.close()
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        new_agent.message_history = saved_history
+        new_agent.trace_summaries = old_agent.trace_summaries
+        new_agent.summarizer = old_agent.summarizer or default_summarizer
+        sess.runner.agent = new_agent
+        old_agent.close()
         return sess.to_info()
 
     @app.post("/api/sessions/{session_id}/approvals/{call_id}")
