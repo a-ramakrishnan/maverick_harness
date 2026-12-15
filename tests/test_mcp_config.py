@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
+import pytest
+
+from maverick_harness.agent.factory import default_user_env_path
 from maverick_harness.mcp.config import (
     DEFAULT_MCP_TIMEOUT,
     config_file_sha256,
@@ -326,3 +331,223 @@ def test_explicit_config_path_and_sha256(tmp_path: Path) -> None:
     assert [s.name for s in res.ready_servers] == ["from_explicit"]
     assert res.ready_servers[0].source == "explicit"
     assert len(config_file_sha256(explicit)) == 64
+
+
+def test_80_invalid_server_names_are_skipped() -> None:
+    _write_json(
+        default_user_mcp_config_path(),
+        {
+            "mcpServers": {
+                "my server": {"url": "https://a.example.com/mcp"},
+                "a.b": {"url": "https://b.example.com/mcp"},
+                "x" * 33: {"url": "https://c.example.com/mcp"},
+                "x" * 70: {"url": "https://d.example.com/mcp"},
+                " valid": {"url": "https://e.example.com/mcp"},
+                "good_name-1": {"url": "https://ok.example.com/mcp"},
+                "a" * 32: {"url": "https://max.example.com/mcp"},
+            }
+        },
+    )
+
+    res = load_mcp_config()
+    assert res.errors == []
+    by_name = {s.name: s for s in res.servers}
+
+    for bad in ("my server", "a.b", "x" * 33, "x" * 70, " valid"):
+        assert by_name[bad].status == "skipped"
+        assert "server name" in by_name[bad].reason.lower()
+
+    assert by_name["good_name-1"].status == "ready"
+    assert by_name["a" * 32].status == "ready"
+
+
+def test_81_secrets_not_leaked_in_repr_or_skip_reasons() -> None:
+    secret_tok = "sk-super-secret-token-987654"
+    secret_env = "env-secret-value-54321"
+    secret_url_key = "url-secret-key-112233"
+
+    _write_json(
+        default_user_mcp_config_path(),
+        {
+            "mcpServers": {
+                "ok_http": {
+                    "url": "https://mcp.example.com/mcp?key=${URL_KEY}",
+                    "headers": {"Authorization": "Bearer ${API_TOK}"},
+                },
+                "ok_stdio": {
+                    "command": sys.executable,
+                    "env": {"MY_SECRET": "${ENV_SEC}"},
+                },
+                "bad_url": {
+                    "url": "ftp://mcp.example.com/${URL_KEY}",
+                },
+                "bad_cmd": {
+                    "command": "missing-bin-${API_TOK}",
+                },
+            }
+        },
+    )
+
+    res = load_mcp_config(
+        env={
+            "API_TOK": secret_tok,
+            "ENV_SEC": secret_env,
+            "URL_KEY": secret_url_key,
+        }
+    )
+    by_name = {s.name: s for s in res.servers}
+
+    # repr() must not expose env, headers, or url secrets
+    for entry in (by_name["ok_http"], by_name["ok_stdio"]):
+        assert entry.status == "ready"
+        rendered = repr(entry)
+        assert secret_tok not in rendered
+        assert secret_env not in rendered
+        assert secret_url_key not in rendered
+
+    # Skip reasons and safe_summary() must use raw unexpanded command / URL
+    bad_url = by_name["bad_url"]
+    assert bad_url.status == "skipped"
+    assert secret_url_key not in bad_url.reason
+    assert "${URL_KEY}" in bad_url.reason
+    assert secret_url_key not in json.dumps(bad_url.safe_summary())
+
+    bad_cmd = by_name["bad_cmd"]
+    assert bad_cmd.status == "skipped"
+    assert secret_tok not in bad_cmd.reason
+    assert "${API_TOK}" in bad_cmd.reason
+    assert secret_tok not in json.dumps(bad_cmd.safe_summary())
+
+
+def test_82_env_var_default_syntax_is_expanded() -> None:
+    _write_json(
+        default_user_mcp_config_path(),
+        {
+            "mcpServers": {
+                "default_port": {
+                    "url": "http://localhost:${PORT:-8080}/mcp",
+                    "headers": {"X-Mode": "${MODE:-dev}", "X-Opt": "${OPT:-}"},
+                },
+                "override_port": {
+                    "url": "http://localhost:${SET_PORT:-8080}/mcp",
+                },
+                "empty_uses_default": {
+                    "url": "http://localhost:${EMPTY_PORT:-9090}/mcp",
+                },
+            }
+        },
+    )
+
+    res = load_mcp_config(env={"SET_PORT": "7070", "EMPTY_PORT": ""})
+    assert res.errors == []
+    by_name = {s.name: s for s in res.servers}
+
+    assert by_name["default_port"].status == "ready"
+    assert by_name["default_port"].url == "http://localhost:8080/mcp"
+    assert by_name["default_port"].headers == {"X-Mode": "dev", "X-Opt": ""}
+
+    assert by_name["override_port"].status == "ready"
+    assert by_name["override_port"].url == "http://localhost:7070/mcp"
+
+    assert by_name["empty_uses_default"].status == "ready"
+    assert by_name["empty_uses_default"].url == "http://localhost:9090/mcp"
+
+
+def test_83_relative_command_and_cwd_resolve_against_workspace_and_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    workspace = tmp_path / "my_project"
+    (workspace / "sub").mkdir(parents=True)
+    proj_script = workspace / "server.sh"
+    proj_script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    proj_script.chmod(stat.S_IRWXU)
+
+    user_cfg = default_user_mcp_config_path()
+    user_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_script = user_cfg.parent / "user_srv.sh"
+    user_script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    user_script.chmod(stat.S_IRWXU)
+
+    _write_json(
+        user_cfg,
+        {
+            "mcpServers": {
+                "user_rel": {
+                    "command": "./user_srv.sh",
+                }
+            }
+        },
+    )
+    _write_json(
+        project_mcp_config_path(workspace),
+        {
+            "mcpServers": {
+                "proj_rel_cwd": {
+                    "command": "./server.sh",
+                    "cwd": "./sub",
+                },
+                "proj_default_cwd": {
+                    "command": "./server.sh",
+                },
+            }
+        },
+    )
+
+    res = load_mcp_config(workspace_root=workspace)
+    assert res.errors == []
+    by_name = {s.name: s for s in res.servers}
+
+    assert by_name["user_rel"].status == "ready"
+    assert by_name["user_rel"].command == str(user_script.resolve())
+    assert by_name["user_rel"].cwd == str(workspace.resolve())
+
+    assert by_name["proj_rel_cwd"].status == "ready"
+    assert by_name["proj_rel_cwd"].command == str(proj_script.resolve())
+    assert by_name["proj_rel_cwd"].cwd == str((workspace / "sub").resolve())
+
+    assert by_name["proj_default_cwd"].status == "ready"
+    assert by_name["proj_default_cwd"].command == str(proj_script.resolve())
+    assert by_name["proj_default_cwd"].cwd == str(workspace.resolve())
+
+
+def test_84_loads_keys_from_user_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.delenv("MAVERICK_TEST_MCP_TOKEN_84", raising=False)
+
+    env_file = default_user_env_path()
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text(
+        "MAVERICK_TEST_MCP_TOKEN_84=loaded-from-maverick-dotenv\n",
+        encoding="utf-8",
+    )
+    _write_json(
+        default_user_mcp_config_path(),
+        {
+            "mcpServers": {
+                "dotenv_srv": {
+                    "url": "https://api.example.com/mcp",
+                    "headers": {
+                        "Authorization": "Bearer ${MAVERICK_TEST_MCP_TOKEN_84}"
+                    },
+                }
+            }
+        },
+    )
+
+    try:
+        res = load_mcp_config(workspace_root=workspace)
+        assert res.errors == []
+        assert len(res.ready_servers) == 1
+        assert res.ready_servers[0].headers == {
+            "Authorization": "Bearer loaded-from-maverick-dotenv"
+        }
+    finally:
+        os.environ.pop("MAVERICK_TEST_MCP_TOKEN_84", None)

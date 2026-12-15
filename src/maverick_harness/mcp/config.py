@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
+from maverick_harness.agent.factory import load_harness_env
+
 DEFAULT_MCP_TIMEOUT: float = 30.0
 VALID_TRUST_VALUES: frozenset[str] = frozenset({"default", "read_only_hints"})
 VALID_HTTP_SCHEMES: frozenset[str] = frozenset({"http", "https"})
@@ -36,7 +38,8 @@ McpTransportKind = Literal["stdio", "http", "sse"]
 McpTrustMode = Literal["default", "read_only_hints"]
 McpConfigStatus = Literal["ready", "skipped"]
 
-_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
 def default_user_mcp_config_path() -> Path:
@@ -77,12 +80,12 @@ class McpServerEntry:
     # Stdio transport fields
     command: str | None = None
     args: list[str] = field(default_factory=list)
-    env: dict[str, str] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict, repr=False)
     cwd: str | None = None
 
     # HTTP / SSE transport fields
-    url: str | None = None
-    headers: dict[str, str] = field(default_factory=dict)
+    url: str | None = field(default=None, repr=False)
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
 
     # Mel-only options
     disabled: bool = False
@@ -133,19 +136,49 @@ class McpConfigLoadResult:
 
 
 def _expand_env_vars(text: str, env_map: Mapping[str, str]) -> tuple[str, list[str]]:
-    """Expand ``${VAR}`` references in text; returns (expanded, missing_var_names)."""
+    """Expand ``${VAR}`` and ``${VAR:-default}`` references; returns (expanded, missing)."""
     missing: list[str] = []
 
     def _replace(match: re.Match[str]) -> str:
         var_name = match.group(1)
+        default_val = match.group(2)
         val = env_map.get(var_name)
         if val is None or val == "":
+            if default_val is not None:
+                return default_val
             if var_name not in missing:
                 missing.append(var_name)
             return match.group(0)
         return val
 
     return _ENV_VAR_RE.sub(_replace, text), missing
+
+
+def _is_path_command(command: str) -> bool:
+    """Return True if ``command`` looks like a filesystem path rather than a bare binary name."""
+    return (
+        "/" in command
+        or os.sep in command
+        or "\\" in command
+        or command.startswith("~")
+    )
+
+
+def _resolve_base_dir(
+    *,
+    source: McpServerSource,
+    source_path: Path | None,
+    workspace_root: Path | None,
+) -> Path | None:
+    if source == "project":
+        if workspace_root is not None:
+            return workspace_root.resolve()
+        return source_path.parent.resolve() if source_path is not None else None
+    if source in ("user", "explicit"):
+        if source_path is not None:
+            return source_path.parent.resolve()
+        return workspace_root.resolve() if workspace_root is not None else None
+    return workspace_root.resolve() if workspace_root is not None else None
 
 
 def _command_exists(command: str) -> bool:
@@ -194,18 +227,26 @@ def parse_mcp_server_entry(
     *,
     source: McpServerSource = "user",
     source_path: Path | None = None,
+    workspace_root: Path | None = None,
     env: Mapping[str, str] | None = None,
     check_command_exists: bool = True,
 ) -> McpServerEntry:
     """Validate and expand one server entry from ``mcpServers``."""
-    clean_name = name.strip() if isinstance(name, str) else ""
-    if not clean_name:
+    if not isinstance(name, str) or not name.strip():
         return _skipped(
             str(name),
             "Server name must be a non-empty string.",
             source=source,
             source_path=source_path,
         )
+    if not _SERVER_NAME_RE.match(name):
+        return _skipped(
+            name,
+            f"Invalid server name {name!r}: must match [A-Za-z0-9_-] and be 1-32 characters.",
+            source=source,
+            source_path=source_path,
+        )
+    clean_name = name
 
     if not isinstance(raw, dict):
         return _skipped(
@@ -384,7 +425,8 @@ def parse_mcp_server_entry(
                 if v not in missing_vars:
                     missing_vars.append(v)
 
-        cmd_expanded, m = _expand_env_vars(raw_cmd.strip(), env_map)
+        raw_cmd_stripped = raw_cmd.strip()
+        cmd_expanded, m = _expand_env_vars(raw_cmd_stripped, env_map)
         _collect_missing(m)
 
         expanded_args: list[str] = []
@@ -417,10 +459,31 @@ def parse_mcp_server_entry(
                 timeout=timeout,
             )
 
-        if check_command_exists and not _command_exists(cmd_expanded):
+        base_dir = _resolve_base_dir(
+            source=source,
+            source_path=source_path,
+            workspace_root=workspace_root,
+        )
+        resolved_command = cmd_expanded
+        if _is_path_command(cmd_expanded):
+            cmd_path = Path(os.path.expanduser(cmd_expanded))
+            if not cmd_path.is_absolute() and base_dir is not None:
+                cmd_path = (base_dir / cmd_path).resolve()
+            resolved_command = str(cmd_path)
+
+        resolved_cwd: str | None = None
+        if expanded_cwd is not None:
+            cwd_path = Path(os.path.expanduser(expanded_cwd))
+            if not cwd_path.is_absolute() and base_dir is not None:
+                cwd_path = (base_dir / cwd_path).resolve()
+            resolved_cwd = str(cwd_path)
+        elif workspace_root is not None:
+            resolved_cwd = str(workspace_root.resolve())
+
+        if check_command_exists and not _command_exists(resolved_command):
             return _skipped(
                 clean_name,
-                f"Command '{cmd_expanded}' not found on PATH.",
+                f"Command '{raw_cmd_stripped}' not found on PATH.",
                 source=source,
                 source_path=source_path,
                 transport="stdio",
@@ -436,10 +499,10 @@ def parse_mcp_server_entry(
             source=source,
             source_path=source_path,
             transport="stdio",
-            command=cmd_expanded,
+            command=resolved_command,
             args=expanded_args,
             env=expanded_env,
-            cwd=expanded_cwd,
+            cwd=resolved_cwd,
             disabled=False,
             tools=tools,
             read_only=raw_read_only,
@@ -497,7 +560,8 @@ def parse_mcp_server_entry(
         )
 
     missing_vars = []
-    url_expanded, m_url = _expand_env_vars(raw_url.strip(), env_map)
+    raw_url_stripped = raw_url.strip()
+    url_expanded, m_url = _expand_env_vars(raw_url_stripped, env_map)
     for v in m_url:
         if v not in missing_vars:
             missing_vars.append(v)
@@ -527,7 +591,7 @@ def parse_mcp_server_entry(
     if parsed_url.scheme.lower() not in VALID_HTTP_SCHEMES or not parsed_url.netloc:
         return _skipped(
             clean_name,
-            f"Invalid MCP server URL {url_expanded!r}; must use http:// or https://.",
+            f"Invalid MCP server URL {raw_url_stripped!r}; must use http:// or https://.",
             source=source,
             source_path=source_path,
             transport="http",
@@ -563,6 +627,7 @@ def _read_config_file(
     path: Path,
     *,
     source: McpServerSource,
+    workspace_root: Path | None,
     env: Mapping[str, str],
     check_command_exists: bool,
     missing_is_error: bool = False,
@@ -626,6 +691,7 @@ def _read_config_file(
                 srv_raw,
                 source=source,
                 source_path=path,
+                workspace_root=workspace_root,
                 env=env,
                 check_command_exists=check_command_exists,
             )
@@ -648,7 +714,11 @@ def load_mcp_config(
       ``<workspace_root>/.maverick/mcp.json``; a project server with the same name
       replaces the user server.
     """
-    env_map: Mapping[str, str] = env if env is not None else os.environ
+    if env is None:
+        load_harness_env()
+        env_map: Mapping[str, str] = os.environ
+    else:
+        env_map = env
     result = McpConfigLoadResult()
     merged: dict[str, McpServerEntry] = {}
 
@@ -658,6 +728,7 @@ def load_mcp_config(
         entries, err = _read_config_file(
             resolved,
             source="explicit",
+            workspace_root=workspace_root,
             env=env_map,
             check_command_exists=check_command_exists,
             missing_is_error=True,
@@ -678,6 +749,7 @@ def load_mcp_config(
     user_entries, user_err = _read_config_file(
         user_path,
         source="user",
+        workspace_root=workspace_root,
         env=env_map,
         check_command_exists=check_command_exists,
         missing_is_error=False,
@@ -699,6 +771,7 @@ def load_mcp_config(
             proj_entries, proj_err = _read_config_file(
                 proj_path,
                 source="project",
+                workspace_root=workspace_root,
                 env=env_map,
                 check_command_exists=check_command_exists,
                 missing_is_error=False,
