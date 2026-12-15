@@ -209,6 +209,64 @@ def test_hard_denies_still_beat_hard_floors_and_full_access(tmp_path: Path) -> N
     )
 
 
+def test_worktree_under_dot_maverick_does_not_misfire_floors_for_absolute_paths(
+    tmp_path: Path,
+) -> None:
+    """F13: workspaces under ~/.maverick/worktrees/<sid> must not misfire on normal paths."""
+    ws = tmp_path / ".maverick" / "worktrees" / "sess1"
+    (ws / "src").mkdir(parents=True)
+    (ws / ".maverick").mkdir(parents=True)
+    (ws / ".maverick" / "mcp.json").write_text("{}", encoding="utf-8")
+    link = ws / "sneaky.json"
+    link.symlink_to(ws / ".maverick" / "mcp.json")
+
+    policy = PermissionPolicy(mode="full_access", workspace_root=ws)
+
+    # Normal relative & absolute writes inside the worktree must NOT hit a floor
+    assert (
+        policy.evaluate("write_file", {"path": "src/app.py", "content": "x = 1"})[0]
+        is Decision.ALLOW
+    )
+    assert (
+        policy.evaluate(
+            "write_file", {"path": str(ws / "src" / "app.py"), "content": "x = 1"}
+        )[0]
+        is Decision.ALLOW
+    )
+    assert (
+        policy.evaluate("run_bash", {"command": f"cd {ws} && pytest -q"})[0]
+        is Decision.ALLOW
+    )
+    assert (
+        policy.evaluate("run_bash", {"command": f"cat {ws}/src/app.py"})[0]
+        is Decision.ALLOW
+    )
+
+    # Protected targets INSIDE the worktree (absolute, relative, symlink) STILL ask
+    for protected in (
+        str(ws / ".maverick" / "mcp.json"),
+        str(ws / "AGENTS.md"),
+        str(ws / ".git" / "hooks" / "pre-commit"),
+        str(ws / "sneaky.json"),
+        str(tmp_path / ".maverick" / "mcp.json"),  # outside worktree
+    ):
+        assert (
+            policy.evaluate("write_file", {"path": protected, "content": "x"})[0]
+            is Decision.ASK
+        ), f"Expected '{protected}' to hit hard floor"
+
+    # Shell commands touching protected dirs inside/outside the worktree STILL ask
+    for cmd in (
+        f"cat x > {ws}/.maverick/mcp.json",
+        f"cp a {ws}/.git/hooks/pre-commit",
+        f"cat {tmp_path}/.maverick/mcp.json",
+        f"cat {ws}_other/foo",
+    ):
+        assert policy.evaluate("run_bash", {"command": cmd})[0] is Decision.ASK, (
+            f"Expected command '{cmd}' to hit hard floor"
+        )
+
+
 # ---------------------------------------------------------------------------
 # 3. Precedence order & registry always_ask flag
 # ---------------------------------------------------------------------------

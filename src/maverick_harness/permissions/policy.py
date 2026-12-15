@@ -108,6 +108,18 @@ def _match_protected_parts(parts: tuple[str, ...], display_path: str) -> str | N
     return None
 
 
+def _workspace_variants(workspace_root: Path | None) -> tuple[Path, ...]:
+    """Return unique candidate workspace roots (raw and resolved), longest path first."""
+    if workspace_root is None:
+        return ()
+    variants: list[Path] = []
+    for candidate in (workspace_root.resolve(), workspace_root):
+        if candidate not in variants:
+            variants.append(candidate)
+    variants.sort(key=lambda p: len(p.as_posix()), reverse=True)
+    return tuple(variants)
+
+
 def _check_write_path_hard_floor(
     raw_path: str, workspace_root: Path | None
 ) -> str | None:
@@ -115,11 +127,23 @@ def _check_write_path_hard_floor(
     if not cleaned:
         return None
 
+    ws_variants = _workspace_variants(workspace_root)
+
     # 1. Check normalized path as written (catches ./ and .. tricks before filesystem resolution).
+    #    If the path is absolute and inside the workspace (e.g. a worktree under
+    #    ~/.maverick/worktrees/<sid>/), inspect only the part inside the workspace.
     posix_str = cleaned.replace("\\", "/")
     norm = os.path.normpath(posix_str)
+    norm_pure = PurePosixPath(norm)
+    norm_to_check = norm_pure
+    if norm_pure.is_absolute() and ws_variants:
+        for ws in ws_variants:
+            ws_pure = PurePosixPath(os.path.normpath(ws.as_posix()))
+            if norm_pure == ws_pure or norm_pure.is_relative_to(ws_pure):
+                norm_to_check = norm_pure.relative_to(ws_pure)
+                break
     norm_parts = tuple(
-        part for part in PurePosixPath(norm).parts if part not in {"", ".", "/"}
+        part for part in norm_to_check.parts if part not in {"", ".", "/"}
     )
     reason = _match_protected_parts(norm_parts, cleaned)
     if reason is not None:
@@ -145,6 +169,28 @@ def _check_write_path_hard_floor(
     return None
 
 
+def _strip_workspace_prefix_from_command(
+    command: str, workspace_root: Path | None
+) -> str:
+    """Replace occurrences of workspace_root in a shell command with '.' before floor matching."""
+    ws_variants = _workspace_variants(workspace_root)
+    if not ws_variants:
+        return command
+    scrubbed = command
+    for ws in ws_variants:
+        ws_str = ws.as_posix().rstrip("/")
+        if not ws_str:
+            continue
+        # Only match the workspace path at a path/shell boundary so a sibling
+        # directory like <ws>_other doesn't get stripped.
+        scrubbed = re.sub(
+            re.escape(ws_str) + r"(?=$|[/\\\s'\"`;|&<>])",
+            ".",
+            scrubbed,
+        )
+    return scrubbed
+
+
 def check_hard_floor(
     tool_name: str,
     args: dict[str, Any],
@@ -162,7 +208,9 @@ def check_hard_floor(
             return _check_write_path_hard_floor(path_val, workspace_root)
 
     if tool_name == "run_bash":
-        command = str(args.get("command", ""))
+        command = _strip_workspace_prefix_from_command(
+            str(args.get("command", "")), workspace_root
+        )
         for pattern, label in _BASH_HARD_FLOOR_PATTERNS:
             if pattern.search(command):
                 return label
