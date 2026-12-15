@@ -869,6 +869,49 @@ def test_readonly_agent_filters_by_read_only_hints_when_trusted(
     assert any("mutate" in w for w in warnings)
 
 
+def test_legacy_readonly_server_without_risk_or_trust_emits_no_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F18: existing read_only: true configs with no risk/trust stay warning-free."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    _, transport = make_fixture_mcp_server("legacy_ro")
+    entry = _ready_entry("legacy_ro", read_only=True)
+    policy = PermissionPolicy(mode="supervised")
+
+    async def _run() -> list[str]:
+        async with McpSession(
+            [entry],
+            policy=policy,
+            client_overrides={"legacy_ro": transport},
+        ) as mcp_sess:
+            return mcp_sess.status()[0].warnings
+
+    assert asyncio.run(_run()) == []
+
+    # mel doctor stays OK (not WARN) for a legacy read_only: true server
+    cfg_path = tmp_path / "mcp.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "fixture": {
+                        "command": sys.executable,
+                        "args": [str(STDIO_FIXTURE_SCRIPT)],
+                        "read_only": True,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    res = CliRunner().invoke(cli_main, ["doctor", "--mcp-config", str(cfg_path)])
+    assert res.exit_code == 0, res.output
+    assert "warning:" not in res.output
+    mcp_line = next(line for line in res.output.splitlines() if "MCP servers" in line)
+    assert "OK" in mcp_line and "WARN" not in mcp_line
+
+
 # ---------------------------------------------------------------------------
 # 7. Project approval summary & fingerprint invalidation
 # ---------------------------------------------------------------------------

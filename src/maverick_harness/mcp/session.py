@@ -368,26 +368,26 @@ class McpSession:
             )
 
             if conn.entry.read_only:
-                non_read_names = [
-                    t.name
-                    for t in surviving_tools
-                    if surviving_risks.get(f"{conn.entry.name}_{t.name}")
-                    is not RiskClass.READ
-                ]
-                if non_read_names:
-                    warn_msg = (
-                        f"read_only server '{conn.entry.name}' has non-read tool(s): "
-                        f"{', '.join(non_read_names)}."
-                    )
-                    logger.warning("%s", warn_msg)
-                    warnings.append(warn_msg)
-
                 has_explicit_classification = (
                     conn.entry.risk_default is not None
                     or bool(conn.entry.risk_tools)
                     or conn.entry.trust == "read_only_hints"
                 )
                 if has_explicit_classification:
+                    non_read_names = [
+                        t.name
+                        for t in surviving_tools
+                        if surviving_risks.get(f"{conn.entry.name}_{t.name}")
+                        is not RiskClass.READ
+                    ]
+                    if non_read_names:
+                        warn_msg = (
+                            f"read_only server '{conn.entry.name}' has non-read tool(s): "
+                            f"{', '.join(non_read_names)}."
+                        )
+                        logger.warning("%s", warn_msg)
+                        warnings.append(warn_msg)
+
                     ro_unprefixed = {
                         t.name
                         for t in surviving_tools

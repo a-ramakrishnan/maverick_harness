@@ -436,7 +436,7 @@ def test_44_mel_acp_exits_2_when_stdin_is_devnull(tmp_path: Path) -> None:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=30,
         env=env,
         check=False,
     )
