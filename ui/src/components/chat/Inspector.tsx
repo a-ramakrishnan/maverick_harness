@@ -1,7 +1,7 @@
-import { Check, FileDiff, FolderGit2, Minus, Pin, SlidersHorizontal } from "lucide-react";
+import { Check, FileDiff, FolderGit2, Minus, Pin, Plug, SlidersHorizontal } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
-import { workspaceContext } from "@/api/client";
+import { workspaceContext, type McpServerStatus, type Sandbox } from "@/api/client";
 import { ChangesPanel } from "@/components/chat/ChangesPanel";
 import { BarList } from "@/components/common/BarList";
 import { Tag } from "@/components/common/Tag";
@@ -40,12 +40,16 @@ export function Inspector({
   refreshKey,
   pins,
   usage,
+  mcpServers = [],
+  sandbox = "local",
   onCommentLine,
 }: {
   sessionId: string;
   refreshKey: number;
   pins: string[];
   usage: Usage;
+  mcpServers?: McpServerStatus[] | undefined;
+  sandbox?: Sandbox | undefined;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
   const [tab, setTab] = useState<"details" | "changes">("details");
@@ -159,6 +163,55 @@ export function Inspector({
               <p className="text-xs text-muted-foreground">
                 The engine did not report a workspace.
               </p>
+            )}
+          </Panel>
+
+          <Panel title="MCP Servers" count={mcpServers.length}>
+            {mcpServers.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No MCP servers configured.</p>
+            ) : (
+              <ul className="space-y-2">
+                {mcpServers.map((srv) => (
+                  <li
+                    key={srv.name}
+                    className="space-y-1 rounded-md border border-border/60 bg-card/50 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <Plug className="size-3 shrink-0 text-muted-foreground" />
+                      <span className="truncate font-mono text-[11px] font-medium">{srv.name}</span>
+                      <Tag
+                        className="ml-auto"
+                        tone={
+                          srv.state === "connected"
+                            ? "success"
+                            : srv.state === "failed"
+                              ? "danger"
+                              : "neutral"
+                        }
+                      >
+                        {srv.state === "connected"
+                          ? `${srv.tool_count} ${srv.tool_count === 1 ? "tool" : "tools"}`
+                          : srv.state}
+                      </Tag>
+                    </div>
+                    {srv.reason && (
+                      <p className="break-words text-[11px] leading-snug text-muted-foreground">
+                        {srv.reason}
+                      </p>
+                    )}
+                    {sandbox === "docker" && srv.runs_on_host && (
+                      <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                        Runs on this machine
+                      </p>
+                    )}
+                    {srv.dropped_tools && srv.dropped_tools.length > 0 && (
+                      <p className="break-words text-[10px] text-muted-foreground">
+                        Dropped: {srv.dropped_tools.join("; ")}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
             )}
           </Panel>
 

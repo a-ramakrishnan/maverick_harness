@@ -228,6 +228,8 @@ function ChatView() {
             refreshKey={session.turns * 1000 + events.length}
             pins={pins}
             usage={usage}
+            mcpServers={session.mcp_servers ?? []}
+            sandbox={session.sandbox}
             onCommentLine={commentOnLine}
           />
         )}

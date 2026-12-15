@@ -500,7 +500,7 @@ def test_43_acp_no_api_keys_notice_sent_once(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     monkeypatch.setattr(
         "maverick_harness.acp.server.run_acp_stdio", _fake_run_acp_stdio
@@ -607,7 +607,7 @@ def test_45_permission_label_includes_relative_script_path(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     asyncio.run(_run())
     always_opt = next(o for o in seen_options if o.option_id == "allow_always")

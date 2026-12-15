@@ -1,10 +1,11 @@
 import asyncio
+import inspect
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -21,7 +22,9 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
-from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.mcp.config import resolve_mcp_config
+from maverick_harness.mcp.session import McpSession
+from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -42,6 +45,8 @@ class SwarmTask(BaseModel):
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
     trace_summaries: bool = False
+    permission_mode: PermissionMode | None = None
+    auto_approve: bool | None = None
 
     @field_validator("id")
     @classmethod
@@ -142,6 +147,9 @@ class SwarmRunner:
         workspace_root: Path | None = None,
         traces_dir: Path | None = None,
         agent_factory: AgentFactory | None = None,
+        mcp_config_path: Path | None = None,
+        mcp_enabled: bool = True,
+        mcp_client_overrides: Mapping[str, Any] | None = None,
     ) -> None:
         self.default_model = default_model
         self.max_concurrency = max(1, max_concurrency)
@@ -157,9 +165,33 @@ class SwarmRunner:
         self.docker_image = docker_image
         self.workspace_root = (workspace_root or Path.cwd()).resolve()
         self.traces_dir = traces_dir
+        self.mcp_config_path = mcp_config_path
+        self.mcp_enabled = mcp_enabled
+        self.mcp_client_overrides = dict(mcp_client_overrides or {})
+        self._custom_agent_factory = agent_factory
         self._agent_factory = agent_factory or self._default_agent_factory
 
-    def _default_agent_factory(self, task: SwarmTask) -> CodingAgent:
+    def _task_policy(self, task: SwarmTask) -> PermissionPolicy:
+        if task.permission_mode is not None:
+            return PermissionPolicy(
+                mode=task.permission_mode,
+                container_mode=self.container_mode,
+            )
+        effective_auto = (
+            task.auto_approve if task.auto_approve is not None else self.auto_approve
+        )
+        return PermissionPolicy(
+            auto_approve=effective_auto,
+            container_mode=self.container_mode,
+        )
+
+    def _default_agent_factory(
+        self,
+        task: SwarmTask,
+        *,
+        policy: PermissionPolicy | None = None,
+        mcp_session: McpSession | None = None,
+    ) -> CodingAgent:
         sandbox: SandboxBackend = (
             DockerSandbox(workspace_root=self.workspace_root, image=self.docker_image)
             if self.sandbox_type == "docker"
@@ -168,10 +200,7 @@ class SwarmRunner:
                 allow_outside_workspace=self.container_mode,
             )
         )
-        policy = PermissionPolicy(
-            auto_approve=self.auto_approve,
-            container_mode=self.container_mode,
-        )
+        effective_policy = policy if policy is not None else self._task_policy(task)
         effective_steps = (
             task.max_steps if task.max_steps is not None else self.max_steps_override
         )
@@ -180,13 +209,25 @@ class SwarmRunner:
             model_spec=task.model_spec or self.default_model,
             read_only_override=self.read_only,
             max_steps_override=effective_steps,
-            policy=policy,
+            policy=effective_policy,
             approver=None,
             sandbox=sandbox,
             workspace_root=self.workspace_root,
             autonomous=True,
             summarizer=self.summarizer_override,
             trace_summaries=task.trace_summaries or self.trace_summaries_override,
+            mcp_session=mcp_session,
+        )
+
+    def _custom_factory_accepts_mcp_session(self) -> bool:
+        if self._custom_agent_factory is None:
+            return False
+        try:
+            params = inspect.signature(self._custom_agent_factory).parameters
+        except (TypeError, ValueError):
+            return False
+        return "mcp_session" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
 
     async def _run_one(
@@ -204,8 +245,35 @@ class SwarmRunner:
             tracer = TraceLogger(trace_file) if trace_file is not None else None
 
             agent: CodingAgent | None = None
+            mcp_session: McpSession | None = None
             try:
-                agent = self._agent_factory(task)
+                task_policy = self._task_policy(task)
+                mcp_cfg = resolve_mcp_config(
+                    workspace_root=self.workspace_root,
+                    mcp_config_path=self.mcp_config_path,
+                    mcp_enabled=self.mcp_enabled,
+                )
+                mcp_session = McpSession.from_config(
+                    mcp_cfg,
+                    policy=task_policy,
+                    approver=None,
+                    allow_project_servers=False,
+                    client_overrides=self.mcp_client_overrides,
+                )
+                await mcp_session.connect()
+                if self._custom_agent_factory is None:
+                    agent = self._default_agent_factory(
+                        task, policy=task_policy, mcp_session=mcp_session
+                    )
+                elif self._custom_factory_accepts_mcp_session():
+                    agent = cast(
+                        CodingAgent,
+                        self._custom_agent_factory(task, mcp_session=mcp_session),  # type: ignore[call-arg]
+                    )
+                    mcp_session.set_policy(agent.policy)
+                else:
+                    agent = self._custom_agent_factory(task)
+                    mcp_session.set_policy(agent.policy)
                 if self.summarizer_override is not None and agent.summarizer is None:
                     agent.summarizer = self.summarizer_override
                 if task.trace_summaries or self.trace_summaries_override:
@@ -315,6 +383,8 @@ class SwarmRunner:
                     trace_path=str(trace_file) if trace_file else None,
                 )
             finally:
+                if mcp_session is not None:
+                    await mcp_session.aclose()
                 if agent is not None:
                     agent.close()
 

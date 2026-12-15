@@ -150,7 +150,7 @@ def test_acp_prompt_streams_updates_and_edit_diff(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     init_resp, prompt_resp, updates = asyncio.run(_run())
     assert init_resp.protocol_version == 1
@@ -234,7 +234,7 @@ def test_acp_cancel_stops_running_turn_cleanly(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     resp = asyncio.run(_run())
     assert resp.stop_reason == "cancelled"
@@ -304,7 +304,7 @@ def test_acp_maps_rule_pinned_and_run_error(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     resp, updates = asyncio.run(_run())
     assert resp.stop_reason == "max_turn_requests"
@@ -477,7 +477,7 @@ def test_acp_denied_tools_report_failed_and_rejects_broad_cwd_and_runtime_errors
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     updates, rejected_root, rejected_home = asyncio.run(_run_denied())
     assert rejected_root is True
@@ -515,7 +515,7 @@ def test_acp_denied_tools_report_failed_and_rejects_broad_cwd_and_runtime_errors
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     rpc_err = asyncio.run(_run_crash())
     assert rpc_err is not None
@@ -560,7 +560,7 @@ def test_acp_content_filter_refusal_returns_refusal_without_body_dump(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     resp, updates = asyncio.run(_run())
     assert resp.stop_reason == "refusal"
@@ -643,7 +643,7 @@ def test_acp_permission_bridge_approve_reject_and_hard_deny(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     resp_ok, client_ok = asyncio.run(
         _run_case(
@@ -769,7 +769,7 @@ def test_acp_ignores_yes_and_auto_approve_flags(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     monkeypatch.setattr(
         "maverick_harness.acp.server.run_acp_stdio", _fake_run_acp_stdio
@@ -838,7 +838,7 @@ def test_acp_parallel_writes_match_own_call_id_and_diff(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     client = asyncio.run(_run())
     assert len(client.permission_requests) == 2
@@ -931,7 +931,7 @@ def test_acp_reports_available_models_and_commands_and_handles_slash_commands(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     sess_resp, updated_cfg, updates = asyncio.run(_run())
 
@@ -961,7 +961,7 @@ def test_acp_reports_available_models_and_commands_and_handles_slash_commands(
     cmd_updates = [u for u in updates if isinstance(u, s.AvailableCommandsUpdate)]
     assert len(cmd_updates) == 1
     cmd_names = [c.name for c in cmd_updates[0].available_commands]
-    assert cmd_names == ["compact", "clear", "status", "model", "agent"]
+    assert cmd_names == ["compact", "clear", "status", "mcp", "model", "agent"]
     for c in cmd_updates[0].available_commands:
         assert c.description == tui_desc[c.name]
 
@@ -1048,7 +1048,7 @@ def test_acp_streams_text_deltas_in_order_without_duplicating_reply(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     resp, updates = asyncio.run(_run())
     assert resp.stop_reason == "end_turn"
@@ -1116,7 +1116,7 @@ def test_acp_streams_blank_line_between_separate_model_steps(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     resp, updates = asyncio.run(_run())
     assert resp.stop_reason == "end_turn"
@@ -1272,7 +1272,7 @@ def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     client = asyncio.run(_run())
     asked_ids = [cid for cid, _opts in client.requests]
@@ -1359,7 +1359,7 @@ def test_acp_slash_model_missing_key_reports_error_and_keeps_model(
         finally:
             await client_conn.close()
             await agent_conn.close()
-            agent.close_all()
+            await agent.close_all()
 
     model_spec, updates = asyncio.run(_run())
     texts = [

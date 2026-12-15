@@ -1,9 +1,9 @@
 import json
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -318,6 +318,9 @@ class EvalRunner:
         workspace: Path | None = None,
         agent_factory: AgentFactory | None = None,
         custom_grader: CustomGrader | None = None,
+        mcp_config_path: Path | None = None,
+        mcp_enabled: bool = True,
+        mcp_client_overrides: Mapping[str, Any] | None = None,
     ) -> None:
         self.suite_name = suite_name
         self.default_model = default_model
@@ -339,6 +342,9 @@ class EvalRunner:
             workspace_root=workspace,
             traces_dir=traces_dir,
             agent_factory=agent_factory,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+            mcp_client_overrides=mcp_client_overrides,
         )
 
     async def run(self, cases: list[EvalCase]) -> EvalReport:
