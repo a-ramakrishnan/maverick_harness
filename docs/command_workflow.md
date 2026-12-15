@@ -1,6 +1,6 @@
-# Maverick Harness — Command Workflow (Function-Level Trace)
+# Mel Harness (`maverick_harness`) — Command Workflow (v0.4.0)
 
-> End-to-end execution map showing how a command travels through `maverick_harness` from CLI invocation down to every module, class, and function (**Lessons 1–8 Complete**).
+> End-to-end execution map showing how a command travels through `maverick_harness` across the Terminal UI, headless CLI, Web Control Plane (`--serve`), Zed / ACP (`mel acp`), Swarm/Evals, and MCP servers.
 
 ---
 
@@ -10,121 +10,125 @@
 sequenceDiagram
     autonumber
     actor User
-    participant CLI as cli.py<br/>main() / _run_headless() / _run_swarm_cli() / _run_eval_cli()
-    participant TUI as tui/app.py<br/>run_tui() / approve()
+    participant Entry as Entry Point<br/>cli.py / server/app.py / acp/server.py
+    participant MCP as mcp/ (config, approval, session, toolsets)
     participant Runner as harness/runner.py<br/>HarnessRunner.run_turn()
-    participant Compact as context/compaction.py<br/>maybe_compact()
-    participant Trace as harness/trace.py<br/>TraceLogger
+    participant Compact as context/compaction.py<br/>maybe_compact_with_report()
+    participant Trace as harness/trace.py<br/>TraceLogger (0600)
     participant Agent as agent/loop.py<br/>CodingAgent (_agent)
     participant Delegate as agents/delegate.py<br/>delegate_task()
-    participant Gate as permissions/gate.py<br/>wrap_tool_with_permission()
-    participant Policy as permissions/policy.py<br/>PermissionPolicy
-    participant Tools as tools/files.py & shell.py
-    participant Diag as context/diagnostics.py<br/>check_file_diagnostics()
-    participant Sandbox as sandbox/docker.py<br/>DockerSandbox
+    participant Gate as permissions/gate.py & policy.py
+    participant Tools as tools/ (files, shell) & MCPToolset
+    participant Diag as context/diagnostics.py
+    participant Sandbox as sandbox/ (local / docker)
+    participant VCS as vcs/ & store/sessions.py
 
-    User->>CLI: uv run maverick-harness --agent build --sandbox docker
-    CLI->>CLI: Build Sandbox, PermissionPolicy, build_agent_from_spec(), HarnessRunner
-    CLI->>TUI: asyncio.run(run_tui(runner, ...))
-    User->>TUI: "Fix bug in app.py" (or "!PIN -> NEVER TOUCH /etc")
-    TUI->>Runner: async for event in runner.run_turn(user_input)
-    Runner-->>TUI: yield TurnStarted(prompt, agent_name)
-    TUI->>Trace: tracer.log_event(event)
-    Runner->>Agent: async with self.agent._agent.iter(prompt, message_history, limits, usage)
+    User->>Entry: mel | mel --serve | mel acp | mel --prompt | mel --eval-file
+    Entry->>MCP: resolve_mcp_config() + approval_state_for_config()
+    opt Project .maverick/mcp.json awaiting approval (interactive)
+        MCP-->>User: Raw unexpanded summary (env var names, host/runner warnings)
+        User->>MCP: Approve / Not now / Decline -> ~/.maverick/mcp_approvals.json (0600)
+    end
+    Entry->>MCP: McpSession.connect() (parallel, collision filtering)
+    Entry->>Agent: build_agent_from_spec(..., mcp_session=mcp_session)
+    User->>Entry: Prompt (or "!PIN -> <rule>", or slash command /status, /mcp, /model, /agent, /mode, /compact)
+    Entry->>Runner: async for event in runner.run_turn(prompt)
+    Runner-->>Entry: yield TurnStarted
+    Runner->>Agent: async with self.agent._agent.iter(prompt, message_history, usage)
     Agent-->>Runner: ModelRequestNode
-    Runner->>Compact: maybe_compact(run.ctx.state.message_history, max_tokens)
-    Note over Compact: Preserves !PIN -> rules verbatim<br/>and never splits ToolCall/ToolReturn pairs
-    Compact-->>Runner: (compacted, did_compact)
+    Runner->>Compact: maybe_compact_with_report(history, max_tokens, overhead_tokens)
+    Note over Compact: Preserves !PIN -> rules, shortens tool outputs into OutputStore<br/>(recoverable via recall_output), adaptive shrinkage on tight budgets
     opt did_compact == True
-        Runner-->>TUI: yield ContextCompacted
-        TUI->>Trace: tracer.log_event(event)
+        Runner-->>Entry: yield ContextCompacted
     end
     Agent-->>Runner: CallToolsNode -> FunctionToolCallEvent(tool, args)
     Runner->>Runner: Doom-loop check (MAX_IDENTICAL_TOOL_CALLS = 3)
-    Runner-->>TUI: yield ToolCallStarted
-    TUI->>Trace: tracer.log_event(event)
-    Agent->>Gate: gated_tool(**kwargs)
-    Gate->>Policy: evaluate(tool_name, kwargs)
-    Policy-->>Gate: (ALLOW | ASK | DENY, reason)
+    Runner-->>Entry: yield ToolCallStarted
+    Agent->>Gate: evaluate(tool_name, args) -> ALLOW | ASK | DENY
     opt Decision.ASK
-        Gate->>TUI: approver(tool_name, kwargs) -> [y/N/a]
-        User->>TUI: "y" (or "a" for session auto-approve)
-        TUI-->>Gate: True
+        Gate->>Entry: approver(tool_name, args) (TUI [y/N/a], Web UI banner, or ACP request_permission)
+        User->>Entry: Allow once / Allow edits or tool / Deny
+        Entry-->>Gate: bool
     end
     alt Subagent Delegation (delegate_task)
-        Gate->>Delegate: await delegate_task(agent_name, task)
-        Delegate->>Delegate: Isolated CodingAgent.run_turn_async(task) (no recursion)
+        Gate->>Delegate: Isolated CodingAgent reusing parent McpSession (read_only servers only)
         Delegate-->>Agent: Summary (capped at 6,000 chars) + usage rollup
-    else File Tool (write_file / edit_file)
-        Gate->>Tools: write_file / edit_file -> _resolve_path() -> _is_secret_path()
+    else Built-in File Tool (read_file / write_file / edit_file / glob / grep / recall_output)
+        Gate->>Tools: workspace-confined, secret-filtered file operation
         Tools->>Diag: check_file_diagnostics(target)
-        Diag-->>Tools: "" or "SyntaxError / F821 / JSONDecodeError..."
-    else Shell Tool (run_bash)
-        Gate->>Tools: make_bash_tool().run_bash() -> clamp timeout (1..120s)
-        Tools->>Sandbox: sandbox.run(command, workdir, timeout_seconds)
-        Sandbox->>Sandbox: _ensure_started() -> _ensure_daemon_running() (asks [Y/n] if interactive)
-        Sandbox->>Sandbox: subprocess.run(["docker", "exec", ...])
-        Sandbox-->>Tools: CommandResult(exit_code, stdout, stderr, timed_out)
-        Tools->>Tools: _truncate_head_tail(output) (4k head + 11k tail)
+    else Built-in Shell Tool (run_bash)
+        Gate->>Tools: clamp timeout (1..120s) -> Sandbox.run()
+        Tools->>Sandbox: LocalSandbox or DockerSandbox (cancellable process group)
+        Sandbox-->>Tools: CommandResult -> head/tail truncation
+    else MCP Server Tool (<server>_<tool>)
+        Gate->>Tools: MCPToolset.process_tool_call -> format_mcp_tool_result() (text / JSON / binary placeholder)
     end
-    Tools-->>Agent: formatted tool output string
-    Agent-->>Runner: FunctionToolResultEvent(part=ToolReturnPart)
-    Runner-->>TUI: yield ToolCallFinished(output_preview, full_output, usage)
-    Agent-->>Runner: Final LLM text + combined RunUsage (parent + subagents)
-    Runner->>Agent: self.agent.message_history = run.result.all_messages()
-    Runner-->>TUI: yield AssistantReply(text, input/output/cache_read tokens, requests)
-    TUI->>Trace: tracer.log_event(event)
-    TUI-->>User: Rich Panel(Markdown(text), subtitle="steps • tokens")
-    User->>TUI: /exit
-    CLI->>Agent: finally: agent.close()
-    Agent->>Sandbox: self.sandbox.close() -> docker rm -f <id>
+    Tools-->>Agent: tool return string
+    Agent-->>Runner: FunctionToolResultEvent -> yield ToolCallFinished
+    Agent-->>Runner: Final reply + RunUsage + duration_ms
+    Runner->>Agent: update message_history
+    Runner-->>Entry: yield AssistantReply (or AssistantTextDelta stream in ACP)
+    Entry->>Trace: TraceLogger.log_event() (secret-redacted JSONL)
+    Entry->>VCS: Turn checkpoint (refs/mel/checkpoints/...) & SQLite SessionStore persist
+    Entry-->>User: Rich Panel / SSE Web UI card / ACP AgentMessageChunk
+    User->>Entry: Exit / delete session / shutdown
+    Entry->>MCP: await mcp_session.aclose()
+    Entry->>Agent: agent.close() -> sandbox.close()
 ```
 
 ---
 
-## Phase 1: Startup & Modes (`cli.py` Composition Root)
+## Phase 1: Startup, CLI Commands & Modes (`cli.py`)
 
-`maverick-harness` supports four mutually exclusive execution modes:
-- **Interactive TUI** (default): `uv run maverick-harness --agent build --sandbox docker`
-- **Headless Single-Turn** (`--prompt`): `uv run maverick-harness --container-mode --auto-approve --max-steps 80 --prompt "..." --trace traces/run.jsonl`
-- **Parallel Swarm** (`--swarm-file`): `uv run maverick-harness --swarm-file tasks.json --concurrency 4 --trace traces/`
-- **Graded Eval Suite** (`--eval-file`): `uv run maverick-harness --eval-file tasks/maverick_evals.json --eval-output report.json`
+`mel` (alias `maverick-harness`) provides four mutually exclusive execution modes plus utility subcommands:
 
-1. **Backend & Policy Construction (`cli.main`)**
-   - `PermissionPolicy(auto_approve=..., container_mode=...)` is the single source of truth for workspace/container guards (no global env vars). Supports custom `read_only_tools: set[str]` for non-coding domains.
-   - `DockerSandbox` (isolated `--network none`, `--memory 1g`, `--cpus 2`, `--pids-limit 256`, macOS `[Y/n]` daemon auto-start) or `LocalSandbox(allow_outside_workspace=container_mode)`.
+- **Interactive TUI** (default): `mel --agent build --sandbox docker`
+- **Web Control Plane & Embedded UI** (`--serve`): `mel --serve` (binds `127.0.0.1:8420`, opens `#token=...` URL; `--no-browser`, `--port`, `--allow-api-auto-approve`)
+- **Headless Single-Turn** (`--prompt`): `mel --prompt "..." --auto-approve --yes`
+- **Parallel Swarm** (`--swarm-file`): `mel --swarm-file tasks.json --concurrency 4`
+- **Graded Eval Suite** (`--eval-file`): `mel --eval-file tasks/maverick_evals.json` or `mel --eval-file tasks/mcp_evals.json --mcp-config tasks/mcp_eval_servers.json`
+- **Editor ACP stdio agent**: `mel acp [--model ...] [--sandbox local|docker] [--mcp-config ... | --no-mcp]`
+- **MCP project approval management**: `mel mcp status`, `mel mcp approve`, `mel mcp revoke`
+- **Onboarding, diagnostics & replay**: `mel init`, `mel doctor`, `mel replay --last [--show-summaries | --diff-summaries]`
 
-2. **Agent Construction (`agents/delegate.py` -> `build_agent_from_spec` -> `CodingAgent`)**
-   - Resolves `AgentSpec` from `BUILTIN_AGENTS` (`build`, `plan`, `explore`, `reviewer`) or a custom domain catalog.
-   - Wires `delegate_task` only when `spec.can_delegate` and not read-only (blocks recursion & mutating subagents by default).
-   - **Model routing (`agent/factory.py` -> `create_model`)**: routes `openai:` to `OpenAIResponsesModel` (default `openai:gpt-6.1-terra`) and `openrouter:` to `OpenRouterModel`.
-   - **System prompt (`agent/prompts.py`)**: environment snapshot + `load_project_memory` (`MAVERICK.md`/`AGENTS.md`/`CLAUDE.md`) + progressive-disclosure skills catalog (`.maverick/skills/*/SKILL.md`) + role & subagent catalog.
-   - **Tools (`tools/registry.py`)**: `make_file_tools(allow_outside_workspace=policy.container_mode)`, `load_skill`, and `make_bash_tool(sandbox)`, all wrapped with sync/async `wrap_tool_with_permission`.
+### Composition & Policy Setup
+1. **Model resolution (`agent/factory.py`)**: Resolves explicit `--model`, cloud keys in `~/.maverick/.env` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`), or local Ollama/LM Studio models. Supports live mid-session switching (`/model`) with portable history sanitization (`agent/pydantic_adapter.py`).
+2. **Permission policy (`permissions/policy.py`)**: Three session modes — `supervised` (default), `auto_edits`, and `full_access` — plus hard-deny patterns (never bypassed) and per-tool `allowed_tools` (so "Allow always" on an MCP tool never escalates to full access).
+3. **MCP lifecycle (`mcp/`)**:
+   - `resolve_mcp_config()` loads `~/.maverick/mcp.json` + `<workspace>/.maverick/mcp.json` (or only `--mcp-config PATH`; disabled by `--no-mcp`), expanding `${VAR}` / `${VAR:-default}` from `~/.maverick/.env` + `os.environ` without mutating `os.environ`.
+   - `approval_state_for_config()` hashes the exact parsed config bytes plus any referenced workspace scripts (relative to entry `cwd`, then `workspace_root`) against `~/.maverick/mcp_approvals.json` (`0600`). Unapproved project configs fall back to any same-name user server and never start unattended; interactive UIs prompt with a raw unexpanded summary and verify the displayed fingerprint inside the store lock.
+   - `McpSession` connects ready servers in parallel once per session, filters collisions against built-in tools and earlier servers, survives `/agent` and `/model` switches, shares `read_only` connections with subagents, and closes cleanly via `aclose()`.
+4. **Agent construction (`agents/delegate.py` -> `CodingAgent`)**:
+   - Resolves `AgentSpec` (`build`, `plan`, `explore`, `reviewer`).
+   - Builds system prompt (`agent/prompts.py`) with environment snapshot, project memory (`MAVERICK.md`/`AGENTS.md`/`CLAUDE.md`), progressive-disclosure skills (`.maverick/skills/*/SKILL.md`), and subagent catalog.
+   - Measures system prompt + built-in tool + connected MCP tool schema overhead (`measured_overhead_tokens()`) for accurate compaction triggers.
 
 ---
 
-## Phase 2: Turn Execution, Compaction, Delegation & Tracing
+## Phase 2: Turn Execution, Compaction, Queue/Steer & Persistence
 
-1. **Turn Lifecycle (`harness/runner.py` -> `HarnessRunner.run_turn`)**
-   - Emits `TurnStarted(prompt, agent_name)` first so every JSONL trace is self-contained for replay and eval promotion.
-   - Runs `self.agent._agent.iter(..., usage=run_usage)` under a single-flight `asyncio.Lock` and rolls up parent + subagent usage (`input_tokens`, `output_tokens`, `cache_read_tokens`, `requests`) on `ToolCallFinished`, `AssistantReply`, and `RunError`.
-   - **Mid-turn compaction (`context/compaction.py`)**: runs on `ModelRequestNode`, preserves `!PIN -> <rule>` lines verbatim across multiple rounds, and aligns splits on `ModelResponse` boundaries.
-   - **Doom-loop guard**: aborts cleanly with `RunError` after 3 identical consecutive `(tool_name, args)` calls.
-   - **Delegation trace fidelity**: `ToolCallFinished.full_output` records the complete (6,000-char capped) `delegate_task` result while keeping regular tool logs compact at 200-char previews.
-
-2. **Parallel Swarm & Evals (`harness/swarm.py`, `evals/runner.py`, `evals/replay.py`)**
-   - `SwarmRunner`: bounded `asyncio.Semaphore` concurrency, per-task fault isolation & JSONL traces, safe unique ID validation, and full usage aggregation (including `cache_read_tokens`).
-   - `EvalRunner` + `grade_case`: declarative checks (`worker_ok`, `must_contain`, `must_not_contain`, `regex_match`, `expected_files`, `verify_command` with 60s timeout) + pluggable `custom_grader`.
-   - `evals/replay.py`: `classify_error_message` (shared with Harbor), `analyze_trace`, `replay_trace` (missing-tool check, `LocalSandbox` mutation guard, offline `delegate_task` stubbing, `finally:` model/tool restoration), and `trace_to_eval_case`.
+1. **Turn Lifecycle (`harness/runner.py` -> `HarnessRunner.run_turn`)**:
+   - Emits `TurnStarted`, streams `AssistantTextDelta` (ACP), tool events (`ToolCallStarted`, `ToolCallFinished`), `RulePinned`, `ContextCompacted`, and `AssistantReply`/`RunError` with `duration_ms` and cumulative turn token/request usage.
+   - **Adaptive compaction (`context/compaction.py`)**: Shortens large tool outputs into `OutputStore` (recoverable via `recall_output`), preserves `!PIN ->` rules verbatim, optionally summarizes with a cheap model (`agent/summarizer.py`), and adaptively shrinks kept tool outputs (`4000 → 2000 → 1200` chars) to prevent per-step compaction loops.
+   - **Cancellation & repair**: `SandboxBackend.cancel_running()` terminates active command process groups; `repair_dangling_tool_calls()` injects synthetic cancelled results so the next turn never hits orphaned tool calls.
+2. **Control Plane Server (`server/app.py`, `store/sessions.py`, `vcs/`)**:
+   - Loopback-only Host check, exact CORS origins, Bearer auth on `/api/*`, exclusive DB lock on `~/.maverick/sessions.db` (`0600`).
+   - Supports per-session `git worktree` isolation (`vcs/worktree.py`), hidden turn checkpoints & rollback (`vcs/checkpoints.py`), unified diffs (`vcs/diffs.py`), confirmed commit/push/PR drafting (`vcs/git_pr.py`), FIFO message queue & live turn steering, and mid-session project MCP approval (`POST /api/sessions/{id}/mcp/project-approval`).
+3. **ACP Editor Server (`acp/server.py`)**:
+   - Persists threads to `~/.maverick/acp_sessions.db` with `session/list`, `session/load` (full tool-call & diff replay), and `session/delete`.
+   - Advertises HTTP/SSE MCP capabilities, ingests Zed-supplied `mcp_servers` (Zed wins on name clash), and prompts once via `request_permission` before the first turn for unapproved project configs.
+4. **Swarm, Evals & Replay (`harness/swarm.py`, `evals/runner.py`, `evals/replay.py`)**:
+   - Each task/case gets its own `McpSession` bound to that task's `PermissionPolicy` and closes it in `finally:`.
+   - `tasks/maverick_evals.json` (core + compaction recall) and `tasks/mcp_evals.json` (MCP discovery & `trust: "read_only_hints"` verification).
 
 ---
 
 ## Phase 3: Harbor / Terminal-Bench Adapter (`benchmarks/harbor_agent.py`)
 
 Strictly isolated outside `src/maverick_harness/`:
-- `setup()`: uploads `src/`, `pyproject.toml`, `README.md` into `/opt/maverick`, bootstraps `curl`/`uv` if needed, and installs Maverick into `/opt/maverick/.venv` (Python 3.12).
-- `run()`: invokes `maverick-harness --container-mode --auto-approve --max-steps 80` via pure POSIX `sh` redirection (`PYTHONUNBUFFERED=1`, `exit=$rc`, `timeout_sec=900`).
-- `populate_context_post_run()`: parses `maverick_trace.jsonl` with `extract_trace_summary()` (using shared `classify_error_message`) to report `n_input_tokens`, `n_output_tokens`, `n_cache_tokens`, `requests`, and `error_kind` back to Harbor.
+- `setup()`: uploads `src/`, `pyproject.toml`, `README.md` into `/opt/maverick`, bootstraps `uv`, and installs Mel into `/opt/maverick/.venv`.
+- `run()`: invokes `maverick-harness --container-mode --auto-approve --max-steps 80` via POSIX `sh` redirection (`timeout_sec=900`).
+- `populate_context_post_run()`: parses `maverick_trace.jsonl` via `extract_trace_summary()` to report tokens, requests, and `error_kind` in ATIF-v1.8 format.
 
 ---
 
@@ -132,29 +136,29 @@ Strictly isolated outside `src/maverick_harness/`:
 
 | File | Key Classes / Functions | Role |
 | :--- | :--- | :--- |
-| `src/maverick_harness/cli.py` | `main()`, `_run_headless()`, `_run_swarm_cli()`, `_run_eval_cli()` | CLI entrypoint, mode routing, composition root |
-| `src/maverick_harness/tui/app.py` | `run_tui()`, `make_terminal_approver()` | Interactive REPL (`/agent`, `/compact`, `/clear`, `/exit`), `[y/N/a]` prompt |
-| `src/maverick_harness/harness/events.py` | `TurnStarted`, `ToolCallStarted`, `ToolCallFinished`, `ContextCompacted`, `AssistantReply`, `RunError` | Framework-agnostic Pydantic event contract |
-| `src/maverick_harness/harness/runner.py` | `HarnessRunner.run_turn()`, `compact_now()`, `reset()` | Single-flight lock, mid-turn compaction, live usage, doom-loop guard |
-| `src/maverick_harness/harness/swarm.py` | `SwarmTask`, `SwarmRunner`, `SwarmReport`, `load_swarm_tasks()` | Bounded parallel worker orchestration & fault isolation |
-| `src/maverick_harness/harness/trace.py` | `TraceLogger.log_event()` | Append-only UTC JSONL trajectory logger |
-| `src/maverick_harness/agent/factory.py` | `DEFAULT_MODEL`, `create_model()` | `.env` loading + `OpenAIResponsesModel` / `OpenRouterModel` routing |
-| `src/maverick_harness/agent/prompts.py` | `build_system_prompt()`, `_build_env_snapshot()` | System prompt + env snapshot + memory + skills + `autonomous` mode |
-| `src/maverick_harness/agent/loop.py` | `CodingAgent`, `run_turn()`, `run_turn_async()`, `reset()`, `close()` | Domain-agnostic agent wrapper with sync/async turns & usage tracking |
-| `src/maverick_harness/agents/catalog.py` | `AgentSpec`, `BUILTIN_AGENTS`, `get_agent_spec()`, `format_subagent_catalog()` | Swappable agent persona registry (`build`, `plan`, `explore`, `reviewer`) |
-| `src/maverick_harness/agents/delegate.py` | `make_delegate_tool()`, `build_agent_from_spec()` | Async isolated subagent delegation with recursion/mutation guards & usage rollup |
-| `src/maverick_harness/context/memory.py` | `load_project_memory()` | Auto-discovers `MAVERICK.md`, `AGENTS.md`, `CLAUDE.md` |
-| `src/maverick_harness/context/diagnostics.py` | `check_file_diagnostics()` | Instant non-executing `.py`/`.json`/`.sh`/`.c` static checks after edits |
-| `src/maverick_harness/context/compaction.py` | `estimate_tokens()`, `extract_pinned_instructions()`, `compact_messages()`, `maybe_compact()` | Mid-turn compaction preserving `!PIN ->` rules verbatim & valid tool-call pairs |
-| `src/maverick_harness/context/skills.py` | `discover_skills()`, `format_skills_catalog()`, `load_skill()` | Progressive-disclosure `.maverick/skills/*/SKILL.md` loader |
-| `src/maverick_harness/evals/runner.py` | `EvalCase`, `EvalRunner`, `EvalReport`, `grade_case()`, `load_eval_suite()` | Declarative eval suite execution & deterministic + custom grading |
-| `src/maverick_harness/evals/replay.py` | `classify_error_message()`, `analyze_trace()`, `replay_trace()`, `trace_to_eval_case()` | Failure classification, safe offline trajectory replay, regression promotion |
-| `src/maverick_harness/permissions/policy.py` | `Decision`, `PermissionPolicy.evaluate()` | Configurable `read_only_tools`, `container_mode`, `ALLOW` / `ASK` / `DENY` |
-| `src/maverick_harness/permissions/gate.py` | `wrap_tool_with_permission()` | Sync/async `@wraps` decorator enforcing `PermissionPolicy` |
-| `src/maverick_harness/tools/registry.py` | `get_tools()` | Returns read-only or full toolset bound to `sandbox` & `container_mode` |
-| `src/maverick_harness/tools/files.py` | `make_file_tools()`, `_resolve_glob()`, `_is_secret_path()` | Workspace-confined, secret-filtered, diagnostic-hooked file & regex tools |
-| `src/maverick_harness/tools/shell.py` | `make_bash_tool()`, `_truncate_head_tail()` | Timeout clamping, sandbox delegation, 4k head + 11k tail truncation |
-| `src/maverick_harness/sandbox/base.py` | `CommandResult`, `SandboxBackend` | Execution backend Protocol contract |
-| `src/maverick_harness/sandbox/local.py` | `LocalSandbox.run()`, `_resolve_workdir()`, `close()` | Host `subprocess.run` backend |
-| `src/maverick_harness/sandbox/docker.py` | `DockerSandbox.run()`, `_ensure_started()`, `_ensure_daemon_running()`, `close()` | Isolated persistent Linux container backend + macOS `[Y/n]` daemon auto-start |
+| `src/maverick_harness/cli.py` | `main()`, `acp_cmd()`, `doctor_cmd()`, `mcp_group()` (`status`/`approve`/`revoke`), `init_cmd()`, `replay_cmd()` | CLI entrypoint, flag parsing (`--mcp-config`, `--no-mcp`, `--serve`), composition root |
+| `src/maverick_harness/commands.py` | `TUI_COMMANDS` | Shared slash-command metadata (`/help`, `/status`, `/mcp`, `/models`, `/model`, `/agent`, `/mode`, `/compact`, `/clear`) |
+| `src/maverick_harness/tui/app.py` | `run_tui()`, `make_terminal_approver()` | Interactive Rich REPL with live turn timer, `/status`, `/mcp`, per-tool `[y/N/a]` approvals |
+| `src/maverick_harness/server/app.py` | `create_app()`, `SessionInfo`, `resolve_project_mcp_approval()` | Secured FastAPI Control Plane, SSE turns, queue/steer, worktrees/diffs/revert/git-PR, embedded static UI |
+| `src/maverick_harness/acp/server.py` | `MelAcpAgent`, `run_acp_stdio()`, `build_acp_available_commands()` | ACP stdio server for Zed (streaming, tool-call replay, thread persistence, Zed & project MCP) |
+| `src/maverick_harness/mcp/config.py` | `load_mcp_config()`, `resolve_mcp_config()`, `convert_acp_mcp_servers()`, `merge_mcp_config_with_acp()` | `mcpServers` JSON loader, `${VAR}` expansion from `~/.maverick/.env`, ACP server conversion |
+| `src/maverick_harness/mcp/approval.py` | `compute_project_mcp_fingerprint()`, `approval_state_for_config()`, `record_project_approval()`, `build_project_approval_summary()` | Locked `0600` project approval store, script-aware fingerprinting, TOCTOU guard, raw prompt summaries |
+| `src/maverick_harness/mcp/session.py` | `McpSession`, `McpServerStatus`, `format_mcp_status()` | Session-scoped parallel MCP connection manager, fallback user servers, live `add_entries()`, shared status formatter |
+| `src/maverick_harness/mcp/toolsets.py` | `build_raw_mcp_toolset()`, `wrap_mcp_toolset()`, `resolve_tool_collisions()`, `format_mcp_tool_result()` | Per-server `MCPToolset` builder, permission hook, collision dropping, result formatting |
+| `src/maverick_harness/harness/events.py` | `TurnStarted`, `ToolCallStarted`, `ToolCallFinished`, `AssistantTextDelta`, `ContextCompacted`, `RulePinned`, `AssistantReply`, `RunError` | Framework-agnostic Pydantic event contract (with `duration_ms` and `still_over_budget`) |
+| `src/maverick_harness/harness/runner.py` | `HarnessRunner.run_turn()`, `repair_dangling_tool_calls()`, `compact_now()`, `reset()` | Single-flight turn loop, streaming, mid-turn compaction, live usage/duration, doom-loop guard |
+| `src/maverick_harness/harness/swarm.py` | `SwarmTask`, `SwarmRunner`, `SwarmReport`, `load_swarm_tasks()` | Bounded concurrent worker runner with per-task `PermissionPolicy` & `McpSession` lifecycle |
+| `src/maverick_harness/harness/trace.py` | `TraceLogger`, `default_trace_path()`, `find_latest_trace()` | Append-only secret-redacted UTC JSONL logger (`~/.maverick/traces/`, mode `0600`) |
+| `src/maverick_harness/agent/factory.py` | `create_model()`, `list_available_models()`, `load_harness_env()`, `estimate_cost_usd()` | Multi-provider routing (`openai:`, `anthropic:`, `openrouter:`, `ollama:`, `lmstudio:`) & pricing |
+| `src/maverick_harness/agent/loop.py` | `CodingAgent`, `switch_model()`, `measured_overhead_tokens()`, `close()` | Domain-agnostic agent wrapper supporting live model switching and MCP toolsets |
+| `src/maverick_harness/agent/pydantic_adapter.py` | `from_pydantic_messages()`, `sanitize_messages_for_model()` | Portable cross-provider history conversion and sanitization |
+| `src/maverick_harness/agents/catalog.py` & `delegate.py` | `BUILTIN_AGENTS`, `build_agent_from_spec()`, `make_delegate_tool()` | Persona registry (`build`, `plan`, `explore`, `reviewer`) and isolated subagent delegation |
+| `src/maverick_harness/context/compaction.py` | `maybe_compact_with_report()`, `shorten_tool_outputs()`, `OutputStore`, `context_window_for_model()` | Adaptive compaction, `!PIN` extraction, retrievable tool outputs, model context windows |
+| `src/maverick_harness/context/memory.py`, `skills.py`, `diagnostics.py` | `load_project_memory()`, `discover_skills()`, `check_file_diagnostics()` | Project instructions, progressive-disclosure skills, and post-edit static diagnostics |
+| `src/maverick_harness/permissions/policy.py` & `gate.py` | `PermissionPolicy`, `PermissionMode`, `wrap_tool_with_permission()` | `supervised`/`auto_edits`/`full_access` modes, hard denies, per-tool `allowed_tools` |
+| `src/maverick_harness/store/sessions.py` | `SessionStore`, `StoredSession`, `serialize_messages()`, `deserialize_messages()` | SQLite session/event/checkpoint persistence with schema checks and exclusive locking |
+| `src/maverick_harness/vcs/` | `worktree.py`, `checkpoints.py`, `diffs.py`, `git_pr.py` | Linked worktrees, hidden turn checkpoints & revert, structured diffs, confirmed commit/push/PR |
+| `src/maverick_harness/tools/` | `registry.py`, `files.py`, `shell.py` | Workspace-confined file/search/recall tools and cancellable sandboxed bash tool |
+| `src/maverick_harness/sandbox/` | `base.py`, `local.py`, `docker.py` | `LocalSandbox` and isolated `DockerSandbox` with process-group cancellation |
+| `src/maverick_harness/evals/` | `runner.py`, `replay.py` | Declarative eval runner/grader and offline trace replay & failure classification |
 | `benchmarks/harbor_agent.py` | `MaverickHarborAgent`, `extract_trace_summary()` | Isolated Terminal-Bench / Harbor adapter |

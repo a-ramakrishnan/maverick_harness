@@ -1,6 +1,7 @@
 """MCP (Model Context Protocol) client configuration and integration."""
 
 from maverick_harness.mcp.approval import (
+    APPROVAL_MISMATCH_DETAIL,
     DYNAMIC_RUNNER_PROGRAMS,
     REPO_CODE_WARNING,
     ApprovalDecision,
@@ -59,6 +60,7 @@ from maverick_harness.mcp.toolsets import (
 )
 
 __all__ = [
+    "APPROVAL_MISMATCH_DETAIL",
     "BUILTIN_TOOL_NAMES",
     "DEFAULT_MCP_TIMEOUT",
     "DYNAMIC_RUNNER_PROGRAMS",

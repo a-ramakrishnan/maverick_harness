@@ -9,6 +9,8 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import Any, Literal
 
@@ -50,6 +52,7 @@ from maverick_harness.harness.events import (
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.mcp.approval import (
+    APPROVAL_MISMATCH_DETAIL,
     ApprovalFingerprintMismatchError,
     ApprovalState,
     approval_state_for_config,
@@ -477,9 +480,14 @@ def create_app(
                 if managed.mcp_session is not None:
                     await managed.mcp_session.aclose()
 
+    try:
+        app_version = _package_version("maverick-harness")
+    except PackageNotFoundError:
+        app_version = "0.0.0+unknown"
+
     app = FastAPI(
         title="Maverick Harness Control Plane",
-        version="0.2.0",
+        version=app_version,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -1697,10 +1705,6 @@ def create_app(
                 status_code=404,
                 detail="No project MCP config found for this session.",
             )
-        mismatch_detail = (
-            "Project MCP config changed since it was displayed; "
-            "review the updated summary and approve again."
-        )
         if req.decision == "decline":
             try:
                 record_project_approval(
@@ -1716,7 +1720,7 @@ def create_app(
                 return JSONResponse(
                     status_code=409,
                     content={
-                        "detail": mismatch_detail,
+                        "detail": APPROVAL_MISMATCH_DETAIL,
                         "project_mcp_approval": fresh_summary,
                     },
                 )
@@ -1742,7 +1746,7 @@ def create_app(
             return JSONResponse(
                 status_code=409,
                 content={
-                    "detail": mismatch_detail,
+                    "detail": APPROVAL_MISMATCH_DETAIL,
                     "project_mcp_approval": fresh_summary,
                 },
             )
