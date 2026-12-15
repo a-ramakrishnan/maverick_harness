@@ -441,10 +441,11 @@ def _rule_matches(rule: _CompiledRule, ctx: PolicyContext) -> bool:
         if ctx.tool_name != "run_bash":
             return False
         cmd = ctx.args.get("command")
-        if (
-            not isinstance(cmd, str)
-            or rule.command_regex.search(cmd[:MAX_POLICY_COMMAND_SEARCH_CHARS]) is None
-        ):
+        if not isinstance(cmd, str):
+            return False
+        if len(cmd) > MAX_POLICY_COMMAND_SEARCH_CHARS:
+            return True  # too long to search safely: fail closed
+        if rule.command_regex.search(cmd) is None:
             return False
     return True
 

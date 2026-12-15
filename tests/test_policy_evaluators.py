@@ -1101,10 +1101,21 @@ reason = "Marker blocked."
     assert (
         policy.evaluate("run_bash", {"command": "echo a+_marker"})[0] is Decision.DENY
     )
+    # Short non-matching command is still allowed
+    assert (
+        policy.evaluate("run_bash", {"command": "psql -h local.db"})[0]
+        is Decision.ALLOW
+    )
 
-    # Search is capped at MAX_POLICY_COMMAND_SEARCH_CHARS
-    far_cmd = ("echo " + "x" * (MAX_POLICY_COMMAND_SEARCH_CHARS + 50)) + " psql prod"
-    assert policy.evaluate("run_bash", {"command": far_cmd})[0] is Decision.ALLOW
+    # Padded commands over MAX_POLICY_COMMAND_SEARCH_CHARS fail closed (cannot bypass deny/ask)
+    space_padded = (
+        " " * MAX_POLICY_COMMAND_SEARCH_CHARS
+    ) + "psql -h prod-db -c 'select 1'"
+    echo_padded = (
+        f"echo {'x' * (MAX_POLICY_COMMAND_SEARCH_CHARS + 100)}; psql -h prod-db"
+    )
+    assert policy.evaluate("run_bash", {"command": space_padded})[0] is Decision.DENY
+    assert policy.evaluate("run_bash", {"command": echo_padded})[0] is Decision.DENY
 
 
 # ---------------------------------------------------------------------------
