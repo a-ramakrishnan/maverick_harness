@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import subprocess
@@ -9,6 +10,13 @@ from pydantic import BaseModel, Field, field_validator
 
 from maverick_harness.agent.factory import DEFAULT_MODEL, check_ollama_context_mismatch
 from maverick_harness.context.compaction import HistorySummarizer
+from maverick_harness.evals.workspace import (
+    EvalIsolation,
+    cleanup_workspace_snapshot,
+    create_eval_base_dir,
+    create_workspace_snapshot,
+    normalize_eval_isolation,
+)
 from maverick_harness.harness.swarm import (
     SAFE_TASK_ID_RE,
     AgentFactory,
@@ -44,6 +52,7 @@ class EvalCase(BaseModel):
     regex_match: list[str] = Field(default_factory=list)
     expected_files: list[str] = Field(default_factory=list)
     verify_command: str | None = None
+    setup_files: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("id")
     @classmethod
@@ -87,6 +96,7 @@ class EvalCaseResult(BaseModel):
     score: float
     checks: list[CheckResult]
     task_result: SwarmTaskResult
+    workspace_path: str | None = None
 
 
 class EvalReport(BaseModel):
@@ -321,11 +331,15 @@ class EvalRunner:
         mcp_config_path: Path | None = None,
         mcp_enabled: bool = True,
         mcp_client_overrides: Mapping[str, Any] | None = None,
+        isolation: EvalIsolation = "copy",
+        keep_workspaces: bool = False,
     ) -> None:
         self.suite_name = suite_name
         self.default_model = default_model
         self.workspace = workspace
         self.custom_grader = custom_grader
+        self.isolation: EvalIsolation = normalize_eval_isolation(isolation)
+        self.keep_workspaces = keep_workspaces
         self._swarm = SwarmRunner(
             default_model=default_model,
             max_concurrency=max_concurrency,
@@ -347,34 +361,116 @@ class EvalRunner:
             mcp_client_overrides=mcp_client_overrides,
         )
 
+    @staticmethod
+    def _to_swarm_task(case: EvalCase) -> SwarmTask:
+        return SwarmTask(
+            id=case.id,
+            prompt=case.prompt,
+            turns=case.turns,
+            agent_name=case.agent_name,
+            model_spec=case.model_spec,
+            max_steps=case.max_steps,
+            context_window=case.context_window,
+            max_context_tokens=case.max_context_tokens,
+            compaction_target_tokens=case.compaction_target_tokens,
+            trace_summaries=case.trace_summaries,
+        )
+
+    async def _run_isolated_cases(self, cases: list[EvalCase]) -> list[EvalCaseResult]:
+        if not cases:
+            return []
+        source_root = self._swarm.workspace_root
+        base_dir = await asyncio.to_thread(create_eval_base_dir, self.suite_name)
+        semaphore = asyncio.Semaphore(self._swarm.max_concurrency)
+
+        async def _run_one_case(case: EvalCase) -> EvalCaseResult:
+            async with semaphore:
+                snapshot_path: Path | None = None
+                try:
+                    snapshot_path = await asyncio.to_thread(
+                        create_workspace_snapshot,
+                        source_root,
+                        base_dir=base_dir,
+                        case_id=case.id,
+                        setup_files=case.setup_files or None,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    err_msg = str(e)
+                    return EvalCaseResult(
+                        case_id=case.id,
+                        model_spec=case.model_spec or self.default_model,
+                        passed=False,
+                        score=0.0,
+                        checks=[
+                            CheckResult(
+                                name="workspace_snapshot",
+                                passed=False,
+                                detail=err_msg,
+                            )
+                        ],
+                        task_result=SwarmTaskResult(
+                            task_id=case.id,
+                            agent_name=case.agent_name,
+                            status="error",
+                            error=err_msg,
+                        ),
+                        workspace_path=None,
+                    )
+
+                try:
+                    task = self._to_swarm_task(case)
+                    one_report = await self._swarm.run_all(
+                        [task], task_workspaces={task.id: snapshot_path}
+                    )
+                    task_res = one_report.results[0]
+                    graded = await asyncio.to_thread(
+                        grade_case,
+                        case,
+                        task_res,
+                        default_model=self.default_model,
+                        workspace=snapshot_path,
+                        custom_grader=self.custom_grader,
+                    )
+                    if self.keep_workspaces:
+                        graded.workspace_path = str(snapshot_path)
+                    return graded
+                finally:
+                    if not self.keep_workspaces and snapshot_path is not None:
+                        await asyncio.to_thread(
+                            cleanup_workspace_snapshot, snapshot_path
+                        )
+
+        try:
+            return list(await asyncio.gather(*(_run_one_case(c) for c in cases)))
+        finally:
+            if not self.keep_workspaces or (
+                base_dir.exists() and not any(base_dir.iterdir())
+            ):
+                await asyncio.to_thread(cleanup_workspace_snapshot, base_dir)
+
     async def run(self, cases: list[EvalCase]) -> EvalReport:
         """Run all eval cases in parallel and return a graded EvalReport."""
-        swarm_tasks = [
-            SwarmTask(
-                id=c.id,
-                prompt=c.prompt,
-                turns=c.turns,
-                agent_name=c.agent_name,
-                model_spec=c.model_spec,
-                max_steps=c.max_steps,
-                context_window=c.context_window,
-                max_context_tokens=c.max_context_tokens,
-                compaction_target_tokens=c.compaction_target_tokens,
-                trace_summaries=c.trace_summaries,
-            )
-            for c in cases
-        ]
-        swarm_report = await self._swarm.run_all(swarm_tasks)
-        graded = [
-            grade_case(
-                case,
-                task_res,
-                default_model=self.default_model,
-                workspace=self.workspace,
-                custom_grader=self.custom_grader,
-            )
-            for case, task_res in zip(cases, swarm_report.results, strict=True)
-        ]
+        seen: set[str] = set()
+        for c in cases:
+            if c.id in seen:
+                raise ValueError(f"Duplicate eval case id: '{c.id}'")
+            seen.add(c.id)
+
+        if self.isolation == "copy":
+            graded = await self._run_isolated_cases(cases)
+        else:
+            swarm_tasks = [self._to_swarm_task(c) for c in cases]
+            swarm_report = await self._swarm.run_all(swarm_tasks)
+            graded = [
+                grade_case(
+                    case,
+                    task_res,
+                    default_model=self.default_model,
+                    workspace=self.workspace,
+                    custom_grader=self.custom_grader,
+                )
+                for case, task_res in zip(cases, swarm_report.results, strict=True)
+            ]
         used_models = {r.model_spec for r in graded}
         report_model = (
             (next(iter(used_models)) if len(used_models) == 1 else "mixed")

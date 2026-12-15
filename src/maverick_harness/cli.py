@@ -44,6 +44,7 @@ from maverick_harness.evals.replay import (
     load_trace,
 )
 from maverick_harness.evals.runner import EvalRunner, load_eval_suite
+from maverick_harness.evals.workspace import EvalIsolation
 from maverick_harness.harness.events import (
     AssistantReply,
     RunError,
@@ -244,6 +245,8 @@ async def _run_eval_cli(
     console: Console,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
+    eval_isolation: EvalIsolation = "copy",
+    keep_eval_workspaces: bool = False,
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
     try:
@@ -254,7 +257,8 @@ async def _run_eval_cli(
 
     console.print(
         f"[bold cyan]Running Maverick Eval Suite:[/bold cyan] "
-        f"{eval_file.name} • {len(cases)} case(s) • concurrency={concurrency} • model={model}"
+        f"{eval_file.name} • {len(cases)} case(s) • concurrency={concurrency} • "
+        f"isolation={eval_isolation} • model={model}"
     )
     ctx_warning = check_ollama_context_mismatch(model, context_window=context_window)
     if ctx_warning:
@@ -286,6 +290,8 @@ async def _run_eval_cli(
         traces_dir=traces_dir,
         mcp_config_path=mcp_config_path,
         mcp_enabled=mcp_enabled,
+        isolation=eval_isolation,
+        keep_workspaces=keep_eval_workspaces,
     )
     report = await runner.run(cases)
 
@@ -318,6 +324,16 @@ async def _run_eval_cli(
         f"({report.total_cache_read_tokens:,} cached) / "
         f"{report.total_output_tokens:,} out[/dim]"
     )
+
+    kept_workspaces = [
+        (r.case_id, r.workspace_path)
+        for r in report.results
+        if r.workspace_path is not None
+    ]
+    if kept_workspaces:
+        console.print("[bold]Kept eval workspaces:[/bold]")
+        for case_id, ws_path in kept_workspaces:
+            console.print(f"  [dim]{case_id}:[/dim] {ws_path}", soft_wrap=True)
 
     if eval_output is not None:
         eval_output.parent.mkdir(parents=True, exist_ok=True)
@@ -1048,6 +1064,21 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help="Optional path to save the full EvalReport JSON.",
 )
 @click.option(
+    "--eval-isolation",
+    "eval_isolation",
+    type=click.Choice(["copy", "none"]),
+    default="copy",
+    show_default=True,
+    help="Workspace isolation for --eval-file ('copy' snapshots a fresh per-case temp folder; 'none' shares the live workspace).",
+)
+@click.option(
+    "--keep-eval-workspaces",
+    "keep_eval_workspaces",
+    is_flag=True,
+    default=False,
+    help="Keep temporary per-case eval snapshot folders after --eval-file finishes and print their paths.",
+)
+@click.option(
     "--serve",
     is_flag=True,
     default=False,
@@ -1162,6 +1193,8 @@ def main(
     swarm_output: Path | None,
     eval_file: Path | None,
     eval_output: Path | None,
+    eval_isolation: str,
+    keep_eval_workspaces: bool,
     serve: bool,
     open_browser: bool,
     no_browser: bool,
@@ -1353,6 +1386,8 @@ def main(
                 console=console,
                 mcp_config_path=mcp_config,
                 mcp_enabled=not no_mcp,
+                eval_isolation=cast(EvalIsolation, eval_isolation),
+                keep_eval_workspaces=keep_eval_workspaces,
             )
         )
         sys.exit(code)

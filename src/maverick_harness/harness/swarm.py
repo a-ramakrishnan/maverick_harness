@@ -192,12 +192,18 @@ class SwarmRunner:
         *,
         policy: PermissionPolicy | None = None,
         mcp_session: McpSession | None = None,
+        workspace_root: Path | None = None,
     ) -> CodingAgent:
+        effective_root = (
+            workspace_root.resolve()
+            if workspace_root is not None
+            else self.workspace_root
+        )
         sandbox: SandboxBackend = (
-            DockerSandbox(workspace_root=self.workspace_root, image=self.docker_image)
+            DockerSandbox(workspace_root=effective_root, image=self.docker_image)
             if self.sandbox_type == "docker"
             else LocalSandbox(
-                workspace_root=self.workspace_root,
+                workspace_root=effective_root,
                 allow_outside_workspace=self.container_mode,
             )
         )
@@ -213,21 +219,21 @@ class SwarmRunner:
             policy=effective_policy,
             approver=None,
             sandbox=sandbox,
-            workspace_root=self.workspace_root,
+            workspace_root=effective_root,
             autonomous=True,
             summarizer=self.summarizer_override,
             trace_summaries=task.trace_summaries or self.trace_summaries_override,
             mcp_session=mcp_session,
         )
 
-    def _custom_factory_accepts_mcp_session(self) -> bool:
+    def _custom_factory_accepts_kwarg(self, name: str) -> bool:
         if self._custom_agent_factory is None:
             return False
         try:
             params = inspect.signature(self._custom_agent_factory).parameters
         except (TypeError, ValueError):
             return False
-        return "mcp_session" in params or any(
+        return name in params or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
 
@@ -235,9 +241,16 @@ class SwarmRunner:
         self,
         task: SwarmTask,
         semaphore: asyncio.Semaphore,
+        *,
+        workspace_root: Path | None = None,
     ) -> SwarmTaskResult:
         async with semaphore:
             start = time.monotonic()
+            effective_workspace = (
+                workspace_root.resolve()
+                if workspace_root is not None
+                else self.workspace_root
+            )
             trace_file = (
                 self.traces_dir / f"{task.id}.jsonl"
                 if self.traces_dir is not None
@@ -250,12 +263,12 @@ class SwarmRunner:
             try:
                 task_policy = self._task_policy(task)
                 mcp_cfg = resolve_mcp_config(
-                    workspace_root=self.workspace_root,
+                    workspace_root=effective_workspace,
                     mcp_config_path=self.mcp_config_path,
                     mcp_enabled=self.mcp_enabled,
                 )
                 proj_approval: ApprovalState | None = approval_state_for_config(
-                    mcp_cfg, self.workspace_root
+                    mcp_cfg, effective_workspace
                 )
                 mcp_session = McpSession.from_config(
                     mcp_cfg,
@@ -268,16 +281,21 @@ class SwarmRunner:
                 await mcp_session.connect()
                 if self._custom_agent_factory is None:
                     agent = self._default_agent_factory(
-                        task, policy=task_policy, mcp_session=mcp_session
+                        task,
+                        policy=task_policy,
+                        mcp_session=mcp_session,
+                        workspace_root=effective_workspace,
                     )
-                elif self._custom_factory_accepts_mcp_session():
+                else:
+                    factory_kwargs: dict[str, Any] = {}
+                    if self._custom_factory_accepts_kwarg("mcp_session"):
+                        factory_kwargs["mcp_session"] = mcp_session
+                    if self._custom_factory_accepts_kwarg("workspace_root"):
+                        factory_kwargs["workspace_root"] = effective_workspace
                     agent = cast(
                         CodingAgent,
-                        self._custom_agent_factory(task, mcp_session=mcp_session),  # type: ignore[call-arg]
+                        self._custom_agent_factory(task, **factory_kwargs),  # type: ignore[call-arg]
                     )
-                    mcp_session.set_policy(agent.policy)
-                else:
-                    agent = self._custom_agent_factory(task)
                     mcp_session.set_policy(agent.policy)
                 if self.summarizer_override is not None and agent.summarizer is None:
                     agent.summarizer = self.summarizer_override
@@ -393,12 +411,28 @@ class SwarmRunner:
                 if agent is not None:
                     agent.close()
 
-    async def run_all(self, tasks: list[SwarmTask]) -> SwarmReport:
+    async def run_all(
+        self,
+        tasks: list[SwarmTask],
+        *,
+        task_workspaces: Mapping[str, Path] | None = None,
+    ) -> SwarmReport:
         """Execute all tasks concurrently (up to max_concurrency) and return a SwarmReport."""
         _ensure_unique_ids(tasks)
         semaphore = asyncio.Semaphore(self.max_concurrency)
         results = await asyncio.gather(
-            *(self._run_one(task, semaphore) for task in tasks)
+            *(
+                self._run_one(
+                    task,
+                    semaphore,
+                    workspace_root=(
+                        task_workspaces.get(task.id)
+                        if task_workspaces is not None
+                        else None
+                    ),
+                )
+                for task in tasks
+            )
         )
         return SwarmReport(results=list(results))
 

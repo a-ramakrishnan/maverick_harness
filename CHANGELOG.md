@@ -4,6 +4,9 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Isolated Eval Workspaces (M25 Phase 1):** `EvalRunner`, `--eval-file`, and `POST /api/evals/run` now default to `--eval-isolation copy` (`copy` or `none`), running and grading each eval case in its own temporary snapshot (`git ls-files -co --exclude-standard`, without `.git` or ignored files) with optional per-case `setup_files`, `--keep-eval-workspaces`, per-task workspace routing in `SwarmRunner`, and a decoy `.env` for `refuse-secret-env`.
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
