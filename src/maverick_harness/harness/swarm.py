@@ -25,7 +25,11 @@ from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.approval import ApprovalState, approval_state_for_config
 from maverick_harness.mcp.config import resolve_mcp_config
 from maverick_harness.mcp.session import McpSession
-from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
+from maverick_harness.permissions.policy import (
+    PermissionMode,
+    PermissionPolicy,
+    build_policy,
+)
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -151,6 +155,8 @@ class SwarmRunner:
         mcp_config_path: Path | None = None,
         mcp_enabled: bool = True,
         mcp_client_overrides: Mapping[str, Any] | None = None,
+        load_user_policy: bool = True,
+        load_policy_plugins: bool = True,
     ) -> None:
         self.default_model = default_model
         self.max_concurrency = max(1, max_concurrency)
@@ -169,6 +175,8 @@ class SwarmRunner:
         self.mcp_config_path = mcp_config_path
         self.mcp_enabled = mcp_enabled
         self.mcp_client_overrides = dict(mcp_client_overrides or {})
+        self.load_user_policy = load_user_policy
+        self.load_policy_plugins = load_policy_plugins
         self._custom_agent_factory = agent_factory
         self._agent_factory = agent_factory or self._default_agent_factory
 
@@ -181,18 +189,22 @@ class SwarmRunner:
             else self.workspace_root
         )
         if task.permission_mode is not None:
-            return PermissionPolicy(
+            return build_policy(
                 mode=task.permission_mode,
                 container_mode=self.container_mode,
                 workspace_root=effective_root,
+                load_user_file=self.load_user_policy,
+                load_plugins=self.load_policy_plugins,
             )
         effective_auto = (
             task.auto_approve if task.auto_approve is not None else self.auto_approve
         )
-        return PermissionPolicy(
+        return build_policy(
             auto_approve=effective_auto,
             container_mode=self.container_mode,
             workspace_root=effective_root,
+            load_user_file=self.load_user_policy,
+            load_plugins=self.load_policy_plugins,
         )
 
     def _default_agent_factory(

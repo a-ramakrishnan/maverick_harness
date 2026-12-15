@@ -66,7 +66,8 @@ from maverick_harness.mcp.config import (
 )
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
-from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
+from maverick_harness.permissions.evaluators import PolicyResult
+from maverick_harness.permissions.policy import PermissionMode, build_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -289,6 +290,7 @@ class EvalRunRequest(BaseModel):
     read_only: bool = False
     isolation: EvalIsolation = "copy"
     keep_workspaces: bool = False
+    include_user_policy: bool = False
 
     def resolved_eval_file(self) -> str:
         return self.eval_file or self.suite or "tasks/maverick_evals.json"
@@ -737,8 +739,13 @@ def create_app(
 
     def _make_async_approver(
         session_ref: list[_ManagedSession],
-    ) -> Callable[[str, dict[str, Any]], Any]:
-        async def approve(tool_name: str, args: dict[str, Any]) -> bool:
+    ) -> Callable[..., Any]:
+        async def approve(
+            tool_name: str,
+            args: dict[str, Any],
+            *,
+            policy_result: PolicyResult | None = None,
+        ) -> bool:
             if not session_ref:
                 return False
             sess = session_ref[0]
@@ -748,23 +755,22 @@ def create_app(
             sess.pending_approvals[call_id] = fut
             sess.status = "awaiting_approval"
             policy = sess.runner.agent.policy
-            floor_reason = policy.hard_floor_reason(tool_name, args)
-            hard_floor = floor_reason is not None
-            if floor_reason is not None:
-                reason_text = floor_reason
-            else:
-                _dec, eval_reason = policy.evaluate(tool_name, args)
-                reason_text = (
-                    eval_reason or f"Tool '{tool_name}' requires user approval."
-                )
+            eval_res = (
+                policy_result
+                if policy_result is not None
+                else policy.evaluate_detailed(tool_name, args)
+            )
             record = {
                 "event_type": "ApprovalRequired",
                 "ts": _utc_now(),
                 "call_id": call_id,
                 "tool_name": tool_name,
                 "args": args,
-                "reason": reason_text,
-                "hard_floor": hard_floor,
+                "reason": eval_res.reason
+                or f"Tool '{tool_name}' requires user approval.",
+                "hard_floor": eval_res.once_only,
+                "once_only": eval_res.once_only,
+                "policy_source": eval_res.source,
             }
             _record_and_persist_event(sess, record)
             _persist_session(
@@ -808,7 +814,7 @@ def create_app(
                 ) from e
         session_ref: list[_ManagedSession] = []
         effective_mode = _effective_stored_mode(stored)
-        policy = PermissionPolicy(mode=effective_mode, workspace_root=session_root)
+        policy = build_policy(mode=effective_mode, workspace_root=session_root)
         sandbox = _make_sandbox(stored.sandbox_type, session_root)
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
@@ -1101,7 +1107,7 @@ def create_app(
                         "new worktree. Commit it first, or turn off Worktree."
                     ),
                 )
-        policy = PermissionPolicy(mode=requested_mode, workspace_root=session_root)
+        policy = build_policy(mode=requested_mode, workspace_root=session_root)
         sandbox = _make_sandbox(req.sandbox, session_root)
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
@@ -1844,13 +1850,19 @@ def create_app(
         tool = str(approval_ev.get("tool_name", "")) if approval_ev else ""
         raw_args = approval_ev.get("args") if approval_ev else None
         approval_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
-        is_hard_floor = bool(
-            (approval_ev and approval_ev.get("hard_floor"))
-            or (tool and policy.hard_floor_reason(tool, approval_args) is not None)
-        )
+        if approval_ev is not None and (
+            "once_only" in approval_ev or "hard_floor" in approval_ev
+        ):
+            is_once_only = bool(
+                approval_ev.get("once_only") or approval_ev.get("hard_floor")
+            )
+        else:
+            is_once_only = bool(
+                tool and policy.evaluate_detailed(tool, approval_args).once_only
+            )
         effective_decision = req.decision
         if req.decision == "allow_session":
-            if is_hard_floor:
+            if is_once_only:
                 effective_decision = "allow"
             else:
                 if tool in {"write_file", "edit_file"}:
@@ -1872,7 +1884,12 @@ def create_app(
                 "decision": effective_decision,
             },
         )
-        return {"call_id": call_id, "approved": allowed, "hard_floor": is_hard_floor}
+        return {
+            "call_id": call_id,
+            "approved": allowed,
+            "hard_floor": is_once_only,
+            "once_only": is_once_only,
+        }
 
     def _cancel_active_turn(
         sess: _ManagedSession,
@@ -2178,6 +2195,7 @@ def create_app(
             mcp_enabled=mcp_enabled,
             isolation=req.isolation,
             keep_workspaces=req.keep_workspaces,
+            include_user_policy=req.include_user_policy,
         )
         report = await runner.run(cases)
         return report.model_dump()

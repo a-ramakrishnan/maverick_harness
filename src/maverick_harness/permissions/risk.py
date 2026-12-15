@@ -90,6 +90,13 @@ class ToolRiskRegistry:
         """Read-only view of custom tool names flagged always_ask."""
         return frozenset(self._always_ask)
 
+    def clone(self) -> ToolRiskRegistry:
+        """Return an independent copy of this registry (custom entries and always_ask flags)."""
+        copy = ToolRiskRegistry()
+        copy._custom = dict(self._custom)
+        copy._always_ask = set(self._always_ask)
+        return copy
+
 
 def classify_tool(tool_name: str) -> RiskClass:
     """Classify ``tool_name`` against built-in tools, failing closed to ``external``."""

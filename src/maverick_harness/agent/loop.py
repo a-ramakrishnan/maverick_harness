@@ -36,7 +36,7 @@ from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.portable import sanitize_history_for_model_switch
 from maverick_harness.mcp.toolsets import extract_toolset_schemas
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
-from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.permissions.policy import PermissionPolicy, build_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.registry import get_tools
@@ -87,7 +87,7 @@ class CodingAgent:
             else getattr(sandbox, "workspace_root", None)
         )
         self.workspace_root: Path = (resolved_root or Path.cwd()).resolve()
-        self.policy = policy or PermissionPolicy(
+        self.policy = policy or build_policy(
             auto_approve=False, workspace_root=self.workspace_root
         )
         self.message_history: list[ModelMessage] = []

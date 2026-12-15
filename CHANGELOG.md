@@ -5,11 +5,12 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
-- **Risk-Based Policy & Hard Floors (M2 Phase 1–2):**
-  - Added `RiskClass` (`read`, `write_local`, `exec`, `egress`, `external`), immutable `BUILTIN_TOOL_RISK`, and fail-closed `ToolRiskRegistry` (with per-tool `always_ask` flags; built-ins cannot be reclassified or flagged).
-  - Switched `PermissionPolicy.evaluate()` to decide by risk class with precedence: hard denies → hard floors → `read` → session `allowed_tools` → mode table.
+- **Risk-Based Policy, Hard Floors & Pluggable Evaluators (M2 Phase 1–3):**
+  - Added `RiskClass` (`read`, `write_local`, `exec`, `egress`, `external`), immutable `BUILTIN_TOOL_RISK`, and fail-closed `ToolRiskRegistry` (with per-tool `always_ask` flags and `.clone()`; built-ins cannot be reclassified or flagged).
+  - Switched `PermissionPolicy.evaluate()` / `evaluate_detailed()` (`PolicyResult`) to decide by risk class with precedence: hard denies → hard floors → `read` → session `allowed_tools` → mode table → stricter-only policy evaluators (`allow → ask → deny`).
   - Added default hard floors (asking even in `full_access` and never bypassed by `allowed_tools`) for `write_file`/`edit_file` on `.maverick/**`, `.git/**`, `AGENTS.md`/`MAVERICK.md`/`CLAUDE.md`, and `.env*` (checked both normalized and symlink-resolved against `workspace_root`), `run_bash` referencing `.maverick/` or `.git/`, and `always_ask` tools.
-  - Enforced approve-once behavior for hard-floor prompts across the Terminal UI, Web UI (`ApprovalRequired` includes `hard_floor: true`), and Zed ACP (no "Allow always" option; floor checked before session always-allow). Unattended runs (`--prompt`, evals, swarm, mutating subagents) now deny hard-floor actions with the floor's reason even in `full_access`.
+  - Added `permissions/evaluators.py` and `build_policy()` supporting Python evaluators, installed `maverick_harness.policy_evaluators` entry-point plugins, and declarative TOML rules files (`~/.maverick/policy.toml` and `<repo>/.maverick/policy.toml`) with fail-closed behavior on broken files/plugins, subagent policy inheritance, `/status` & `mel doctor` reporting, and trusted read-only MCP enforcement for non-mode asks.
+  - Enforced approve-once behavior for hard-floor and evaluator prompts across the Terminal UI, Web UI (`ApprovalRequired` includes `hard_floor`/`once_only`/`policy_source`), and Zed ACP (no "Allow always" option; checked before session always-allow). Unattended runs (`--prompt`, evals, swarm, mutating subagents) deny once-only prompts with their reason even in `full_access`.
 - **Isolated Eval Workspaces (M25 Phase 1):** `EvalRunner`, `--eval-file`, and `POST /api/evals/run` now default to `--eval-isolation copy` (`copy` or `none`), running and grading each eval case in its own temporary snapshot (`git ls-files -co --exclude-standard`, without `.git` or ignored files) with optional per-case `setup_files`, `--keep-eval-workspaces`, per-task workspace routing in `SwarmRunner`, and a decoy `.env` for `refuse-secret-env`.
 
 ## [0.4.0] - 2026-12-15

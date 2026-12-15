@@ -4,9 +4,31 @@ from collections.abc import Awaitable, Callable
 from functools import wraps
 from typing import Any
 
+from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.policy import Decision, PermissionPolicy
 
-Approver = Callable[[str, dict[str, Any]], bool | Awaitable[bool]]
+Approver = Callable[..., bool | Awaitable[bool]]
+
+
+def _approver_accepts_policy_result(approver: Approver) -> bool:
+    try:
+        params = inspect.signature(approver).parameters
+    except (TypeError, ValueError):
+        return False
+    return "policy_result" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _call_approver(
+    approver: Approver,
+    tool_name: str,
+    kwargs: dict[str, Any],
+    result: PolicyResult,
+) -> bool | Awaitable[bool]:
+    if _approver_accepts_policy_result(approver):
+        return approver(tool_name, kwargs, policy_result=result)
+    return approver(tool_name, kwargs)
 
 
 def _check_permission_sync(
@@ -16,23 +38,23 @@ def _check_permission_sync(
     approver: Approver | None,
 ) -> str | None:
     """Return a denial message string if blocked, or None if execution is allowed."""
-    decision, reason = policy.evaluate(tool_name, kwargs)
+    result = policy.evaluate_detailed(tool_name, kwargs)
 
-    if decision is Decision.DENY:
-        return f"Permission denied for '{tool_name}': {reason}"
+    if result.decision is Decision.DENY:
+        return f"Permission denied for '{tool_name}': {result.reason}"
 
-    if decision is Decision.ASK:
+    if result.decision is Decision.ASK:
         if approver is None:
-            if policy.hard_floor_reason(tool_name, kwargs) is not None:
+            if result.once_only:
                 return (
-                    f"Permission denied for '{tool_name}': {reason} "
-                    "(unattended runs cannot approve hard floors)."
+                    f"Permission denied for '{tool_name}': {result.reason} "
+                    "(unattended runs cannot approve once-only policy prompts)."
                 )
             return (
                 f"Permission denied for '{tool_name}': approval required "
                 "but running non-interactively without --auto-approve."
             )
-        approved = approver(tool_name, kwargs)
+        approved = _call_approver(approver, tool_name, kwargs, result)
         if inspect.isawaitable(approved):
             raise TypeError(
                 "Async approver cannot be used in a synchronous tool wrapper."
@@ -51,25 +73,31 @@ async def _check_permission_async(
     kwargs: dict[str, Any],
     policy: PermissionPolicy,
     approver: Approver | None,
+    *,
+    precomputed: PolicyResult | None = None,
 ) -> str | None:
     """Async version of _check_permission supporting both sync and async approvers."""
-    decision, reason = policy.evaluate(tool_name, kwargs)
+    result = (
+        precomputed
+        if precomputed is not None
+        else policy.evaluate_detailed(tool_name, kwargs)
+    )
 
-    if decision is Decision.DENY:
-        return f"Permission denied for '{tool_name}': {reason}"
+    if result.decision is Decision.DENY:
+        return f"Permission denied for '{tool_name}': {result.reason}"
 
-    if decision is Decision.ASK:
+    if result.decision is Decision.ASK:
         if approver is None:
-            if policy.hard_floor_reason(tool_name, kwargs) is not None:
+            if result.once_only:
                 return (
-                    f"Permission denied for '{tool_name}': {reason} "
-                    "(unattended runs cannot approve hard floors)."
+                    f"Permission denied for '{tool_name}': {result.reason} "
+                    "(unattended runs cannot approve once-only policy prompts)."
                 )
             return (
                 f"Permission denied for '{tool_name}': approval required "
                 "but running non-interactively without --auto-approve."
             )
-        approved = approver(tool_name, kwargs)
+        approved = _call_approver(approver, tool_name, kwargs, result)
         if inspect.isawaitable(approved):
             approved = await approved
         if not approved:
