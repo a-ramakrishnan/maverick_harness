@@ -61,8 +61,13 @@ from maverick_harness.mcp.config import (
     resolve_mcp_config,
 )
 from maverick_harness.mcp.session import McpSession, format_mcp_status
-from maverick_harness.permissions.evaluators import PolicyResult, format_policy_status
-from maverick_harness.permissions.policy import build_policy
+from maverick_harness.permissions.evaluators import PolicyResult
+from maverick_harness.permissions.policy import PermissionPolicy, build_policy
+from maverick_harness.permissions.risk import classify_tool
+from maverick_harness.permissions.summary import (
+    format_permissions_block,
+    risk_kind_for_acp,
+)
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -195,21 +200,13 @@ def build_acp_available_commands() -> list[s.AvailableCommand]:
     return commands
 
 
-_TOOL_KINDS: dict[str, s.ToolKind] = {
-    "read_file": "read",
-    "glob_files": "read",
-    "grep_search": "read",
-    "recall_output": "read",
-    "load_skill": "read",
-    "write_file": "edit",
-    "edit_file": "edit",
-    "run_bash": "execute",
-    "delegate_task": "other",
-}
-
-
-def _tool_kind(tool_name: str) -> s.ToolKind:
-    return _TOOL_KINDS.get(tool_name, "other")
+def _tool_kind(tool_name: str, policy: PermissionPolicy | None = None) -> s.ToolKind:
+    risk = (
+        policy.risk_registry.classify(tool_name)
+        if policy is not None
+        else classify_tool(tool_name)
+    )
+    return risk_kind_for_acp(risk)
 
 
 def _parse_args_json(raw: str) -> dict[str, Any]:
@@ -462,12 +459,17 @@ class MelAcpAgent:
             # Always build the diff directly from the approver's own arguments.
             diff = _build_edit_diff(tool_name, args, sess.workspace_root)
             base_title = _tool_title(tool_name, args)
-            title = f"{base_title} — {eval_res.reason}" if is_once_only else base_title
+            risk_tag = f"[{eval_res.risk_class.value}]"
+            title = (
+                f"{base_title} {risk_tag} — {eval_res.reason}"
+                if is_once_only
+                else f"{base_title} {risk_tag}"
+            )
             tool_update = s.ToolCallUpdate(
                 tool_call_id=call_id,
                 title=title,
                 name=tool_name,
-                kind=_tool_kind(tool_name),
+                kind=_tool_kind(tool_name, policy),
                 status="pending",
                 raw_input=args,
                 content=[diff] if diff is not None else None,
@@ -849,7 +851,9 @@ class MelAcpAgent:
     ) -> None:
         args = call.args_as_dict()
         call_id = call.tool_call_id or f"{session_id}-replay-{uuid.uuid4().hex[:8]}"
-        kind = _tool_kind(call.tool_name)
+        sess_obj = self._sessions.get(session_id)
+        policy = sess_obj.runner.agent.policy if sess_obj is not None else None
+        kind = _tool_kind(call.tool_name, policy)
         # edit_file's args hold both sides of the edit. write_file's diff would read
         # today's file as the "old" text, which is wrong for history, so skip it.
         diff = (
@@ -1050,7 +1054,7 @@ class MelAcpAgent:
                     )
                     parsed_args = _parse_args_json(event.args)
                     sess.pending_args[call_id] = parsed_args
-                    kind = _tool_kind(event.tool_name)
+                    kind = _tool_kind(event.tool_name, sess.runner.agent.policy)
                     diff = _build_edit_diff(
                         event.tool_name, parsed_args, sess.workspace_root
                     )
@@ -1105,7 +1109,7 @@ class MelAcpAgent:
                         sess.session_id,
                         s.ToolCallProgress(
                             tool_call_id=call_id,
-                            kind=_tool_kind(event.tool_name),
+                            kind=_tool_kind(event.tool_name, sess.runner.agent.policy),
                             status=status,
                             content=content_list or None,
                             raw_output=output_text,
@@ -1219,12 +1223,8 @@ class MelAcpAgent:
             mcp_lines = format_mcp_status(mcp_statuses, self._sandbox_type)
             if mcp_lines:
                 reply += "\nMCP servers:\n" + "\n".join(mcp_lines)
-            policy_lines = format_policy_status(
-                sess.runner.agent.policy.evaluators,
-                sess.runner.agent.policy.warnings,
-            )
-            if policy_lines:
-                reply += "\nPolicy rules:\n" + "\n".join(policy_lines)
+            perm_lines = format_permissions_block(sess.runner.agent.policy)
+            reply += "\nPermissions:\n" + "\n".join(perm_lines)
         elif cmd == "/mcp":
             mcp_statuses = sess.mcp_session.status() if sess.mcp_session else []
             mcp_lines = format_mcp_status(

@@ -203,6 +203,7 @@ function ChatView() {
                 <ApprovalBanner
                   approval={approval}
                   allowSession={state.allowApiAutoApprove}
+                  permissionMode={session.permission_mode}
                   onDecide={(d) => void store.decide(id, d)}
                 />
               )}
@@ -235,6 +236,7 @@ function ChatView() {
               void store.resolveProjectMcpApproval(id, decision, fingerprint)
             }
             sandbox={session.sandbox}
+            permissionMode={session.permission_mode}
             onCommentLine={commentOnLine}
           />
         )}

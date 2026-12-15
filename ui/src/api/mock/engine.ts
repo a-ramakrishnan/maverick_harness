@@ -1,5 +1,6 @@
 import type {
   ApprovalDecision,
+  ApprovalSubmitResult,
   CreateSessionRequest,
   EvalCaseResult,
   EvalCheckKind,
@@ -8,7 +9,9 @@ import type {
   HarnessEvent,
   PatchSessionRequest,
   PermissionMode,
+  RiskClass,
   SessionInfo,
+  SessionPolicySummary,
   SwarmReport,
   SwarmResult,
   SwarmRunRequest,
@@ -72,6 +75,20 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 const waiting = new Map<string, (decision: ApprovalDecision) => void>();
 const decided = new Map<string, ApprovalDecision>();
+
+const MOCK_BUILTIN_RISK: Record<string, RiskClass> = {
+  read_file: "read",
+  glob_files: "read",
+  grep_search: "read",
+  load_skill: "read",
+  recall_output: "read",
+  write_file: "write_local",
+  edit_file: "write_local",
+  run_bash: "exec",
+  delegate_task: "exec",
+};
+
+const pendingCallMeta = new Map<string, { tool_name: string; once_only: boolean }>();
 
 function waitForApproval(callId: string, signal: AbortSignal): Promise<ApprovalDecision> {
   const early = decided.get(callId);
@@ -144,8 +161,10 @@ async function* runScript(
         })
       ) {
         const callId = announced ? pendingCallId : nextId("call");
+        pendingCallMeta.set(callId, { tool_name: step.tool_name, once_only: false });
         if (!announced) {
           await sleep(500, signal);
+          const riskClass: RiskClass = MOCK_BUILTIN_RISK[step.tool_name] ?? "external";
           yield {
             event_type: "ApprovalRequired",
             ts: now(),
@@ -156,6 +175,10 @@ async function* runScript(
               step.tool_name === "run_bash"
                 ? "run_bash executes shell commands in the sandbox and Auto-Approve is off."
                 : `${step.tool_name} changes files in the workspace and Auto-Approve is off.`,
+            risk_class: riskClass,
+            hard_floor: false,
+            once_only: false,
+            policy_source: "mode",
           };
         }
         const decision = await waitForApproval(callId, signal);
@@ -380,10 +403,27 @@ export function resumeSeedSession(
 }
 
 export async function submitApproval(
-  _id: string,
+  id: string,
   callId: string,
   decision: ApprovalDecision,
-): Promise<void> {
+): Promise<ApprovalSubmitResult> {
+  const s = sessions.get(id);
+  const meta = pendingCallMeta.get(callId);
+  pendingCallMeta.delete(callId);
+  const isOnceOnly = Boolean(meta?.once_only);
+  const tool = meta?.tool_name ?? "";
+  if (s && decision === "allow_session" && !isOnceOnly) {
+    if (tool === "write_file" || tool === "edit_file") {
+      if (s.permission_mode === "supervised") {
+        s.permission_mode = "auto_edits";
+      }
+    } else if (tool && !(tool in MOCK_BUILTIN_RISK)) {
+      s.allowed.add(tool);
+    } else {
+      s.permission_mode = "full_access";
+      s.auto_approve = true;
+    }
+  }
   const resolve = waiting.get(callId);
   if (resolve) {
     waiting.delete(callId);
@@ -391,6 +431,41 @@ export async function submitApproval(
   } else {
     decided.set(callId, decision);
   }
+  const mode: PermissionMode = s?.permission_mode ?? "supervised";
+  return {
+    call_id: callId,
+    approved: decision === "allow" || decision === "allow_session",
+    hard_floor: isOnceOnly,
+    once_only: isOnceOnly,
+    permission_mode: mode,
+    auto_approve: mode === "full_access",
+    allowed_tools: s ? Array.from(s.allowed).sort() : [],
+  };
+}
+
+export async function getSessionPolicy(id: string): Promise<SessionPolicySummary> {
+  const s = session(id);
+  const mode = s.permission_mode;
+  return {
+    mode,
+    class_actions: {
+      read: "allow",
+      write_local: mode === "auto_edits" || mode === "full_access" ? "allow" : "ask",
+      exec: mode === "full_access" ? "allow" : "ask",
+      egress: mode === "full_access" ? "allow" : "ask",
+      external: mode === "full_access" ? "allow" : "ask",
+    },
+    allowed_tools: Array.from(s.allowed).sort(),
+    always_ask: [],
+    tools: Object.entries(MOCK_BUILTIN_RISK).map(([name, risk_class]) => ({
+      name,
+      risk_class,
+      builtin: true,
+      always_ask: false,
+    })),
+    evaluators: [],
+    warnings: [],
+  };
 }
 
 export async function compactSession(id: string): Promise<HarnessEvent> {

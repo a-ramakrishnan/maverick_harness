@@ -731,6 +731,19 @@ def format_mcp_status(
         for warn in st.warnings:
             lines.append(f"  warning: {warn}")
         if include_tools and st.state == "connected":
-            tools_text = ", ".join(st.tools) if st.tools else "(none)"
+            if st.tools:
+                always_set = set(st.always_ask_tools)
+                formatted_tools: list[str] = []
+                for t in st.tools:
+                    cls = st.tool_risks.get(t)
+                    tags: list[str] = []
+                    if cls:
+                        tags.append(cls)
+                    if t in always_set:
+                        tags.append("always_ask")
+                    formatted_tools.append(f"{t} ({', '.join(tags)})" if tags else t)
+                tools_text = ", ".join(formatted_tools)
+            else:
+                tools_text = "(none)"
             lines.append(f"  tools: {tools_text}")
     return lines

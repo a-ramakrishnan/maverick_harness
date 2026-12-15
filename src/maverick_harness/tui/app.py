@@ -37,11 +37,15 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
-from maverick_harness.permissions.evaluators import PolicyResult, format_policy_status
+from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import (
     VALID_PERMISSION_MODES,
     PermissionPolicy,
+)
+from maverick_harness.permissions.summary import (
+    format_permissions_block,
+    format_policy_why,
 )
 
 
@@ -82,6 +86,11 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
             else policy.evaluate_detailed(tool_name, args)
         )
         is_once_only = eval_res.once_only
+        why_label = format_policy_why(eval_res.source, policy.mode)
+        risk_line = (
+            f"[dim]Risk:[/dim] {rich_escape(eval_res.risk_class.value)} · "
+            f"[dim]why:[/dim] {rich_escape(why_label)}\n"
+        )
         details = "\n".join(f"  {k}: {str(v)[:160]}" for k, v in args.items())
         reason_line = (
             f"[bold red]{rich_escape(eval_res.reason)}[/bold red]\n"
@@ -90,7 +99,7 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
         )
         console.print(
             Panel(
-                f"{reason_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
+                f"{reason_line}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
                 title="[bold yellow]Approval Required[/bold yellow]",
                 border_style="red" if is_once_only else "yellow",
             )
@@ -228,15 +237,9 @@ async def run_tui(
                 if mcp_lines
                 else "\n[dim]MCP servers:[/dim] (none)"
             )
-            policy_lines = format_policy_status(
-                runner.agent.policy.evaluators,
-                runner.agent.policy.warnings,
-            )
-            policy_block = (
-                "\n[dim]Policy rules:[/dim]\n"
-                + "\n".join(rich_escape(line) for line in policy_lines)
-                if policy_lines
-                else "\n[dim]Policy rules:[/dim] (default)"
+            perm_lines = format_permissions_block(runner.agent.policy)
+            policy_block = "\n[dim]Permissions:[/dim]\n" + "\n".join(
+                rich_escape(line) for line in perm_lines
             )
             console.print(
                 Panel.fit(
