@@ -489,9 +489,11 @@ def test_server_disconnect_during_approval_records_deny_and_turn_stopped(
                     stale_call_id = ev["call_id"]
                     break  # Simulate client disconnect / page reload
 
-            await asyncio.sleep(0.05)
-
+            deadline = time.monotonic() + 5.0
             sessions_list = (await client.get("/api/sessions")).json()
+            while sessions_list[0]["status"] != "idle" and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+                sessions_list = (await client.get("/api/sessions")).json()
             assert sessions_list[0]["status"] == "idle"
 
             saved = (await client.get(f"/api/sessions/{sid}/events")).json()

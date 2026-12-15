@@ -94,6 +94,9 @@ export interface McpServerStatus {
   tool_count: number;
   tools: string[];
   dropped_tools: string[];
+  tool_risks?: Record<string, string>;
+  always_ask_tools?: string[];
+  warnings?: string[];
 }
 
 export interface ProjectMcpServerPromptInfo {
@@ -107,6 +110,10 @@ export interface ProjectMcpServerPromptInfo {
   dynamic_runner_warning: string;
   repo_code_warning?: string;
   disabled: boolean;
+  risk_summary?: string;
+  always_ask?: string[];
+  read_override_tools?: string[];
+  risk_read_warning?: string;
 }
 
 export interface ProjectMcpApprovalSummary {

@@ -12,6 +12,8 @@ Mel-only per-server options:
 - ``read_only`` (bool, default False; whether read-only agents receive this server)
 - ``trust`` (``"default"`` | ``"read_only_hints"``, default ``"default"``)
 - ``timeout`` (float seconds, default 30.0)
+- ``risk`` (str risk class or ``{"default": ..., "tools": {name: risk}}``)
+- ``always_ask`` (list[str], tool names that always require once-only approval)
 """
 
 from __future__ import annotations
@@ -30,9 +32,11 @@ from urllib.parse import urlparse
 from dotenv import dotenv_values
 
 from maverick_harness.agent import factory as _agent_factory
+from maverick_harness.permissions.risk import RiskClass
 
 DEFAULT_MCP_TIMEOUT: float = 30.0
 VALID_TRUST_VALUES: frozenset[str] = frozenset({"default", "read_only_hints"})
+VALID_RISK_VALUES: frozenset[str] = frozenset(r.value for r in RiskClass)
 VALID_HTTP_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 
 McpServerSource = Literal["user", "project", "explicit", "acp"]
@@ -96,6 +100,9 @@ class McpServerEntry:
     read_only: bool = False
     trust: McpTrustMode = "default"
     timeout: float = DEFAULT_MCP_TIMEOUT
+    risk_default: RiskClass | None = None
+    risk_tools: dict[str, RiskClass] = field(default_factory=dict)
+    always_ask: list[str] = field(default_factory=list)
 
     @property
     def runs_on_host(self) -> bool:
@@ -115,6 +122,11 @@ class McpServerEntry:
             "read_only": self.read_only,
             "trust": self.trust,
             "timeout": self.timeout,
+            "risk_default": self.risk_default.value
+            if self.risk_default is not None
+            else None,
+            "risk_tools": {k: v.value for k, v in self.risk_tools.items()},
+            "always_ask": list(self.always_ask),
             "runs_on_host": self.runs_on_host,
         }
 
@@ -221,6 +233,9 @@ def _skipped(
     read_only: bool = False,
     trust: McpTrustMode = "default",
     timeout: float = DEFAULT_MCP_TIMEOUT,
+    risk_default: RiskClass | None = None,
+    risk_tools: dict[str, RiskClass] | None = None,
+    always_ask: list[str] | None = None,
 ) -> McpServerEntry:
     return McpServerEntry(
         name=name,
@@ -234,6 +249,73 @@ def _skipped(
         read_only=read_only,
         trust=trust,
         timeout=timeout,
+        risk_default=risk_default,
+        risk_tools=dict(risk_tools) if risk_tools is not None else {},
+        always_ask=list(always_ask) if always_ask is not None else [],
+    )
+
+
+def _parse_risk_config(
+    raw_risk: Any,
+) -> tuple[RiskClass | None, dict[str, RiskClass], str | None]:
+    """Parse ``risk`` option (string or ``{default, tools}`` dict). Returns (default, tools, error)."""
+    if raw_risk is None:
+        return None, {}, None
+    allowed_str = ", ".join(sorted(VALID_RISK_VALUES))
+    if isinstance(raw_risk, str):
+        if raw_risk not in VALID_RISK_VALUES:
+            return (
+                None,
+                {},
+                f"Invalid 'risk' value {raw_risk!r}. Expected one of: {allowed_str}.",
+            )
+        return RiskClass(raw_risk), {}, None
+    if isinstance(raw_risk, dict):
+        unknown = set(raw_risk.keys()) - {"default", "tools"}
+        if unknown:
+            return (
+                None,
+                {},
+                f"Unknown key(s) in 'risk': {', '.join(sorted(unknown))}. Expected 'default' and/or 'tools'.",
+            )
+        risk_default: RiskClass | None = None
+        if "default" in raw_risk and raw_risk["default"] is not None:
+            raw_def = raw_risk["default"]
+            if not isinstance(raw_def, str) or raw_def not in VALID_RISK_VALUES:
+                return (
+                    None,
+                    {},
+                    f"Invalid 'risk.default' value {raw_def!r}. Expected one of: {allowed_str}.",
+                )
+            risk_default = RiskClass(raw_def)
+        risk_tools: dict[str, RiskClass] = {}
+        if "tools" in raw_risk and raw_risk["tools"] is not None:
+            raw_map = raw_risk["tools"]
+            if not isinstance(raw_map, dict):
+                return (
+                    None,
+                    {},
+                    "'risk.tools' must be an object mapping tool names to risk classes.",
+                )
+            for tname, tval in raw_map.items():
+                if not isinstance(tname, str) or not tname.strip():
+                    return (
+                        None,
+                        {},
+                        "'risk.tools' keys must be non-empty tool names.",
+                    )
+                if not isinstance(tval, str) or tval not in VALID_RISK_VALUES:
+                    return (
+                        None,
+                        {},
+                        f"Invalid 'risk.tools' value {tval!r} for tool '{tname}'. Expected one of: {allowed_str}.",
+                    )
+                risk_tools[tname.strip()] = RiskClass(tval)
+        return risk_default, risk_tools, None
+    return (
+        None,
+        {},
+        "'risk' must be a risk class string or an object with 'default' and/or 'tools'.",
     )
 
 
@@ -342,6 +424,41 @@ def parse_mcp_server_entry(
             )
         tools = [t.strip() for t in raw_tools]
 
+    risk_default, risk_tools, risk_err = _parse_risk_config(raw.get("risk"))
+    if risk_err is not None:
+        return _skipped(
+            clean_name,
+            risk_err,
+            source=source,
+            source_path=source_path,
+            disabled=raw_disabled,
+            tools=tools,
+            read_only=raw_read_only,
+            trust=trust,
+            timeout=timeout,
+        )
+
+    raw_always_ask = raw.get("always_ask")
+    always_ask: list[str] = []
+    if raw_always_ask is not None:
+        if not isinstance(raw_always_ask, list) or not all(
+            isinstance(t, str) and t.strip() for t in raw_always_ask
+        ):
+            return _skipped(
+                clean_name,
+                "'always_ask' must be a list of non-empty tool names.",
+                source=source,
+                source_path=source_path,
+                disabled=raw_disabled,
+                tools=tools,
+                read_only=raw_read_only,
+                trust=trust,
+                timeout=timeout,
+                risk_default=risk_default,
+                risk_tools=risk_tools,
+            )
+        always_ask = [t.strip() for t in raw_always_ask]
+
     if raw_disabled:
         return _skipped(
             clean_name,
@@ -353,6 +470,9 @@ def parse_mcp_server_entry(
             read_only=raw_read_only,
             trust=trust,
             timeout=timeout,
+            risk_default=risk_default,
+            risk_tools=risk_tools,
+            always_ask=always_ask,
         )
 
     has_command = "command" in raw and raw["command"] is not None
@@ -524,6 +644,9 @@ def parse_mcp_server_entry(
             read_only=raw_read_only,
             trust=trust,
             timeout=timeout,
+            risk_default=risk_default,
+            risk_tools=risk_tools,
+            always_ask=always_ask,
         )
 
     # HTTP / SSE transport
@@ -636,6 +759,9 @@ def parse_mcp_server_entry(
         read_only=raw_read_only,
         trust=trust,
         timeout=timeout,
+        risk_default=risk_default,
+        risk_tools=risk_tools,
+        always_ask=always_ask,
     )
 
 

@@ -255,22 +255,28 @@ Mel reads the standard `mcpServers` JSON format (compatible with Claude Desktop,
 - **Environment variables:** `${VAR}` and `${VAR:-default}` are expanded using `~/.maverick/.env` and your process environment (without leaking values into status output or prompts). A missing `${VAR}` skips that server with a clear reason rather than failing the run.
 - **Per-server Mel options:**
   - `tools`: allow list of tool names to expose from that server.
-  - `read_only`: when `true`, you declare every exposed tool on this server only reads, so read-only agents (`plan`, `explore`, `reviewer`) receive all of them (combine with `tools` on read/write servers to expose only reading tools; default `false`).
-  - `trust`: `"default"` (always ask according to the session's permission mode) or `"read_only_hints"` (honour the server's own `readOnlyHint` annotations so read-only calls can run without prompting).
+  - `risk`: classify tools by risk class (`read`, `write_local`, `exec`, `egress`, `external`) — either a single string (e.g. `"risk": "egress"`) or an object with optional `"default"` and per-tool overrides keyed by the server's unprefixed tool name (e.g. `{"default": "external", "tools": {"search_issues": "read", "get_file": "read"}}`). Resolution order:
+    1. Explicit entry in `risk.tools`.
+    2. `read`, if `trust` is `"read_only_hints"` and the server marks the tool read-only.
+    3. `risk.default` (or the string `risk` value).
+    4. `external` (the default when omitted).
+  - `always_ask`: list of unprefixed tool names on this server that always prompt (approve-once only) in every mode, including `full_access`, just like a hard floor. Unknown tool names in `risk.tools` or `always_ask` emit warnings in `/mcp`, `/status`, and `mel doctor`.
+  - `read_only`: when `true`, makes this server available to read-only agents (`plan`, `explore`, `reviewer`). When `risk` or `trust: "read_only_hints"` is configured, read-only agents receive only tools classified as `read` (and non-`read` tools emit a warning); on legacy configs without `risk`/`trust`, combine with `tools` so only reading tools are exposed (default `false`).
+  - `trust`: `"default"` (ignore server read-only hints) or `"read_only_hints"` (classify server-hinted read-only tools as `read` unless overridden in `risk.tools`, still subject to `always_ask`, floors, and `policy.toml` rules).
   - `timeout`: startup/request timeout in seconds (default `30`).
   - `disabled`: set `true` to keep an entry in the file without connecting it.
 
 #### Tool names, permissions, flags & Zed
 
 - **Tool names & collisions:** Every MCP tool is exposed as `<server>_<tool>`. Tools colliding with Mel's built-in tools or an earlier server are dropped with a warning.
-- **Permissions:** Every call goes through Mel's `PermissionPolicy`. `supervised` and `auto_edits` modes ask for approval, `full_access` allows, hard denies always apply, and **"Allow always"** remembers only that single `<server>_<tool>` name (never upgrading the session to full access).
+- **Permissions:** Every MCP call goes through Mel's unified `PermissionPolicy` using its resolved risk class: `read` runs without asking, `write_local` runs in `auto_edits` and `full_access`, and `exec`/`egress`/`external` ask in `supervised` and `auto_edits` and run in `full_access`. Hard denies, `always_ask`, and `policy.toml` rules (including `risk = ["external"]` / `risk = ["egress"]`) always apply, and **"Allow always"** remembers only that single `<server>_<tool>` name (never upgrading the session to full access).
 - **CLI flags:** Pass `--mcp-config PATH` to load only that file (ignoring `~/.maverick/mcp.json`), or `--no-mcp` to disable MCP completely. Passing both is a usage error. Both flags work across `mel`, `mel --serve`, `mel --prompt`, `mel --eval-file`, `mel --swarm-file`, `mel acp`, and `mel doctor`.
 - **Zed MCP servers:** In `mel acp`, Mel advertises HTTP and SSE MCP capabilities and connects stdio/HTTP/SSE servers configured in Zed (Zed entries override same-name user entries for that session; editor-bridged `acp`-type servers are skipped with a reason).
 
 #### Approving project configs
 
-Because a repository's `.maverick/mcp.json` can execute local commands or send `${VAR}` tokens to external URLs, Mel **never starts project servers without your explicit approval**:
-- **What the prompt shows:** Each server's name, transport, raw unexpanded command/args or URL, every `${VAR}` name it reads (highlighting key-like names such as `*_KEY`, `*_TOKEN`, `*_SECRET`), `"runs on this machine"` for stdio servers, and warnings for dynamic runners (`npx`, `uvx`, etc.) or repository code whose imported files aren't individually tracked.
+Because a repository's `.maverick/mcp.json` can execute local commands, send `${VAR}` tokens to external URLs, or classify tools as `read`, Mel **never starts project servers without your explicit approval**:
+- **What the prompt shows:** Each server's name, transport, raw unexpanded command/args or URL, every `${VAR}` name it reads (highlighting key-like names such as `*_KEY`, `*_TOKEN`, `*_SECRET`), `"runs on this machine"` for stdio servers, configured `risk` / `always_ask` settings (flagging any `read` overrides or `read_only_hints` trust), and warnings for dynamic runners (`npx`, `uvx`, etc.) or repository code whose imported files aren't individually tracked.
 - **When Mel asks again:** Approvals are stored in `~/.maverick/mcp_approvals.json` (mode `0600`) keyed by real path and a fingerprint of `mcp.json` plus any workspace scripts it invokes. Any edit to `mcp.json` or those scripts triggers a fresh prompt.
 - **Interactive vs. unattended:** The Terminal UI prompts at startup (Approve / Not now / Decline), the Web UI shows an Inspector approval banner, and Zed asks once via `request_permission` before the first turn. Unattended runs (`--prompt`, `--auto-approve`, evals, and swarm) never prompt and skip unapproved configs, while running configs you already approved with an unchanged fingerprint.
 - **CLI management:**

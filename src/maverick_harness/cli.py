@@ -863,7 +863,9 @@ def _run_doctor(
                     f"Project config ({mcp_cfg.project_config_path}): approval={proj_approval}"
                 )
             detail_lines.extend(format_mcp_status(statuses, "local"))
-            all_ok = not mcp_warnings and all(s.state == "connected" for s in statuses)
+            all_ok = not mcp_warnings and all(
+                s.state == "connected" and not s.warnings for s in statuses
+            )
             table.add_row(
                 "MCP servers",
                 "[green]OK[/green]" if all_ok else "[yellow]WARN[/yellow]",

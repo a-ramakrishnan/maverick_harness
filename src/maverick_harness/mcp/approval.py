@@ -475,6 +475,10 @@ class RawServerPromptInfo:
     dynamic_runner_warning: str = ""
     repo_code_warning: str = ""
     disabled: bool = False
+    risk_summary: str = ""
+    always_ask: list[str] = field(default_factory=list)
+    read_override_tools: list[str] = field(default_factory=list)
+    risk_read_warning: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -488,6 +492,10 @@ class RawServerPromptInfo:
             "dynamic_runner_warning": self.dynamic_runner_warning,
             "repo_code_warning": self.repo_code_warning,
             "disabled": self.disabled,
+            "risk_summary": self.risk_summary,
+            "always_ask": list(self.always_ask),
+            "read_override_tools": list(self.read_override_tools),
+            "risk_read_warning": self.risk_read_warning,
         }
 
 
@@ -537,11 +545,81 @@ class ProjectApprovalSummary:
                     for v in srv.env_vars
                 ]
                 lines.append(f"  reads env vars: {', '.join(formatted_vars)}")
+            if srv.risk_summary:
+                lines.append(f"  risk: {srv.risk_summary}")
+            if srv.always_ask:
+                lines.append(f"  always_ask: {', '.join(srv.always_ask)}")
+            if srv.risk_read_warning:
+                lines.append(f"  warning: {srv.risk_read_warning}")
             if srv.dynamic_runner_warning:
                 lines.append(f"  warning: {srv.dynamic_runner_warning}")
             if srv.repo_code_warning:
                 lines.append(f"  warning: {srv.repo_code_warning}")
         return "\n".join(lines)
+
+
+def _describe_raw_risk(raw: dict[str, Any]) -> tuple[str, list[str], str]:
+    """Summarize raw ``risk`` and ``trust`` settings for an approval prompt.
+
+    Returns ``(risk_summary, read_override_tools, risk_read_warning)``.
+    """
+    raw_risk = raw.get("risk")
+    raw_trust = raw.get("trust")
+    read_override_tools: list[str] = []
+    risk_summary = ""
+    warning_parts: list[str] = []
+
+    if isinstance(raw_risk, str) and raw_risk.strip():
+        cleaned = raw_risk.strip().lower()
+        risk_summary = cleaned
+        if cleaned == "read":
+            read_override_tools.append("*")
+            warning_parts.append(
+                "Sets all tools on this server to risk 'read' "
+                "(runs without asking in supervised mode)."
+            )
+    elif isinstance(raw_risk, dict):
+        pieces: list[str] = []
+        raw_default = raw_risk.get("default")
+        if isinstance(raw_default, str) and raw_default.strip():
+            default_clean = raw_default.strip().lower()
+            pieces.append(f"default={default_clean}")
+            if default_clean == "read":
+                read_override_tools.append("*")
+                warning_parts.append(
+                    "Sets default tool risk to 'read' "
+                    "(unlisted tools run without asking in supervised mode)."
+                )
+        raw_tools = raw_risk.get("tools")
+        if isinstance(raw_tools, dict) and raw_tools:
+            tool_pairs: list[str] = []
+            read_tools: list[str] = []
+            for tname, tcls in raw_tools.items():
+                if isinstance(tname, str) and isinstance(tcls, str) and tcls.strip():
+                    cls_clean = tcls.strip().lower()
+                    tool_pairs.append(f"{tname}={cls_clean}")
+                    if cls_clean == "read":
+                        read_tools.append(tname)
+            if tool_pairs:
+                pieces.append(f"tools: {', '.join(tool_pairs)}")
+            if read_tools:
+                for t in read_tools:
+                    if t not in read_override_tools:
+                        read_override_tools.append(t)
+                warning_parts.append(
+                    "Marks tool(s) as 'read' (run without asking in supervised mode): "
+                    f"{', '.join(read_tools)}."
+                )
+        risk_summary = "; ".join(pieces)
+    elif raw_risk is not None:
+        risk_summary = "<invalid>"
+
+    if isinstance(raw_trust, str) and raw_trust.strip().lower() == "read_only_hints":
+        warning_parts.append(
+            "Trusts server read-only hints (hinted tools run without asking in supervised mode)."
+        )
+
+    return risk_summary, read_override_tools, " ".join(warning_parts)
 
 
 def build_project_approval_summary(
@@ -625,6 +703,16 @@ def build_project_approval_summary(
                 runner_warn = ""
                 repo_warn = ""
 
+            risk_summary, read_override_tools, risk_read_warning = _describe_raw_risk(
+                raw
+            )
+            raw_always_ask = raw.get("always_ask")
+            always_ask_list = (
+                [t.strip() for t in raw_always_ask if isinstance(t, str) and t.strip()]
+                if isinstance(raw_always_ask, list)
+                else []
+            )
+
             servers.append(
                 RawServerPromptInfo(
                     name=name,
@@ -637,6 +725,10 @@ def build_project_approval_summary(
                     dynamic_runner_warning=runner_warn,
                     repo_code_warning=repo_warn,
                     disabled=disabled,
+                    risk_summary=risk_summary,
+                    always_ask=always_ask_list,
+                    read_override_tools=read_override_tools,
+                    risk_read_warning=risk_read_warning,
                 )
             )
 

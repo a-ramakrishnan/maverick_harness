@@ -32,11 +32,13 @@ from maverick_harness.mcp.toolsets import (
     build_raw_mcp_toolset,
     extract_mcp_tool_readonly_hint,
     extract_mcp_tool_schema,
+    resolve_mcp_tool_risk,
     resolve_tool_collisions,
     wrap_mcp_toolset,
 )
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,9 @@ class McpServerStatus:
     tool_count: int = 0
     tools: list[str] = field(default_factory=list)
     dropped_tools: list[str] = field(default_factory=list)
+    tool_risks: dict[str, str] = field(default_factory=dict)
+    always_ask_tools: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +79,9 @@ class McpServerStatus:
             "tool_count": self.tool_count,
             "tools": list(self.tools),
             "dropped_tools": list(self.dropped_tools),
+            "tool_risks": dict(self.tool_risks),
+            "always_ask_tools": list(self.always_ask_tools),
+            "warnings": list(self.warnings),
         }
 
 
@@ -86,6 +94,10 @@ class _ConnectedServer:
     toolset: SchemaAwareToolset
     exit_stack: AsyncExitStack
     status: McpServerStatus
+    tool_risks: dict[str, RiskClass] = field(default_factory=dict)
+    always_ask_tools: set[str] = field(default_factory=set)
+    connect_warnings: list[str] = field(default_factory=list)
+    readonly_toolset: SchemaAwareToolset | None = None
 
 
 class McpSession:
@@ -177,9 +189,22 @@ class McpSession:
     def has_pending_project_approval(self) -> bool:
         return bool(self._pending_project_entries)
 
+    def _sync_risks_to_policy(self, policy: PermissionPolicy) -> None:
+        """Register connected MCP tool risk classes and always_ask flags onto ``policy``."""
+        for conn in self._connected:
+            for prefixed_name, risk in conn.tool_risks.items():
+                if prefixed_name in BUILTIN_TOOL_RISK:
+                    continue
+                is_always = (
+                    prefixed_name in conn.always_ask_tools
+                    or policy.risk_registry.is_always_ask(prefixed_name)
+                )
+                policy.risk_registry.register(prefixed_name, risk, always_ask=is_always)
+
     def set_policy(self, policy: PermissionPolicy) -> None:
         """Update the active PermissionPolicy used by live MCP tool hooks."""
         self._policy = policy
+        self._sync_risks_to_policy(policy)
 
     def set_approver(self, approver: Approver | None) -> None:
         """Update the active Approver used by live MCP tool hooks."""
@@ -211,10 +236,21 @@ class McpSession:
     async def _connect_one(
         self, idx: int, entry: McpServerEntry
     ) -> (
-        tuple[int, McpServerEntry, MCPToolset[Any], AsyncExitStack, list[Any]]
+        tuple[
+            int,
+            McpServerEntry,
+            MCPToolset[Any],
+            AsyncExitStack,
+            list[Any],
+            dict[str, RiskClass],
+            set[str],
+            list[str],
+        ]
         | tuple[int, McpServerStatus]
     ):
         readonly_hints: dict[str, bool] = {}
+        tool_risks: dict[str, RiskClass] = {}
+        always_ask_tools: set[str] = set()
         override = self._client_overrides.get(entry.name)
         server_stack = AsyncExitStack()
         try:
@@ -223,6 +259,8 @@ class McpSession:
                 policy_getter=self._get_policy,
                 approver_getter=self._get_approver,
                 readonly_hints=readonly_hints,
+                tool_risks=tool_risks,
+                always_ask_tools=always_ask_tools,
                 client_override=override,
             )
             await server_stack.enter_async_context(raw_toolset)
@@ -248,16 +286,49 @@ class McpSession:
         for tool in raw_tools:
             readonly_hints[tool.name] = extract_mcp_tool_readonly_hint(tool)
 
+        raw_tool_names = {t.name for t in raw_tools}
+        connect_warnings: list[str] = []
+        for tname in sorted(entry.risk_tools):
+            if tname not in raw_tool_names:
+                msg = f"Unknown tool '{tname}' in 'risk.tools' for MCP server '{entry.name}'."
+                logger.warning("%s", msg)
+                connect_warnings.append(msg)
+        for tname in entry.always_ask:
+            if tname not in raw_tool_names:
+                msg = f"Unknown tool '{tname}' in 'always_ask' for MCP server '{entry.name}'."
+                logger.warning("%s", msg)
+                connect_warnings.append(msg)
+
         if entry.tools is not None:
             allow_set = set(entry.tools)
             eligible_tools = [t for t in raw_tools if t.name in allow_set]
         else:
             eligible_tools = list(raw_tools)
 
-        return (idx, entry, raw_toolset, server_stack, eligible_tools)
+        always_ask_set = set(entry.always_ask)
+        for tool in eligible_tools:
+            prefixed = f"{entry.name}_{tool.name}"
+            tool_risks[prefixed] = resolve_mcp_tool_risk(
+                entry,
+                tool.name,
+                has_readonly_hint=readonly_hints.get(tool.name, False),
+            )
+            if tool.name in always_ask_set:
+                always_ask_tools.add(prefixed)
+
+        return (
+            idx,
+            entry,
+            raw_toolset,
+            server_stack,
+            eligible_tools,
+            tool_risks,
+            always_ask_tools,
+            connect_warnings,
+        )
 
     def _rebuild_collisions_and_statuses(self) -> None:
-        """Recompute collision filtering and ordered status snapshots across live connections."""
+        """Recompute collision filtering, risk metadata, and ordered status snapshots."""
         self._connected.sort(key=lambda c: c.order_idx)
         kept_by_server, collisions, _ = resolve_tool_collisions(
             [
@@ -276,6 +347,7 @@ class McpSession:
                 t for t in conn.eligible_tools if t.name in kept_unprefixed
             ]
             prefixed_names = [f"{conn.entry.name}_{t.name}" for t in surviving_tools]
+            surviving_prefixed = set(prefixed_names)
             schemas = [
                 extract_mcp_tool_schema(f"{conn.entry.name}_{t.name}", t)
                 for t in surviving_tools
@@ -286,6 +358,58 @@ class McpSession:
                 allowed_unprefixed=kept_unprefixed,
                 tool_schemas=schemas,
             )
+
+            warnings = list(conn.connect_warnings)
+            surviving_risks = {
+                p: r for p, r in conn.tool_risks.items() if p in surviving_prefixed
+            }
+            surviving_always = sorted(
+                p for p in conn.always_ask_tools if p in surviving_prefixed
+            )
+
+            if conn.entry.read_only:
+                has_explicit_classification = (
+                    conn.entry.risk_default is not None
+                    or bool(conn.entry.risk_tools)
+                    or conn.entry.trust == "read_only_hints"
+                )
+                if has_explicit_classification:
+                    non_read_names = [
+                        t.name
+                        for t in surviving_tools
+                        if surviving_risks.get(f"{conn.entry.name}_{t.name}")
+                        is not RiskClass.READ
+                    ]
+                    if non_read_names:
+                        warn_msg = (
+                            f"read_only server '{conn.entry.name}' has non-read tool(s): "
+                            f"{', '.join(non_read_names)}."
+                        )
+                        logger.warning("%s", warn_msg)
+                        warnings.append(warn_msg)
+
+                    ro_unprefixed = {
+                        t.name
+                        for t in surviving_tools
+                        if surviving_risks.get(f"{conn.entry.name}_{t.name}")
+                        is RiskClass.READ
+                    }
+                    ro_schemas = [
+                        extract_mcp_tool_schema(f"{conn.entry.name}_{t.name}", t)
+                        for t in surviving_tools
+                        if t.name in ro_unprefixed
+                    ]
+                    conn.readonly_toolset = wrap_mcp_toolset(
+                        conn.raw_toolset,
+                        server_name=conn.entry.name,
+                        allowed_unprefixed=ro_unprefixed,
+                        tool_schemas=ro_schemas,
+                    )
+                else:
+                    conn.readonly_toolset = conn.toolset
+            else:
+                conn.readonly_toolset = None
+
             srv_status = McpServerStatus(
                 name=conn.entry.name,
                 state="connected",
@@ -296,10 +420,14 @@ class McpSession:
                 tool_count=len(prefixed_names),
                 tools=prefixed_names,
                 dropped_tools=dropped_by_server.get(conn.entry.name, []),
+                tool_risks={p: r.value for p, r in surviving_risks.items()},
+                always_ask_tools=surviving_always,
+                warnings=warnings,
             )
             conn.status = srv_status
             self._statuses_by_idx[conn.order_idx] = srv_status
 
+        self._sync_risks_to_policy(self._policy)
         self._statuses = [
             self._statuses_by_idx[i] for i in sorted(self._statuses_by_idx)
         ]
@@ -385,7 +513,16 @@ class McpSession:
                 idx, failed_status = outcome
                 self._statuses_by_idx[idx] = failed_status
             else:
-                idx, entry, raw_toolset, server_stack, eligible_tools = outcome
+                (
+                    idx,
+                    entry,
+                    raw_toolset,
+                    server_stack,
+                    eligible_tools,
+                    tool_risks,
+                    always_ask_tools,
+                    connect_warnings,
+                ) = outcome
                 placeholder_status = McpServerStatus(name=entry.name, state="connected")
                 placeholder_wrap = wrap_mcp_toolset(
                     raw_toolset,
@@ -402,6 +539,9 @@ class McpSession:
                         toolset=placeholder_wrap,
                         exit_stack=server_stack,
                         status=placeholder_status,
+                        tool_risks=tool_risks,
+                        always_ask_tools=always_ask_tools,
+                        connect_warnings=connect_warnings,
                     )
                 )
 
@@ -477,7 +617,16 @@ class McpSession:
                 idx, failed_status = outcome
                 self._statuses_by_idx[idx] = failed_status
             else:
-                idx, entry, raw_toolset, server_stack, eligible_tools = outcome
+                (
+                    idx,
+                    entry,
+                    raw_toolset,
+                    server_stack,
+                    eligible_tools,
+                    tool_risks,
+                    always_ask_tools,
+                    connect_warnings,
+                ) = outcome
                 placeholder_status = McpServerStatus(name=entry.name, state="connected")
                 placeholder_wrap = wrap_mcp_toolset(
                     raw_toolset,
@@ -494,6 +643,9 @@ class McpSession:
                         toolset=placeholder_wrap,
                         exit_stack=server_stack,
                         status=placeholder_status,
+                        tool_risks=tool_risks,
+                        always_ask_tools=always_ask_tools,
+                        connect_warnings=connect_warnings,
                     )
                 )
 
@@ -523,11 +675,15 @@ class McpSession:
         return self.status()
 
     def toolsets_for(self, *, read_only: bool) -> list[AbstractToolset[Any]]:
-        """Return live wrapped toolsets visible to an agent (read-only agents get read_only servers only)."""
+        """Return live wrapped toolsets visible to an agent (read-only agents get read-only tools only)."""
         if self._is_closed:
             return []
         if read_only:
-            return [c.toolset for c in self._connected if c.entry.read_only]
+            return [
+                c.readonly_toolset
+                for c in self._connected
+                if c.entry.read_only and c.readonly_toolset is not None
+            ]
         return [c.toolset for c in self._connected]
 
     def status(self) -> list[McpServerStatus]:
@@ -572,6 +728,8 @@ def format_mcp_status(
 
         if st.dropped_tools:
             lines.append(f"  dropped: {'; '.join(st.dropped_tools)}")
+        for warn in st.warnings:
+            lines.append(f"  warning: {warn}")
         if include_tools and st.state == "connected":
             tools_text = ", ".join(st.tools) if st.tools else "(none)"
             lines.append(f"  tools: {tools_text}")
