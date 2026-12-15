@@ -4,6 +4,14 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Added
+- **MCP Client (Track 1 / M1):**
+  - **Phase 1 — Config loader (`mcp/config.py`):** Standard `mcpServers` JSON discovery across `~/.maverick/mcp.json`, `<workspace>/.maverick/mcp.json`, and explicit `--mcp-config` files, with `${VAR}` / `${VAR:-default}` expansion from `~/.maverick/.env` (without mutating `os.environ`), server-name validation, relative path/cwd resolution, secret-safe summaries, and per-server options (`tools`, `read_only`, `trust`, `timeout`, `disabled`).
+  - **Phase 2 — Agent toolsets & session lifecycle (`mcp/toolsets.py`, `mcp/session.py`):** Session-scoped parallel MCP connections that survive model switches, `/agent` switches, and delegated subagents; `<server>_<tool>` prefixing, allow-list filtering, and built-in/cross-server collision dropping; `PermissionPolicy` gating with per-tool allow-always and opt-in `trust: "read_only_hints"`; text/JSON/binary-placeholder result formatting; and MCP tool schema inclusion in compaction overhead measurements.
+  - **Phase 3 — Flags, Zed, evals/swarm & status:** `--mcp-config` and `--no-mcp` flags across CLI, `--serve`, `mel acp`, evals, swarm, and `mel doctor`; Zed ACP `mcp_servers` ingestion and HTTP/SSE capability advertising; per-task MCP sessions in `SwarmRunner` and `EvalRunner` (with per-task API permission guards); shared `format_mcp_status` output in TUI/ACP `/status` and `/mcp`, `GET /api/sessions/{id}` + Web UI Inspector panel, and live server probing in `mel doctor`.
+  - **Phase 4 — Project config approvals (`mcp/approval.py`):** Locked atomic approval store (`~/.maverick/mcp_approvals.json`, mode `0600`) fingerprinting `.maverick/mcp.json` plus referenced workspace scripts (resolving relative to entry `cwd`), TOCTOU-safe parsed-byte verification, raw unexpanded prompts highlighting sensitive `${VAR}` names and dynamic/repo-code runners across TUI, Web UI (`POST /api/sessions/{id}/mcp/project-approval`), and Zed (`request_permission`), user-server fallback while unapproved, skip-by-default unattended runs, and `mel mcp status|approve|revoke` commands.
+  - **Phase 5 — Eval suite & docs:** Dedicated MCP eval suite (`tasks/mcp_evals.json`, `tasks/mcp_eval_servers.json`) with offline CI coverage, plus full MCP usage and troubleshooting documentation in `README.md`.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
