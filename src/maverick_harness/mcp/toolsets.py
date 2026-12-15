@@ -25,7 +25,8 @@ from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 from maverick_harness.mcp.config import McpServerEntry
 from maverick_harness.permissions.gate import Approver, _check_permission_async
-from maverick_harness.permissions.policy import Decision, PermissionPolicy
+from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,29 @@ def extract_mcp_tool_readonly_hint(mcp_tool: Any) -> bool:
     return bool(getattr(ann, "readOnlyHint", False))
 
 
+def resolve_mcp_tool_risk(
+    entry: McpServerEntry,
+    unprefixed_name: str,
+    *,
+    has_readonly_hint: bool = False,
+) -> RiskClass:
+    """Resolve an MCP tool's RiskClass using the Phase 4 precedence order.
+
+    1. Explicit per-tool entry under ``entry.risk_tools``.
+    2. ``RiskClass.READ`` when ``entry.trust == "read_only_hints"`` and the tool is hinted read-only.
+    3. Server-level ``entry.risk_default`` (from ``risk`` string or ``risk.default``).
+    4. ``RiskClass.EXTERNAL`` fallback.
+    """
+    explicit = entry.risk_tools.get(unprefixed_name)
+    if explicit is not None:
+        return explicit
+    if entry.trust == "read_only_hints" and has_readonly_hint:
+        return RiskClass.READ
+    if entry.risk_default is not None:
+        return entry.risk_default
+    return RiskClass.EXTERNAL
+
+
 def extract_mcp_tool_schema(prefixed_name: str, mcp_tool: Any) -> dict[str, Any]:
     """Build a normalized tool schema dict matching CodingAgent.measured_overhead_tokens."""
     if hasattr(mcp_tool, "input_schema"):
@@ -235,6 +259,8 @@ def build_raw_mcp_toolset(
     policy_getter: Callable[[], PermissionPolicy],
     approver_getter: Callable[[], Approver | None],
     readonly_hints: Mapping[str, bool],
+    tool_risks: Mapping[str, RiskClass] | None = None,
+    always_ask_tools: AbstractSet[str] | None = None,
     client_override: Any | None = None,
 ) -> MCPToolset[Any]:
     """Construct an unconnected MCPToolset with permission gating and result formatting."""
@@ -244,6 +270,7 @@ def build_raw_mcp_toolset(
         )
 
     client = client_override if client_override is not None else _build_transport(entry)
+    entry_always_ask = frozenset(entry.always_ask)
 
     async def _process_tool_call(
         ctx: RunContext[Any],
@@ -255,30 +282,36 @@ def build_raw_mcp_toolset(
         prefixed_name = f"{entry.name}_{name}"
         policy = policy_getter()
         approver = approver_getter()
-        trusted_readonly = entry.trust == "read_only_hints" and bool(
-            readonly_hints.get(name, False)
-        )
 
-        if trusted_readonly:
-            result = policy.evaluate_detailed(prefixed_name, tool_args)
-            if result.decision is Decision.DENY:
-                return f"Permission denied for '{prefixed_name}': {result.reason}"
-            if result.decision is Decision.ASK and result.source != "mode":
-                denied = await _check_permission_async(
-                    prefixed_name,
-                    tool_args,
-                    policy,
-                    approver,
-                    precomputed=result,
-                )
-                if denied is not None:
-                    return denied
-        else:
-            denied = await _check_permission_async(
-                prefixed_name, tool_args, policy, approver
+        risk = (
+            tool_risks[prefixed_name]
+            if (tool_risks is not None and prefixed_name in tool_risks)
+            else resolve_mcp_tool_risk(
+                entry,
+                name,
+                has_readonly_hint=bool(readonly_hints.get(name, False)),
             )
-            if denied is not None:
-                return denied
+        )
+        is_always_ask = (
+            always_ask_tools is not None and prefixed_name in always_ask_tools
+        ) or (name in entry_always_ask)
+
+        # Register the tool's risk class and always_ask flag on the live policy just before
+        # evaluating, so replaced policies (Zed switch, reopened Web UI, subagents) stay current.
+        if prefixed_name not in BUILTIN_TOOL_RISK:
+            policy.risk_registry.register(
+                prefixed_name,
+                risk,
+                always_ask=(
+                    is_always_ask or policy.risk_registry.is_always_ask(prefixed_name)
+                ),
+            )
+
+        denied = await _check_permission_async(
+            prefixed_name, tool_args, policy, approver
+        )
+        if denied is not None:
+            return denied
 
         try:
             raw_result = await call_tool(name, tool_args, metadata=None)

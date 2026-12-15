@@ -22,6 +22,7 @@ from maverick_harness.mcp.approval import (
 )
 from maverick_harness.mcp.config import (
     DEFAULT_MCP_TIMEOUT,
+    VALID_RISK_VALUES,
     VALID_TRUST_VALUES,
     McpConfigError,
     McpConfigLoadResult,
@@ -55,6 +56,7 @@ from maverick_harness.mcp.toolsets import (
     build_raw_mcp_toolset,
     extract_toolset_schemas,
     format_mcp_tool_result,
+    resolve_mcp_tool_risk,
     resolve_tool_collisions,
     wrap_mcp_toolset,
 )
@@ -66,6 +68,7 @@ __all__ = [
     "DYNAMIC_RUNNER_PROGRAMS",
     "MAX_RECOMMENDED_MCP_TOOLS",
     "REPO_CODE_WARNING",
+    "VALID_RISK_VALUES",
     "VALID_TRUST_VALUES",
     "ApprovalDecision",
     "ApprovalFingerprintMismatchError",
@@ -107,6 +110,7 @@ __all__ = [
     "project_mcp_config_path",
     "record_project_approval",
     "resolve_mcp_config",
+    "resolve_mcp_tool_risk",
     "resolve_tool_collisions",
     "revoke_project_approval",
     "wrap_mcp_toolset",

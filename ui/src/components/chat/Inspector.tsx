@@ -224,6 +224,21 @@ export function Inspector({
                             Runs on this machine
                           </div>
                         )}
+                        {s.risk_summary && (
+                          <div className="break-words font-mono text-[10px] text-muted-foreground">
+                            risk: {s.risk_summary}
+                          </div>
+                        )}
+                        {s.always_ask && s.always_ask.length > 0 && (
+                          <div className="break-words font-mono text-[10px] text-muted-foreground">
+                            always_ask: {s.always_ask.join(", ")}
+                          </div>
+                        )}
+                        {s.risk_read_warning && (
+                          <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                            {s.risk_read_warning}
+                          </div>
+                        )}
                         {s.dynamic_runner_warning && (
                           <div className="text-[10px] text-destructive">
                             {s.dynamic_runner_warning}
@@ -306,6 +321,11 @@ export function Inspector({
                     {srv.dropped_tools && srv.dropped_tools.length > 0 && (
                       <p className="break-words text-[10px] text-muted-foreground">
                         Dropped: {srv.dropped_tools.join("; ")}
+                      </p>
+                    )}
+                    {srv.warnings && srv.warnings.length > 0 && (
+                      <p className="break-words text-[10px] text-amber-600 dark:text-amber-400">
+                        Warning: {srv.warnings.join("; ")}
                       </p>
                     )}
                   </li>
