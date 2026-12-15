@@ -23,6 +23,11 @@ def _check_permission_sync(
 
     if decision is Decision.ASK:
         if approver is None:
+            if policy.hard_floor_reason(tool_name, kwargs) is not None:
+                return (
+                    f"Permission denied for '{tool_name}': {reason} "
+                    "(unattended runs cannot approve hard floors)."
+                )
             return (
                 f"Permission denied for '{tool_name}': approval required "
                 "but running non-interactively without --auto-approve."
@@ -55,6 +60,11 @@ async def _check_permission_async(
 
     if decision is Decision.ASK:
         if approver is None:
+            if policy.hard_floor_reason(tool_name, kwargs) is not None:
+                return (
+                    f"Permission denied for '{tool_name}': {reason} "
+                    "(unattended runs cannot approve hard floors)."
+                )
             return (
                 f"Permission denied for '{tool_name}': approval required "
                 "but running non-interactively without --auto-approve."

@@ -747,13 +747,24 @@ def create_app(
             fut: asyncio.Future[bool] = loop.create_future()
             sess.pending_approvals[call_id] = fut
             sess.status = "awaiting_approval"
+            policy = sess.runner.agent.policy
+            floor_reason = policy.hard_floor_reason(tool_name, args)
+            hard_floor = floor_reason is not None
+            if floor_reason is not None:
+                reason_text = floor_reason
+            else:
+                _dec, eval_reason = policy.evaluate(tool_name, args)
+                reason_text = (
+                    eval_reason or f"Tool '{tool_name}' requires user approval."
+                )
             record = {
                 "event_type": "ApprovalRequired",
                 "ts": _utc_now(),
                 "call_id": call_id,
                 "tool_name": tool_name,
                 "args": args,
-                "reason": f"Tool '{tool_name}' requires user approval.",
+                "reason": reason_text,
+                "hard_floor": hard_floor,
             }
             _record_and_persist_event(sess, record)
             _persist_session(
@@ -797,7 +808,7 @@ def create_app(
                 ) from e
         session_ref: list[_ManagedSession] = []
         effective_mode = _effective_stored_mode(stored)
-        policy = PermissionPolicy(mode=effective_mode)
+        policy = PermissionPolicy(mode=effective_mode, workspace_root=session_root)
         sandbox = _make_sandbox(stored.sandbox_type, session_root)
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
@@ -1090,7 +1101,7 @@ def create_app(
                         "new worktree. Commit it first, or turn off Worktree."
                     ),
                 )
-        policy = PermissionPolicy(mode=requested_mode)
+        policy = PermissionPolicy(mode=requested_mode, workspace_root=session_root)
         sandbox = _make_sandbox(req.sandbox, session_root)
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
@@ -1820,25 +1831,36 @@ def create_app(
             raise HTTPException(
                 status_code=404, detail=f"No pending approval '{call_id}'."
             )
+        approval_ev = next(
+            (
+                e
+                for e in reversed(sess.events)
+                if e.get("event_type") == "ApprovalRequired"
+                and e.get("call_id") == call_id
+            ),
+            None,
+        )
+        policy = sess.runner.agent.policy
+        tool = str(approval_ev.get("tool_name", "")) if approval_ev else ""
+        raw_args = approval_ev.get("args") if approval_ev else None
+        approval_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+        is_hard_floor = bool(
+            (approval_ev and approval_ev.get("hard_floor"))
+            or (tool and policy.hard_floor_reason(tool, approval_args) is not None)
+        )
+        effective_decision = req.decision
         if req.decision == "allow_session":
-            policy = sess.runner.agent.policy
-            tool = next(
-                (
-                    str(e.get("tool_name", ""))
-                    for e in reversed(sess.events)
-                    if e.get("event_type") == "ApprovalRequired"
-                    and e.get("call_id") == call_id
-                ),
-                "",
-            )
-            if tool in {"write_file", "edit_file"}:
-                if policy.mode == "supervised":
-                    policy.mode = "auto_edits"
-            elif tool and tool not in BUILTIN_TOOL_NAMES:
-                policy.allowed_tools.add(tool)
+            if is_hard_floor:
+                effective_decision = "allow"
             else:
-                policy.mode = "full_access"
-            _persist_session(sess)
+                if tool in {"write_file", "edit_file"}:
+                    if policy.mode == "supervised":
+                        policy.mode = "auto_edits"
+                elif tool and tool not in BUILTIN_TOOL_NAMES:
+                    policy.allowed_tools.add(tool)
+                else:
+                    policy.mode = "full_access"
+                _persist_session(sess)
         allowed = req.decision in {"allow", "allow_session"}
         fut.set_result(allowed)
         _record_and_persist_event(
@@ -1847,10 +1869,10 @@ def create_app(
                 "ts": _utc_now(),
                 "event_type": "ApprovalResolved",
                 "call_id": call_id,
-                "decision": req.decision,
+                "decision": effective_decision,
             },
         )
-        return {"call_id": call_id, "approved": allowed}
+        return {"call_id": call_id, "approved": allowed, "hard_floor": is_hard_floor}
 
     def _cancel_active_turn(
         sess: _ManagedSession,

@@ -1,10 +1,13 @@
+import os
 import re
 import shlex
 from enum import StrEnum
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 from maverick_harness.permissions.risk import (
     BUILTIN_TOOL_RISK,
+    DEFAULT_UNKNOWN_RISK,
     RiskClass,
     ToolRiskRegistry,
 )
@@ -41,6 +44,131 @@ READ_ONLY_TOOL_NAMES: set[str] = {
 EDIT_TOOL_NAMES: set[str] = {
     name for name, risk in BUILTIN_TOOL_RISK.items() if risk is RiskClass.WRITE_LOCAL
 }
+
+HARD_FLOOR_WRITE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file"})
+
+# Protected paths that trigger a hard-floor approval prompt in every mode (even full_access).
+HARD_FLOOR_PROTECTED_DIRS: tuple[str, ...] = (
+    ".maverick",
+    ".git",
+)
+HARD_FLOOR_PROTECTED_FILENAMES: tuple[str, ...] = (
+    "AGENTS.md",
+    "MAVERICK.md",
+    "CLAUDE.md",
+)
+HARD_FLOOR_PROTECTED_PREFIXES: tuple[str, ...] = (".env",)
+HARD_FLOOR_PROTECTED_PATHS: tuple[str, ...] = (
+    ".maverick/**",
+    ".git/**",
+    "AGENTS.md",
+    "MAVERICK.md",
+    "CLAUDE.md",
+    ".env*",
+)
+
+_PROTECTED_DIRS_LOWER: frozenset[str] = frozenset(
+    d.lower() for d in HARD_FLOOR_PROTECTED_DIRS
+)
+_PROTECTED_FILENAMES_LOWER: frozenset[str] = frozenset(
+    f.lower() for f in HARD_FLOOR_PROTECTED_FILENAMES
+)
+_PROTECTED_PREFIXES_LOWER: tuple[str, ...] = tuple(
+    p.lower() for p in HARD_FLOOR_PROTECTED_PREFIXES
+)
+
+_BASH_HARD_FLOOR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?:^|[\s'\"`=<>/:;(|&])\.maverick[/\\]", re.IGNORECASE),
+        "Hard floor: shell command references .maverick/",
+    ),
+    (
+        re.compile(r"(?:^|[\s'\"`=<>/:;(|&])\.git[/\\]", re.IGNORECASE),
+        "Hard floor: shell command references .git/",
+    ),
+)
+
+
+def _match_protected_parts(parts: tuple[str, ...], display_path: str) -> str | None:
+    if not parts:
+        return None
+    for part in parts:
+        lower = part.lower()
+        if lower == ".maverick":
+            return f"Hard floor: edits Mel's config ({display_path})"
+        if lower == ".git":
+            return f"Hard floor: edits git internals ({display_path})"
+        if lower in _PROTECTED_DIRS_LOWER:
+            return f"Hard floor: edits protected directory '{part}' ({display_path})"
+    basename_lower = parts[-1].lower()
+    if basename_lower in _PROTECTED_FILENAMES_LOWER:
+        return f"Hard floor: edits agent instructions ({display_path})"
+    if any(basename_lower.startswith(pref) for pref in _PROTECTED_PREFIXES_LOWER):
+        return f"Hard floor: edits environment file ({display_path})"
+    return None
+
+
+def _check_write_path_hard_floor(
+    raw_path: str, workspace_root: Path | None
+) -> str | None:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return None
+
+    # 1. Check normalized path as written (catches ./ and .. tricks before filesystem resolution).
+    posix_str = cleaned.replace("\\", "/")
+    norm = os.path.normpath(posix_str)
+    norm_parts = tuple(
+        part for part in PurePosixPath(norm).parts if part not in {"", ".", "/"}
+    )
+    reason = _match_protected_parts(norm_parts, cleaned)
+    if reason is not None:
+        return reason
+
+    # 2. Check resolved path against workspace_root (catches symlinks pointing into protected paths).
+    if workspace_root is not None:
+        try:
+            ws_resolved = workspace_root.resolve()
+            candidate = Path(cleaned)
+            if not candidate.is_absolute():
+                candidate = ws_resolved / cleaned
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(ws_resolved):
+                rel_parts = resolved.relative_to(ws_resolved).parts
+            else:
+                rel_parts = resolved.parts
+            reason = _match_protected_parts(rel_parts, cleaned)
+            if reason is not None:
+                return reason
+        except OSError:
+            pass
+    return None
+
+
+def check_hard_floor(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    workspace_root: Path | None = None,
+    risk_registry: ToolRiskRegistry | None = None,
+) -> str | None:
+    """Return a hard-floor reason string if this tool call must always ask, else None."""
+    if risk_registry is not None and risk_registry.is_always_ask(tool_name):
+        return f"Hard floor: tool '{tool_name}' is marked always_ask."
+
+    if tool_name in HARD_FLOOR_WRITE_TOOLS:
+        path_val = args.get("path")
+        if isinstance(path_val, str):
+            return _check_write_path_hard_floor(path_val, workspace_root)
+
+    if tool_name == "run_bash":
+        command = str(args.get("command", ""))
+        for pattern, label in _BASH_HARD_FLOOR_PATTERNS:
+            if pattern.search(command):
+                return label
+
+    return None
+
 
 # Defense-in-depth denylist only. Pattern matching cannot stop every dangerous
 # shell command; real protection comes from interactive approvals and Docker.
@@ -143,17 +271,16 @@ def _has_destructive_rm(command: str) -> bool:
 class PermissionPolicy:
     """Evaluates whether a tool call should be auto-allowed, prompted, or denied.
 
-    Supports three modes:
-    - ``supervised``: ask before every mutating tool (edits and bash).
-    - ``auto_edits``: auto-approve ``write_file`` and ``edit_file``; ask before ``run_bash``.
-    - ``full_access``: auto-approve all tools except hard denies.
-
-    Hard deny rules always take precedence in every mode.
-
-    Risk classes (:class:`RiskClass`) are exposed via :meth:`classify`, backed by
-    a :class:`ToolRiskRegistry` that fails closed to ``external``. Mode decisions
-    in :meth:`evaluate` still use ``read_only_tools`` and ``edit_tools`` until
-    Phase 2 switches evaluation over to risk classes.
+    Decision order:
+    1. Hard denies (always blocked, even in ``full_access`` mode).
+    2. Hard floors (always ask in every mode, including ``full_access``, and
+       never bypassed by ``allowed_tools``).
+    3. ``RiskClass.READ`` tools (auto-allowed).
+    4. Per-tool session allowances (``allowed_tools``).
+    5. Mode table by :class:`RiskClass`:
+       - ``supervised``: ask for ``write_local``, ``exec``, ``egress``, and ``external``.
+       - ``auto_edits``: auto-allow ``write_local``; ask for ``exec``, ``egress``, and ``external``.
+       - ``full_access``: auto-allow all classes (after hard denies and hard floors).
     """
 
     def __init__(
@@ -166,12 +293,15 @@ class PermissionPolicy:
         edit_tools: set[str] | None = None,
         allowed_tools: set[str] | None = None,
         risk_registry: ToolRiskRegistry | None = None,
+        workspace_root: Path | None = None,
     ) -> None:
         if mode is not None:
             self.mode: PermissionMode = normalize_permission_mode(mode)
         else:
             self.mode = "full_access" if auto_approve else "supervised"
         self.container_mode = container_mode
+        self._has_custom_read_only_tools = read_only_tools is not None
+        self._has_custom_edit_tools = edit_tools is not None
         self.read_only_tools = (
             set(read_only_tools)
             if read_only_tools is not None
@@ -186,10 +316,31 @@ class PermissionPolicy:
         self.risk_registry: ToolRiskRegistry = (
             risk_registry if risk_registry is not None else ToolRiskRegistry()
         )
+        self.workspace_root: Path | None = (
+            workspace_root.resolve() if workspace_root is not None else None
+        )
 
     def classify(self, tool_name: str) -> RiskClass:
         """Return the :class:`RiskClass` for ``tool_name`` (failing closed to ``external``)."""
-        return self.risk_registry.classify(tool_name)
+        builtin = BUILTIN_TOOL_RISK.get(tool_name)
+        if builtin is not None:
+            return builtin
+        if tool_name in self.risk_registry.custom_entries:
+            return self.risk_registry.classify(tool_name)
+        if self._has_custom_read_only_tools and tool_name in self.read_only_tools:
+            return RiskClass.READ
+        if self._has_custom_edit_tools and tool_name in self.edit_tools:
+            return RiskClass.WRITE_LOCAL
+        return DEFAULT_UNKNOWN_RISK
+
+    def hard_floor_reason(self, tool_name: str, args: dict[str, Any]) -> str | None:
+        """Return the hard-floor reason if ``(tool_name, args)`` must always ask, else None."""
+        return check_hard_floor(
+            tool_name,
+            args,
+            workspace_root=self.workspace_root,
+            risk_registry=self.risk_registry,
+        )
 
     @property
     def auto_approve(self) -> bool:
@@ -219,18 +370,35 @@ class PermissionPolicy:
                 if pattern.search(command):
                     return Decision.DENY, f"Blocked dangerous shell command ({label})."
 
-        # 2. Read-only tools and per-tool session allowances are safe to run without prompting
-        if tool_name in self.read_only_tools:
-            return Decision.ALLOW, "Read-only tool."
-        if tool_name in self.allowed_tools:
-            return Decision.ALLOW, "Allowed for this session."
+        # 2. Hard floors run BEFORE read-allow, allowed_tools, and mode checks
+        floor_reason = self.hard_floor_reason(tool_name, args)
+        if floor_reason is not None:
+            return Decision.ASK, floor_reason
 
-        # 3. Mutating tools (write_file, edit_file, run_bash)
+        # 3. Allow read-class tools
+        risk = self.classify(tool_name)
+        if risk is RiskClass.READ:
+            return Decision.ALLOW, f"Risk class '{risk.value}': read-only tool."
+
+        # 4. Per-tool session allowances
+        if tool_name in self.allowed_tools:
+            return (
+                Decision.ALLOW,
+                f"Risk class '{risk.value}': allowed for this session.",
+            )
+
+        # 5. Mode table by risk class
         if self.mode == "full_access":
-            return Decision.ALLOW, "Auto-approved."
-        if self.mode == "auto_edits" and tool_name in self.edit_tools:
-            return Decision.ALLOW, "Auto-approved file edit."
+            return (
+                Decision.ALLOW,
+                f"Risk class '{risk.value}': auto-approved in 'full_access' mode.",
+            )
+        if self.mode == "auto_edits" and risk is RiskClass.WRITE_LOCAL:
+            return (
+                Decision.ALLOW,
+                f"Risk class '{risk.value}': auto-approved in 'auto_edits' mode.",
+            )
         return (
             Decision.ASK,
-            f"Tool '{tool_name}' modifies workspace or executes shell commands.",
+            f"Risk class '{risk.value}': tool '{tool_name}' requires approval in '{self.mode}' mode.",
         )

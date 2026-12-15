@@ -418,8 +418,19 @@ class MelAcpAgent:
             if self._conn is None or not session_ref:
                 return False
             sess = session_ref[0]
-            key = _always_allow_key(tool_name, args, sess.workspace_root)
-            if key is not None and key in sess.always_allowed_tools:
+            policy = sess.runner.agent.policy
+            floor_reason = policy.hard_floor_reason(tool_name, args)
+            is_hard_floor = floor_reason is not None
+            key = (
+                None
+                if is_hard_floor
+                else _always_allow_key(tool_name, args, sess.workspace_root)
+            )
+            if (
+                not is_hard_floor
+                and key is not None
+                and key in sess.always_allowed_tools
+            ):
                 return True
 
             queued = sess.pending_call_ids.get(tool_name, [])
@@ -442,9 +453,11 @@ class MelAcpAgent:
                 call_id = f"{sess.session_id}-perm-{uuid.uuid4().hex[:8]}"
             # Always build the diff directly from the approver's own arguments.
             diff = _build_edit_diff(tool_name, args, sess.workspace_root)
+            base_title = _tool_title(tool_name, args)
+            title = f"{base_title} — {floor_reason}" if floor_reason else base_title
             tool_update = s.ToolCallUpdate(
                 tool_call_id=call_id,
-                title=_tool_title(tool_name, args),
+                title=title,
                 name=tool_name,
                 kind=_tool_kind(tool_name),
                 status="pending",
@@ -600,7 +613,7 @@ class MelAcpAgent:
         session_ref: list[_AcpSession] = []
         sandbox = self._make_sandbox(workspace_root)
         # Always enforce auto_approve=False in ACP mode so the client's permission mode decides.
-        policy = PermissionPolicy(auto_approve=False)
+        policy = PermissionPolicy(auto_approve=False, workspace_root=workspace_root)
         approver = self._make_acp_approver(session_ref)
 
         mcp_cfg = resolve_mcp_config(
@@ -970,7 +983,9 @@ class MelAcpAgent:
                 )
             old_agent = sess.runner.agent
             sandbox = self._make_sandbox(sess.workspace_root)
-            new_policy = PermissionPolicy(auto_approve=False)
+            new_policy = PermissionPolicy(
+                auto_approve=False, workspace_root=sess.workspace_root
+            )
             new_approver = self._make_acp_approver([sess])
             try:
                 new_agent = self._build_agent(

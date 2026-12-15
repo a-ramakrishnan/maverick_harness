@@ -70,20 +70,28 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
     """Create a synchronous [y/N/a] Rich approval callback for the TUI."""
 
     def approve(tool_name: str, args: dict[str, Any]) -> bool:
+        floor_reason = policy.hard_floor_reason(tool_name, args)
         details = "\n".join(f"  {k}: {str(v)[:160]}" for k, v in args.items())
+        reason_line = f"[bold red]{floor_reason}[/bold red]\n" if floor_reason else ""
         console.print(
             Panel(
-                f"[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
+                f"{reason_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
                 title="[bold yellow]Approval Required[/bold yellow]",
-                border_style="yellow",
+                border_style="red" if floor_reason else "yellow",
             )
         )
-        answer = (
-            console.input("[bold yellow]Allow? [y/N/a (always)]: [/bold yellow]")
-            .strip()
-            .lower()
+        prompt_text = (
+            "[bold yellow]Allow once? [y/N] (hard floor — cannot always allow): [/bold yellow]"
+            if floor_reason
+            else "[bold yellow]Allow? [y/N/a (always)]: [/bold yellow]"
         )
+        answer = console.input(prompt_text).strip().lower()
         if answer == "a":
+            if floor_reason:
+                console.print(
+                    "[dim]Hard floor: approved once only (session mode and always-allow list unchanged).[/dim]"
+                )
+                return True
             if tool_name not in BUILTIN_TOOL_NAMES:
                 policy.allowed_tools.add(tool_name)
                 console.print(
