@@ -94,6 +94,7 @@ def make_delegate_tool(
         sub_policy = PermissionPolicy(
             auto_approve=not spec.read_only and allow_mutating_subagents,
             container_mode=container_mode,
+            workspace_root=effective_root,
         )
         if mcp_session is not None:
             sub_toolsets: Sequence[AbstractToolset[Any]] | None = (
@@ -199,11 +200,13 @@ def build_agent_from_spec(
         max_steps_override if max_steps_override is not None else spec.max_steps
     )
     effective_model = spec.model_override or model_spec
-    effective_policy = policy or PermissionPolicy(auto_approve=False)
     effective_root = (
         workspace_root
         if workspace_root is not None
         else getattr(sandbox, "workspace_root", None)
+    )
+    effective_policy = policy or PermissionPolicy(
+        auto_approve=False, workspace_root=effective_root
     )
 
     base_prompt = build_system_prompt(

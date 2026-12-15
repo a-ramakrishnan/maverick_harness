@@ -81,7 +81,15 @@ class CodingAgent:
         self.compaction_target_tokens = compaction_target_tokens
         self.summarizer = summarizer
         self.trace_summaries = trace_summaries
-        self.policy = policy or PermissionPolicy(auto_approve=False)
+        resolved_root = (
+            workspace_root
+            if workspace_root is not None
+            else getattr(sandbox, "workspace_root", None)
+        )
+        self.workspace_root: Path = (resolved_root or Path.cwd()).resolve()
+        self.policy = policy or PermissionPolicy(
+            auto_approve=False, workspace_root=self.workspace_root
+        )
         self.message_history: list[ModelMessage] = []
         self.last_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
         self.last_compaction: tuple[int, int, int, int] | None = None
@@ -91,12 +99,6 @@ class CodingAgent:
         self.subagent_compactions: list[Any] = []
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
         self.output_store = OutputStore()
-        resolved_root = (
-            workspace_root
-            if workspace_root is not None
-            else getattr(sandbox, "workspace_root", None)
-        )
-        self.workspace_root: Path = (resolved_root or Path.cwd()).resolve()
         self.sandbox: SandboxBackend = sandbox or LocalSandbox(
             workspace_root=self.workspace_root,
             allow_outside_workspace=self.policy.container_mode,

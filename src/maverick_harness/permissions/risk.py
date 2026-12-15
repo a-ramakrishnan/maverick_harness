@@ -45,12 +45,15 @@ class ToolRiskRegistry:
 
     def __init__(self, initial: Mapping[str, RiskClass] | None = None) -> None:
         self._custom: dict[str, RiskClass] = {}
+        self._always_ask: set[str] = set()
         if initial is not None:
             for tool_name, risk in initial.items():
                 self.register(tool_name, risk)
 
-    def register(self, tool_name: str, risk: RiskClass) -> None:
-        """Register a risk class for a non-built-in tool name."""
+    def register(
+        self, tool_name: str, risk: RiskClass, *, always_ask: bool = False
+    ) -> None:
+        """Register a risk class (and optional always-ask floor) for a non-built-in tool."""
         if not tool_name or not tool_name.strip():
             raise ValueError("Tool name must be a non-empty string.")
         if tool_name in BUILTIN_TOOL_RISK:
@@ -59,6 +62,10 @@ class ToolRiskRegistry:
                 f"(fixed at '{BUILTIN_TOOL_RISK[tool_name].value}')."
             )
         self._custom[tool_name] = RiskClass(risk)
+        if always_ask:
+            self._always_ask.add(tool_name)
+        else:
+            self._always_ask.discard(tool_name)
 
     def classify(self, tool_name: str) -> RiskClass:
         """Return the :class:`RiskClass` for ``tool_name``, failing closed to ``external``."""
@@ -67,10 +74,21 @@ class ToolRiskRegistry:
             return builtin
         return self._custom.get(tool_name, DEFAULT_UNKNOWN_RISK)
 
+    def is_always_ask(self, tool_name: str) -> bool:
+        """Return True iff ``tool_name`` is a registered non-built-in tool marked always_ask."""
+        if tool_name in BUILTIN_TOOL_RISK:
+            return False
+        return tool_name in self._always_ask
+
     @property
     def custom_entries(self) -> Mapping[str, RiskClass]:
         """Read-only view of custom registered tool risk classifications."""
         return MappingProxyType(self._custom)
+
+    @property
+    def always_ask_tools(self) -> frozenset[str]:
+        """Read-only view of custom tool names flagged always_ask."""
+        return frozenset(self._always_ask)
 
 
 def classify_tool(tool_name: str) -> RiskClass:

@@ -172,11 +172,19 @@ class SwarmRunner:
         self._custom_agent_factory = agent_factory
         self._agent_factory = agent_factory or self._default_agent_factory
 
-    def _task_policy(self, task: SwarmTask) -> PermissionPolicy:
+    def _task_policy(
+        self, task: SwarmTask, *, workspace_root: Path | None = None
+    ) -> PermissionPolicy:
+        effective_root = (
+            workspace_root.resolve()
+            if workspace_root is not None
+            else self.workspace_root
+        )
         if task.permission_mode is not None:
             return PermissionPolicy(
                 mode=task.permission_mode,
                 container_mode=self.container_mode,
+                workspace_root=effective_root,
             )
         effective_auto = (
             task.auto_approve if task.auto_approve is not None else self.auto_approve
@@ -184,6 +192,7 @@ class SwarmRunner:
         return PermissionPolicy(
             auto_approve=effective_auto,
             container_mode=self.container_mode,
+            workspace_root=effective_root,
         )
 
     def _default_agent_factory(
@@ -207,7 +216,11 @@ class SwarmRunner:
                 allow_outside_workspace=self.container_mode,
             )
         )
-        effective_policy = policy if policy is not None else self._task_policy(task)
+        effective_policy = (
+            policy
+            if policy is not None
+            else self._task_policy(task, workspace_root=effective_root)
+        )
         effective_steps = (
             task.max_steps if task.max_steps is not None else self.max_steps_override
         )
@@ -261,7 +274,9 @@ class SwarmRunner:
             agent: CodingAgent | None = None
             mcp_session: McpSession | None = None
             try:
-                task_policy = self._task_policy(task)
+                task_policy = self._task_policy(
+                    task, workspace_root=effective_workspace
+                )
                 mcp_cfg = resolve_mcp_config(
                     workspace_root=effective_workspace,
                     mcp_config_path=self.mcp_config_path,

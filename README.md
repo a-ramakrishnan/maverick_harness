@@ -285,6 +285,24 @@ Because a repository's `.maverick/mcp.json` can execute local commands or send `
 - Inspect live server state (connected tool counts, skipped/failed reasons, dropped collisions, and Docker host notes) via `/status` or `/mcp` in the Terminal UI and Zed, the **MCP Servers** panel in the Web UI Inspector, or `mel doctor` (which briefly probes each configured server).
 - **Current limits:** Command-line (`stdio`) MCP servers run on your host machine even when `--sandbox docker` is enabled (flagged as *"runs on this machine"*). MCP resources, prompts, sampling, OAuth flows, and image/binary tool results are not yet supported (binary results are replaced with a compact size placeholder).
 
+### 6. Permissions & Hard Floors
+
+Mel evaluates every tool call in strict precedence order:
+1. **Hard denies** (always blocked, even in `full_access` mode — e.g. destructive `rm -rf /`, `mkfs`, `sudo` on the host, or `curl ... | sh`).
+2. **Hard floors** (always prompt for one-time approval in every mode, including `full_access`, and never bypassed by "Allow always").
+3. **`read` risk class** (`read_file`, `glob_files`, `grep_search`, `load_skill`, `recall_output`) — auto-allowed.
+4. **Session allowances** (`allowed_tools`).
+5. **Permission mode by risk class:** `supervised` asks for `write_local`, `exec`, `egress`, and `external`; `auto_edits` auto-allows `write_local` (`write_file`, `edit_file`) and asks for `exec`, `egress`, and `external`; `full_access` auto-allows all classes after hard denies and hard floors.
+
+**Default hard floors (always ask, approve-once only):**
+- `write_file` / `edit_file` targeting `.maverick/**`, `.git/**`, agent instruction files (`AGENTS.md`, `MAVERICK.md`, `CLAUDE.md` at any depth), or `.env*` — checked both after normalizing `./` and `..` and after resolving symlinks against the workspace.
+- `run_bash` commands whose text references `.maverick/` or `.git/` (a defense-in-depth text check).
+- Any custom tool registered in `ToolRiskRegistry` with `always_ask=True`.
+
+**Approving a floor prompt:** In the terminal UI (`a`), Web UI (`Allow for session`), and Zed (`mel acp`), floor prompts are strictly **approve-once** — they never upgrade the session's permission mode or add the tool to the always-allow list.
+
+**Unattended runs:** Because headless `--prompt`, evals, swarm tasks, and mutating subagents have no interactive user to prompt, **hard-floor actions are denied even in `full_access` / `--auto-approve` mode**, returning the floor's reason.
+
 ---
 
 ## Troubleshooting

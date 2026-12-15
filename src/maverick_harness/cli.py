@@ -639,7 +639,6 @@ async def _probe_mcp_servers_for_doctor(
     timeout_seconds: float = 5.0,
 ) -> list[McpServerStatus]:
     """Connect each ready MCP server briefly, collect live statuses, and disconnect."""
-    del workspace_root
     short_entries = [
         dataclass_replace(entry, timeout=min(entry.timeout, timeout_seconds))
         if entry.status == "ready"
@@ -648,7 +647,7 @@ async def _probe_mcp_servers_for_doctor(
     ]
     mcp_session = McpSession(
         short_entries,
-        policy=PermissionPolicy(mode="supervised"),
+        policy=PermissionPolicy(mode="supervised", workspace_root=workspace_root),
         approver=None,
         config_errors=cfg.errors,
         project_approval=project_approval,
@@ -1479,7 +1478,9 @@ def main(
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
     policy = PermissionPolicy(
-        mode=resolved_permission_mode, container_mode=container_mode
+        mode=resolved_permission_mode,
+        container_mode=container_mode,
+        workspace_root=Path.cwd(),
     )
 
     if prompt is not None:
