@@ -7,6 +7,7 @@ delegated subagents, and closes all transports cleanly via ``aclose()``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
@@ -157,9 +158,7 @@ class McpSession:
 
         # Preserve config order in self._statuses via index placeholders.
         statuses_by_idx: dict[int, McpServerStatus] = {}
-        pending_connected: list[
-            tuple[int, McpServerEntry, MCPToolset[Any], AsyncExitStack, list[Any]]
-        ] = []
+        eligible_entries: list[tuple[int, McpServerEntry]] = []
 
         for idx, entry in enumerate(self._entries):
             if entry.status != "ready":
@@ -186,6 +185,14 @@ class McpSession:
                 )
                 continue
 
+            eligible_entries.append((idx, entry))
+
+        async def _connect_one(
+            idx: int, entry: McpServerEntry
+        ) -> (
+            tuple[int, McpServerEntry, MCPToolset[Any], AsyncExitStack, list[Any]]
+            | tuple[int, McpServerStatus]
+        ):
             readonly_hints: dict[str, bool] = {}
             override = self._client_overrides.get(entry.name)
             server_stack = AsyncExitStack()
@@ -204,16 +211,18 @@ class McpSession:
                     await server_stack.aclose()
                 reason = f"Failed to connect: {exc}"
                 logger.warning("MCP server '%s' failed to start: %s", entry.name, exc)
-                statuses_by_idx[idx] = McpServerStatus(
-                    name=entry.name,
-                    state="failed",
-                    reason=reason,
-                    source=entry.source,
-                    transport=entry.transport,
-                    read_only=entry.read_only,
-                    runs_on_host=entry.runs_on_host,
+                return (
+                    idx,
+                    McpServerStatus(
+                        name=entry.name,
+                        state="failed",
+                        reason=reason,
+                        source=entry.source,
+                        transport=entry.transport,
+                        read_only=entry.read_only,
+                        runs_on_host=entry.runs_on_host,
+                    ),
                 )
-                continue
 
             for tool in raw_tools:
                 readonly_hints[tool.name] = extract_mcp_tool_readonly_hint(tool)
@@ -225,9 +234,21 @@ class McpSession:
             else:
                 eligible_tools = list(raw_tools)
 
-            pending_connected.append(
-                (idx, entry, raw_toolset, server_stack, eligible_tools)
-            )
+            return (idx, entry, raw_toolset, server_stack, eligible_tools)
+
+        # Connect all eligible servers concurrently; gather preserves config order.
+        outcomes = await asyncio.gather(
+            *(_connect_one(idx, entry) for idx, entry in eligible_entries)
+        )
+        pending_connected: list[
+            tuple[int, McpServerEntry, MCPToolset[Any], AsyncExitStack, list[Any]]
+        ] = []
+        for outcome in outcomes:
+            if len(outcome) == 2:
+                idx, failed_status = outcome
+                statuses_by_idx[idx] = failed_status
+            else:
+                pending_connected.append(outcome)
 
         # Resolve tool-name collisions across all connected servers + built-ins.
         kept_by_server, collisions, _ = resolve_tool_collisions(

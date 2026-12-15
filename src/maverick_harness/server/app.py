@@ -50,6 +50,7 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.mcp.config import load_mcp_config
 from maverick_harness.mcp.session import McpSession
+from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
 from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
@@ -420,6 +421,7 @@ def create_app(
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     sessions: dict[str, _ManagedSession] = {}
+    hydrating_locks: dict[str, asyncio.Lock] = {}
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -714,7 +716,7 @@ def create_app(
 
         return approve
 
-    def _hydrate_session(stored: StoredSession) -> _ManagedSession:
+    async def _hydrate_session(stored: StoredSession) -> _ManagedSession:
         raw_root = Path(stored.workspace_root).expanduser().resolve()
         if raw_root == server_workspace_root and server_workspace_root.is_dir():
             session_root = server_workspace_root
@@ -730,18 +732,29 @@ def create_app(
         effective_mode = _effective_stored_mode(stored)
         policy = PermissionPolicy(mode=effective_mode)
         sandbox = _make_sandbox(stored.sandbox_type, session_root)
+        approver_cb = _make_async_approver(session_ref)
+        mcp_cfg = load_mcp_config(workspace_root=session_root)
+        mcp_session = McpSession.from_config(
+            mcp_cfg,
+            policy=policy,
+            approver=approver_cb,
+            allow_project_servers=False,
+        )
+        await mcp_session.connect()
         try:
-            agent = builder(
+            agent = _build_session_agent(
                 stored.agent_name,
                 model_spec=stored.model_spec,
                 max_steps_override=stored.max_steps,
                 policy=policy,
-                approver=_make_async_approver(session_ref),
+                approver=approver_cb,
                 sandbox=sandbox,
                 workspace_root=session_root,
                 autonomous=False,
+                mcp_session=mcp_session,
             )
         except (ValueError, RuntimeError) as e:
+            await mcp_session.aclose()
             sandbox.close()
             raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -789,6 +802,7 @@ def create_app(
                 context_window=stored.context_window,
                 compaction_target_tokens=stored.compaction_target_tokens,
             ),
+            mcp_session=mcp_session,
         )
         session_ref.append(sess)
         sessions[stored.session_id] = sess
@@ -805,16 +819,21 @@ def create_app(
             _persist_session(sess)
         return sess
 
-    def _get_session(session_id: str) -> _ManagedSession:
+    async def _get_session(session_id: str) -> _ManagedSession:
         sess = sessions.get(session_id)
         if sess is not None:
             return sess
-        stored = store.get_session(session_id)
-        if stored is not None:
-            return _hydrate_session(stored)
-        raise HTTPException(
-            status_code=404, detail=f"Session '{session_id}' not found."
-        )
+        lock = hydrating_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            sess = sessions.get(session_id)
+            if sess is not None:
+                return sess
+            stored = store.get_session(session_id)
+            if stored is not None:
+                return await _hydrate_session(stored)
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found."
+            )
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -895,7 +914,7 @@ def create_app(
     @app.get("/api/workspace")
     async def workspace_context(session_id: str | None = None) -> dict[str, Any]:
         root = (
-            _get_session(session_id).workspace_root
+            (await _get_session(session_id)).workspace_root
             if session_id is not None
             else server_workspace_root
         )
@@ -1063,7 +1082,7 @@ def create_app(
 
     @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
     async def update_session(session_id: str, req: UpdateSessionRequest) -> SessionInfo:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         stripped = 0
         if req.permission_mode is not None:
             if req.permission_mode == "full_access" and not allow_api_auto_approve:
@@ -1236,6 +1255,7 @@ def create_app(
             if sess.mcp_session is not None:
                 await sess.mcp_session.aclose()
             sess.runner.agent.close()
+        hydrating_locks.pop(session_id, None)
         store.delete_session(session_id)
         resp: dict[str, str] = {"deleted": session_id}
         if wt_note:
@@ -1442,7 +1462,7 @@ def create_app(
         turn: int,
         req: RevertRequest | None = None,
     ) -> dict[str, Any]:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         if sess.active_turn:
             raise HTTPException(
                 status_code=409, detail="Cannot revert while a turn is running."
@@ -1506,7 +1526,7 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session(session_id: str) -> dict[str, Any]:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         if sess.active_turn:
             raise HTTPException(
                 status_code=409, detail="Cannot compact while a turn is running."
@@ -1537,7 +1557,7 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/reset")
     async def reset_session(session_id: str) -> SessionInfo:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         if sess.active_turn:
             raise HTTPException(
                 status_code=409, detail="Cannot reset while a turn is running."
@@ -1567,7 +1587,7 @@ def create_app(
     async def resolve_approval(
         session_id: str, call_id: str, req: ApprovalDecisionRequest
     ) -> dict[str, Any]:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         if req.decision == "allow_session" and not allow_api_auto_approve:
             raise HTTPException(
                 status_code=403,
@@ -1592,6 +1612,8 @@ def create_app(
             if tool in {"write_file", "edit_file"}:
                 if policy.mode == "supervised":
                     policy.mode = "auto_edits"
+            elif tool and tool not in BUILTIN_TOOL_NAMES:
+                policy.allowed_tools.add(tool)
             else:
                 policy.mode = "full_access"
             _persist_session(sess)
@@ -1633,12 +1655,12 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}/queue")
     async def list_queued_prompts(session_id: str) -> dict[str, Any]:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         return {"queued": sess.queued_list()}
 
     @app.post("/api/sessions/{session_id}/queue")
     async def queue_prompt(session_id: str, req: TurnRequest) -> dict[str, Any]:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         prompt = req.prompt.strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="Prompt must not be empty.")
@@ -1663,7 +1685,7 @@ def create_app(
 
     @app.delete("/api/sessions/{session_id}/queue/{queue_id}")
     async def remove_queued_prompt(session_id: str, queue_id: str) -> dict[str, Any]:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         before = len(sess.queued_prompts)
         sess.queued_prompts = [q for q in sess.queued_prompts if q.queue_id != queue_id]
         if len(sess.queued_prompts) == before:
@@ -1675,7 +1697,7 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/steer")
     async def steer_session(session_id: str, req: TurnRequest) -> dict[str, Any]:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         prompt = req.prompt.strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="Prompt must not be empty.")
@@ -1706,7 +1728,7 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/cancel")
     async def cancel_session_turn(session_id: str) -> dict[str, Any]:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         sess.queued_prompts.clear()
         if sess.active_turn:
             killed = _cancel_active_turn(sess, reason="cancelled")
@@ -1717,7 +1739,7 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/turns")
     async def stream_turn(session_id: str, req: TurnRequest) -> StreamingResponse:
-        sess = _get_session(session_id)
+        sess = await _get_session(session_id)
         if sess.active_turn:
             raise HTTPException(
                 status_code=409,

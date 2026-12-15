@@ -949,3 +949,354 @@ def test_server_session_connects_user_mcp_and_closes_on_delete(
     assert not _pid_exists(pid), (
         f"Server stdio MCP process {pid} still alive after delete"
     )
+
+
+# ---------------------------------------------------------------------------
+# 8. Review fixes: #87 (Web UI allow_session), #88 (hydrate MCP), #89 (parallel connect)
+# ---------------------------------------------------------------------------
+
+
+async def _stream_sse_asgi(
+    app: Any, path: str, payload: dict[str, Any], token: str
+) -> Any:
+    """Invoke an ASGI SSE POST endpoint with true chunk-by-chunk streaming."""
+    chunks: asyncio.Queue[str | None] = asyncio.Queue()
+    body_bytes = json.dumps(payload).encode("utf-8")
+    sent_body = False
+    done_ev = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent_body
+        if not sent_body:
+            sent_body = True
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
+        await done_ev.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(msg: dict[str, Any]) -> None:
+        if msg["type"] == "http.response.body":
+            if msg.get("body"):
+                await chunks.put(msg["body"].decode("utf-8"))
+            if not msg.get("more_body", False):
+                done_ev.set()
+                await chunks.put(None)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("utf-8"),
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1:8420"),
+            (b"authorization", f"Bearer {token}".encode()),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body_bytes)).encode("utf-8")),
+        ],
+        "client": ("127.0.0.1", 0),
+        "server": ("127.0.0.1", 8420),
+    }
+
+    task = asyncio.create_task(app(scope, receive, send))
+    buf = ""
+    try:
+        while True:
+            chunk = await chunks.get()
+            if chunk is None:
+                break
+            buf += chunk
+            while "\n\n" in buf:
+                block, buf = buf.split("\n\n", 1)
+                for line in block.splitlines():
+                    if line.startswith("data: "):
+                        yield json.loads(line[6:])
+    finally:
+        done_ev.set()
+        await task
+
+
+def test_87_web_ui_allow_session_for_mcp_tool_does_not_enable_full_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from maverick_harness.server.app import create_app
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    user_cfg = default_user_mcp_config_path()
+    user_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "std": {
+                        "command": sys.executable,
+                        "args": [str(STDIO_FIXTURE_SCRIPT)],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    step = 0
+
+    def _model(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="std_ping",
+                        args={"text": "first"},
+                        tool_call_id="tc_mcp_1",
+                    )
+                ]
+            )
+        if step == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="std_ping",
+                        args={"text": "second"},
+                        tool_call_id="tc_mcp_2",
+                    )
+                ]
+            )
+        if step == 3:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="std_get_pid",
+                        args={},
+                        tool_call_id="tc_mcp_other",
+                    )
+                ]
+            )
+        if step == 4:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={"command": "echo still-asks"},
+                        tool_call_id="tc_bash",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="done-87")])
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model", lambda _s: FunctionModel(_model)
+    )
+
+    token = "test-87-token"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    async def _run() -> tuple[list[str], str]:
+        app = create_app(
+            api_token=token,
+            allow_api_auto_approve=True,
+            sessions_db_path=tmp_path / "sessions.db",
+            default_workspace_root=workspace,
+        )
+        sid = ""
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://127.0.0.1:8420",
+                headers=headers,
+            ) as client:
+                created = await client.post(
+                    "/api/sessions",
+                    json={
+                        "agent_name": "build",
+                        "permission_mode": "supervised",
+                        "workspace_root": str(workspace),
+                    },
+                )
+                assert created.status_code == 200
+                sid = created.json()["session_id"]
+
+                approval_tools: list[str] = []
+
+                async def _turn() -> None:
+                    async for ev in _stream_sse_asgi(
+                        app,
+                        f"/api/sessions/{sid}/turns",
+                        {"prompt": "call mcp tools then bash"},
+                        token,
+                    ):
+                        if ev.get("event_type") == "ApprovalRequired":
+                            tool = ev["tool_name"]
+                            approval_tools.append(tool)
+                            decision = (
+                                "allow_session" if tool == "std_ping" else "allow"
+                            )
+                            resp = await client.post(
+                                f"/api/sessions/{sid}/approvals/{ev['call_id']}",
+                                json={"decision": decision},
+                            )
+                            assert resp.status_code == 200
+
+                await asyncio.wait_for(_turn(), timeout=15.0)
+                info = (await client.get("/api/sessions")).json()[0]
+                mode = info["permission_mode"]
+                await client.delete(f"/api/sessions/{sid}")
+                return approval_tools, mode
+        finally:
+            app.state.session_store.close()
+
+    asked, final_mode = asyncio.run(_run())
+    # First std_ping asked -> allow_session added only std_ping ->
+    # second std_ping ran WITHOUT asking -> std_get_pid AND run_bash STILL asked!
+    assert asked == ["std_ping", "std_get_pid", "run_bash"]
+    assert final_mode == "supervised"
+
+
+def test_88_reopened_web_ui_session_reconnects_mcp_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from maverick_harness.server.app import create_app
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    db_path = tmp_path / "sessions.db"
+
+    user_cfg = default_user_mcp_config_path()
+    user_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "std": {
+                        "command": sys.executable,
+                        "args": [str(STDIO_FIXTURE_SCRIPT)],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: _run_tool_once_model("std_ping", {"text": "after-restart"}),
+    )
+
+    token = "test-88-token"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Server instance 1: create session, then shut down.
+    app1 = create_app(
+        api_token=token,
+        allow_api_auto_approve=True,
+        sessions_db_path=db_path,
+        default_workspace_root=workspace,
+    )
+    with TestClient(app1, base_url="http://127.0.0.1:8420") as client1:
+        created = client1.post(
+            "/api/sessions",
+            headers=headers,
+            json={
+                "agent_name": "build",
+                "permission_mode": "full_access",
+                "workspace_root": str(workspace),
+            },
+        )
+        assert created.status_code == 200
+        sid = created.json()["session_id"]
+    app1.state.session_store.close()
+
+    # Server instance 2: reopen the persisted session (triggers _hydrate_session).
+    app2 = create_app(
+        api_token=token,
+        allow_api_auto_approve=True,
+        sessions_db_path=db_path,
+        default_workspace_root=workspace,
+    )
+    try:
+        with TestClient(app2, base_url="http://127.0.0.1:8420") as client2:
+            turn = client2.post(
+                f"/api/sessions/{sid}/turns",
+                headers=headers,
+                json={"prompt": "ping mcp after restart"},
+            )
+            assert turn.status_code == 200
+            assert "RESULT:stdio-pong:after-restart" in turn.text
+    finally:
+        app2.state.session_store.close()
+
+
+def test_89_connect_runs_servers_in_parallel_and_preserves_collision_order() -> None:
+    from contextlib import asynccontextmanager
+
+    from tests.fixtures.mcp_fixture import CountingFastMCPTransport
+
+    class SlowFastMCPTransport(CountingFastMCPTransport):
+        def __init__(self, server: Any, delay: float) -> None:
+            super().__init__(server)
+            self._delay = delay
+
+        @asynccontextmanager
+        async def connect_session(self, **session_kwargs: Any) -> Any:
+            await asyncio.sleep(self._delay)
+            async with super().connect_session(**session_kwargs) as sess:
+                yield sess
+
+    srv_first, _ = make_collision_mcp_server("srv_a", ["shared", "only_a"])
+    srv_second, _ = make_collision_mcp_server("srv_b", ["shared", "only_b"])
+    # srv_a is slower than srv_b, yet appears first in config.
+    t_first = SlowFastMCPTransport(srv_first, delay=0.35)
+    t_second = SlowFastMCPTransport(srv_second, delay=0.35)
+    # Also test colliding names where server 1 ("s_a" + "b_x" -> "s_a_b_x")
+    # is slower than server 2 ("s" + "a_b_x" -> "s_a_b_x").
+    srv_col1, _ = make_collision_mcp_server("s_a", ["b_x"])
+    srv_col2, _ = make_collision_mcp_server("s", ["a_b_x"])
+    t_col1 = SlowFastMCPTransport(srv_col1, delay=0.35)
+    t_col2 = SlowFastMCPTransport(srv_col2, delay=0.05)
+
+    entries = [
+        _ready_entry("srv_a"),
+        _ready_entry("srv_b"),
+        _ready_entry("s_a"),
+        _ready_entry("s"),
+    ]
+    policy = PermissionPolicy(mode="full_access")
+
+    async def _run() -> tuple[float, list[Any]]:
+        t0 = time.monotonic()
+        async with McpSession(
+            entries,
+            policy=policy,
+            client_overrides={
+                "srv_a": t_first,
+                "srv_b": t_second,
+                "s_a": t_col1,
+                "s": t_col2,
+            },
+        ) as mcp_sess:
+            elapsed = time.monotonic() - t0
+            return elapsed, mcp_sess.status()
+
+    elapsed, statuses = asyncio.run(_run())
+    # Serial would be >= 0.35 + 0.35 + 0.35 + 0.05 = 1.10s; parallel finishes around 0.35s.
+    assert elapsed < 0.85, (
+        f"Expected parallel MCP connect (<0.85s), took {elapsed:.2f}s"
+    )
+    assert [s.name for s in statuses] == ["srv_a", "srv_b", "s_a", "s"]
+    by_name = {s.name: s for s in statuses}
+    # Config order must determine collision winner even though "s" connected faster than "s_a".
+    assert by_name["s_a"].tools == ["s_a_b_x"]
+    assert by_name["s"].tools == []
+    assert by_name["s"].dropped_tools and "s_a_b_x" in by_name["s"].dropped_tools[0]
