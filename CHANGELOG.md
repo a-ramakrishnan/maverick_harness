@@ -4,6 +4,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
 ### Added
 - **MCP Client (Track 1 / M1):**
   - **Phase 1 — Config loader (`mcp/config.py`):** Standard `mcpServers` JSON discovery across `~/.maverick/mcp.json`, `<workspace>/.maverick/mcp.json`, and explicit `--mcp-config` files, with `${VAR}` / `${VAR:-default}` expansion from `~/.maverick/.env` (without mutating `os.environ`), server-name validation, relative path/cwd resolution, secret-safe summaries, and per-server options (`tools`, `read_only`, `trust`, `timeout`, `disabled`).
@@ -11,6 +13,14 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
   - **Phase 3 — Flags, Zed, evals/swarm & status:** `--mcp-config` and `--no-mcp` flags across CLI, `--serve`, `mel acp`, evals, swarm, and `mel doctor`; Zed ACP `mcp_servers` ingestion and HTTP/SSE capability advertising; per-task MCP sessions in `SwarmRunner` and `EvalRunner` (with per-task API permission guards); shared `format_mcp_status` output in TUI/ACP `/status` and `/mcp`, `GET /api/sessions/{id}` + Web UI Inspector panel, and live server probing in `mel doctor`.
   - **Phase 4 — Project config approvals (`mcp/approval.py`):** Locked atomic approval store (`~/.maverick/mcp_approvals.json`, mode `0600`) fingerprinting `.maverick/mcp.json` plus referenced workspace scripts (resolving relative to entry `cwd`), TOCTOU-safe parsed-byte verification, raw unexpanded prompts highlighting sensitive `${VAR}` names and dynamic/repo-code runners across TUI, Web UI (`POST /api/sessions/{id}/mcp/project-approval`), and Zed (`request_permission`), user-server fallback while unapproved, skip-by-default unattended runs, and `mel mcp status|approve|revoke` commands.
   - **Phase 5 — Eval suite & docs:** Dedicated MCP eval suite (`tasks/mcp_evals.json`, `tasks/mcp_eval_servers.json`) with offline CI coverage, plus full MCP usage and troubleshooting documentation in `README.md`.
+
+### Changed
+- **Compaction:** Kept tool outputs shrink adaptively to stop per-step compaction loops; adjusted the `compaction-early-fact-recall` budget and `compaction-working-state` prompt evals.
+- **Traces:** Server trace endpoints search both `~/.maverick/traces` and `./traces`, and skip symlinks pointing outside them.
+- **Dependencies:** Updated UI dependencies and rebuilt the embedded Web UI; bumped FastAPI 0.167.0, ruff 0.17.7, uv-build, and `astral-sh/setup-uv` v7.
+
+### Fixed
+- **Server:** Session hydration checks the stored session before allocating its lock; `/api/swarm/run` refuses per-task `full_access`/`auto_approve` unless the server allows it.
 
 ## [0.3.0] - 2026-12-14
 

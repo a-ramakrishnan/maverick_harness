@@ -9,7 +9,7 @@
 
 **Mel Harness** is an open-source, transparent **AI coding agent harness** built from scratch in Python on `pydantic-ai`, paired with an embedded **local Web UI** (`--serve`), an **interactive terminal UI (TUI)**, and an **Agent Client Protocol (ACP)** stdio server (`mel acp`) for editors like **Zed** (and other ACP clients).
 
-It brings together **live mid-session model switching** across cloud and local LLMs (**OpenAI**, **Anthropic**, **OpenRouter**, **Ollama**, **LM Studio**), **per-thread permission modes** (`Supervised`, `Auto-edits`, `Full access`) with hard-deny safety rules, **Docker sandboxing**, **isolated git worktrees**, **hidden git checkpoints & rollback**, **unified diff review & PR drafting**, **queued messages & live turn steering**, **adaptive context compaction** with `!PIN` rule preservation, **multi-agent Swarm execution**, and **offline trace replay & Terminal-Bench/Harbor evals**.
+It brings together **live mid-session model switching** across cloud and local LLMs (**OpenAI**, **Anthropic**, **OpenRouter**, **Ollama**, **LM Studio**), **MCP servers** (stdio/HTTP/SSE) with project-config approval, **per-thread permission modes** (`Supervised`, `Auto-edits`, `Full access`) with hard-deny safety rules, **Docker sandboxing**, **isolated git worktrees**, **hidden git checkpoints & rollback**, **unified diff review & PR drafting**, **queued messages & live turn steering**, **adaptive context compaction** with `!PIN` rule preservation, **multi-agent Swarm execution**, and **offline trace replay & Terminal-Bench/Harbor evals**.
 
 > **Naming:** **Mel Harness** is the project name; the repository (`maverick_harness`), Python package (`maverick_harness`), and CLI commands (`mel`, `maverick-harness`) keep the `maverick` package identifiers for compatibility.
 >
@@ -328,7 +328,8 @@ npm run build
 - [x] **Track 0:** Live mid-session model switching, multi-provider factory, portable history sanitizer, hardened persistent shell.
 - [x] **Control Plane (`v2.0-ui`):** Secured `--serve` FastAPI API + live React/TanStack Control Plane UI.
 - [x] **Track 2 (`v0.3.0`):** Provider Keys UI + native `anthropic:` provider, ACP stdio server (`mel acp`) with thread persistence & tool-call replay, SQLite saved sessions, per-thread permission modes, isolated `git worktree` per session, hidden checkpoints & rollback, Changes diff view & Git/PR dialog, queued messages & live turn steering, and live turn timer.
-- [ ] **Track 1 (OpenWorker):** MCP client (`.maverick/mcp.json`, done), declarative worker profiles (`.maverick/workers/*.toml`), and pluggable policy evaluators.
+- [x] **Track 1a (`v0.4.0`):** MCP client (user/project/Zed servers, project approvals, `mel mcp`).
+- [ ] **Track 1 (OpenWorker):** Declarative worker profiles (`.maverick/workers/*.toml`) and pluggable policy evaluators.
 - [ ] **Track 3:** Domain-specific harness extensions built cleanly on top of the domain-agnostic core.
 
 ---
