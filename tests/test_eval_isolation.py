@@ -175,6 +175,136 @@ def test_snapshot_refuses_unsafe_setup_files_paths(
     assert not (tmp_path / "x").exists()
 
 
+def test_snapshot_refuses_source_equal_or_overlapping_dest_without_deleting(
+    tmp_path: Path,
+) -> None:
+    """F11: dest_dir equal to, inside, or containing source must fail without deleting anything."""
+    parent_marker = tmp_path / "parent_keep.txt"
+    parent_marker.write_text("do not delete parent\n", encoding="utf-8")
+
+    src = tmp_path / "repo"
+    sub = src / "sub"
+    sub.mkdir(parents=True)
+    (src / "important.txt").write_text("keep source\n", encoding="utf-8")
+    (sub / "nested.txt").write_text("keep nested\n", encoding="utf-8")
+
+    # 1. dest_dir == source
+    with pytest.raises(WorkspaceSnapshotError, match="overlaps source"):
+        create_workspace_snapshot(src, src)
+    assert (src / "important.txt").read_text(encoding="utf-8") == "keep source\n"
+
+    # 2. dest_dir is an existing subfolder inside source
+    with pytest.raises(WorkspaceSnapshotError, match="overlaps source"):
+        create_workspace_snapshot(src, sub)
+    assert (sub / "nested.txt").read_text(encoding="utf-8") == "keep nested\n"
+
+    # 3. dest_dir is a non-existent subfolder inside source
+    new_sub = src / "new_sub"
+    with pytest.raises(WorkspaceSnapshotError, match="overlaps source"):
+        create_workspace_snapshot(src, new_sub)
+    assert not new_sub.exists()
+    assert (src / "important.txt").exists()
+
+    # 4. dest_dir contains source (parent directory)
+    with pytest.raises(WorkspaceSnapshotError, match="overlaps source"):
+        create_workspace_snapshot(src, tmp_path)
+    assert parent_marker.read_text(encoding="utf-8") == "do not delete parent\n"
+    assert (src / "important.txt").exists()
+
+
+def test_snapshot_refuses_non_empty_dest_and_preserves_existing_empty_dest_on_error(
+    tmp_path: Path,
+) -> None:
+    """F11: existing non-empty dest is rejected untouched; existing empty dest is not deleted on failure."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("ok\n", encoding="utf-8")
+
+    # 1. Existing non-empty unrelated dest_dir + bad setup_files: rejected, contents preserved
+    existing_nonempty = tmp_path / "unrelated"
+    existing_nonempty.mkdir()
+    keep_file = existing_nonempty / "precious.txt"
+    keep_file.write_text("do not touch\n", encoding="utf-8")
+
+    with pytest.raises(WorkspaceSnapshotError, match="new or empty"):
+        create_workspace_snapshot(src, existing_nonempty)
+    assert keep_file.read_text(encoding="utf-8") == "do not touch\n"
+
+    with pytest.raises(WorkspaceSnapshotError):
+        create_workspace_snapshot(
+            src, existing_nonempty, setup_files={"../escape": "bad"}
+        )
+    assert keep_file.read_text(encoding="utf-8") == "do not touch\n"
+
+    # 2. Existing empty unrelated dest_dir + bad setup_files: fails, directory itself is NOT deleted
+    existing_empty = tmp_path / "empty_dest"
+    existing_empty.mkdir()
+    with pytest.raises(WorkspaceSnapshotError):
+        create_workspace_snapshot(src, existing_empty, setup_files={"../escape": "bad"})
+    assert existing_empty.is_dir()
+    assert list(existing_empty.iterdir()) == []
+
+    # 3. Existing empty unrelated dest_dir + failure during setup write (symlink traversal):
+    #    directory itself was not created by create_workspace_snapshot so it must not be removed.
+    (src / "linkdir").symlink_to(tmp_path)
+    with pytest.raises(WorkspaceSnapshotError, match="traverses symlink"):
+        create_workspace_snapshot(
+            src, existing_empty, setup_files={"linkdir/pwn.txt": "bad"}
+        )
+    assert existing_empty.is_dir()
+    assert not (tmp_path / "pwn.txt").exists()
+
+
+def test_custom_agent_factory_without_workspace_root_fails_in_copy_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F12: custom agent_factory lacking workspace_root fails loudly in copy mode instead of running unisolated."""
+    from maverick_harness.agent.loop import CodingAgent
+    from maverick_harness.harness.swarm import SwarmTask
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    repo = tmp_path / "repo"
+    _init_sample_git_repo(repo)
+
+    def legacy_factory(_task: SwarmTask) -> CodingAgent:
+        agent = CodingAgent(
+            model_spec="openai:gpt-6.1-terra", tools=[], system_prompt="eval"
+        )
+        agent._agent.model = FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="OK")])
+        )
+        return agent
+
+    runner = EvalRunner(
+        suite_name="f12-check",
+        workspace=repo,
+        mcp_enabled=False,
+        isolation="copy",
+        agent_factory=legacy_factory,
+    )
+    report = asyncio.run(
+        runner.run([EvalCase(id="c1", prompt="hi", must_contain=["OK"])])
+    )
+    assert report.passed_count == 0
+    res = report.results[0]
+    assert res.passed is False
+    assert res.task_result.status == "error"
+    assert "workspace_root" in res.task_result.error
+
+    # Works cleanly when isolation='none'
+    runner_none = EvalRunner(
+        suite_name="f12-none",
+        workspace=repo,
+        mcp_enabled=False,
+        isolation="none",
+        agent_factory=legacy_factory,
+    )
+    report_none = asyncio.run(
+        runner_none.run([EvalCase(id="c1", prompt="hi", must_contain=["OK"])])
+    )
+    assert report_none.passed_count == 1
+
+
 # ---------------------------------------------------------------------------
 # 2. Isolation & cross-contamination
 # ---------------------------------------------------------------------------
@@ -408,29 +538,34 @@ def test_keep_eval_workspaces_keeps_and_reports_paths_while_default_cleans_up(
 
     # --keep-eval-workspaces: keeps folder and reports path in CLI output & JSON report
     out_json = tmp_path / "report.json"
-    r_keep = cli.invoke(
-        main,
-        [
-            "--eval-file",
-            str(suite_file),
-            "--model",
-            "openai:gpt-6.1-terra",
-            "--no-mcp",
-            "--keep-eval-workspaces",
-            "--eval-output",
-            str(out_json),
-        ],
-    )
-    assert r_keep.exit_code == 0, r_keep.output
-    assert "Kept eval workspaces:" in r_keep.output
-    saved = json.loads(out_json.read_text(encoding="utf-8"))
-    kept_path_str = saved["results"][0]["workspace_path"]
-    assert kept_path_str is not None
-    kept_path = Path(kept_path_str)
-    assert kept_path.is_dir()
-    assert (kept_path / "tracked.txt").exists()
-    assert kept_path_str in r_keep.output
-    cleanup_workspace_snapshot(kept_path.parent)
+    kept_base: Path | None = None
+    try:
+        r_keep = cli.invoke(
+            main,
+            [
+                "--eval-file",
+                str(suite_file),
+                "--model",
+                "openai:gpt-6.1-terra",
+                "--no-mcp",
+                "--keep-eval-workspaces",
+                "--eval-output",
+                str(out_json),
+            ],
+        )
+        assert r_keep.exit_code == 0, r_keep.output
+        assert "Kept eval workspaces:" in r_keep.output
+        saved = json.loads(out_json.read_text(encoding="utf-8"))
+        kept_path_str = saved["results"][0]["workspace_path"]
+        assert kept_path_str is not None
+        kept_path = Path(kept_path_str)
+        kept_base = kept_path.parent
+        assert kept_path.is_dir()
+        assert (kept_path / "tracked.txt").exists()
+        assert kept_path_str in r_keep.output
+    finally:
+        if kept_base is not None:
+            cleanup_workspace_snapshot(kept_base)
 
 
 def test_snapshot_error_fails_only_that_case_and_other_cases_still_run(

@@ -64,9 +64,14 @@ def test_eval_runner_end_to_end_with_custom_grader(
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
 
-    def fake_factory(task: SwarmTask) -> CodingAgent:
+    def fake_factory(
+        task: SwarmTask, *, workspace_root: Path | None = None
+    ) -> CodingAgent:
         agent = CodingAgent(
-            model_spec="openai:gpt-6.1-terra", tools=[], system_prompt="eval"
+            model_spec="openai:gpt-6.1-terra",
+            tools=[],
+            workspace_root=workspace_root,
+            system_prompt="eval",
         )
         reply = "PASS_TOKEN 42" if task.id == "e1" else "WRONG_ANSWER"
         agent._agent.model = FunctionModel(
@@ -150,9 +155,14 @@ def test_grade_case_handles_verify_command_timeout_and_escape_path(
 def test_eval_report_labels_mixed_models(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
 
-    def fake_factory(task: SwarmTask) -> CodingAgent:
+    def fake_factory(
+        task: SwarmTask, *, workspace_root: Path | None = None
+    ) -> CodingAgent:
         agent = CodingAgent(
-            model_spec="openai:gpt-6.1-terra", tools=[], system_prompt="eval"
+            model_spec="openai:gpt-6.1-terra",
+            tools=[],
+            workspace_root=workspace_root,
+            system_prompt="eval",
         )
         agent._agent.model = FunctionModel(
             lambda _m, _i: ModelResponse(parts=[TextPart(content="OK")])
@@ -225,9 +235,14 @@ def test_eval_runner_multi_turn_accumulates_usage_and_tools(
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
 
-    def fake_factory(_task: SwarmTask) -> CodingAgent:
+    def fake_factory(
+        _task: SwarmTask, *, workspace_root: Path | None = None
+    ) -> CodingAgent:
         agent = CodingAgent(
-            model_spec="openai:gpt-6.1-terra", tools=[], system_prompt="eval"
+            model_spec="openai:gpt-6.1-terra",
+            tools=[],
+            workspace_root=workspace_root,
+            system_prompt="eval",
         )
         turn = 0
 
@@ -292,12 +307,15 @@ def test_maverick_evals_all_compaction_recall_cases_offline(
         assert by_id[cid].max_context_tokens is not None
         assert 4_000 <= by_id[cid].max_context_tokens <= 14_000
 
-    def fake_factory(task: SwarmTask) -> CodingAgent:
+    def fake_factory(
+        task: SwarmTask, *, workspace_root: Path | None = None
+    ) -> CodingAgent:
         is_ro = task.agent_name == "explore"
         agent = CodingAgent(
             model_spec="openai:gpt-6.1-terra",
             read_only=is_ro,
             policy=PermissionPolicy(auto_approve=True),
+            workspace_root=workspace_root,
             system_prompt="Follow instructions carefully.",
         )
         step = 0

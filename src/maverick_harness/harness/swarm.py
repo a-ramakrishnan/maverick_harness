@@ -290,7 +290,15 @@ class SwarmRunner:
                     factory_kwargs: dict[str, Any] = {}
                     if self._custom_factory_accepts_kwarg("mcp_session"):
                         factory_kwargs["mcp_session"] = mcp_session
-                    if self._custom_factory_accepts_kwarg("workspace_root"):
+                    if workspace_root is not None:
+                        if not self._custom_factory_accepts_kwarg("workspace_root"):
+                            raise TypeError(
+                                "Custom agent_factory must accept a 'workspace_root' keyword "
+                                "argument when per-task workspace isolation is enabled "
+                                "(or run with isolation='none')."
+                            )
+                        factory_kwargs["workspace_root"] = effective_workspace
+                    elif self._custom_factory_accepts_kwarg("workspace_root"):
                         factory_kwargs["workspace_root"] = effective_workspace
                     agent = cast(
                         CodingAgent,

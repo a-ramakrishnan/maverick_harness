@@ -185,22 +185,57 @@ def create_workspace_snapshot(
             f"Source workspace does not exist or is not a directory: {src}"
         )
 
-    if dest_dir is not None:
-        target = dest_dir
-    elif base_dir is not None:
-        leaf = _SAFE_PREFIX_RE.sub("-", case_id or "case").strip("-") or "case"
-        target = base_dir / leaf
+    if setup_files:
+        for rel_path in setup_files:
+            _validate_setup_rel_path(rel_path)
+
+    created_target = False
+    if dest_dir is not None or base_dir is not None:
+        if dest_dir is not None:
+            target = dest_dir
+        else:
+            assert base_dir is not None
+            leaf = _SAFE_PREFIX_RE.sub("-", case_id or "case").strip("-") or "case"
+            target = base_dir / leaf
+        resolved_target = target.resolve()
+        if (
+            resolved_target == src
+            or resolved_target.is_relative_to(src)
+            or src.is_relative_to(resolved_target)
+        ):
+            raise WorkspaceSnapshotError(
+                f"Snapshot destination '{resolved_target}' overlaps source workspace '{src}'."
+            )
+        if target.is_symlink():
+            raise WorkspaceSnapshotError(
+                f"Snapshot destination '{target}' cannot be a symlink."
+            )
+        if target.exists():
+            if not target.is_dir():
+                raise WorkspaceSnapshotError(
+                    f"Snapshot destination '{target}' exists and is not a directory."
+                )
+            if any(target.iterdir()):
+                raise WorkspaceSnapshotError(
+                    f"Snapshot destination '{target}' must be new or empty."
+                )
+        else:
+            target.mkdir(parents=True, exist_ok=False)
+            created_target = True
     else:
         leaf = _SAFE_PREFIX_RE.sub("-", case_id or "case").strip("-") or "case"
         target = Path(tempfile.mkdtemp(prefix=f"mel-eval-{leaf}-"))
-
-    target.mkdir(parents=True, exist_ok=True)
-    resolved_target = target.resolve()
-    if resolved_target == src or resolved_target.is_relative_to(src):
-        cleanup_workspace_snapshot(target)
-        raise WorkspaceSnapshotError(
-            f"Snapshot destination '{resolved_target}' cannot be inside source workspace '{src}'."
-        )
+        created_target = True
+        resolved_target = target.resolve()
+        if (
+            resolved_target == src
+            or resolved_target.is_relative_to(src)
+            or src.is_relative_to(resolved_target)
+        ):
+            cleanup_workspace_snapshot(resolved_target)
+            raise WorkspaceSnapshotError(
+                f"Snapshot destination '{resolved_target}' overlaps source workspace '{src}'."
+            )
 
     try:
         if _is_git_worktree(src):
@@ -216,10 +251,12 @@ def create_workspace_snapshot(
         if setup_files:
             _write_setup_files(resolved_target, setup_files)
     except WorkspaceSnapshotError:
-        cleanup_workspace_snapshot(resolved_target)
+        if created_target:
+            cleanup_workspace_snapshot(resolved_target)
         raise
     except OSError as e:
-        cleanup_workspace_snapshot(resolved_target)
+        if created_target:
+            cleanup_workspace_snapshot(resolved_target)
         raise WorkspaceSnapshotError(
             f"Failed to create workspace snapshot from '{src}': {e}"
         ) from e
