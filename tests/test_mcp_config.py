@@ -343,6 +343,7 @@ def test_80_invalid_server_names_are_skipped() -> None:
                 "x" * 33: {"url": "https://c.example.com/mcp"},
                 "x" * 70: {"url": "https://d.example.com/mcp"},
                 " valid": {"url": "https://e.example.com/mcp"},
+                "abc\n": {"url": "https://f.example.com/mcp"},
                 "good_name-1": {"url": "https://ok.example.com/mcp"},
                 "a" * 32: {"url": "https://max.example.com/mcp"},
             }
@@ -353,7 +354,7 @@ def test_80_invalid_server_names_are_skipped() -> None:
     assert res.errors == []
     by_name = {s.name: s for s in res.servers}
 
-    for bad in ("my server", "a.b", "x" * 33, "x" * 70, " valid"):
+    for bad in ("my server", "a.b", "x" * 33, "x" * 70, " valid", "abc\n"):
         assert by_name[bad].status == "skipped"
         assert "server name" in by_name[bad].reason.lower()
 
@@ -365,6 +366,8 @@ def test_81_secrets_not_leaked_in_repr_or_skip_reasons() -> None:
     secret_tok = "sk-super-secret-token-987654"
     secret_env = "env-secret-value-54321"
     secret_url_key = "url-secret-key-112233"
+    secret_arg = "arg-secret-token-445566"
+    secret_cwd = "cwd-secret-dir-778899"
 
     _write_json(
         default_user_mcp_config_path(),
@@ -376,7 +379,9 @@ def test_81_secrets_not_leaked_in_repr_or_skip_reasons() -> None:
                 },
                 "ok_stdio": {
                     "command": sys.executable,
+                    "args": ["--token", "${ARG_SEC}"],
                     "env": {"MY_SECRET": "${ENV_SEC}"},
+                    "cwd": "/tmp/${CWD_SEC}",
                 },
                 "bad_url": {
                     "url": "ftp://mcp.example.com/${URL_KEY}",
@@ -393,17 +398,21 @@ def test_81_secrets_not_leaked_in_repr_or_skip_reasons() -> None:
             "API_TOK": secret_tok,
             "ENV_SEC": secret_env,
             "URL_KEY": secret_url_key,
+            "ARG_SEC": secret_arg,
+            "CWD_SEC": secret_cwd,
         }
     )
     by_name = {s.name: s for s in res.servers}
 
-    # repr() must not expose env, headers, or url secrets
+    # repr() must not expose command, args, cwd, env, headers, or url secrets
     for entry in (by_name["ok_http"], by_name["ok_stdio"]):
         assert entry.status == "ready"
         rendered = repr(entry)
         assert secret_tok not in rendered
         assert secret_env not in rendered
         assert secret_url_key not in rendered
+        assert secret_arg not in rendered
+        assert secret_cwd not in rendered
 
     # Skip reasons and safe_summary() must use raw unexpanded command / URL
     bad_url = by_name["bad_url"]

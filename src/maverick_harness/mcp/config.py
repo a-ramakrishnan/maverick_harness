@@ -38,7 +38,7 @@ McpTransportKind = Literal["stdio", "http", "sse"]
 McpTrustMode = Literal["default", "read_only_hints"]
 McpConfigStatus = Literal["ready", "skipped"]
 
-_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_SERVER_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
@@ -78,10 +78,10 @@ class McpServerEntry:
     transport: McpTransportKind | None = None
 
     # Stdio transport fields
-    command: str | None = None
-    args: list[str] = field(default_factory=list)
+    command: str | None = field(default=None, repr=False)
+    args: list[str] = field(default_factory=list, repr=False)
     env: dict[str, str] = field(default_factory=dict, repr=False)
-    cwd: str | None = None
+    cwd: str | None = field(default=None, repr=False)
 
     # HTTP / SSE transport fields
     url: str | None = field(default=None, repr=False)
@@ -239,7 +239,7 @@ def parse_mcp_server_entry(
             source=source,
             source_path=source_path,
         )
-    if not _SERVER_NAME_RE.match(name):
+    if not _SERVER_NAME_RE.fullmatch(name):
         return _skipped(
             name,
             f"Invalid server name {name!r}: must match [A-Za-z0-9_-] and be 1-32 characters.",
