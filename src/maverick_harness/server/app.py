@@ -65,9 +65,11 @@ from maverick_harness.mcp.config import (
     resolve_mcp_config,
 )
 from maverick_harness.mcp.session import McpSession
-from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
+from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES, extract_toolset_schemas
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.policy import PermissionMode, build_policy
+from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
+from maverick_harness.permissions.summary import describe_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -768,6 +770,7 @@ def create_app(
                 "args": args,
                 "reason": eval_res.reason
                 or f"Tool '{tool_name}' requires user approval.",
+                "risk_class": eval_res.risk_class.value,
                 "hard_floor": eval_res.once_only,
                 "once_only": eval_res.once_only,
                 "policy_source": eval_res.source,
@@ -1197,6 +1200,32 @@ def create_app(
         _persist_session(sess)
         await _record_checkpoint(sess, 0)
         return sess.to_info()
+
+    def _session_tool_names(sess: _ManagedSession) -> list[str]:
+        agent = sess.runner.agent
+        names: list[str] = []
+        fn_toolset = getattr(getattr(agent, "_agent", None), "_function_toolset", None)
+        tools_map = getattr(fn_toolset, "tools", None)
+        if isinstance(tools_map, dict) and tools_map:
+            names.extend(str(k) for k in tools_map)
+        else:
+            for k in BUILTIN_TOOL_RISK:
+                if agent.read_only and BUILTIN_TOOL_RISK[k] is not RiskClass.READ:
+                    continue
+                names.append(k)
+        mcp_schemas = extract_toolset_schemas(getattr(agent, "_toolsets", ()))
+        for schema in mcp_schemas:
+            tname = schema.get("name")
+            if isinstance(tname, str) and tname and tname not in names:
+                names.append(tname)
+        return names
+
+    @app.get("/api/sessions/{session_id}/policy")
+    async def get_session_policy(session_id: str) -> dict[str, Any]:
+        sess = await _get_session(session_id)
+        return describe_policy(
+            sess.runner.agent.policy, _session_tool_names(sess)
+        ).to_dict()
 
     @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
     async def update_session(session_id: str, req: UpdateSessionRequest) -> SessionInfo:
@@ -1889,6 +1918,9 @@ def create_app(
             "approved": allowed,
             "hard_floor": is_once_only,
             "once_only": is_once_only,
+            "permission_mode": policy.mode,
+            "auto_approve": policy.auto_approve,
+            "allowed_tools": sorted(policy.allowed_tools),
         }
 
     def _cancel_active_turn(

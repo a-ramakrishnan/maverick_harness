@@ -348,6 +348,14 @@ reason = "External tools always require approval."
 - **Once-only & inheritance:** Evaluator `ask` prompts are once-only (just like hard floors) across Terminal UI, Web UI, Zed, and trusted read-only MCP tools; delegated subagents inherit the parent's risk registry and evaluators.
 - **Reproducible evals:** `EvalRunner` / `--eval-file` skips `~/.maverick/policy.toml` and installed policy plugins by default (applying only the workspace's own `.maverick/policy.toml`) and lists loaded rules in `EvalReport.policy_rules`. Pass `--eval-include-user-policy` (or `include_user_policy=True`) to opt in.
 
+#### Reading approval prompts & `/status`
+
+Every approval prompt and status view reports the tool's **risk class** (`read`, `write_local`, `exec`, `egress`, `external`) and **why** it is asking (`mode (supervised)`, `hard floor`, `rule <name>`, or `evaluator <name>`):
+- **Terminal UI:** The approval panel prints `Risk: <class> · why: <source>` above the tool arguments; `/status` includes a **Permissions** block showing the mode, per-class `allow`/`ask` table, session allow-always list, `always_ask` tools, and loaded rules.
+- **Web UI:** The approval banner displays a risk-class badge and `why:` label. On once-only prompts (hard floors, `always_ask`, or rules), the session button is hidden and the primary action reads **Allow once only**. For normal prompts, the session button matches what the server actually changes (`Allow edits for this session` for file edits, `Allow <tool> for this session` for MCP tools, or `Allow everything for this session` for shell/subagents), and the displayed permission mode always reflects the server's response. The Inspector includes a **Permissions** panel backed by `GET /api/sessions/{id}/policy`.
+- **Zed (`mel acp`):** Permission prompt titles include `[<risk_class>]`, tool icons map from the tool's risk class (`read` → `read`, `write_local` → `edit`, `exec` → `execute`, `egress` → `fetch`, `external` → `other`), and `/status` includes the same **Permissions** block.
+- **`/mcp` across all three UIs:** Lists each connected MCP tool with its resolved risk class and marks `always_ask` tools (for example, `github_search_issues (read)`, `github_merge_pull_request (external, always_ask)`).
+
 ---
 
 ## Troubleshooting

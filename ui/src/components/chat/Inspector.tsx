@@ -1,11 +1,24 @@
-import { Check, FileDiff, FolderGit2, Minus, Pin, Plug, SlidersHorizontal } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import {
+  Check,
+  FileDiff,
+  FolderGit2,
+  Minus,
+  Pin,
+  Plug,
+  Shield,
+  SlidersHorizontal,
+} from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import {
+  getSessionPolicy,
   workspaceContext,
   type McpServerStatus,
+  type PermissionMode,
   type ProjectMcpApprovalSummary,
+  type RiskClass,
   type Sandbox,
+  type SessionPolicySummary,
 } from "@/api/client";
 import { ChangesPanel } from "@/components/chat/ChangesPanel";
 import { BarList } from "@/components/common/BarList";
@@ -40,6 +53,8 @@ function Row({ label, value }: { label: string; value: ReactNode }) {
   );
 }
 
+const RISK_CLASSES: RiskClass[] = ["read", "write_local", "exec", "egress", "external"];
+
 export function Inspector({
   sessionId,
   refreshKey,
@@ -50,6 +65,7 @@ export function Inspector({
   busy = false,
   onResolveProjectMcp,
   sandbox = "local",
+  permissionMode,
   onCommentLine,
 }: {
   sessionId: string;
@@ -62,10 +78,26 @@ export function Inspector({
   onResolveProjectMcp?:
     ((decision: "approve" | "decline", fingerprint: string) => void) | undefined;
   sandbox?: Sandbox | undefined;
+  permissionMode?: PermissionMode | undefined;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
   const [tab, setTab] = useState<"details" | "changes">("details");
+  const [policy, setPolicy] = useState<SessionPolicySummary | null>(null);
   const pct = cachedPct(usage.input_tokens, usage.cache_read_tokens);
+
+  useEffect(() => {
+    let active = true;
+    void getSessionPolicy(sessionId)
+      .then((res) => {
+        if (active) setPolicy(res);
+      })
+      .catch(() => {
+        // Ignore when offline or mocked out in unit tests
+      });
+    return () => {
+      active = false;
+    };
+  }, [sessionId, refreshKey, permissionMode]);
   return (
     <aside
       aria-label="Inspector"
@@ -318,6 +350,29 @@ export function Inspector({
                         Runs on this machine
                       </p>
                     )}
+                    {srv.state === "connected" && srv.tools.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {srv.tools.map((t) => {
+                          const cls = srv.tool_risks?.[t];
+                          const isAlways = srv.always_ask_tools?.includes(t) ?? false;
+                          const label = cls
+                            ? isAlways
+                              ? `${t} (${cls}, always_ask)`
+                              : `${t} (${cls})`
+                            : isAlways
+                              ? `${t} (always_ask)`
+                              : t;
+                          return (
+                            <Tag
+                              key={t}
+                              tone={isAlways ? "danger" : cls === "read" ? "info" : "neutral"}
+                            >
+                              {label}
+                            </Tag>
+                          );
+                        })}
+                      </div>
+                    )}
                     {srv.dropped_tools && srv.dropped_tools.length > 0 && (
                       <p className="break-words text-[10px] text-muted-foreground">
                         Dropped: {srv.dropped_tools.join("; ")}
@@ -331,6 +386,96 @@ export function Inspector({
                   </li>
                 ))}
               </ul>
+            )}
+          </Panel>
+
+          <Panel title="Permissions">
+            {policy ? (
+              <div className="space-y-2.5 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <Shield className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="text-muted-foreground">Mode</span>
+                  <Tag
+                    className="ml-auto"
+                    tone={
+                      policy.mode === "full_access"
+                        ? "danger"
+                        : policy.mode === "auto_edits"
+                          ? "warning"
+                          : "neutral"
+                    }
+                  >
+                    {policy.mode}
+                  </Tag>
+                </div>
+                <dl className="space-y-1 rounded-md border border-border/60 bg-card/50 px-2.5 py-2">
+                  {RISK_CLASSES.map((cls) => {
+                    const action = policy.class_actions[cls] ?? "ask";
+                    return (
+                      <div key={cls} className="flex items-center justify-between text-[11px]">
+                        <dt className="font-mono text-muted-foreground">{cls}</dt>
+                        <dd>
+                          <Tag tone={action === "allow" ? "success" : "warning"}>{action}</Tag>
+                        </dd>
+                      </div>
+                    );
+                  })}
+                </dl>
+                {policy.allowed_tools.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="text-[11px] text-muted-foreground">Allow always</p>
+                    <div className="flex flex-wrap gap-1">
+                      {policy.allowed_tools.map((t) => (
+                        <Tag key={t} tone="info">
+                          {t}
+                        </Tag>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {policy.always_ask.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="text-[11px] text-muted-foreground">Always ask</p>
+                    <div className="flex flex-wrap gap-1">
+                      {policy.always_ask.map((t) => (
+                        <Tag key={t} tone="danger">
+                          {t}
+                        </Tag>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {policy.evaluators.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="text-[11px] text-muted-foreground">Rules &amp; plugins</p>
+                    <ul className="space-y-1 text-[11px] text-muted-foreground">
+                      {policy.evaluators.map((ev) => (
+                        <li
+                          key={`${ev.origin}-${ev.name}`}
+                          className="break-words font-mono text-[10px]"
+                        >
+                          [{ev.origin}] {ev.name}
+                          {ev.detail ? `: ${ev.detail}` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {policy.warnings.length > 0 && (
+                  <div className="space-y-1">
+                    {policy.warnings.map((w, i) => (
+                      <p
+                        key={i}
+                        className="break-words text-[10px] text-amber-600 dark:text-amber-400"
+                      >
+                        {w}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">Loading policy…</p>
             )}
           </Panel>
 

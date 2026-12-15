@@ -300,28 +300,22 @@ export class HarnessStore {
     const pending = pendingApproval(this.state.events[id] ?? []);
     if (!pending) return;
     try {
-      await api.submitApproval(id, pending.call_id, decision);
-      if (decision === "allow_session") {
-        const isEdit = pending.tool_name === "write_file" || pending.tool_name === "edit_file";
-        this.updateInfo(id, (i) => {
-          const cur = i.permission_mode ?? (i.auto_approve ? "full_access" : "supervised");
-          const nextMode: PermissionMode = isEdit
-            ? cur === "supervised"
-              ? "auto_edits"
-              : cur
-            : "full_access";
-          return {
-            ...i,
-            permission_mode: nextMode,
-            auto_approve: nextMode === "full_access",
-          };
-        });
+      const res = await api.submitApproval(id, pending.call_id, decision);
+      if (res?.permission_mode) {
+        const nextMode = res.permission_mode;
+        this.updateInfo(id, (i) => ({
+          ...i,
+          permission_mode: nextMode,
+          auto_approve: res.auto_approve ?? nextMode === "full_access",
+        }));
       }
+      const effectiveDecision: ApprovalDecision =
+        decision === "allow_session" && (res?.once_only || res?.hard_floor) ? "allow" : decision;
       this.append(id, {
         event_type: "ApprovalResolved",
         ts: now(),
         call_id: pending.call_id,
-        decision,
+        decision: effectiveDecision,
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Approval failed";

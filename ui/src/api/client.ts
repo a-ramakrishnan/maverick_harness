@@ -50,6 +50,40 @@ export function setApiToken(token: string): void {
 
 export type AgentName = "build" | "plan" | "explore" | "reviewer";
 export type PermissionMode = "supervised" | "auto_edits" | "full_access";
+export type RiskClass = "read" | "write_local" | "exec" | "egress" | "external";
+
+export interface PolicyToolEntry {
+  name: string;
+  risk_class: RiskClass;
+  builtin: boolean;
+  always_ask: boolean;
+}
+
+export interface PolicyEvaluatorEntry {
+  name: string;
+  origin: string;
+  detail: string;
+}
+
+export interface SessionPolicySummary {
+  mode: PermissionMode;
+  class_actions: Record<RiskClass, "allow" | "ask">;
+  allowed_tools: string[];
+  always_ask: string[];
+  tools: PolicyToolEntry[];
+  evaluators: PolicyEvaluatorEntry[];
+  warnings: string[];
+}
+
+export interface ApprovalSubmitResult {
+  call_id: string;
+  approved: boolean;
+  hard_floor?: boolean;
+  once_only?: boolean;
+  permission_mode?: PermissionMode;
+  auto_approve?: boolean;
+  allowed_tools?: string[];
+}
 
 export interface HealthInfo {
   status: string;
@@ -283,6 +317,10 @@ export type HarnessEvent =
       tool_name: string;
       args: Record<string, unknown>;
       reason: string;
+      risk_class?: RiskClass;
+      hard_floor?: boolean;
+      once_only?: boolean;
+      policy_source?: string;
     }
   | {
       event_type: "ContextCompacted";
@@ -621,10 +659,13 @@ export const submitApproval = (
   id: string,
   callId: string,
   decision: ApprovalDecision,
-): Promise<void> =>
+): Promise<ApprovalSubmitResult> =>
   USE_MOCK_DATA
     ? mock.submitApproval(id, callId, decision)
-    : post<unknown>(`/api/sessions/${id}/approvals/${callId}`, { decision }).then(() => undefined);
+    : post<ApprovalSubmitResult>(`/api/sessions/${id}/approvals/${callId}`, { decision });
+
+export const getSessionPolicy = (id: string): Promise<SessionPolicySummary> =>
+  USE_MOCK_DATA ? mock.getSessionPolicy(id) : http(`/api/sessions/${id}/policy`);
 
 export const compactSession = (id: string): Promise<HarnessEvent> =>
   USE_MOCK_DATA ? mock.compactSession(id) : post(`/api/sessions/${id}/compact`);
