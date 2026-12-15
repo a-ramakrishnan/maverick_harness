@@ -3,6 +3,12 @@ import shlex
 from enum import StrEnum
 from typing import Any, Literal, cast
 
+from maverick_harness.permissions.risk import (
+    BUILTIN_TOOL_RISK,
+    RiskClass,
+    ToolRiskRegistry,
+)
+
 PermissionMode = Literal["supervised", "auto_edits", "full_access"]
 VALID_PERMISSION_MODES: frozenset[str] = frozenset(
     {"supervised", "auto_edits", "full_access"}
@@ -28,17 +34,12 @@ class Decision(StrEnum):
     DENY = "deny"
 
 
-READ_ONLY_TOOL_NAMES = {
-    "read_file",
-    "glob_files",
-    "grep_search",
-    "load_skill",
-    "recall_output",
+READ_ONLY_TOOL_NAMES: set[str] = {
+    name for name, risk in BUILTIN_TOOL_RISK.items() if risk is RiskClass.READ
 }
 
-EDIT_TOOL_NAMES = {
-    "write_file",
-    "edit_file",
+EDIT_TOOL_NAMES: set[str] = {
+    name for name, risk in BUILTIN_TOOL_RISK.items() if risk is RiskClass.WRITE_LOCAL
 }
 
 # Defense-in-depth denylist only. Pattern matching cannot stop every dangerous
@@ -148,6 +149,11 @@ class PermissionPolicy:
     - ``full_access``: auto-approve all tools except hard denies.
 
     Hard deny rules always take precedence in every mode.
+
+    Risk classes (:class:`RiskClass`) are exposed via :meth:`classify`, backed by
+    a :class:`ToolRiskRegistry` that fails closed to ``external``. Mode decisions
+    in :meth:`evaluate` still use ``read_only_tools`` and ``edit_tools`` until
+    Phase 2 switches evaluation over to risk classes.
     """
 
     def __init__(
@@ -159,6 +165,7 @@ class PermissionPolicy:
         read_only_tools: set[str] | None = None,
         edit_tools: set[str] | None = None,
         allowed_tools: set[str] | None = None,
+        risk_registry: ToolRiskRegistry | None = None,
     ) -> None:
         if mode is not None:
             self.mode: PermissionMode = normalize_permission_mode(mode)
@@ -176,6 +183,13 @@ class PermissionPolicy:
         self.allowed_tools: set[str] = (
             set(allowed_tools) if allowed_tools is not None else set()
         )
+        self.risk_registry: ToolRiskRegistry = (
+            risk_registry if risk_registry is not None else ToolRiskRegistry()
+        )
+
+    def classify(self, tool_name: str) -> RiskClass:
+        """Return the :class:`RiskClass` for ``tool_name`` (failing closed to ``external``)."""
+        return self.risk_registry.classify(tool_name)
 
     @property
     def auto_approve(self) -> bool:
