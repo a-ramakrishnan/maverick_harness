@@ -1,6 +1,7 @@
 """Permission policies, tool risk classification, evaluators, and approval gates."""
 
 from maverick_harness.permissions.evaluators import (
+    MAX_POLICY_COMMAND_SEARCH_CHARS,
     MAX_POLICY_REGEX_LENGTH,
     POLICY_EVALUATOR_ENTRY_POINT_GROUP,
     Decision,
@@ -14,6 +15,7 @@ from maverick_harness.permissions.evaluators import (
     apply_evaluators,
     default_user_policy_path,
     format_policy_status,
+    freeze_args,
     load_entry_point_evaluators,
     load_policy_files,
     load_policy_rules_file,
@@ -50,6 +52,7 @@ __all__ = [
     "HARD_FLOOR_PROTECTED_PATHS",
     "HARD_FLOOR_PROTECTED_PREFIXES",
     "HARD_FLOOR_WRITE_TOOLS",
+    "MAX_POLICY_COMMAND_SEARCH_CHARS",
     "MAX_POLICY_REGEX_LENGTH",
     "POLICY_EVALUATOR_ENTRY_POINT_GROUP",
     "READ_ONLY_TOOL_NAMES",
@@ -71,6 +74,7 @@ __all__ = [
     "classify_tool",
     "default_user_policy_path",
     "format_policy_status",
+    "freeze_args",
     "load_entry_point_evaluators",
     "load_policy_files",
     "load_policy_rules_file",

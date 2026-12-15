@@ -37,7 +37,7 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
-from maverick_harness.permissions.evaluators import format_policy_status
+from maverick_harness.permissions.evaluators import PolicyResult, format_policy_status
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import (
     VALID_PERMISSION_MODES,
@@ -70,8 +70,17 @@ async def _tick_thinking_status(
 def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approver:
     """Create a synchronous [y/N/a] Rich approval callback for the TUI."""
 
-    def approve(tool_name: str, args: dict[str, Any]) -> bool:
-        eval_res = policy.evaluate_detailed(tool_name, args)
+    def approve(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        policy_result: PolicyResult | None = None,
+    ) -> bool:
+        eval_res = (
+            policy_result
+            if policy_result is not None
+            else policy.evaluate_detailed(tool_name, args)
+        )
         is_once_only = eval_res.once_only
         details = "\n".join(f"  {k}: {str(v)[:160]}" for k, v in args.items())
         reason_line = (

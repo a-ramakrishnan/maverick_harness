@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import importlib.metadata
 import logging
@@ -12,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Any, Literal, cast
 
 from maverick_harness.permissions.risk import RiskClass
@@ -20,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 POLICY_EVALUATOR_ENTRY_POINT_GROUP = "maverick_harness.policy_evaluators"
 MAX_POLICY_REGEX_LENGTH = 500
+MAX_POLICY_COMMAND_SEARCH_CHARS = 4_000
 
 _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"rules"})
 _ALLOWED_RULE_KEYS: frozenset[str] = frozenset(
@@ -89,6 +92,122 @@ class PolicyLoadResult:
 
     evaluators: tuple[NamedPolicyEvaluator, ...] = ()
     warnings: tuple[str, ...] = ()
+
+
+def freeze_args(args: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return a deeply read-only copy of tool arguments so evaluators cannot mutate calls."""
+
+    def _freeze(val: Any) -> Any:
+        if isinstance(val, Mapping):
+            return MappingProxyType({k: _freeze(v) for k, v in val.items()})
+        if isinstance(val, list):
+            return tuple(_freeze(v) for v in val)
+        if isinstance(val, tuple):
+            return tuple(_freeze(v) for v in val)
+        if isinstance(val, (set, frozenset)):
+            return frozenset(_freeze(v) for v in val)
+        if isinstance(val, (str, int, float, bool, bytes, type(None))):
+            return val
+        try:
+            return copy.deepcopy(val)
+        except Exception:  # noqa: BLE001
+            return val
+
+    return MappingProxyType({k: _freeze(v) for k, v in args.items()})
+
+
+def _read_brace_quantifier_max(pattern: str, start: int) -> tuple[int | None, int]:
+    """Parse ``{m}``, ``{m,}``, or ``{m,n}`` starting at ``start``.
+
+    Returns ``(max_repeat, end_index)`` where ``max_repeat`` is ``None`` for
+    unbounded upper limits (``{m,}``), or ``(-1, start)`` if not a valid quantifier.
+    """
+    m = re.match(r"\{(\d+)(?:,(\d*))?\}", pattern[start:])
+    if m is None:
+        return -1, start
+    low = int(m.group(1))
+    high_str = m.group(2)
+    end = start + m.end()
+    if high_str is None:
+        return low, end
+    if high_str == "":
+        return None, end
+    return int(high_str), end
+
+
+def _has_nested_quantifier(pattern: str) -> bool:
+    """Return True if ``pattern`` contains nested repeating quantifiers (ReDoS risk)."""
+    # Stack of frames; each frame tracks whether anything inside it contains a repeat (> 1).
+    group_has_repeat: list[bool] = [False]
+    in_char_class = False
+    i = 0
+    n = len(pattern)
+
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            continue
+        if ch == "(":
+            group_has_repeat.append(False)
+            i += 1
+            continue
+        if ch == ")":
+            inner_repeat = (
+                group_has_repeat.pop() if len(group_has_repeat) > 1 else False
+            )
+            i += 1
+            # Check if a repeating quantifier immediately follows the closing ')'
+            outer_is_repeat = False
+            if i < n and pattern[i] in {"*", "+"}:
+                outer_is_repeat = True
+                i += 1
+                if i < n and pattern[i] in {"?", "+"}:
+                    i += 1
+            elif i < n and pattern[i] == "{":
+                max_rep, end = _read_brace_quantifier_max(pattern, i)
+                if max_rep != -1:
+                    if max_rep is None or max_rep > 1:
+                        outer_is_repeat = True
+                    i = end
+                    if i < n and pattern[i] in {"?", "+"}:
+                        i += 1
+            if outer_is_repeat and inner_repeat:
+                return True
+            if outer_is_repeat or inner_repeat:
+                group_has_repeat[-1] = True
+            continue
+        if ch in {"*", "+"}:
+            group_has_repeat[-1] = True
+            i += 1
+            if i < n and pattern[i] in {"?", "+"}:
+                i += 1
+            continue
+        if ch == "{":
+            max_rep, end = _read_brace_quantifier_max(pattern, i)
+            if max_rep != -1:
+                if max_rep is None or max_rep > 1:
+                    group_has_repeat[-1] = True
+                i = end
+                if i < n and pattern[i] in {"?", "+"}:
+                    i += 1
+                continue
+        i += 1
+
+    return False
 
 
 def _result_rank(decision: Decision, once_only: bool) -> int:
@@ -322,7 +441,10 @@ def _rule_matches(rule: _CompiledRule, ctx: PolicyContext) -> bool:
         if ctx.tool_name != "run_bash":
             return False
         cmd = ctx.args.get("command")
-        if not isinstance(cmd, str) or rule.command_regex.search(cmd) is None:
+        if (
+            not isinstance(cmd, str)
+            or rule.command_regex.search(cmd[:MAX_POLICY_COMMAND_SEARCH_CHARS]) is None
+        ):
             return False
     return True
 
@@ -412,6 +534,10 @@ def _compile_rule(raw: Any, index: int) -> _CompiledRule:
         if len(regex_raw) > MAX_POLICY_REGEX_LENGTH:
             raise ValueError(
                 f"Rule {rule_label}: 'command_regex' exceeds {MAX_POLICY_REGEX_LENGTH} chars."
+            )
+        if _has_nested_quantifier(regex_raw):
+            raise ValueError(
+                f"Rule {rule_label}: 'command_regex' contains nested repeating quantifiers (ReDoS risk)."
             )
         try:
             command_regex = re.compile(regex_raw)
@@ -516,25 +642,30 @@ def load_policy_files(
     *,
     workspace_root: Path | None = None,
     user_policy_path: Path | None = None,
+    load_user_file: bool = True,
+    load_project_file: bool = True,
 ) -> PolicyLoadResult:
-    """Load both ~/.maverick/policy.toml and <workspace>/.maverick/policy.toml."""
+    """Load ~/.maverick/policy.toml and/or <workspace>/.maverick/policy.toml."""
     evaluators: list[NamedPolicyEvaluator] = []
     warnings: list[str] = []
     seen_paths: set[Path] = set()
 
-    user_path = (
-        user_policy_path if user_policy_path is not None else default_user_policy_path()
-    )
-    if user_path.exists():
-        resolved_user = user_path.resolve()
-        seen_paths.add(resolved_user)
-        res = load_policy_rules_file(
-            user_path, source_name="user_policy", origin="user_file"
+    if load_user_file:
+        user_path = (
+            user_policy_path
+            if user_policy_path is not None
+            else default_user_policy_path()
         )
-        evaluators.extend(res.evaluators)
-        warnings.extend(res.warnings)
+        if user_path.exists():
+            resolved_user = user_path.resolve()
+            seen_paths.add(resolved_user)
+            res = load_policy_rules_file(
+                user_path, source_name="user_policy", origin="user_file"
+            )
+            evaluators.extend(res.evaluators)
+            warnings.extend(res.warnings)
 
-    if workspace_root is not None:
+    if load_project_file and workspace_root is not None:
         proj_path = workspace_root / ".maverick" / "policy.toml"
         if proj_path.exists():
             resolved_proj = proj_path.resolve()

@@ -248,6 +248,7 @@ async def _run_eval_cli(
     mcp_enabled: bool = True,
     eval_isolation: EvalIsolation = "copy",
     keep_eval_workspaces: bool = False,
+    eval_include_user_policy: bool = False,
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
     try:
@@ -293,6 +294,7 @@ async def _run_eval_cli(
         mcp_enabled=mcp_enabled,
         isolation=eval_isolation,
         keep_workspaces=keep_eval_workspaces,
+        include_user_policy=eval_include_user_policy,
     )
     report = await runner.run(cases)
 
@@ -325,6 +327,11 @@ async def _run_eval_cli(
         f"({report.total_cache_read_tokens:,} cached) / "
         f"{report.total_output_tokens:,} out[/dim]"
     )
+
+    if report.policy_rules:
+        console.print("[bold]Policy rules loaded:[/bold]")
+        for rule_line in report.policy_rules:
+            console.print(f"  [dim]{rich_escape(rule_line)}[/dim]", soft_wrap=True)
 
     kept_workspaces = [
         (r.case_id, r.workspace_path)
@@ -1097,6 +1104,13 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help="Keep temporary per-case eval snapshot folders after --eval-file finishes and print their paths.",
 )
 @click.option(
+    "--eval-include-user-policy",
+    "eval_include_user_policy",
+    is_flag=True,
+    default=False,
+    help="Also apply ~/.maverick/policy.toml and installed policy plugins during --eval-file (skipped by default for reproducibility).",
+)
+@click.option(
     "--serve",
     is_flag=True,
     default=False,
@@ -1213,6 +1227,7 @@ def main(
     eval_output: Path | None,
     eval_isolation: str,
     keep_eval_workspaces: bool,
+    eval_include_user_policy: bool,
     serve: bool,
     open_browser: bool,
     no_browser: bool,
@@ -1406,6 +1421,7 @@ def main(
                 mcp_enabled=not no_mcp,
                 eval_isolation=cast(EvalIsolation, eval_isolation),
                 keep_eval_workspaces=keep_eval_workspaces,
+                eval_include_user_policy=eval_include_user_policy,
             )
         )
         sys.exit(code)

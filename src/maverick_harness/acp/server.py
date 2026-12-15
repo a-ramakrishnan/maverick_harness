@@ -61,7 +61,7 @@ from maverick_harness.mcp.config import (
     resolve_mcp_config,
 )
 from maverick_harness.mcp.session import McpSession, format_mcp_status
-from maverick_harness.permissions.evaluators import format_policy_status
+from maverick_harness.permissions.evaluators import PolicyResult, format_policy_status
 from maverick_harness.permissions.policy import build_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
@@ -410,17 +410,24 @@ class MelAcpAgent:
             )
         return LocalSandbox(workspace_root=workspace_root)
 
-    def _make_acp_approver(
-        self, session_ref: list[_AcpSession]
-    ) -> Callable[[str, dict[str, Any]], Any]:
+    def _make_acp_approver(self, session_ref: list[_AcpSession]) -> Callable[..., Any]:
         """Bridge PermissionPolicy ASK decisions to ACP session/request_permission."""
 
-        async def approve(tool_name: str, args: dict[str, Any]) -> bool:
+        async def approve(
+            tool_name: str,
+            args: dict[str, Any],
+            *,
+            policy_result: PolicyResult | None = None,
+        ) -> bool:
             if self._conn is None or not session_ref:
                 return False
             sess = session_ref[0]
             policy = sess.runner.agent.policy
-            eval_res = policy.evaluate_detailed(tool_name, args)
+            eval_res = (
+                policy_result
+                if policy_result is not None
+                else policy.evaluate_detailed(tool_name, args)
+            )
             is_once_only = eval_res.once_only
             key = (
                 None

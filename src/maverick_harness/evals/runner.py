@@ -24,6 +24,7 @@ from maverick_harness.harness.swarm import (
     SwarmTask,
     SwarmTaskResult,
 )
+from maverick_harness.permissions.policy import build_policy
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE
 
 
@@ -106,6 +107,7 @@ class EvalReport(BaseModel):
     model_spec: str
     results: list[EvalCaseResult]
     warnings: list[str] = Field(default_factory=list)
+    policy_rules: list[str] = Field(default_factory=list)
 
     @property
     def total(self) -> int:
@@ -333,6 +335,7 @@ class EvalRunner:
         mcp_client_overrides: Mapping[str, Any] | None = None,
         isolation: EvalIsolation = "copy",
         keep_workspaces: bool = False,
+        include_user_policy: bool = False,
     ) -> None:
         self.suite_name = suite_name
         self.default_model = default_model
@@ -340,6 +343,7 @@ class EvalRunner:
         self.custom_grader = custom_grader
         self.isolation: EvalIsolation = normalize_eval_isolation(isolation)
         self.keep_workspaces = keep_workspaces
+        self.include_user_policy = include_user_policy
         self._swarm = SwarmRunner(
             default_model=default_model,
             max_concurrency=max_concurrency,
@@ -359,6 +363,8 @@ class EvalRunner:
             mcp_config_path=mcp_config_path,
             mcp_enabled=mcp_enabled,
             mcp_client_overrides=mcp_client_overrides,
+            load_user_policy=include_user_policy,
+            load_policy_plugins=include_user_policy,
         )
 
     @staticmethod
@@ -486,9 +492,27 @@ class EvalRunner:
             if w and w not in warnings:
                 warnings.append(w)
 
+        probe_policy = build_policy(
+            auto_approve=self._swarm.auto_approve,
+            container_mode=self._swarm.container_mode,
+            workspace_root=self._swarm.workspace_root,
+            load_user_file=self.include_user_policy,
+            load_plugins=self.include_user_policy,
+        )
+        policy_rules = [
+            f"{ev.name} [{ev.origin}]: {ev.detail}"
+            if ev.detail
+            else f"{ev.name} [{ev.origin}]"
+            for ev in probe_policy.evaluators
+        ]
+        for pw in probe_policy.warnings:
+            if pw not in warnings:
+                warnings.append(pw)
+
         return EvalReport(
             suite_name=self.suite_name,
             model_spec=report_model,
             results=graded,
             warnings=warnings,
+            policy_rules=policy_rules,
         )

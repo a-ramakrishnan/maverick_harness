@@ -155,6 +155,8 @@ class SwarmRunner:
         mcp_config_path: Path | None = None,
         mcp_enabled: bool = True,
         mcp_client_overrides: Mapping[str, Any] | None = None,
+        load_user_policy: bool = True,
+        load_policy_plugins: bool = True,
     ) -> None:
         self.default_model = default_model
         self.max_concurrency = max(1, max_concurrency)
@@ -173,6 +175,8 @@ class SwarmRunner:
         self.mcp_config_path = mcp_config_path
         self.mcp_enabled = mcp_enabled
         self.mcp_client_overrides = dict(mcp_client_overrides or {})
+        self.load_user_policy = load_user_policy
+        self.load_policy_plugins = load_policy_plugins
         self._custom_agent_factory = agent_factory
         self._agent_factory = agent_factory or self._default_agent_factory
 
@@ -189,6 +193,8 @@ class SwarmRunner:
                 mode=task.permission_mode,
                 container_mode=self.container_mode,
                 workspace_root=effective_root,
+                load_user_file=self.load_user_policy,
+                load_plugins=self.load_policy_plugins,
             )
         effective_auto = (
             task.auto_approve if task.auto_approve is not None else self.auto_approve
@@ -197,6 +203,8 @@ class SwarmRunner:
             auto_approve=effective_auto,
             container_mode=self.container_mode,
             workspace_root=effective_root,
+            load_user_file=self.load_user_policy,
+            load_plugins=self.load_policy_plugins,
         )
 
     def _default_agent_factory(

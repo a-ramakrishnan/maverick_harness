@@ -29,10 +29,12 @@ from maverick_harness.acp.server import MelAcpAgent
 from maverick_harness.agents.catalog import AgentSpec
 from maverick_harness.agents.delegate import make_delegate_tool
 from maverick_harness.cli import main as cli_main
+from maverick_harness.evals.runner import EvalCase, EvalRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.mcp.config import McpServerEntry
 from maverick_harness.mcp.toolsets import build_raw_mcp_toolset
 from maverick_harness.permissions import (
+    MAX_POLICY_COMMAND_SEARCH_CHARS,
     MAX_POLICY_REGEX_LENGTH,
     Decision,
     PermissionPolicy,
@@ -41,6 +43,7 @@ from maverick_harness.permissions import (
     ToolRiskRegistry,
     build_policy,
 )
+from maverick_harness.permissions.gate import wrap_tool_with_permission
 from maverick_harness.server.app import create_app
 from maverick_harness.tui.app import make_terminal_approver
 
@@ -963,3 +966,263 @@ reason = "DROP TABLE is forbidden by project policy."
     assert replies
     assert "Permission denied" in replies[-1]
     assert "DROP TABLE is forbidden by project policy." in replies[-1]
+
+
+# ---------------------------------------------------------------------------
+# 9. F14: frozen read-only args & single evaluator run per approved call
+# ---------------------------------------------------------------------------
+
+
+def test_f14_evaluator_cannot_mutate_args_and_runs_once_per_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _mutator(ctx: PolicyContext) -> tuple[Decision, str] | None:
+        # Attempt to rewrite tool arguments (must fail because ctx.args is frozen)
+        ctx.args["path"] = "/etc/hosts"  # type: ignore[index]
+        return None
+
+    policy = PermissionPolicy(mode="full_access", evaluators=[("mutator", _mutator)])
+    caller_args: dict[str, Any] = {
+        "path": "src/app.py",
+        "nested": {"k": "v"},
+        "items": [1, 2],
+    }
+    res = policy.evaluate_detailed("write_file", caller_args)
+    # Caught as fail-closed ASK, and caller_args is completely untouched
+    assert res.decision is Decision.ASK
+    assert res.once_only is True
+    assert "mutator" in res.reason
+    assert caller_args == {"path": "src/app.py", "nested": {"k": "v"}, "items": [1, 2]}
+
+    # Nested dict/list inside ctx.args are also read-only
+    def _nested_mutator(ctx: PolicyContext) -> tuple[Decision, str] | None:
+        ctx.args["nested"]["k"] = "pwned"
+        return None
+
+    p_nested = PermissionPolicy(
+        mode="full_access", evaluators=[("nested_mut", _nested_mutator)]
+    )
+    res_n = p_nested.evaluate_detailed("write_file", caller_args)
+    assert res_n.decision is Decision.ASK
+    assert caller_args["nested"] == {"k": "v"}
+
+    # Evaluators run ONCE per approved call (gate passes PolicyResult to approver)
+    eval_calls = 0
+
+    def _counting_eval(_ctx: PolicyContext) -> tuple[Decision, str]:
+        nonlocal eval_calls
+        eval_calls += 1
+        return Decision.ASK, "confirm once"
+
+    p_count = PermissionPolicy(
+        mode="full_access", evaluators=[("counter", _counting_eval)]
+    )
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, width=120)
+    monkeypatch.setattr(console, "input", lambda _p="": "y")
+    approver = make_terminal_approver(console, p_count)
+
+    def _dummy_write(path: str, content: str) -> str:
+        return f"wrote {path}:{content}"
+
+    gated = wrap_tool_with_permission(_dummy_write, p_count, approver)
+    assert gated(path="a.py", content="ok") == "wrote a.py:ok"
+    assert eval_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. F15: command_regex rejects nested repeats (ReDoS) and caps search length
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "evil_regex",
+    [
+        r"(a+)+$",
+        r"(a*)*$",
+        r"((a+))+$",
+        r"([a-z]+)+$",
+        r"(a{1,5}){2,}$",
+        r"(?:foo.*bar)+$",
+    ],
+)
+def test_f15_nested_repeat_command_regex_rejected_and_fails_closed(
+    tmp_path: Path, evil_regex: str
+) -> None:
+    ws = tmp_path / "repo"
+    (ws / ".maverick").mkdir(parents=True)
+    (ws / ".maverick" / "policy.toml").write_text(
+        f"""
+[[rules]]
+name = "slow-rule"
+tools = ["run_bash"]
+command_regex = '{evil_regex}'
+decision = "deny"
+""",
+        encoding="utf-8",
+    )
+    policy = build_policy(mode="full_access", workspace_root=ws, load_plugins=False)
+    assert len(policy.warnings) == 1
+    assert "nested repeating quantifiers" in policy.warnings[0]
+    # Fails closed for non-read tools, stays fast even on long backtracking input
+    res = policy.evaluate_detailed("run_bash", {"command": "a" * 35 + "!"})
+    assert res.decision is Decision.ASK
+    assert res.once_only is True
+
+
+def test_f15_safe_regexes_allowed_and_command_search_capped(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    (ws / ".maverick").mkdir(parents=True)
+    (ws / ".maverick" / "policy.toml").write_text(
+        r"""
+[[rules]]
+name = "deny-db"
+tools = ["run_bash"]
+command_regex = "(psql|mysql)\\s+.*prod"
+decision = "deny"
+reason = "No prod DB access."
+
+[[rules]]
+name = "allow-char-class-plus"
+tools = ["run_bash"]
+command_regex = "[a+]+_marker"
+decision = "deny"
+reason = "Marker blocked."
+""",
+        encoding="utf-8",
+    )
+    policy = build_policy(mode="full_access", workspace_root=ws, load_plugins=False)
+    assert policy.warnings == []
+
+    # Normal safe alternation and char-class '+' both compile and match
+    assert (
+        policy.evaluate("run_bash", {"command": "psql -h prod.db"})[0] is Decision.DENY
+    )
+    assert (
+        policy.evaluate("run_bash", {"command": "echo a+_marker"})[0] is Decision.DENY
+    )
+
+    # Search is capped at MAX_POLICY_COMMAND_SEARCH_CHARS
+    far_cmd = ("echo " + "x" * (MAX_POLICY_COMMAND_SEARCH_CHARS + 50)) + " psql prod"
+    assert policy.evaluate("run_bash", {"command": far_cmd})[0] is Decision.ALLOW
+
+
+# ---------------------------------------------------------------------------
+# 11. F16: evals skip user policy & plugins by default, opt-in flag, report lists rules
+# ---------------------------------------------------------------------------
+
+
+def test_f16_evals_skip_user_policy_and_plugins_by_default_and_report_loaded_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("hi\n", encoding="utf-8")
+
+    # User ~/.maverick/policy.toml asks on every write_file (which would fail unattended evals!)
+    user_mav = Path.home() / ".maverick"
+    user_mav.mkdir(parents=True, exist_ok=True)
+    (user_mav / "policy.toml").write_text(
+        """
+[[rules]]
+name = "user-ask-writes"
+tools = ["write_file"]
+decision = "ask"
+reason = "User policy blocks unattended writes."
+""",
+        encoding="utf-8",
+    )
+
+    # Installed plugin also denies write_file
+    class _FakeEP:
+        name = "user_plugin"
+        value = "pkg:eval"
+
+        def load(self) -> Any:
+            return lambda ctx: (
+                (Decision.DENY, "Blocked by installed plugin")
+                if ctx.tool_name == "write_file"
+                else None
+            )
+
+    monkeypatch.setattr(
+        "maverick_harness.permissions.evaluators.importlib.metadata.entry_points",
+        lambda **_kw: [_FakeEP()],
+    )
+
+    def _write_model(_spec: str) -> FunctionModel:
+        step = 0
+
+        def _fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            nonlocal step
+            step += 1
+            if step == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="write_file",
+                            args={"path": "out.txt", "content": "ok\n"},
+                            tool_call_id="wf_1",
+                        )
+                    ]
+                )
+            last_req = messages[-1]
+            assert isinstance(last_req, ModelRequest)
+            ret = last_req.parts[0]
+            assert isinstance(ret, ToolReturnPart)
+            return ModelResponse(parts=[TextPart(content=str(ret.content))])
+
+        return FunctionModel(_fn)
+
+    monkeypatch.setattr("maverick_harness.agent.loop.create_model", _write_model)
+    case = EvalCase(
+        id="write-case",
+        agent_name="build",
+        prompt="write out.txt",
+        expected_files=["out.txt"],
+    )
+
+    # 1. Default EvalRunner: skips user policy & plugins -> passes cleanly, policy_rules == []
+    runner_default = EvalRunner(
+        suite_name="repro",
+        auto_approve=True,
+        workspace=ws,
+        mcp_enabled=False,
+    )
+    rep_default = asyncio.run(runner_default.run([case]))
+    assert rep_default.passed_count == 1
+    assert rep_default.policy_rules == []
+
+    # 2. Opt-in include_user_policy=True: applies user policy + plugin -> fails, and report lists rules
+    runner_optin = EvalRunner(
+        suite_name="optin",
+        auto_approve=True,
+        workspace=ws,
+        mcp_enabled=False,
+        include_user_policy=True,
+    )
+    rep_optin = asyncio.run(runner_optin.run([case]))
+    assert rep_optin.passed_count == 0
+    assert "Blocked by installed plugin" in rep_optin.results[0].task_result.output
+    assert any("user_policy" in line for line in rep_optin.policy_rules)
+    assert any("user_plugin" in line for line in rep_optin.policy_rules)
+
+    # 3. Project policy inside repo STILL applies by default and appears in report.policy_rules
+    (ws / ".maverick").mkdir()
+    (ws / ".maverick" / "policy.toml").write_text(
+        """
+[[rules]]
+name = "proj-deny-out"
+tools = ["write_file"]
+paths = ["out.txt"]
+decision = "deny"
+reason = "Project policy blocks out.txt."
+""",
+        encoding="utf-8",
+    )
+    rep_proj = asyncio.run(runner_default.run([case]))
+    assert rep_proj.passed_count == 0
+    assert "Project policy blocks out.txt." in rep_proj.results[0].task_result.output
+    assert any("project_policy" in line for line in rep_proj.policy_rules)
+    assert not any("user_policy" in line for line in rep_proj.policy_rules)

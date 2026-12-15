@@ -338,8 +338,9 @@ reason = "External tools always require approval."
 ```
 
 - **Supported rule fields:** `name` (required), `decision` (`"ask"` or `"deny"` — `"allow"` is rejected), `reason`, and any combination of `tools` (glob patterns such as `"github_*"`), `risk` (`read`, `write_local`, `exec`, `egress`, `external`), `paths` (workspace-relative globs such as `"migrations/**"`), `command_regex` (for `run_bash`), and `modes` (`supervised`, `auto_edits`, `full_access`).
-- **Fail-closed guarantees:** An invalid TOML file, unknown field, `decision = "allow"`, bad regex, or broken entry-point plugin fails closed — every non-read tool asks for one-time approval (`read_file` stays allowed) and `/status` + `mel doctor` display a warning.
+- **Fail-closed guarantees:** An invalid TOML file, unknown field, `decision = "allow"`, bad or nested-repeat regex, or broken entry-point plugin fails closed — every non-read tool asks for one-time approval (`read_file` stays allowed) and `/status` + `mel doctor` display a warning.
 - **Once-only & inheritance:** Evaluator `ask` prompts are once-only (just like hard floors) across Terminal UI, Web UI, Zed, and trusted read-only MCP tools; delegated subagents inherit the parent's risk registry and evaluators.
+- **Reproducible evals:** `EvalRunner` / `--eval-file` skips `~/.maverick/policy.toml` and installed policy plugins by default (applying only the workspace's own `.maverick/policy.toml`) and lists loaded rules in `EvalReport.policy_rules`. Pass `--eval-include-user-policy` (or `include_user_policy=True`) to opt in.
 
 ---
 

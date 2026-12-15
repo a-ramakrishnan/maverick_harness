@@ -265,7 +265,11 @@ def build_raw_mcp_toolset(
                 return f"Permission denied for '{prefixed_name}': {result.reason}"
             if result.decision is Decision.ASK and result.source != "mode":
                 denied = await _check_permission_async(
-                    prefixed_name, tool_args, policy, approver
+                    prefixed_name,
+                    tool_args,
+                    policy,
+                    approver,
+                    precomputed=result,
                 )
                 if denied is not None:
                     return denied

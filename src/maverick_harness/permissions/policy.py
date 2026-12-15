@@ -13,6 +13,7 @@ from maverick_harness.permissions.evaluators import (
     PolicyEvaluatorFn,
     PolicyResult,
     apply_evaluators,
+    freeze_args,
     load_entry_point_evaluators,
     load_policy_files,
 )
@@ -526,7 +527,7 @@ class PermissionPolicy:
             return base
         ctx = PolicyContext(
             tool_name=tool_name,
-            args=args,
+            args=freeze_args(args),
             risk_class=base.risk_class,
             mode=self.mode,
             workspace_root=self.workspace_root,
@@ -555,6 +556,8 @@ def build_policy(
     evaluators: Sequence[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]]
     | None = None,
     load_files: bool = True,
+    load_user_file: bool | None = None,
+    load_project_file: bool | None = None,
     load_plugins: bool = True,
     user_policy_path: Path | None = None,
 ) -> PermissionPolicy:
@@ -562,10 +565,15 @@ def build_policy(
     loaded_evaluators: list[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]] = []
     loaded_warnings: list[str] = []
 
-    if load_files:
+    effective_user = load_files if load_user_file is None else load_user_file
+    effective_project = load_files if load_project_file is None else load_project_file
+
+    if effective_user or effective_project:
         file_res = load_policy_files(
             workspace_root=workspace_root,
             user_policy_path=user_policy_path,
+            load_user_file=effective_user,
+            load_project_file=effective_project,
         )
         loaded_evaluators.extend(file_res.evaluators)
         loaded_warnings.extend(file_res.warnings)
