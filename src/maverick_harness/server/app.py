@@ -52,7 +52,7 @@ from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.mcp.approval import (
     ApprovalFingerprintMismatchError,
     ApprovalState,
-    approval_state,
+    approval_state_for_config,
     build_project_approval_summary,
     record_project_approval,
 )
@@ -795,13 +795,8 @@ def create_app(
             mcp_enabled=mcp_enabled,
         )
         _emit_mcp_warnings(mcp_cfg)
-        proj_approval: ApprovalState | None = (
-            approval_state(mcp_cfg.project_config_path, session_root)
-            if (
-                mcp_cfg.project_config_path is not None
-                and mcp_cfg.project_config_path.is_file()
-            )
-            else None
+        proj_approval: ApprovalState | None = approval_state_for_config(
+            mcp_cfg, session_root
         )
         mcp_session = McpSession.from_config(
             mcp_cfg,
@@ -1093,13 +1088,8 @@ def create_app(
             mcp_enabled=mcp_enabled,
         )
         _emit_mcp_warnings(mcp_cfg)
-        proj_approval: ApprovalState | None = (
-            approval_state(mcp_cfg.project_config_path, session_root)
-            if (
-                mcp_cfg.project_config_path is not None
-                and mcp_cfg.project_config_path.is_file()
-            )
-            else None
+        proj_approval: ApprovalState | None = approval_state_for_config(
+            mcp_cfg, session_root
         )
         mcp_session = McpSession.from_config(
             mcp_cfg,
@@ -1753,12 +1743,27 @@ def create_app(
                 },
             )
 
-        # Always connect servers freshly loaded from the approved file, not session-start state.
+        # Always connect servers freshly loaded from the approved file and verify
+        # those exact parsed bytes still match the stored approval.
         reloaded = resolve_mcp_config(
             workspace_root=sess.workspace_root,
             mcp_config_path=mcp_config_path,
             mcp_enabled=mcp_enabled,
         )
+        if approval_state_for_config(reloaded, sess.workspace_root) != "approved":
+            fresh_summary = build_project_approval_summary(
+                proj_path, sess.workspace_root
+            ).to_dict()
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": (
+                        "Project MCP config changed while loading; review the updated "
+                        "summary and approve again."
+                    ),
+                    "project_mcp_approval": fresh_summary,
+                },
+            )
         await sess.mcp_session.add_entries(reloaded.ready_project_servers)
 
         old_agent = sess.runner.agent

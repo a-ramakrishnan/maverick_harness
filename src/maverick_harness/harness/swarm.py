@@ -22,7 +22,7 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
-from maverick_harness.mcp.approval import ApprovalState, approval_state
+from maverick_harness.mcp.approval import ApprovalState, approval_state_for_config
 from maverick_harness.mcp.config import resolve_mcp_config
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
@@ -254,13 +254,8 @@ class SwarmRunner:
                     mcp_config_path=self.mcp_config_path,
                     mcp_enabled=self.mcp_enabled,
                 )
-                proj_approval: ApprovalState | None = (
-                    approval_state(mcp_cfg.project_config_path, self.workspace_root)
-                    if (
-                        mcp_cfg.project_config_path is not None
-                        and mcp_cfg.project_config_path.is_file()
-                    )
-                    else None
+                proj_approval: ApprovalState | None = approval_state_for_config(
+                    mcp_cfg, self.workspace_root
                 )
                 mcp_session = McpSession.from_config(
                     mcp_cfg,

@@ -50,7 +50,7 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.mcp.approval import (
     ApprovalFingerprintMismatchError,
     ApprovalState,
-    approval_state,
+    approval_state_for_config,
     build_project_approval_summary,
     record_project_approval,
 )
@@ -618,13 +618,8 @@ class MelAcpAgent:
             )
             mcp_cfg = merge_mcp_config_with_acp(mcp_cfg, acp_entries)
 
-        proj_approval: ApprovalState | None = (
-            approval_state(mcp_cfg.project_config_path, workspace_root)
-            if (
-                mcp_cfg.project_config_path is not None
-                and mcp_cfg.project_config_path.is_file()
-            )
-            else None
+        proj_approval: ApprovalState | None = approval_state_for_config(
+            mcp_cfg, workspace_root
         )
         mcp_session = McpSession.from_config(
             mcp_cfg,
@@ -1333,12 +1328,30 @@ class MelAcpAgent:
                         ),
                     )
                     return
-                # Always connect freshly loaded project servers matching the approved file.
+                # Always connect freshly loaded project servers and verify their exact
+                # parsed bytes still match the stored approval.
                 reloaded = resolve_mcp_config(
                     workspace_root=sess.workspace_root,
                     mcp_config_path=self._mcp_config_path,
                     mcp_enabled=self._mcp_enabled,
                 )
+                if (
+                    approval_state_for_config(reloaded, sess.workspace_root)
+                    != "approved"
+                ):
+                    sess.project_mcp_prompted = False
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning",
+                            title="Project MCP config changed",
+                            description=(
+                                "Project MCP config changed while loading; "
+                                "project servers were not started."
+                            ),
+                        ),
+                    )
+                    return
                 await sess.mcp_session.add_entries(reloaded.ready_project_servers)
                 old_agent = sess.runner.agent
                 saved_history = list(old_agent.message_history)

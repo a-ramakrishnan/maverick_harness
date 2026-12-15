@@ -60,6 +60,7 @@ from maverick_harness.mcp.approval import (
     ApprovalFingerprintMismatchError,
     ApprovalState,
     approval_state,
+    approval_state_for_config,
     build_project_approval_summary,
     list_project_approvals,
     record_project_approval,
@@ -560,8 +561,8 @@ def _resolve_project_approval_for_cli(
     proj_path = mcp_cfg.project_config_path
     if proj_path is None or not proj_path.is_file():
         return None
-    state = approval_state(proj_path, workspace_root)
-    if state in {"approved", "declined"}:
+    state = approval_state_for_config(mcp_cfg, workspace_root)
+    if state is None or state in {"approved", "declined"}:
         return state
     if not mcp_cfg.ready_project_servers:
         return state
@@ -814,14 +815,7 @@ def _run_doctor(
             mcp_enabled=True,
         )
         mcp_warnings = format_mcp_config_warnings(mcp_cfg)
-        proj_approval: ApprovalState | None = (
-            approval_state(mcp_cfg.project_config_path, cwd)
-            if (
-                mcp_cfg.project_config_path is not None
-                and mcp_cfg.project_config_path.is_file()
-            )
-            else None
-        )
+        proj_approval: ApprovalState | None = approval_state_for_config(mcp_cfg, cwd)
         if not mcp_cfg.servers and not mcp_warnings and proj_approval is None:
             table.add_row(
                 "MCP servers",
@@ -1534,12 +1528,13 @@ def main(
             console=console,
         )
         if proj_approval == "approved":
-            # Reload freshly from disk so connected entries match the approved fingerprint.
+            # Reload freshly from disk and re-verify those exact parsed bytes match approval.
             mcp_cfg = resolve_mcp_config(
                 workspace_root=cwd,
                 mcp_config_path=mcp_config,
                 mcp_enabled=not no_mcp,
             )
+            proj_approval = approval_state_for_config(mcp_cfg, cwd)
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,

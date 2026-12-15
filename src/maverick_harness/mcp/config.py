@@ -128,6 +128,8 @@ class McpConfigLoadResult:
     user_config_path: Path | None = None
     project_config_path: Path | None = None
     explicit_config_path: Path | None = None
+    project_config_bytes: bytes | None = field(default=None, repr=False)
+    project_config_sha256: str | None = None
     replaced_user_servers: dict[str, McpServerEntry] = field(default_factory=dict)
 
     @property
@@ -645,56 +647,77 @@ def _read_config_file(
     env: Mapping[str, str],
     check_command_exists: bool,
     missing_is_error: bool = False,
-) -> tuple[list[McpServerEntry], McpConfigError | None]:
+) -> tuple[list[McpServerEntry], McpConfigError | None, bytes | None]:
     if not path.exists():
         if missing_is_error:
-            return [], McpConfigError(
-                path=path,
-                source=source,
-                message=f"MCP config file not found: '{path}'.",
+            return (
+                [],
+                McpConfigError(
+                    path=path,
+                    source=source,
+                    message=f"MCP config file not found: '{path}'.",
+                ),
+                None,
             )
-        return [], None
+        return [], None, None
 
     try:
-        raw_text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        return [], McpConfigError(
-            path=path,
-            source=source,
-            message=f"Could not read MCP config '{path}': {exc}",
+        raw_bytes = path.read_bytes()
+        raw_text = raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return (
+            [],
+            McpConfigError(
+                path=path,
+                source=source,
+                message=f"Could not read MCP config '{path}': {exc}",
+            ),
+            None,
         )
 
     if not raw_text.strip():
-        return [], None
+        return [], None, raw_bytes
 
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError as exc:
-        return [], McpConfigError(
-            path=path,
-            source=source,
-            message=(
-                f"Invalid JSON in MCP config '{path}' "
-                f"(line {exc.lineno}, column {exc.colno}): {exc.msg}"
+        return (
+            [],
+            McpConfigError(
+                path=path,
+                source=source,
+                message=(
+                    f"Invalid JSON in MCP config '{path}' "
+                    f"(line {exc.lineno}, column {exc.colno}): {exc.msg}"
+                ),
             ),
+            raw_bytes,
         )
 
     if not isinstance(data, dict):
-        return [], McpConfigError(
-            path=path,
-            source=source,
-            message=f"Invalid MCP config '{path}': top-level value must be a JSON object.",
+        return (
+            [],
+            McpConfigError(
+                path=path,
+                source=source,
+                message=f"Invalid MCP config '{path}': top-level value must be a JSON object.",
+            ),
+            raw_bytes,
         )
 
     servers_obj = data.get("mcpServers")
     if servers_obj is None:
-        return [], None
+        return [], None, raw_bytes
 
     if not isinstance(servers_obj, dict):
-        return [], McpConfigError(
-            path=path,
-            source=source,
-            message=f"Invalid MCP config '{path}': 'mcpServers' must be a JSON object.",
+        return (
+            [],
+            McpConfigError(
+                path=path,
+                source=source,
+                message=f"Invalid MCP config '{path}': 'mcpServers' must be a JSON object.",
+            ),
+            raw_bytes,
         )
 
     entries: list[McpServerEntry] = []
@@ -710,7 +733,7 @@ def _read_config_file(
                 check_command_exists=check_command_exists,
             )
         )
-    return entries, None
+    return entries, None, raw_bytes
 
 
 def _default_mcp_env() -> dict[str, str]:
@@ -747,7 +770,7 @@ def load_mcp_config(
     if explicit_config_path is not None:
         resolved = explicit_config_path.expanduser()
         result.explicit_config_path = resolved
-        entries, err = _read_config_file(
+        entries, err, _ = _read_config_file(
             resolved,
             source="explicit",
             workspace_root=workspace_root,
@@ -768,7 +791,7 @@ def load_mcp_config(
         else default_user_mcp_config_path()
     )
     result.user_config_path = user_path
-    user_entries, user_err = _read_config_file(
+    user_entries, user_err, _ = _read_config_file(
         user_path,
         source="user",
         workspace_root=workspace_root,
@@ -790,7 +813,7 @@ def load_mcp_config(
             same_file = False
         if not same_file:
             result.project_config_path = proj_path
-            proj_entries, proj_err = _read_config_file(
+            proj_entries, proj_err, proj_bytes = _read_config_file(
                 proj_path,
                 source="project",
                 workspace_root=workspace_root,
@@ -798,6 +821,9 @@ def load_mcp_config(
                 check_command_exists=check_command_exists,
                 missing_is_error=False,
             )
+            if proj_bytes is not None:
+                result.project_config_bytes = proj_bytes
+                result.project_config_sha256 = hashlib.sha256(proj_bytes).hexdigest()
             if proj_err is not None:
                 result.errors.append(proj_err)
             for entry in proj_entries:
@@ -982,5 +1008,7 @@ def merge_mcp_config_with_acp(
         user_config_path=base.user_config_path,
         project_config_path=base.project_config_path,
         explicit_config_path=base.explicit_config_path,
+        project_config_bytes=base.project_config_bytes,
+        project_config_sha256=base.project_config_sha256,
         replaced_user_servers=replaced,
     )

@@ -207,19 +207,29 @@ class ProjectMcpFingerprint:
 
 
 def compute_project_mcp_fingerprint(
-    config_path: Path, workspace_root: Path
+    config_path: Path,
+    workspace_root: Path,
+    *,
+    raw_bytes: bytes | None = None,
 ) -> ProjectMcpFingerprint:
     """Hash ``config_path`` and every executable/script inside ``workspace_root`` it invokes.
 
+    When ``raw_bytes`` is supplied (from the same read that parsed the config), hashes and
+    parses those exact bytes instead of re-reading ``config_path`` from disk.
     Commands resolved from ``PATH`` outside ``workspace_root`` are intentionally not hashed.
     """
     resolved_cfg = config_path.resolve()
     resolved_ws = workspace_root.resolve()
-    config_sha = _sha256_file(resolved_cfg)
+    if raw_bytes is not None:
+        config_sha = hashlib.sha256(raw_bytes).hexdigest()
+        raw_content = raw_bytes
+    else:
+        raw_content = resolved_cfg.read_bytes()
+        config_sha = hashlib.sha256(raw_content).hexdigest()
     script_hashes: dict[str, str] = {}
 
     try:
-        raw_doc = json.loads(resolved_cfg.read_text(encoding="utf-8"))
+        raw_doc = json.loads(raw_content.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         raw_doc = None
 
@@ -340,6 +350,7 @@ def approval_state(
     config_path: Path,
     workspace_root: Path,
     *,
+    raw_bytes: bytes | None = None,
     store_path: Path | None = None,
 ) -> ApprovalState:
     """Return 'approved', 'declined', 'unknown', or 'changed' for a project mcp.json."""
@@ -351,7 +362,9 @@ def approval_state(
     if record is None:
         return "unknown"
     try:
-        fp = compute_project_mcp_fingerprint(resolved_cfg, workspace_root)
+        fp = compute_project_mcp_fingerprint(
+            resolved_cfg, workspace_root, raw_bytes=raw_bytes
+        )
     except OSError:
         return "unknown"
     if record.get("fingerprint") != fp.digest:
@@ -362,6 +375,27 @@ def approval_state(
     if decision == "declined":
         return "declined"
     return "unknown"
+
+
+def approval_state_for_config(
+    config_result: Any,
+    workspace_root: Path,
+    *,
+    store_path: Path | None = None,
+) -> ApprovalState | None:
+    """Check stored approval against the exact project mcp.json bytes parsed into ``config_result``."""
+    proj_path = getattr(config_result, "project_config_path", None)
+    proj_bytes = getattr(config_result, "project_config_bytes", None)
+    if proj_path is None:
+        return None
+    if proj_bytes is None and not proj_path.is_file():
+        return None
+    return approval_state(
+        proj_path,
+        workspace_root,
+        raw_bytes=proj_bytes,
+        store_path=store_path,
+    )
 
 
 def record_project_approval(
