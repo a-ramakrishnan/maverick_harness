@@ -1936,10 +1936,14 @@ def create_app(
 
     @app.post("/api/swarm/run")
     async def run_swarm(req: SwarmRunRequest) -> dict[str, Any]:
-        if req.auto_approve and not allow_api_auto_approve:
+        task_requests_full = any(
+            t.auto_approve is True or t.permission_mode == "full_access"
+            for t in req.tasks
+        )
+        if (req.auto_approve or task_requests_full) and not allow_api_auto_approve:
             raise HTTPException(
                 status_code=403,
-                detail="auto_approve over API is disabled (start with --allow-api-auto-approve to enable).",
+                detail="auto_approve / full_access over API is disabled (start with --allow-api-auto-approve to enable).",
             )
         swarm_root = _resolve_workspace_root(req.workspace_root)
         swarm = SwarmRunner(

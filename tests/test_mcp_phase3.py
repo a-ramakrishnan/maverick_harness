@@ -1000,3 +1000,58 @@ def test_mel_doctor_probes_mcp_servers_and_never_prints_secrets(
     assert "bad_http: skipped" in out
     assert env_secret not in out
     assert hdr_secret not in out
+
+
+def test_f3_api_swarm_run_rejects_task_level_full_access_without_flag(
+    tmp_path: Path,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from maverick_harness.server.app import create_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    token = "test-f3-token"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    app = create_app(
+        api_token=token,
+        allow_api_auto_approve=False,
+        sessions_db_path=tmp_path / "s.db",
+        default_workspace_root=workspace,
+    )
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8420") as client:
+            r1 = client.post(
+                "/api/swarm/run",
+                headers=headers,
+                json={
+                    "workspace_root": str(workspace),
+                    "tasks": [
+                        {
+                            "id": "t1",
+                            "prompt": "hi",
+                            "permission_mode": "full_access",
+                        }
+                    ],
+                },
+            )
+            assert r1.status_code == 403
+
+            r2 = client.post(
+                "/api/swarm/run",
+                headers=headers,
+                json={
+                    "workspace_root": str(workspace),
+                    "tasks": [
+                        {
+                            "id": "t2",
+                            "prompt": "hi",
+                            "auto_approve": True,
+                        }
+                    ],
+                },
+            )
+            assert r2.status_code == 403
+    finally:
+        app.state.session_store.close()
