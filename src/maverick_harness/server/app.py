@@ -488,6 +488,7 @@ def create_app(
     if session_store is not None and acquire_db_lock:
         store.acquire_lock()
     app.state.session_store = store
+    app.state.hydrating_locks = hydrating_locks
     # Mark any turns interrupted by an unclean shutdown/crash before this server started.
     for _crashed in store.list_sessions():
         if _crashed.status in {"running", "awaiting_approval"}:
@@ -823,6 +824,10 @@ def create_app(
         sess = sessions.get(session_id)
         if sess is not None:
             return sess
+        if store.get_session(session_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found."
+            )
         lock = hydrating_locks.setdefault(session_id, asyncio.Lock())
         async with lock:
             sess = sessions.get(session_id)
@@ -830,7 +835,12 @@ def create_app(
                 return sess
             stored = store.get_session(session_id)
             if stored is not None:
-                return await _hydrate_session(stored)
+                try:
+                    return await _hydrate_session(stored)
+                finally:
+                    if session_id in sessions:
+                        hydrating_locks.pop(session_id, None)
+            hydrating_locks.pop(session_id, None)
             raise HTTPException(
                 status_code=404, detail=f"Session '{session_id}' not found."
             )

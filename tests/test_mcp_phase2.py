@@ -1300,3 +1300,31 @@ def test_89_connect_runs_servers_in_parallel_and_preserves_collision_order() -> 
     assert by_name["s_a"].tools == ["s_a_b_x"]
     assert by_name["s"].tools == []
     assert by_name["s"].dropped_tools and "s_a_b_x" in by_name["s"].dropped_tools[0]
+
+
+def test_f2_unknown_session_ids_do_not_leak_hydrating_locks(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from maverick_harness.server.app import create_app
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    token = "test-f2-token"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    app = create_app(
+        api_token=token,
+        sessions_db_path=tmp_path / "sessions.db",
+        default_workspace_root=workspace,
+    )
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8420") as client:
+            for i in range(10):
+                resp = client.get(
+                    f"/api/sessions/does-not-exist-{i}/queue",
+                    headers=headers,
+                )
+                assert resp.status_code == 404
+        assert app.state.hydrating_locks == {}
+    finally:
+        app.state.session_store.close()
