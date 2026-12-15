@@ -2,7 +2,9 @@
 
 from maverick_harness.mcp.approval import (
     DYNAMIC_RUNNER_PROGRAMS,
+    REPO_CODE_WARNING,
     ApprovalDecision,
+    ApprovalFingerprintMismatchError,
     ApprovalState,
     ProjectApprovalSummary,
     ProjectMcpFingerprint,
@@ -60,8 +62,10 @@ __all__ = [
     "DEFAULT_MCP_TIMEOUT",
     "DYNAMIC_RUNNER_PROGRAMS",
     "MAX_RECOMMENDED_MCP_TOOLS",
+    "REPO_CODE_WARNING",
     "VALID_TRUST_VALUES",
     "ApprovalDecision",
+    "ApprovalFingerprintMismatchError",
     "ApprovalState",
     "McpConfigError",
     "McpConfigLoadResult",

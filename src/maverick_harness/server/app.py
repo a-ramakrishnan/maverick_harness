@@ -50,6 +50,7 @@ from maverick_harness.harness.events import (
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.mcp.approval import (
+    ApprovalFingerprintMismatchError,
     ApprovalState,
     approval_state,
     build_project_approval_summary,
@@ -223,6 +224,7 @@ class ApprovalDecisionRequest(BaseModel):
 
 class ProjectMcpApprovalRequest(BaseModel):
     decision: Literal["approve", "decline"]
+    fingerprint: str | None = None
 
 
 class RevertRequest(BaseModel):
@@ -1687,7 +1689,7 @@ def create_app(
     )
     async def resolve_project_mcp_approval(
         session_id: str, req: ProjectMcpApprovalRequest
-    ) -> SessionInfo:
+    ) -> Any:
         sess = await _get_session(session_id)
         if sess.active_turn:
             raise HTTPException(
@@ -1706,20 +1708,58 @@ def create_app(
                 detail="No project MCP config found for this session.",
             )
         if req.decision == "decline":
-            record_project_approval(proj_path, sess.workspace_root, "declined")
+            try:
+                record_project_approval(
+                    proj_path,
+                    sess.workspace_root,
+                    "declined",
+                    expected_fingerprint=req.fingerprint,
+                )
+            except ApprovalFingerprintMismatchError as e:
+                fresh_summary = build_project_approval_summary(
+                    proj_path, sess.workspace_root
+                ).to_dict()
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": str(e),
+                        "project_mcp_approval": fresh_summary,
+                    },
+                )
             sess.mcp_session.decline_pending_project_servers()
             return sess.to_info()
 
-        record_project_approval(proj_path, sess.workspace_root, "approved")
-        pending = sess.mcp_session.pending_project_entries
-        if not pending:
-            reloaded = resolve_mcp_config(
-                workspace_root=sess.workspace_root,
-                mcp_config_path=mcp_config_path,
-                mcp_enabled=mcp_enabled,
+        if not req.fingerprint:
+            raise HTTPException(
+                status_code=400,
+                detail="fingerprint is required when approving a project MCP config.",
             )
-            pending = reloaded.ready_project_servers
-        await sess.mcp_session.add_entries(pending)
+        try:
+            record_project_approval(
+                proj_path,
+                sess.workspace_root,
+                "approved",
+                expected_fingerprint=req.fingerprint,
+            )
+        except ApprovalFingerprintMismatchError as e:
+            fresh_summary = build_project_approval_summary(
+                proj_path, sess.workspace_root
+            ).to_dict()
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": str(e),
+                    "project_mcp_approval": fresh_summary,
+                },
+            )
+
+        # Always connect servers freshly loaded from the approved file, not session-start state.
+        reloaded = resolve_mcp_config(
+            workspace_root=sess.workspace_root,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+        )
+        await sess.mcp_session.add_entries(reloaded.ready_project_servers)
 
         old_agent = sess.runner.agent
         saved_history = list(old_agent.message_history)

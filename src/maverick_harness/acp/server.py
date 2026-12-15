@@ -48,6 +48,7 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.mcp.approval import (
+    ApprovalFingerprintMismatchError,
     ApprovalState,
     approval_state,
     build_project_approval_summary,
@@ -1314,9 +1315,31 @@ class MelAcpAgent:
         if isinstance(outcome, s.AllowedOutcome):
             opt_id = outcome.option_id
             if opt_id in {"approve", "allow_always", "allow_once"}:
-                record_project_approval(proj_path, sess.workspace_root, "approved")
-                pending = sess.mcp_session.pending_project_entries
-                await sess.mcp_session.add_entries(pending)
+                try:
+                    record_project_approval(
+                        proj_path,
+                        sess.workspace_root,
+                        "approved",
+                        expected_fingerprint=summary.fingerprint,
+                    )
+                except ApprovalFingerprintMismatchError as e:
+                    sess.project_mcp_prompted = False
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning",
+                            title="Project MCP config changed",
+                            description=str(e),
+                        ),
+                    )
+                    return
+                # Always connect freshly loaded project servers matching the approved file.
+                reloaded = resolve_mcp_config(
+                    workspace_root=sess.workspace_root,
+                    mcp_config_path=self._mcp_config_path,
+                    mcp_enabled=self._mcp_enabled,
+                )
+                await sess.mcp_session.add_entries(reloaded.ready_project_servers)
                 old_agent = sess.runner.agent
                 saved_history = list(old_agent.message_history)
                 new_sandbox = self._make_sandbox(sess.workspace_root)
@@ -1346,7 +1369,16 @@ class MelAcpAgent:
                 sess.runner.agent = new_agent
                 old_agent.close()
             elif opt_id in {"decline", "reject_always"}:
-                record_project_approval(proj_path, sess.workspace_root, "declined")
+                try:
+                    record_project_approval(
+                        proj_path,
+                        sess.workspace_root,
+                        "declined",
+                        expected_fingerprint=summary.fingerprint,
+                    )
+                except ApprovalFingerprintMismatchError:
+                    sess.project_mcp_prompted = False
+                    return
                 sess.mcp_session.decline_pending_project_servers()
 
     async def prompt(

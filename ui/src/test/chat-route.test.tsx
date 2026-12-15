@@ -832,9 +832,9 @@ describe("ChatView stale approval banner guard", () => {
     expect(screen.getByText(/Runs via 'npx'/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Approve" }));
-    expect(mockResolveProjectMcpApproval).toHaveBeenCalledWith("sess-1", "approve");
+    expect(mockResolveProjectMcpApproval).toHaveBeenCalledWith("sess-1", "approve", "abc123");
 
     fireEvent.click(screen.getByRole("button", { name: "Decline" }));
-    expect(mockResolveProjectMcpApproval).toHaveBeenCalledWith("sess-1", "decline");
+    expect(mockResolveProjectMcpApproval).toHaveBeenCalledWith("sess-1", "decline", "abc123");
   });
 });

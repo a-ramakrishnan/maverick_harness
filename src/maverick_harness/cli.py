@@ -57,6 +57,7 @@ from maverick_harness.harness.trace import (
     find_latest_trace,
 )
 from maverick_harness.mcp.approval import (
+    ApprovalFingerprintMismatchError,
     ApprovalState,
     approval_state,
     build_project_approval_summary,
@@ -582,11 +583,29 @@ def _resolve_project_approval_for_cli(
     except (EOFError, KeyboardInterrupt):
         ans = "n"
     if ans in {"a", "approve", "y", "yes"}:
-        record_project_approval(proj_path, workspace_root, "approved")
+        try:
+            record_project_approval(
+                proj_path,
+                workspace_root,
+                "approved",
+                expected_fingerprint=summary.fingerprint,
+            )
+        except ApprovalFingerprintMismatchError as e:
+            console.print(f"[bold red]{rich_escape(str(e))}[/bold red]")
+            return "changed"
         console.print("[green]Approved project MCP config.[/green]")
         return "approved"
     if ans in {"d", "decline"}:
-        record_project_approval(proj_path, workspace_root, "declined")
+        try:
+            record_project_approval(
+                proj_path,
+                workspace_root,
+                "declined",
+                expected_fingerprint=summary.fingerprint,
+            )
+        except ApprovalFingerprintMismatchError as e:
+            console.print(f"[bold red]{rich_escape(str(e))}[/bold red]")
+            return "changed"
         console.print(
             "[dim]Declined project MCP config (remembered until the file changes).[/dim]"
         )
@@ -1514,6 +1533,13 @@ def main(
             auto_approve=auto_approve or resolved_permission_mode == "full_access",
             console=console,
         )
+        if proj_approval == "approved":
+            # Reload freshly from disk so connected entries match the approved fingerprint.
+            mcp_cfg = resolve_mcp_config(
+                workspace_root=cwd,
+                mcp_config_path=mcp_config,
+                mcp_enabled=not no_mcp,
+            )
         mcp_session = McpSession.from_config(
             mcp_cfg,
             policy=policy,
@@ -1867,7 +1893,13 @@ def mcp_approve_cmd(config_path: Path | None, workspace: Path | None) -> None:
     summary = build_project_approval_summary(target, ws)
     click.echo(summary.format_text())
     if click.confirm("Approve this project MCP config?", default=False):
-        record_project_approval(target, ws, "approved")
+        try:
+            record_project_approval(
+                target, ws, "approved", expected_fingerprint=summary.fingerprint
+            )
+        except ApprovalFingerprintMismatchError as e:
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
         click.echo(f"Approved: {target}")
     else:
         click.echo("Not approved.")

@@ -59,7 +59,8 @@ export function Inspector({
   mcpServers?: McpServerStatus[] | undefined;
   projectMcpApproval?: ProjectMcpApprovalSummary | null | undefined;
   busy?: boolean | undefined;
-  onResolveProjectMcp?: ((decision: "approve" | "decline") => void) | undefined;
+  onResolveProjectMcp?:
+    ((decision: "approve" | "decline", fingerprint: string) => void) | undefined;
   sandbox?: Sandbox | undefined;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
@@ -228,6 +229,11 @@ export function Inspector({
                             {s.dynamic_runner_warning}
                           </div>
                         )}
+                        {s.repo_code_warning && (
+                          <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                            {s.repo_code_warning}
+                          </div>
+                        )}
                       </li>
                     ))}
                 </ul>
@@ -237,7 +243,7 @@ export function Inspector({
                       size="sm"
                       type="button"
                       disabled={busy}
-                      onClick={() => onResolveProjectMcp("approve")}
+                      onClick={() => onResolveProjectMcp("approve", projectMcpApproval.fingerprint)}
                       className="h-7 flex-1 text-xs"
                     >
                       Approve
@@ -247,7 +253,7 @@ export function Inspector({
                       variant="outline"
                       type="button"
                       disabled={busy}
-                      onClick={() => onResolveProjectMcp("decline")}
+                      onClick={() => onResolveProjectMcp("decline", projectMcpApproval.fingerprint)}
                       className="h-7 flex-1 text-xs"
                     >
                       Decline

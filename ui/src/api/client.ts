@@ -105,6 +105,7 @@ export interface ProjectMcpServerPromptInfo {
   sensitive_env_vars: string[];
   runs_on_host: boolean;
   dynamic_runner_warning: string;
+  repo_code_warning?: string;
   disabled: boolean;
 }
 
@@ -751,10 +752,48 @@ export const openSessionPr = (
   },
 ): Promise<PullRequestResult> => post(`/api/sessions/${id}/git/pr`, req);
 
-export const resolveProjectMcpApproval = (
+export class ProjectMcpConflictError extends Error {
+  projectMcpApproval?: ProjectMcpApprovalSummary;
+
+  constructor(message: string, summary?: ProjectMcpApprovalSummary) {
+    super(message);
+    this.name = "ProjectMcpConflictError";
+    if (summary !== undefined) {
+      this.projectMcpApproval = summary;
+    }
+  }
+}
+
+export async function resolveProjectMcpApproval(
   id: string,
   decision: "approve" | "decline",
-): Promise<SessionInfo> => post(`/api/sessions/${id}/mcp/project-approval`, { decision });
+  fingerprint?: string,
+): Promise<SessionInfo> {
+  const res = await fetch(`${BASE_URL}/api/sessions/${id}/mcp/project-approval`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(fingerprint === undefined ? { decision } : { decision, fingerprint }),
+  });
+  if (!res.ok) {
+    let detail = `${res.status}`;
+    let updatedSummary: ProjectMcpApprovalSummary | undefined;
+    try {
+      const body = (await res.json()) as {
+        detail?: string;
+        project_mcp_approval?: ProjectMcpApprovalSummary;
+      };
+      if (body.detail) detail = body.detail;
+      if (body.project_mcp_approval) updatedSummary = body.project_mcp_approval;
+    } catch {
+      // ignore non-JSON body
+    }
+    if (res.status === 409 && updatedSummary) {
+      throw new ProjectMcpConflictError(detail, updatedSummary);
+    }
+    throw new Error(`POST /api/sessions/${id}/mcp/project-approval failed (${detail})`);
+  }
+  return (await res.json()) as SessionInfo;
+}
 
 export const getWorkspaceContext = (): Promise<WorkspaceContext> =>
   USE_MOCK_DATA ? Promise.resolve(mock.WORKSPACE_CONTEXT) : http("/api/workspace");

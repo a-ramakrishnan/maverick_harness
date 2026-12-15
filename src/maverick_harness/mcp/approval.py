@@ -87,18 +87,32 @@ def _extract_var_names(value: Any, out: list[str]) -> None:
             _extract_var_names(v, out)
 
 
+REPO_CODE_WARNING = (
+    "Runs code from this repository; changes to files it imports won't ask again."
+)
+
+
+class ApprovalFingerprintMismatchError(ValueError):
+    """Raised when a project mcp.json or its workspace scripts changed since it was shown."""
+
+    def __init__(self, *, expected: str, actual: str) -> None:
+        super().__init__(
+            "Project MCP config changed since it was displayed; review the updated summary and approve again."
+        )
+        self.expected = expected
+        self.actual = actual
+
+
 def _is_path_like(raw: str) -> bool:
     return "/" in raw or "\\" in raw or raw.startswith((".", "~"))
 
 
-def _workspace_file_candidate(
-    raw_token: str, workspace_root: Path, *, require_path_like: bool
-) -> Path | None:
-    """Resolve a command or arg token to an existing file inside workspace_root, or None."""
-    cleaned = raw_token.strip()
-    if not cleaned or cleaned.startswith("-") or "${" in cleaned:
+def _resolve_entry_cwd(raw_cwd: Any, workspace_root: Path) -> Path | None:
+    """Resolve an entry's ``cwd`` when it points to an existing directory inside ``workspace_root``."""
+    if not isinstance(raw_cwd, str):
         return None
-    if require_path_like and not _is_path_like(cleaned):
+    cleaned = raw_cwd.strip()
+    if not cleaned or "${" in cleaned:
         return None
     try:
         expanded = Path(cleaned).expanduser()
@@ -107,11 +121,80 @@ def _workspace_file_candidate(
             if expanded.is_absolute()
             else (workspace_root / expanded).resolve()
         )
-        if candidate.is_relative_to(workspace_root) and candidate.is_file():
+        if candidate.is_relative_to(workspace_root) and candidate.is_dir():
             return candidate
     except (OSError, ValueError):
         return None
     return None
+
+
+def _workspace_file_candidate(
+    raw_token: str,
+    workspace_root: Path,
+    *,
+    base_dir: Path | None = None,
+    require_path_like: bool,
+) -> Path | None:
+    """Resolve a command or arg token to an existing file inside workspace_root, or None.
+
+    Checks relative to ``base_dir`` (the server's ``cwd`` inside the workspace) first,
+    then falls back to ``workspace_root``.
+    """
+    cleaned = raw_token.strip()
+    if not cleaned or cleaned.startswith("-") or "${" in cleaned:
+        return None
+    if require_path_like and not _is_path_like(cleaned):
+        return None
+    try:
+        expanded = Path(cleaned).expanduser()
+        if expanded.is_absolute():
+            candidate = expanded.resolve()
+            if candidate.is_relative_to(workspace_root) and candidate.is_file():
+                return candidate
+            return None
+        search_bases: list[Path] = []
+        if base_dir is not None:
+            search_bases.append(base_dir)
+        if workspace_root not in search_bases:
+            search_bases.append(workspace_root)
+        for base in search_bases:
+            candidate = (base / expanded).resolve()
+            if candidate.is_relative_to(workspace_root) and candidate.is_file():
+                return candidate
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _entry_workspace_files(entry: dict[str, Any], workspace_root: Path) -> list[Path]:
+    """Return workspace files referenced by a raw server entry's command and args."""
+    found: list[Path] = []
+    raw_cmd = entry.get("command")
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+        return found
+    entry_cwd = _resolve_entry_cwd(entry.get("cwd"), workspace_root)
+    cmd_file = _workspace_file_candidate(
+        raw_cmd,
+        workspace_root,
+        base_dir=entry_cwd,
+        require_path_like=True,
+    )
+    if cmd_file is not None:
+        found.append(cmd_file)
+    raw_args = entry.get("args")
+    if isinstance(raw_args, list):
+        for arg in raw_args:
+            if not isinstance(arg, str):
+                continue
+            arg_file = _workspace_file_candidate(
+                arg,
+                workspace_root,
+                base_dir=entry_cwd,
+                require_path_like=False,
+            )
+            if arg_file is not None and arg_file not in found:
+                found.append(arg_file)
+    return found
 
 
 @dataclass(frozen=True)
@@ -145,28 +228,9 @@ def compute_project_mcp_fingerprint(
         for entry in raw_servers.values():
             if not isinstance(entry, dict):
                 continue
-            raw_cmd = entry.get("command")
-            if isinstance(raw_cmd, str) and raw_cmd.strip():
-                cmd_file = _workspace_file_candidate(
-                    raw_cmd, resolved_ws, require_path_like=True
-                )
-                if cmd_file is not None:
-                    rel = cmd_file.relative_to(resolved_ws).as_posix()
-                    script_hashes[rel] = _sha256_file(cmd_file)
-
-                # Also hash script arguments pointing to files inside the workspace
-                # (e.g. `python ./scripts/mcp_server.py` or `sh scripts/run.sh`).
-                raw_args = entry.get("args")
-                if isinstance(raw_args, list):
-                    for arg in raw_args:
-                        if not isinstance(arg, str):
-                            continue
-                        arg_file = _workspace_file_candidate(
-                            arg, resolved_ws, require_path_like=False
-                        )
-                        if arg_file is not None:
-                            rel = arg_file.relative_to(resolved_ws).as_posix()
-                            script_hashes[rel] = _sha256_file(arg_file)
+            for script_file in _entry_workspace_files(entry, resolved_ws):
+                rel = script_file.relative_to(resolved_ws).as_posix()
+                script_hashes[rel] = _sha256_file(script_file)
 
     combined = hashlib.sha256()
     combined.update(f"config:{config_sha}\n".encode())
@@ -305,21 +369,31 @@ def record_project_approval(
     workspace_root: Path,
     decision: ApprovalDecision,
     *,
+    expected_fingerprint: str | None = None,
     store_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Persist an 'approved' or 'declined' decision keyed by config real path + fingerprint."""
+    """Persist an 'approved' or 'declined' decision keyed by config real path + fingerprint.
+
+    When ``expected_fingerprint`` is given, the live fingerprint is verified inside the
+    store lock before writing; if the file or a hashed workspace script changed, nothing
+    is written and ``ApprovalFingerprintMismatchError`` is raised.
+    """
     target_store = store_path or default_mcp_approvals_path()
     resolved_cfg = config_path.resolve()
     key = str(resolved_cfg)
-    fp = compute_project_mcp_fingerprint(resolved_cfg, workspace_root)
-    entry: dict[str, Any] = {
-        "decision": decision,
-        "fingerprint": fp.digest,
-        "config_sha256": fp.config_sha256,
-        "script_hashes": fp.script_hashes,
-        "updated_at": _utc_now(),
-    }
     with _store_lock(target_store):
+        fp = compute_project_mcp_fingerprint(resolved_cfg, workspace_root)
+        if expected_fingerprint is not None and fp.digest != expected_fingerprint:
+            raise ApprovalFingerprintMismatchError(
+                expected=expected_fingerprint, actual=fp.digest
+            )
+        entry: dict[str, Any] = {
+            "decision": decision,
+            "fingerprint": fp.digest,
+            "config_sha256": fp.config_sha256,
+            "script_hashes": fp.script_hashes,
+            "updated_at": _utc_now(),
+        }
         entries = _read_store_entries_unlocked(target_store)
         entries[key] = entry
         _write_store_entries_unlocked(target_store, entries)
@@ -363,6 +437,7 @@ class RawServerPromptInfo:
     sensitive_env_vars: list[str] = field(default_factory=list)
     runs_on_host: bool = False
     dynamic_runner_warning: str = ""
+    repo_code_warning: str = ""
     disabled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -375,6 +450,7 @@ class RawServerPromptInfo:
             "sensitive_env_vars": list(self.sensitive_env_vars),
             "runs_on_host": self.runs_on_host,
             "dynamic_runner_warning": self.dynamic_runner_warning,
+            "repo_code_warning": self.repo_code_warning,
             "disabled": self.disabled,
         }
 
@@ -427,6 +503,8 @@ class ProjectApprovalSummary:
                 lines.append(f"  reads env vars: {', '.join(formatted_vars)}")
             if srv.dynamic_runner_warning:
                 lines.append(f"  warning: {srv.dynamic_runner_warning}")
+            if srv.repo_code_warning:
+                lines.append(f"  warning: {srv.repo_code_warning}")
         return "\n".join(lines)
 
 
@@ -479,6 +557,18 @@ def build_project_approval_summary(
                     if prog in DYNAMIC_RUNNER_PROGRAMS
                     else ""
                 )
+                uses_repo_files = bool(_entry_workspace_files(raw, resolved_ws))
+                uses_module_flag = "-m" in args_list and prog.startswith(
+                    ("python", "pypy", "uv")
+                )
+                uses_workspace_cwd = (
+                    _resolve_entry_cwd(raw.get("cwd"), resolved_ws) is not None
+                )
+                repo_warn = (
+                    REPO_CODE_WARNING
+                    if (uses_repo_files or uses_module_flag or uses_workspace_cwd)
+                    else ""
+                )
             elif isinstance(raw_url, str) and raw_url.strip():
                 raw_tr = str(raw.get("transport") or raw.get("type") or "").lower()
                 transport = (
@@ -490,12 +580,14 @@ def build_project_approval_summary(
                 command_display = ""
                 url_display = raw_url.strip()
                 runner_warn = ""
+                repo_warn = ""
             else:
                 transport = "unknown"
                 runs_on_host = False
                 command_display = ""
                 url_display = ""
                 runner_warn = ""
+                repo_warn = ""
 
             servers.append(
                 RawServerPromptInfo(
@@ -507,6 +599,7 @@ def build_project_approval_summary(
                     sensitive_env_vars=sensitive,
                     runs_on_host=runs_on_host,
                     dynamic_runner_warning=runner_warn,
+                    repo_code_warning=repo_warn,
                     disabled=disabled,
                 )
             )

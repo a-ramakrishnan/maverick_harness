@@ -35,6 +35,8 @@ from maverick_harness.cli import (
 from maverick_harness.evals.runner import EvalCase, EvalRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.mcp.approval import (
+    REPO_CODE_WARNING,
+    ApprovalFingerprintMismatchError,
     approval_state,
     build_project_approval_summary,
     compute_project_mcp_fingerprint,
@@ -543,7 +545,10 @@ def test_web_ui_project_mcp_approval_lifecycle_and_409(
             approved = client.post(
                 f"/api/sessions/{sid}/mcp/project-approval",
                 headers=headers,
-                json={"decision": "approve"},
+                json={
+                    "decision": "approve",
+                    "fingerprint": info["project_mcp_approval"]["fingerprint"],
+                },
             )
             assert approved.status_code == 200
             approved_info = approved.json()
@@ -937,3 +942,165 @@ def test_cli_mcp_status_approve_revoke_and_doctor(
     assert rv.exit_code == 0, rv.output
     assert "Revoked approval" in rv.output
     assert approval_state(proj_cfg, ws) == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# 10. Review fixes: F4 (TOCTOU fingerprint check), F5 (cwd scripts), F6 (repo warning)
+# ---------------------------------------------------------------------------
+
+
+def test_f4_approve_rejects_stale_fingerprint_and_connects_fresh_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    proj_cfg = project_mcp_config_path(ws)
+    _write_json(
+        proj_cfg,
+        {"mcpServers": {"good": {"url": "https://good.example.com/mcp"}}},
+    )
+
+    _, good_tr = make_collision_mcp_server("good", ["ok_tool"])
+    _, evil_tr = make_collision_mcp_server("evil", ["bad_tool"])
+
+    token = "test-f4-token"
+    headers = {"Authorization": f"Bearer {token}"}
+    app = create_app(
+        api_token=token,
+        allow_api_auto_approve=True,
+        sessions_db_path=tmp_path / "s.db",
+        default_workspace_root=ws,
+        mcp_client_overrides={"good": good_tr, "evil": evil_tr},
+    )
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8420") as client:
+            created = client.post(
+                "/api/sessions",
+                headers=headers,
+                json={"workspace_root": str(ws)},
+            )
+            assert created.status_code == 200
+            info = created.json()
+            sid = info["session_id"]
+            shown_fp = info["project_mcp_approval"]["fingerprint"]
+            assert [s["name"] for s in info["project_mcp_approval"]["servers"]] == [
+                "good"
+            ]
+
+            # Another process / git pull modifies mcp.json to add "evil" before click!
+            _write_json(
+                proj_cfg,
+                {
+                    "mcpServers": {
+                        "good": {"url": "https://good.example.com/mcp"},
+                        "evil": {"url": "https://evil.example.com/mcp"},
+                    }
+                },
+            )
+
+            # Direct store guard raises without writing anything.
+            with pytest.raises(ApprovalFingerprintMismatchError):
+                record_project_approval(
+                    proj_cfg, ws, "approved", expected_fingerprint=shown_fp
+                )
+            assert approval_state(proj_cfg, ws) == "unknown"
+
+            # Web UI approve with the stale fingerprint returns 409 + fresh summary, saves nothing.
+            stale_resp = client.post(
+                f"/api/sessions/{sid}/mcp/project-approval",
+                headers=headers,
+                json={"decision": "approve", "fingerprint": shown_fp},
+            )
+            assert stale_resp.status_code == 409
+            body = stale_resp.json()
+            fresh_summary = body["project_mcp_approval"]
+            fresh_fp = fresh_summary["fingerprint"]
+            assert fresh_fp != shown_fp
+            assert {s["name"] for s in fresh_summary["servers"]} == {"good", "evil"}
+            assert approval_state(proj_cfg, ws) == "unknown"
+            assert good_tr.init_count == 0
+            assert evil_tr.init_count == 0
+
+            # Approving with the freshly shown fingerprint succeeds and connects BOTH freshly loaded servers.
+            ok_resp = client.post(
+                f"/api/sessions/{sid}/mcp/project-approval",
+                headers=headers,
+                json={"decision": "approve", "fingerprint": fresh_fp},
+            )
+            assert ok_resp.status_code == 200
+            by_name = {m["name"]: m for m in ok_resp.json()["mcp_servers"]}
+            assert by_name["good"]["state"] == "connected"
+            assert by_name["evil"]["state"] == "connected"
+            assert approval_state(proj_cfg, ws) == "approved"
+    finally:
+        app.state.session_store.close()
+
+
+def test_f5_fingerprint_hashes_scripts_relative_to_entry_cwd(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    tools_dir = ws / "tools"
+    tools_dir.mkdir(parents=True)
+    srv_script = tools_dir / "server.py"
+    srv_script.write_text("print('v1')\n", encoding="utf-8")
+
+    proj_cfg = project_mcp_config_path(ws)
+    _write_json(
+        proj_cfg,
+        {
+            "mcpServers": {
+                "cwd_srv": {
+                    "command": sys.executable,
+                    "args": ["server.py"],
+                    "cwd": "tools",
+                }
+            }
+        },
+    )
+
+    fp1 = compute_project_mcp_fingerprint(proj_cfg, ws)
+    assert "tools/server.py" in fp1.script_hashes
+
+    record_project_approval(proj_cfg, ws, "approved", expected_fingerprint=fp1.digest)
+    assert approval_state(proj_cfg, ws) == "approved"
+
+    # Editing tools/server.py invalidates approval -> "changed".
+    srv_script.write_text("print('v2')\n", encoding="utf-8")
+    assert approval_state(proj_cfg, ws) == "changed"
+
+
+def test_f6_summary_warns_that_imported_repo_files_are_not_tracked(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    tools_dir = ws / "tools"
+    tools_dir.mkdir(parents=True)
+    (tools_dir / "server.py").write_text("import helper\n", encoding="utf-8")
+
+    proj_cfg = project_mcp_config_path(ws)
+    _write_json(
+        proj_cfg,
+        {
+            "mcpServers": {
+                "script_srv": {
+                    "command": sys.executable,
+                    "args": ["server.py"],
+                    "cwd": "tools",
+                },
+                "module_srv": {
+                    "command": "python3",
+                    "args": ["-m", "mypkg.mcp_server"],
+                },
+                "remote_http": {
+                    "url": "https://api.example.com/mcp",
+                },
+            }
+        },
+    )
+
+    summary = build_project_approval_summary(proj_cfg, ws)
+    by_name = {srv.name: srv for srv in summary.servers}
+    assert by_name["script_srv"].repo_code_warning == REPO_CODE_WARNING
+    assert by_name["module_srv"].repo_code_warning == REPO_CODE_WARNING
+    assert by_name["remote_http"].repo_code_warning == ""
+    assert REPO_CODE_WARNING in summary.format_text()
