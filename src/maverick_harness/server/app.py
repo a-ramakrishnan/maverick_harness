@@ -1697,6 +1697,10 @@ def create_app(
                 status_code=404,
                 detail="No project MCP config found for this session.",
             )
+        mismatch_detail = (
+            "Project MCP config changed since it was displayed; "
+            "review the updated summary and approve again."
+        )
         if req.decision == "decline":
             try:
                 record_project_approval(
@@ -1705,14 +1709,14 @@ def create_app(
                     "declined",
                     expected_fingerprint=req.fingerprint,
                 )
-            except ApprovalFingerprintMismatchError as e:
+            except ApprovalFingerprintMismatchError:
                 fresh_summary = build_project_approval_summary(
                     proj_path, sess.workspace_root
                 ).to_dict()
                 return JSONResponse(
                     status_code=409,
                     content={
-                        "detail": str(e),
+                        "detail": mismatch_detail,
                         "project_mcp_approval": fresh_summary,
                     },
                 )
@@ -1731,14 +1735,14 @@ def create_app(
                 "approved",
                 expected_fingerprint=req.fingerprint,
             )
-        except ApprovalFingerprintMismatchError as e:
+        except ApprovalFingerprintMismatchError:
             fresh_summary = build_project_approval_summary(
                 proj_path, sess.workspace_root
             ).to_dict()
             return JSONResponse(
                 status_code=409,
                 content={
-                    "detail": str(e),
+                    "detail": mismatch_detail,
                     "project_mcp_approval": fresh_summary,
                 },
             )
