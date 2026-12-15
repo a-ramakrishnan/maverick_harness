@@ -6,7 +6,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.models.function import FunctionModel
 
+from maverick_harness.agents.catalog import BUILTIN_AGENTS
+from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
 from maverick_harness.permissions import (
@@ -96,20 +100,50 @@ def test_registry_rejects_empty_tool_name_and_table_is_immutable() -> None:
         BUILTIN_TOOL_RISK["run_bash"] = RiskClass.READ  # type: ignore[index]
 
 
-def test_completeness_guard_all_builtin_tools_classified(tmp_path: Path) -> None:
+def test_completeness_guard_all_builtin_tools_classified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stub_model = FunctionModel(
+        lambda _messages, _info: ModelResponse(parts=[TextPart(content="ok")])
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model", lambda _spec: stub_model
+    )
+
+    discovered_all: set[str] = set()
+    discovered_ro: set[str] = set()
+    for agent_name, spec in BUILTIN_AGENTS.items():
+        agent = build_agent_from_spec(agent_name, workspace_root=tmp_path)
+        try:
+            toolset = agent._agent._function_toolset
+            agent_tool_names = set(toolset.tools.keys())
+            assert agent_tool_names, f"Agent '{agent_name}' registered no tools"
+            discovered_all |= agent_tool_names
+            if spec.read_only:
+                discovered_ro |= agent_tool_names
+        finally:
+            agent.close()
+
+    # Also cross-check get_tools() directly so tools outside agent specs can't slip through.
     store = OutputStore()
-    all_tools = get_tools(read_only=False, store=store, workspace_root=tmp_path)
-    ro_tools = get_tools(read_only=True, store=store, workspace_root=tmp_path)
+    registry_all = {
+        fn.__name__
+        for fn in get_tools(read_only=False, store=store, workspace_root=tmp_path)
+    }
+    registry_ro = {
+        fn.__name__
+        for fn in get_tools(read_only=True, store=store, workspace_root=tmp_path)
+    }
+    discovered_all |= registry_all
+    discovered_ro |= registry_ro
 
-    all_names = {fn.__name__ for fn in all_tools} | {"delegate_task"}
-    ro_names = {fn.__name__ for fn in ro_tools}
-
-    assert "recall_output" in ro_names
-    assert all_names <= set(BUILTIN_TOOL_RISK.keys())
-    assert set(BUILTIN_TOOL_RISK.keys()) == all_names
+    assert "recall_output" in discovered_ro
+    assert "delegate_task" in discovered_all
+    assert discovered_all <= set(BUILTIN_TOOL_RISK.keys())
+    assert set(BUILTIN_TOOL_RISK.keys()) == discovered_all
     assert frozenset(BUILTIN_TOOL_RISK.keys()) == BUILTIN_TOOL_NAMES
 
-    for name in ro_names:
+    for name in discovered_ro:
         assert BUILTIN_TOOL_RISK[name] is RiskClass.READ
 
 
