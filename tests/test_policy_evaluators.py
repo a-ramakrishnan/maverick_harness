@@ -1095,27 +1095,35 @@ reason = "Marker blocked."
     assert policy.warnings == []
 
     # Normal safe alternation and char-class '+' both compile and match
+    assert MAX_POLICY_COMMAND_SEARCH_CHARS == 32_000
     assert (
         policy.evaluate("run_bash", {"command": "psql -h prod.db"})[0] is Decision.DENY
     )
     assert (
         policy.evaluate("run_bash", {"command": "echo a+_marker"})[0] is Decision.DENY
     )
-    # Short non-matching command is still allowed
+    # Short and moderately long (5,000-char heredoc-sized) non-matching commands are allowed
     assert (
         policy.evaluate("run_bash", {"command": "psql -h local.db"})[0]
         is Decision.ALLOW
     )
+    assert (
+        policy.evaluate("run_bash", {"command": "echo " + "x" * 5_000})[0]
+        is Decision.ALLOW
+    )
 
-    # Padded commands over MAX_POLICY_COMMAND_SEARCH_CHARS fail closed (cannot bypass deny/ask)
+    # Padded commands over MAX_POLICY_COMMAND_SEARCH_CHARS fail closed and explain why (F17)
     space_padded = (
         " " * MAX_POLICY_COMMAND_SEARCH_CHARS
     ) + "psql -h prod-db -c 'select 1'"
     echo_padded = (
         f"echo {'x' * (MAX_POLICY_COMMAND_SEARCH_CHARS + 100)}; psql -h prod-db"
     )
-    assert policy.evaluate("run_bash", {"command": space_padded})[0] is Decision.DENY
-    assert policy.evaluate("run_bash", {"command": echo_padded})[0] is Decision.DENY
+    for oversized in (space_padded, echo_padded):
+        dec, reason = policy.evaluate("run_bash", {"command": oversized})
+        assert dec is Decision.DENY
+        assert f"longer than {MAX_POLICY_COMMAND_SEARCH_CHARS} characters" in reason
+        assert "split it into smaller commands" in reason
 
 
 # ---------------------------------------------------------------------------

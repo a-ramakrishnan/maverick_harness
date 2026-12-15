@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 POLICY_EVALUATOR_ENTRY_POINT_GROUP = "maverick_harness.policy_evaluators"
 MAX_POLICY_REGEX_LENGTH = 500
-MAX_POLICY_COMMAND_SEARCH_CHARS = 4_000
+MAX_POLICY_COMMAND_SEARCH_CHARS = 32_000
 
 _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"rules"})
 _ALLOWED_RULE_KEYS: frozenset[str] = frozenset(
@@ -421,33 +421,37 @@ def _candidate_rel_paths(raw_path: str, workspace_root: Path | None) -> list[str
     return candidates
 
 
-def _rule_matches(rule: _CompiledRule, ctx: PolicyContext) -> bool:
+def _rule_match_reason(rule: _CompiledRule, ctx: PolicyContext) -> str | None:
+    """Return the matched reason string if ``rule`` applies to ``ctx``, else None."""
     if rule.modes and ctx.mode not in rule.modes:
-        return False
+        return None
     if rule.risks and ctx.risk_class not in rule.risks:
-        return False
+        return None
     if rule.tools and not any(
         fnmatch.fnmatchcase(ctx.tool_name, pat) for pat in rule.tools
     ):
-        return False
+        return None
     if rule.paths:
         raw_path = ctx.args.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
-            return False
+            return None
         rels = _candidate_rel_paths(raw_path, ctx.workspace_root)
         if not any(_glob_matches_path(rel, pat) for rel in rels for pat in rule.paths):
-            return False
+            return None
     if rule.command_regex is not None:
         if ctx.tool_name != "run_bash":
-            return False
+            return None
         cmd = ctx.args.get("command")
         if not isinstance(cmd, str):
-            return False
+            return None
         if len(cmd) > MAX_POLICY_COMMAND_SEARCH_CHARS:
-            return True  # too long to search safely: fail closed
+            return (
+                f"command is longer than {MAX_POLICY_COMMAND_SEARCH_CHARS} characters, "
+                "too long to check safely; split it into smaller commands"
+            )
         if rule.command_regex.search(cmd) is None:
-            return False
-    return True
+            return None
+    return rule.reason
 
 
 def _validate_str_list(value: Any, field_name: str, rule_label: str) -> tuple[str, ...]:
@@ -611,11 +615,12 @@ def load_policy_rules_file(
         best_result: PolicyResult | None = None
         best_rank = -1
         for rule in compiled:
-            if not _rule_matches(rule, ctx):
+            matched_reason = _rule_match_reason(rule, ctx)
+            if matched_reason is None:
                 continue
             cand = PolicyResult(
                 decision=rule.decision,
-                reason=f"[{rule.name}] {rule.reason}",
+                reason=f"[{rule.name}] {matched_reason}",
                 risk_class=ctx.risk_class,
                 source=f"evaluator:{source_name}:{rule.name}",
                 once_only=rule.decision is Decision.ASK,
