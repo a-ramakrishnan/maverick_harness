@@ -6,7 +6,7 @@
     <title>Mel Harness — Model-Switchable Coding Agent Harness</title>
     <meta
       name="description"
-      content="A domain-agnostic coding agent harness with live mid-session model switching, secured local Control Plane API, React workspace UI, and Terminal-Bench pilot runs."
+      content="A domain-agnostic coding agent harness with live mid-session model switching, MCP servers with project-config approvals, Zed ACP support, secured embedded Web UI, and Terminal-Bench pilot runs."
     />
     <style>
       :root {
@@ -303,12 +303,12 @@
 
     <main class="container">
       <section class="hero">
-        <div class="pill">v2.0-ui · Python 3.12 + React Control Plane</div>
+        <div class="pill">v0.4.0 · Python 3.12 · Embedded Web UI · Zed ACP · MCP Client</div>
         <h1>A transparent, model-switchable coding agent harness.</h1>
         <p class="lead">
           Built from scratch on <code>pydantic-ai</code> with live mid-session provider switching,
-          hardened sandboxes, non-blocking tool approvals, offline trace replay, and a secured local
-          Control Plane UI.
+          MCP servers with fingerprint-checked project approvals, Zed editor ACP integration,
+          hardened sandboxes, git worktrees &amp; rollback, and an embedded local Web UI.
         </p>
         <div class="actions">
           <a
@@ -357,31 +357,35 @@
           <div class="card">
             <h3>Live Mid-Session Model Switching</h3>
             <p>
-              Switch between <code>openai:</code>, <code>openrouter:</code>, <code>ollama:</code>,
-              and <code>lmstudio:</code> mid-conversation. Provider-specific reasoning items are
-              sanitized automatically while preserving retried tool outcomes.
+              Switch between <code>openai:</code>, <code>anthropic:</code>, <code>openrouter:</code>,
+              <code>ollama:</code>, and <code>lmstudio:</code> mid-conversation. Provider-specific
+              reasoning items are sanitized automatically while preserving retried tool outcomes.
             </p>
           </div>
           <div class="card">
-            <h3>Secured Control Plane API &amp; UI</h3>
+            <h3>MCP Client &amp; Project Approvals</h3>
             <p>
-              Per-launch Bearer token auth, loopback-only Host guard, exact CORS origins, SSE turn
-              streaming, session history replay, and a React 19 + TanStack Start workspace.
+              Connect stdio, HTTP, and SSE MCP servers from <code>~/.maverick/mcp.json</code>,
+              <code>.maverick/mcp.json</code>, or Zed. Project configs require explicit fingerprint
+              approval (including workspace scripts) before starting, managed via TUI, Web UI, Zed,
+              or <code>mel mcp</code>.
             </p>
           </div>
           <div class="card">
-            <h3>Sandboxed Tools &amp; Approvals</h3>
+            <h3>Embedded Web UI &amp; Zed ACP</h3>
             <p>
-              Local and Docker sandboxes, persistent container shell with script-file isolation, and
-              async permission gates that offload synchronous tools without blocking the server.
+              Secured local Control Plane (<code>mel --serve</code>) with worktrees, hidden turn
+              checkpoints &amp; rollback, unified diffs, PR drafting, and queue/steer — plus
+              <code>mel acp</code> for Zed with saved threads and tool-call replay.
             </p>
           </div>
           <div class="card">
-            <h3>Swarm, Evals &amp; Offline Replay</h3>
+            <h3>Sandboxes, Compaction &amp; Evals</h3>
             <p>
-              Parallel multi-agent <code>SwarmRunner</code>, declarative <code>EvalRunner</code>,
-              compaction with <code>!PIN</code> rules, and JSONL trace inspection &amp; failure
-              classification.
+              Local and Docker sandboxes, per-thread permission modes, adaptive compaction with
+              <code>!PIN</code> rules and <code>recall_output</code>, parallel
+              <code>SwarmRunner</code>, declarative <code>EvalRunner</code>, and redacted JSONL
+              trace replay.
             </p>
           </div>
         </div>
@@ -391,26 +395,26 @@
         <h2>Quickstart</h2>
         <div class="grid">
           <div class="card">
-            <h3>1. Terminal UI (TUI)</h3>
-            <pre><code>git clone https://github.com/a-ramakrishnan/maverick_harness.git
-cd maverick_harness
-uv sync
+            <h3>1. Terminal UI &amp; MCP</h3>
+            <pre><code>uv tool install git+https://github.com/a-ramakrishnan/maverick_harness
+mel init
 
-# Run interactive coding session
-uv run maverick-harness --model openai:gpt-6.1-terra
+# Start an interactive coding session
+mel --model openai:gpt-6.1-terra
 
-# Switch models live mid-conversation
-/model ollama:qwen3-coder</code></pre>
+# Inspect or approve project MCP servers
+mel mcp status &amp;&amp; mel doctor</code></pre>
           </div>
           <div class="card">
-            <h3>2. Control Plane API + Web UI</h3>
-            <pre><code># Terminal 1: start secured local engine (:8420)
-uv run maverick-harness --serve
+            <h3>2. Embedded Web UI &amp; Zed ACP</h3>
+            <pre><code># Launch secured local engine + embedded Web UI (:8420)
+mel --serve
 
-# Terminal 2: start React Control Plane (:5173)
-cd ui && npm install
-echo "VITE_USE_MOCK=false" &gt; .env.local
-npm run dev</code></pre>
+# Run the MCP eval suite
+mel --eval-file tasks/mcp_evals.json \
+    --mcp-config tasks/mcp_eval_servers.json
+
+# Or connect from Zed via `mel acp`</code></pre>
           </div>
         </div>
       </section>
@@ -427,12 +431,16 @@ npm run dev</code></pre>
             <span><strong>Track 0 &amp; v2.0-ui:</strong> Live mid-session model switching, portable history sanitizer, hardened persistent shell, secured <code>--serve</code> API, and React Control Plane UI.</span>
           </li>
           <li>
-            <span class="tag tag-next">Next</span>
-            <span><strong>Track 2 (T3 Code):</strong> Provider Keys UI + <code>anthropic:</code> support, isolated <code>git worktree</code> per session/worker, per-turn checkpoints, Diff &amp; Rollback panel, and UI screenshots.</span>
+            <span class="tag tag-done">Done</span>
+            <span><strong>Track 2 (v0.3.0):</strong> Native <code>anthropic:</code> provider, Zed <code>mel acp</code> with thread persistence &amp; tool-call replay, SQLite saved sessions, per-thread permission modes, isolated <code>git worktree</code>, hidden checkpoints &amp; rollback, Changes diff view &amp; PR dialog, queued messages &amp; turn steering, and live turn timer.</span>
           </li>
           <li>
-            <span class="tag tag-planned">Planned</span>
-            <span><strong>Track 1 (OpenWorker):</strong> Durable session persistence, MCP client (<code>.maverick/mcp.json</code>), declarative workers (<code>.maverick/workers/*.toml</code>), and trace redaction.</span>
+            <span class="tag tag-done">Done</span>
+            <span><strong>Track 1a (v0.4.0):</strong> MCP client (stdio/HTTP/SSE across CLI, Web UI, Zed, Swarm &amp; Evals), script-fingerprinted project approvals, <code>mel mcp status|approve|revoke</code>, and MCP eval suite.</span>
+          </li>
+          <li>
+            <span class="tag tag-next">Next</span>
+            <span><strong>Track 1 (OpenWorker):</strong> Declarative worker profiles (<code>.maverick/workers/*.toml</code>) and pluggable policy evaluators.</span>
           </li>
         </ul>
       </section>

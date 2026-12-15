@@ -90,15 +90,17 @@ def _extract_var_names(value: Any, out: list[str]) -> None:
 REPO_CODE_WARNING = (
     "Runs code from this repository; changes to files it imports won't ask again."
 )
+APPROVAL_MISMATCH_DETAIL = (
+    "Project MCP config changed since it was displayed; "
+    "review the updated summary and approve again."
+)
 
 
 class ApprovalFingerprintMismatchError(ValueError):
     """Raised when a project mcp.json or its workspace scripts changed since it was shown."""
 
     def __init__(self, *, expected: str, actual: str) -> None:
-        super().__init__(
-            "Project MCP config changed since it was displayed; review the updated summary and approve again."
-        )
+        super().__init__(APPROVAL_MISMATCH_DETAIL)
         self.expected = expected
         self.actual = actual
 
