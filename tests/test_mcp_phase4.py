@@ -859,6 +859,7 @@ def test_unattended_runs_skip_unapproved_and_use_approved_without_prompting(
         default_model="openai:gpt-6.1-terra",
         auto_approve=True,
         workspace=ws,
+        isolation="none",
     )
     eval_rep = asyncio.run(
         eval_runner.run(

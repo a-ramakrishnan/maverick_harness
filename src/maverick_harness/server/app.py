@@ -43,6 +43,7 @@ from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
 from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.replay import analyze_trace, load_trace
 from maverick_harness.evals.runner import EvalRunner, load_eval_suite
+from maverick_harness.evals.workspace import EvalIsolation
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -286,6 +287,8 @@ class EvalRunRequest(BaseModel):
     model_spec: str | None = None
     concurrency: int = 4
     read_only: bool = False
+    isolation: EvalIsolation = "copy"
+    keep_workspaces: bool = False
 
     def resolved_eval_file(self) -> str:
         return self.eval_file or self.suite or "tasks/maverick_evals.json"
@@ -2151,6 +2154,8 @@ def create_app(
             workspace=server_workspace_root,
             mcp_config_path=mcp_config_path,
             mcp_enabled=mcp_enabled,
+            isolation=req.isolation,
+            keep_workspaces=req.keep_workspaces,
         )
         report = await runner.run(cases)
         return report.model_dump()

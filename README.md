@@ -208,7 +208,9 @@ Notes:
 ### 4. Swarm, Evals & Trace Analysis
 
 - **Swarm:** Run multiple specialized workers concurrently via the **Swarm** tab in the UI or `POST /api/swarm/run`.
-- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`. To verify MCP tool discovery and invocation end to end, run the dedicated MCP eval suite:
+- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`.
+  - **Per-case workspace isolation (`--eval-isolation copy|none`):** By default (`copy`), each eval case runs and is graded inside its own temporary snapshot of the workspace, then cleaned up (pass `--keep-eval-workspaces` to keep the snapshot folders and print their paths; pass `--eval-isolation none` to share the live workspace). In a git repo, each copy contains git-tracked files (including uncommitted edits) plus untracked non-ignored files (`git ls-files -co --exclude-standard`) and any per-case `setup_files` — with no `.git`, `.env`, `.venv`, `traces/`, or `jobs/`.
+  - **Project MCP configs in eval copies:** Because project `.maverick/mcp.json` approvals are tied to the config file's real path, a `.maverick/mcp.json` copied into a temporary eval snapshot counts as unapproved. Pass `--mcp-config` explicitly when running MCP evals (for example, the dedicated MCP eval suite):
   ```bash
   mel --eval-file tasks/mcp_evals.json --mcp-config tasks/mcp_eval_servers.json
   ```
