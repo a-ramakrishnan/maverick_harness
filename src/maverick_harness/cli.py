@@ -54,6 +54,8 @@ from maverick_harness.harness.trace import (
     default_trace_path,
     find_latest_trace,
 )
+from maverick_harness.mcp.config import load_mcp_config
+from maverick_harness.mcp.session import McpSession
 from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
@@ -1234,67 +1236,92 @@ def main(
         )
         if ctx_warning:
             click.echo(f"[warning] {ctx_warning}", err=True)
+
+        async def _run_headless_with_mcp() -> int:
+            mcp_cfg = load_mcp_config(workspace_root=Path.cwd())
+            mcp_session = McpSession.from_config(
+                mcp_cfg,
+                policy=policy,
+                approver=None,
+                allow_project_servers=False,
+            )
+            async with mcp_session:
+                agent = build_agent_from_spec(
+                    agent_name,
+                    model_spec=resolved_model,
+                    read_only_override=read_only,
+                    max_steps_override=max_steps,
+                    policy=policy,
+                    approver=None,
+                    sandbox=sandbox,
+                    autonomous=True,
+                    context_window=context_window,
+                    compaction_target_tokens=compaction_target,
+                    summarizer=summarizer,
+                    trace_summaries=trace_summaries,
+                    mcp_session=mcp_session,
+                )
+                runner = HarnessRunner(agent)
+                try:
+                    return await _run_headless(
+                        runner, prompt, trace_path=effective_trace
+                    )
+                finally:
+                    agent.close()
+
         try:
+            code = asyncio.run(_run_headless_with_mcp())
+        except (ValueError, RuntimeError) as e:
+            sandbox.close()
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
+        sys.exit(code)
+
+    approver = make_terminal_approver(console, policy)
+
+    async def _run_tui_with_mcp() -> None:
+        mcp_cfg = load_mcp_config(workspace_root=Path.cwd())
+        mcp_session = McpSession.from_config(
+            mcp_cfg,
+            policy=policy,
+            approver=approver,
+            allow_project_servers=False,
+        )
+        async with mcp_session:
             agent = build_agent_from_spec(
                 agent_name,
                 model_spec=resolved_model,
                 read_only_override=read_only,
                 max_steps_override=max_steps,
                 policy=policy,
-                approver=None,
+                approver=approver,
                 sandbox=sandbox,
-                autonomous=True,
+                autonomous=False,
                 context_window=context_window,
                 compaction_target_tokens=compaction_target,
                 summarizer=summarizer,
                 trace_summaries=trace_summaries,
+                mcp_session=mcp_session,
             )
-        except (ValueError, RuntimeError) as e:
-            sandbox.close()
-            click.echo(f"[error] {e}", err=True)
-            sys.exit(1)
-        runner = HarnessRunner(agent)
-        try:
-            code = asyncio.run(
-                _run_headless(runner, prompt, trace_path=effective_trace)
-            )
-        finally:
-            agent.close()
-        sys.exit(code)
+            runner = HarnessRunner(agent)
+            try:
+                await run_tui(
+                    runner,
+                    read_only=read_only,
+                    max_steps_override=max_steps,
+                    trace_path=effective_trace,
+                    mcp_session=mcp_session,
+                    console=console,
+                )
+            finally:
+                agent.close()
 
-    approver = make_terminal_approver(console, policy)
     try:
-        agent = build_agent_from_spec(
-            agent_name,
-            model_spec=resolved_model,
-            read_only_override=read_only,
-            max_steps_override=max_steps,
-            policy=policy,
-            approver=approver,
-            sandbox=sandbox,
-            autonomous=False,
-            context_window=context_window,
-            compaction_target_tokens=compaction_target,
-            summarizer=summarizer,
-            trace_summaries=trace_summaries,
-        )
+        asyncio.run(_run_tui_with_mcp())
     except (ValueError, RuntimeError) as e:
         sandbox.close()
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
-    runner = HarnessRunner(agent)
-    try:
-        asyncio.run(
-            run_tui(
-                runner,
-                read_only=read_only,
-                max_steps_override=max_steps,
-                trace_path=effective_trace,
-                console=console,
-            )
-        )
-    finally:
-        agent.close()
 
 
 @main.command("doctor")

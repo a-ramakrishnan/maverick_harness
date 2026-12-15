@@ -1,10 +1,11 @@
 import asyncio
+import inspect
 import json
 import os
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,6 +48,8 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
+from maverick_harness.mcp.config import load_mcp_config
+from maverick_harness.mcp.session import McpSession
 from maverick_harness.permissions.policy import PermissionMode, PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
@@ -340,6 +343,7 @@ class _ManagedSession:
     active_turn_task: asyncio.Task[bool] | None = None
     cancel_reason: Literal["", "cancelled", "steered"] = ""
     last_saved_len: int = 0
+    mcp_session: McpSession | None = None
 
     def queued_list(self) -> list[dict[str, str]]:
         return [q.to_dict() for q in self.queued_prompts]
@@ -415,12 +419,24 @@ def create_app(
     acquire_db_lock: bool = True,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
+    sessions: dict[str, _ManagedSession] = {}
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            for managed in list(sessions.values()):
+                if managed.mcp_session is not None:
+                    await managed.mcp_session.aclose()
+
     app = FastAPI(
         title="Maverick Harness Control Plane",
         version="0.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=_lifespan,
     )
     token = api_token or os.getenv("MAVERICK_API_TOKEN") or secrets.token_urlsafe(32)
     app.state.api_token = token
@@ -464,7 +480,6 @@ def create_app(
         allow_headers=["Authorization", "Content-Type"],
     )
 
-    sessions: dict[str, _ManagedSession] = {}
     store = session_store or SessionStore(
         db_path=sessions_db_path, exclusive_lock=acquire_db_lock
     )
@@ -502,6 +517,25 @@ def create_app(
         traces_roots = list(dict.fromkeys(raw_roots))
     server_workspace_root = (default_workspace_root or Path.cwd()).resolve()
     builder = agent_builder or build_agent_from_spec
+
+    def _builder_accepts_mcp_session() -> bool:
+        try:
+            params = inspect.signature(builder).parameters
+        except (TypeError, ValueError):
+            return False
+        return "mcp_session" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _build_session_agent(
+        agent_name: str,
+        *,
+        mcp_session: McpSession | None = None,
+        **kwargs: Any,
+    ) -> CodingAgent:
+        if mcp_session is not None and _builder_accepts_mcp_session():
+            return builder(agent_name, mcp_session=mcp_session, **kwargs)
+        return builder(agent_name, **kwargs)
 
     def _persist_session(
         sess: _ManagedSession,
@@ -948,18 +982,29 @@ def create_app(
                 )
         policy = PermissionPolicy(mode=requested_mode)
         sandbox = _make_sandbox(req.sandbox, session_root)
+        approver_cb = _make_async_approver(session_ref)
+        mcp_cfg = load_mcp_config(workspace_root=session_root)
+        mcp_session = McpSession.from_config(
+            mcp_cfg,
+            policy=policy,
+            approver=approver_cb,
+            allow_project_servers=False,
+        )
+        await mcp_session.connect()
         try:
-            agent = builder(
+            agent = _build_session_agent(
                 req.agent_name,
                 model_spec=req.model_spec or default_model,
                 max_steps_override=req.max_steps,
                 policy=policy,
-                approver=_make_async_approver(session_ref),
+                approver=approver_cb,
                 sandbox=sandbox,
                 workspace_root=session_root,
                 autonomous=False,
+                mcp_session=mcp_session,
             )
         except (ValueError, RuntimeError) as e:
+            await mcp_session.aclose()
             sandbox.close()
             if wt_info is not None:
                 try:
@@ -1008,6 +1053,7 @@ def create_app(
                 context_window=effective_window,
                 compaction_target_tokens=effective_target,
             ),
+            mcp_session=mcp_session,
         )
         session_ref.append(sess)
         sessions[session_id] = sess
@@ -1094,16 +1140,21 @@ def create_app(
             session_ref = [sess]
             old_agent = sess.runner.agent
             new_sandbox = _make_sandbox(sess.sandbox_type, sess.workspace_root)
+            new_approver = _make_async_approver(session_ref)
+            if sess.mcp_session is not None:
+                sess.mcp_session.set_policy(old_agent.policy)
+                sess.mcp_session.set_approver(new_approver)
             try:
-                new_agent = builder(
+                new_agent = _build_session_agent(
                     req.agent_name,
                     model_spec=old_agent.model_spec,
                     max_steps_override=sess.max_steps_override,
                     policy=old_agent.policy,
-                    approver=_make_async_approver(session_ref),
+                    approver=new_approver,
                     sandbox=new_sandbox,
                     workspace_root=sess.workspace_root,
                     autonomous=False,
+                    mcp_session=sess.mcp_session,
                 )
             except (ValueError, RuntimeError) as e:
                 new_sandbox.close()
@@ -1182,6 +1233,8 @@ def create_app(
             for fut in sess.pending_approvals.values():
                 if not fut.done():
                     fut.set_result(False)
+            if sess.mcp_session is not None:
+                await sess.mcp_session.aclose()
             sess.runner.agent.close()
         store.delete_session(session_id)
         resp: dict[str, str] = {"deleted": session_id}

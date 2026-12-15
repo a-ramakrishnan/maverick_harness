@@ -158,6 +158,7 @@ class PermissionPolicy:
         container_mode: bool = False,
         read_only_tools: set[str] | None = None,
         edit_tools: set[str] | None = None,
+        allowed_tools: set[str] | None = None,
     ) -> None:
         if mode is not None:
             self.mode: PermissionMode = normalize_permission_mode(mode)
@@ -171,6 +172,9 @@ class PermissionPolicy:
         )
         self.edit_tools = (
             set(edit_tools) if edit_tools is not None else set(EDIT_TOOL_NAMES)
+        )
+        self.allowed_tools: set[str] = (
+            set(allowed_tools) if allowed_tools is not None else set()
         )
 
     @property
@@ -201,9 +205,11 @@ class PermissionPolicy:
                 if pattern.search(command):
                     return Decision.DENY, f"Blocked dangerous shell command ({label})."
 
-        # 2. Read-only tools are always safe to run without interrupting the user
+        # 2. Read-only tools and per-tool session allowances are safe to run without prompting
         if tool_name in self.read_only_tools:
             return Decision.ALLOW, "Read-only tool."
+        if tool_name in self.allowed_tools:
+            return Decision.ALLOW, "Allowed for this session."
 
         # 3. Mutating tools (write_file, edit_file, run_bash)
         if self.mode == "full_access":

@@ -1,6 +1,8 @@
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
+
+from pydantic_ai.toolsets import AbstractToolset
 
 from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agent.loop import CodingAgent
@@ -18,6 +20,7 @@ from maverick_harness.harness.events import (
     ToolCallFinished,
 )
 from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.mcp.session import McpSession
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
@@ -39,6 +42,9 @@ def make_delegate_tool(
     summarizer: HistorySummarizer | None = None,
     get_summarizer: Callable[[], HistorySummarizer | None] | None = None,
     trace_summaries: bool | Callable[[], bool] = False,
+    mcp_session: McpSession | None = None,
+    toolsets: Sequence[AbstractToolset[Any]] | None = None,
+    read_only_toolsets: Sequence[AbstractToolset[Any]] | None = None,
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
@@ -89,6 +95,14 @@ def make_delegate_tool(
             auto_approve=not spec.read_only and allow_mutating_subagents,
             container_mode=container_mode,
         )
+        if mcp_session is not None:
+            sub_toolsets: Sequence[AbstractToolset[Any]] | None = (
+                mcp_session.toolsets_for(read_only=spec.read_only)
+            )
+        elif spec.read_only:
+            sub_toolsets = read_only_toolsets
+        else:
+            sub_toolsets = toolsets
         subagent = CodingAgent(
             model_spec=spec.model_override or resolved_default,
             read_only=spec.read_only,
@@ -98,6 +112,7 @@ def make_delegate_tool(
             sandbox=sandbox,
             workspace_root=effective_root,
             autonomous=True,
+            toolsets=sub_toolsets,
             system_prompt=sub_prompt,
             agent_name=spec.name,
             context_window=_resolve_opt_int(context_window),
@@ -174,6 +189,8 @@ def build_agent_from_spec(
     compaction_target_tokens: int | None = None,
     summarizer: HistorySummarizer | None = None,
     trace_summaries: bool = False,
+    toolsets: Sequence[AbstractToolset[Any]] | None = None,
+    mcp_session: McpSession | None = None,
 ) -> CodingAgent:
     """Build a CodingAgent configured from an AgentSpec (with delegate_task if allowed)."""
     spec = get_agent_spec(agent_name, catalog=catalog)
@@ -232,6 +249,16 @@ def build_agent_from_spec(
     def _current_trace_summaries() -> bool:
         return parent_ref[0].trace_summaries if parent_ref else trace_summaries
 
+    effective_toolsets: list[AbstractToolset[Any]] = (
+        list(toolsets)
+        if toolsets is not None
+        else (
+            mcp_session.toolsets_for(read_only=effective_read_only)
+            if mcp_session is not None
+            else []
+        )
+    )
+
     extra_tools: list[Callable[..., Any]] = []
     if spec.can_delegate and not effective_read_only:
         sub_catalog = format_subagent_catalog(catalog=catalog, exclude={spec.name})
@@ -249,6 +276,8 @@ def build_agent_from_spec(
                 compaction_target_tokens=_current_compaction_target,
                 get_summarizer=_current_summarizer,
                 trace_summaries=_current_trace_summaries,
+                mcp_session=mcp_session,
+                toolsets=effective_toolsets or None,
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
             )
@@ -264,6 +293,7 @@ def build_agent_from_spec(
         workspace_root=effective_root,
         autonomous=autonomous,
         extra_tools=extra_tools,
+        toolsets=effective_toolsets or None,
         system_prompt="\n\n".join(prompt_parts) + "\n",
         agent_name=spec.name,
         context_window=context_window,

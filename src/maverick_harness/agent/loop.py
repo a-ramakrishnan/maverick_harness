@@ -1,10 +1,11 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic_ai import Agent, UsageLimitExceeded, UsageLimits
 from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage
 
 from maverick_harness.agent.factory import (
@@ -33,6 +34,7 @@ from maverick_harness.context.compaction import (
 )
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.portable import sanitize_history_for_model_switch
+from maverick_harness.mcp.toolsets import extract_toolset_schemas
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.base import SandboxBackend
@@ -56,6 +58,7 @@ class CodingAgent:
         autonomous: bool = False,
         tools: list[Callable[..., Any]] | None = None,
         extra_tools: list[Callable[..., Any]] | None = None,
+        toolsets: Sequence[AbstractToolset[Any]] | None = None,
         system_prompt: str | None = None,
         agent_name: str | None = None,
         context_window: int | None = None,
@@ -112,10 +115,12 @@ class CodingAgent:
             )
         )
         self._instructions = instructions
+        self._toolsets: list[AbstractToolset[Any]] = list(toolsets) if toolsets else []
         self._agent = Agent(
             model=create_model(self.model_spec),
             instructions=instructions,
             capabilities=[ProcessHistory(self._apply_history_processor)],
+            toolsets=self._toolsets or None,
         )
 
         tool_list = (
@@ -138,7 +143,9 @@ class CodingAgent:
             }
             for fn in tool_list
         ]
-        self._overhead_cache: tuple[TokenCounter, int] | None = None
+        self._overhead_cache: (
+            tuple[TokenCounter, tuple[tuple[int, int], ...], int] | None
+        ) = None
         for tool_fn in tool_list:
             gated = wrap_tool_with_permission(
                 tool_fn,
@@ -210,12 +217,20 @@ class CodingAgent:
         return messages
 
     def measured_overhead_tokens(self) -> int:
-        """Measure (and cache per active counter) token overhead from instructions + tool schemas."""
+        """Measure (and cache per active counter & toolsets) token overhead from instructions + tool schemas."""
         if self.max_context_tokens is not None:
             return 0
         counter = get_token_counter()
-        if self._overhead_cache is not None and self._overhead_cache[0] is counter:
-            return self._overhead_cache[1]
+        mcp_schemas = extract_toolset_schemas(self._toolsets)
+        toolsets_sig = tuple(
+            (id(ts), len(extract_toolset_schemas([ts]))) for ts in self._toolsets
+        )
+        if (
+            self._overhead_cache is not None
+            and self._overhead_cache[0] is counter
+            and self._overhead_cache[1] == toolsets_sig
+        ):
+            return self._overhead_cache[2]
         schemas: list[dict[str, Any]] = []
         toolset = getattr(self._agent, "_function_toolset", None)
         tools_map = getattr(toolset, "tools", None)
@@ -233,9 +248,11 @@ class CodingAgent:
                     }
                 )
         else:
-            schemas = self._tool_fallback_schemas
+            schemas = list(self._tool_fallback_schemas)
+        if mcp_schemas:
+            schemas.extend(mcp_schemas)
         measured = measure_overhead_tokens(self._instructions, schemas)
-        self._overhead_cache = (counter, measured)
+        self._overhead_cache = (counter, toolsets_sig, measured)
         return measured
 
     def detect_git_changed_files(self) -> list[str] | None:

@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
-from maverick_harness.agent.factory import load_harness_env
+from maverick_harness.agent import factory as _agent_factory
 
 DEFAULT_MCP_TIMEOUT: float = 30.0
 VALID_TRUST_VALUES: frozenset[str] = frozenset({"default", "read_only_hints"})
@@ -715,7 +715,7 @@ def load_mcp_config(
       replaces the user server.
     """
     if env is None:
-        load_harness_env()
+        _agent_factory.load_harness_env()
         env_map: Mapping[str, str] = os.environ
     else:
         env_map = env
