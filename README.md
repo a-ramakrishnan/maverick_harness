@@ -202,14 +202,85 @@ Optional flags (pass in `"args"`):
 Notes:
 - **API keys:** Editors start `mel acp` without your shell's environment and in the project folder, so put your keys in `~/.maverick/.env`.
 - **Permissions:** In ACP mode, Mel always delegates approval (`ASK`) decisions to the editor so the thread's permission mode controls approvals, while Mel's hard-deny rules stay enforced unconditionally.
-- **Slash commands:** `/compact`, `/clear`, `/status`, `/model`, and `/agent` are advertised over ACP (`available_commands_update`) and handled directly inside ACP sessions.
+- **Slash commands:** `/compact`, `/clear`, `/status`, `/mcp`, `/model`, and `/agent` are advertised over ACP (`available_commands_update`) and handled directly inside ACP sessions.
 - **Saved threads & workspace isolation:** Each ACP session uses the editor's `cwd` as its isolated `workspace_root`, persists threads to `~/.maverick/acp_sessions.db` (separate from the Web UI's `sessions.db`), and supports `session/list`, `session/load` (with tool-call replay), and `session/delete`.
 
 ### 4. Swarm, Evals & Trace Analysis
 
 - **Swarm:** Run multiple specialized workers concurrently via the **Swarm** tab in the UI or `POST /api/swarm/run`.
-- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`.
+- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`. To verify MCP tool discovery and invocation end to end, run the dedicated MCP eval suite:
+  ```bash
+  mel --eval-file tasks/mcp_evals.json --mcp-config tasks/mcp_eval_servers.json
+  ```
 - **Traces:** Redacted JSONL traces are saved to `~/.maverick/traces/` by default (mode `0600`; disable with `--no-trace`). Inspect the latest run with `maverick-harness replay --last` (or add `--show-summaries` / `--diff-summaries`).
+
+### 5. MCP servers
+
+Mel can connect to any **Model Context Protocol (MCP)** server (stdio, HTTP, or SSE) from the terminal UI, `--prompt`, the Web UI (`--serve`), evals/swarm, and Zed (`mel acp`).
+
+#### Configuration files
+
+Mel reads the standard `mcpServers` JSON format (compatible with Claude Desktop, Claude Code, and Cursor) from:
+- **User config:** `~/.maverick/mcp.json` (applies to every workspace).
+- **Project config:** `<repo>/.maverick/mcp.json` (same server name overrides your user entry once approved; while unapproved, your user entry is used instead).
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "env": {
+        "LOG_LEVEL": "${MCP_LOG_LEVEL:-info}"
+      },
+      "read_only": true,
+      "timeout": 30
+    },
+    "docs": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DOCS_API_KEY}"
+      },
+      "tools": ["search_docs", "get_page"],
+      "trust": "read_only_hints",
+      "disabled": false
+    }
+  }
+}
+```
+
+- **Environment variables:** `${VAR}` and `${VAR:-default}` are expanded using `~/.maverick/.env` and your process environment (without leaking values into status output or prompts). A missing `${VAR}` skips that server with a clear reason rather than failing the run.
+- **Per-server Mel options:**
+  - `tools`: allow list of tool names to expose from that server.
+  - `read_only`: when `true`, read-only agents (`plan`, `explore`, `reviewer`) can use the server (default `false`).
+  - `trust`: `"default"` (always ask according to the session's permission mode) or `"read_only_hints"` (honour the server's own `readOnlyHint` annotations so read-only calls can run without prompting).
+  - `timeout`: startup/request timeout in seconds (default `30`).
+  - `disabled`: set `true` to keep an entry in the file without connecting it.
+
+#### Tool names, permissions, flags & Zed
+
+- **Tool names & collisions:** Every MCP tool is exposed as `<server>_<tool>`. Tools colliding with Mel's built-in tools or an earlier server are dropped with a warning.
+- **Permissions:** Every call goes through Mel's `PermissionPolicy`. `supervised` and `auto_edits` modes ask for approval, `full_access` allows, hard denies always apply, and **"Allow always"** remembers only that single `<server>_<tool>` name (never upgrading the session to full access).
+- **CLI flags:** Pass `--mcp-config PATH` to load only that file (ignoring `~/.maverick/mcp.json`), or `--no-mcp` to disable MCP completely. Passing both is a usage error. Both flags work across `mel`, `mel --serve`, `mel --prompt`, `mel --eval-file`, `mel --swarm-file`, `mel acp`, and `mel doctor`.
+- **Zed MCP servers:** In `mel acp`, Mel advertises HTTP and SSE MCP capabilities and connects stdio/HTTP/SSE servers configured in Zed (Zed entries override same-name user entries for that session; editor-bridged `acp`-type servers are skipped with a reason).
+
+#### Approving project configs
+
+Because a repository's `.maverick/mcp.json` can execute local commands or send `${VAR}` tokens to external URLs, Mel **never starts project servers without your explicit approval**:
+- **What the prompt shows:** Each server's name, transport, raw unexpanded command/args or URL, every `${VAR}` name it reads (highlighting key-like names such as `*_KEY`, `*_TOKEN`, `*_SECRET`), `"runs on this machine"` for stdio servers, and warnings for dynamic runners (`npx`, `uvx`, etc.) or repository code whose imported files aren't individually tracked.
+- **When Mel asks again:** Approvals are stored in `~/.maverick/mcp_approvals.json` (mode `0600`) keyed by real path and a fingerprint of `mcp.json` plus any workspace scripts it invokes. Any edit to `mcp.json` or those scripts triggers a fresh prompt.
+- **Interactive vs. unattended:** The Terminal UI prompts at startup (Approve / Not now / Decline), the Web UI shows an Inspector approval banner, and Zed asks once via `request_permission` before the first turn. Unattended runs (`--prompt`, `--auto-approve`, evals, and swarm) never prompt and skip unapproved configs, while running configs you already approved with an unchanged fingerprint.
+- **CLI management:**
+  ```bash
+  mel mcp status            # show user & project configs, approval state, and servers
+  mel mcp approve           # inspect raw summary and approve <repo>/.maverick/mcp.json
+  mel mcp revoke            # remove stored approval/decline for <repo>/.maverick/mcp.json
+  ```
+
+#### Checking MCP status & current limits
+
+- Inspect live server state (connected tool counts, skipped/failed reasons, dropped collisions, and Docker host notes) via `/status` or `/mcp` in the Terminal UI and Zed, the **MCP Servers** panel in the Web UI Inspector, or `mel doctor` (which briefly probes each configured server).
+- **Current limits:** Command-line (`stdio`) MCP servers run on your host machine even when `--sandbox docker` is enabled (flagged as *"runs on this machine"*). MCP resources, prompts, sampling, OAuth flows, and image/binary tool results are not yet supported (binary results are replaced with a compact size placeholder).
 
 ---
 
@@ -225,6 +296,8 @@ Run `maverick-harness doctor` first. Common fixes:
 | **Ollama context mismatch (e.g. loaded 4,096 < 16,384)** | Set `OLLAMA_CONTEXT_LENGTH=16384` on the Ollama server and restart Ollama, or pass `--context-window 4096`. |
 | **Docker is not running** | Start Docker Desktop / Colima, or run without `--sandbox docker`. |
 | **Port 8420 is already in use** | Stop the other process or pass `--port 8421`. |
+| **An MCP server shows "skipped" or "failed"** | Run `mel doctor` (or `/status` / `/mcp`) to see missing `${VAR}` names, invalid commands/URLs, or startup errors. |
+| **A project MCP server is "awaiting approval"** | Approve it from the Terminal UI, Web UI Inspector, or Zed prompt, or run `mel mcp approve` (use `mel mcp status` / `mel mcp revoke` to manage stored approvals). |
 
 ---
 
@@ -254,7 +327,7 @@ npm run build
 - [x] **Track 0:** Live mid-session model switching, multi-provider factory, portable history sanitizer, hardened persistent shell.
 - [x] **Control Plane (`v2.0-ui`):** Secured `--serve` FastAPI API + live React/TanStack Control Plane UI.
 - [x] **Track 2 (`v0.3.0`):** Provider Keys UI + native `anthropic:` provider, ACP stdio server (`mel acp`) with thread persistence & tool-call replay, SQLite saved sessions, per-thread permission modes, isolated `git worktree` per session, hidden checkpoints & rollback, Changes diff view & Git/PR dialog, queued messages & live turn steering, and live turn timer.
-- [ ] **Track 1 (OpenWorker):** MCP client (`.maverick/mcp.json`), declarative worker profiles (`.maverick/workers/*.toml`), and pluggable policy evaluators.
+- [ ] **Track 1 (OpenWorker):** MCP client (`.maverick/mcp.json`, done), declarative worker profiles (`.maverick/workers/*.toml`), and pluggable policy evaluators.
 - [ ] **Track 3:** Domain-specific harness extensions built cleanly on top of the domain-agnostic core.
 
 ---
