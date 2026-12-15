@@ -165,7 +165,7 @@ def describe_policy(
     tools = [
         PolicyToolEntry(
             name=name,
-            risk_class=policy.risk_registry.classify(name).value,
+            risk_class=policy.classify(name).value,
             builtin=name in BUILTIN_TOOL_RISK,
             always_ask=policy.risk_registry.is_always_ask(name),
         )

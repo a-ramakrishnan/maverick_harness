@@ -202,9 +202,7 @@ def build_acp_available_commands() -> list[s.AvailableCommand]:
 
 def _tool_kind(tool_name: str, policy: PermissionPolicy | None = None) -> s.ToolKind:
     risk = (
-        policy.risk_registry.classify(tool_name)
-        if policy is not None
-        else classify_tool(tool_name)
+        policy.classify(tool_name) if policy is not None else classify_tool(tool_name)
     )
     return risk_kind_for_acp(risk)
 

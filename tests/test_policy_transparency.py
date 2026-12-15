@@ -213,6 +213,26 @@ def test_risk_kind_for_acp_mapping() -> None:
     assert risk_kind_for_acp(RiskClass.EXTERNAL) == "other"
 
 
+def test_describe_policy_honors_custom_read_only_and_edit_tools() -> None:
+    """F20: describe_policy must use policy.classify() so embedded custom sets match."""
+    policy = PermissionPolicy(
+        mode="auto_edits",
+        read_only_tools={"read_file", "custom_reader"},
+        edit_tools={"write_file", "custom_editor"},
+    )
+    summary = describe_policy(
+        policy, tool_names=["custom_reader", "custom_editor", "unknown_tool"]
+    )
+    by_name = {t.name: t.risk_class for t in summary.tools}
+    assert by_name == {
+        "custom_reader": "read",
+        "custom_editor": "write_local",
+        "unknown_tool": "external",
+    }
+    assert _tool_kind("custom_reader", policy) == "read"
+    assert _tool_kind("custom_editor", policy) == "edit"
+
+
 # ---------------------------------------------------------------------------
 # 2. Server ApprovalRequired events, approval resolution mode, and /policy endpoint
 # ---------------------------------------------------------------------------
