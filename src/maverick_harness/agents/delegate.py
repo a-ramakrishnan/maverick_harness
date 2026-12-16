@@ -16,6 +16,7 @@ from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
+    PermissionDecision,
     RunError,
     ToolCallFinished,
 )
@@ -52,6 +53,7 @@ def make_delegate_tool(
     parent_policy: PermissionPolicy | Callable[[], PermissionPolicy] | None = None,
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
+    on_decision: Callable[[PermissionDecision], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
     """Create an async `delegate_task(agent_name, task)` tool bound to a catalog & runtime config."""
 
@@ -166,6 +168,9 @@ def make_delegate_tool(
                 if isinstance(event, ContextCompacted):
                     if on_compaction is not None:
                         on_compaction(event)
+                elif isinstance(event, PermissionDecision):
+                    if on_decision is not None:
+                        on_decision(event)
                 elif isinstance(event, ToolCallFinished):
                     in_tok = max(in_tok, event.input_tokens)
                     out_tok = max(out_tok, event.output_tokens)
@@ -252,6 +257,7 @@ def build_agent_from_spec(
 
     sub_usage = [0, 0, 0, 0]
     sub_compactions: list[ContextCompacted] = []
+    sub_decisions: list[PermissionDecision] = []
     parent_ref: list[CodingAgent] = []
 
     def _record_sub_usage(in_tok: int, out_tok: int, cache_tok: int, reqs: int) -> None:
@@ -262,6 +268,9 @@ def build_agent_from_spec(
 
     def _record_sub_compaction(ev: ContextCompacted) -> None:
         sub_compactions.append(ev)
+
+    def _record_sub_decision(ev: PermissionDecision) -> None:
+        sub_decisions.append(ev)
 
     def _current_parent_model() -> str:
         return parent_ref[0].model_spec if parent_ref else effective_model
@@ -319,6 +328,7 @@ def build_agent_from_spec(
                 ),
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
+                on_decision=_record_sub_decision,
             )
         )
 
@@ -344,4 +354,5 @@ def build_agent_from_spec(
     parent_ref.append(agent)
     agent.subagent_usage = sub_usage
     agent.subagent_compactions = sub_compactions
+    agent.subagent_decisions = sub_decisions
     return agent

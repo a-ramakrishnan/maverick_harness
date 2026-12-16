@@ -8,6 +8,7 @@ import {
   Loader2,
   Package,
   Pin,
+  ShieldCheck,
   Undo2,
   Workflow,
   X,
@@ -388,6 +389,71 @@ export function RunningTurnTimer({
   );
 }
 
+function formatOutcomeLabel(outcome: string): {
+  label: string;
+  tone: "success" | "info" | "warning" | "danger" | "neutral";
+} {
+  switch (outcome) {
+    case "allowed_auto":
+      return { label: "allowed", tone: "success" };
+    case "approved_once":
+      return { label: "approved once", tone: "info" };
+    case "approved_session":
+      return { label: "approved (session)", tone: "info" };
+    case "rejected":
+      return { label: "rejected", tone: "danger" };
+    case "denied_rule":
+      return { label: "denied (rule)", tone: "danger" };
+    case "denied_unattended":
+      return { label: "denied (unattended)", tone: "warning" };
+    default:
+      return { label: outcome, tone: "neutral" };
+  }
+}
+
+function formatDeciderLabel(who: string): string {
+  switch (who) {
+    case "policy":
+      return "policy";
+    case "user_terminal":
+      return "you (terminal)";
+    case "user_web":
+      return "you (Web UI)";
+    case "user_zed":
+      return "you (Zed)";
+    case "user":
+      return "you";
+    case "unattended":
+      return "unattended";
+    default:
+      return who;
+  }
+}
+
+function DecisionLine({ item }: { item: Extract<TimelineItem, { kind: "decision" }> }) {
+  const { label, tone } = formatOutcomeLabel(item.outcome);
+  const who = formatDeciderLabel(item.decided_by);
+  const why = item.source || item.reason;
+  return (
+    <div
+      aria-label={`Permission decision for ${item.tool_name}`}
+      className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 bg-muted/35 px-3 py-1.5 font-mono text-[11px] text-muted-foreground"
+    >
+      <ShieldCheck className="size-3 shrink-0 text-muted-foreground" />
+      <span className="font-medium text-foreground">{item.tool_name}</span>
+      {item.agent_name && <span className="text-[10px]">[{item.agent_name}]</span>}
+      <Tag tone={tone}>{label}</Tag>
+      {item.risk_class && <Tag>{item.risk_class}</Tag>}
+      <span>by {who}</span>
+      {why && (
+        <span className="min-w-0 truncate" title={item.reason || item.source}>
+          · {why}
+        </span>
+      )}
+    </div>
+  );
+}
+
 export function TimelineCard({
   item,
   checkpointTurn,
@@ -436,6 +502,8 @@ export function TimelineCard({
           )}
         </Pill>
       );
+    case "decision":
+      return <DecisionLine item={item} />;
     case "model_switch":
       return (
         <Pill className="border-border bg-card text-muted-foreground">

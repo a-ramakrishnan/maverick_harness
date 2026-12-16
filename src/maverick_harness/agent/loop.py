@@ -97,6 +97,8 @@ class CodingAgent:
         self.subagent_usage: list[int] = [0, 0, 0, 0]
         self.summarizer_usage: list[int] = [0, 0, 0, 0]
         self.subagent_compactions: list[Any] = []
+        self.pending_decisions: list[Any] = []
+        self.subagent_decisions: list[Any] = []
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
         self.output_store = OutputStore()
         self.sandbox: SandboxBackend = sandbox or LocalSandbox(
@@ -156,8 +158,15 @@ class CodingAgent:
                 on_late_result=lambda n, k, r: self.late_tool_results.append(
                     (n, k, str(r))
                 ),
+                on_decision=self.record_decision,
+                agent_name=self.agent_name,
+                takes_ctx=True,
             )
-            self._agent.tool_plain(gated)
+            self._agent.tool(gated)
+
+    def record_decision(self, decision: Any) -> None:
+        """Append a PermissionDecision record for HarnessRunner to drain."""
+        self.pending_decisions.append(decision)
 
     @property
     def model(self) -> Any:

@@ -1,6 +1,24 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+PermissionOutcome = Literal[
+    "allowed_auto",
+    "approved_once",
+    "approved_session",
+    "rejected",
+    "denied_rule",
+    "denied_unattended",
+]
+
+PermissionDecider = Literal[
+    "policy",
+    "user",
+    "user_terminal",
+    "user_web",
+    "user_zed",
+    "unattended",
+]
 
 
 class TurnStarted(BaseModel):
@@ -73,6 +91,20 @@ class ContextCompacted(BaseModel):
     still_over_budget: bool = False
 
 
+class PermissionDecision(BaseModel):
+    """Audit record emitted for every tool call permission decision (M3)."""
+
+    tool_name: str
+    tool_call_id: str = ""
+    args: dict[str, Any] = Field(default_factory=dict)
+    risk_class: str = ""
+    outcome: PermissionOutcome
+    source: str = ""
+    reason: str = ""
+    decided_by: PermissionDecider = "policy"
+    agent_name: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -88,6 +120,7 @@ HarnessEvent = (
     | RulePinned
     | ToolCallStarted
     | ToolCallFinished
+    | PermissionDecision
     | AssistantTextDelta
     | AssistantReply
     | ContextCompacted

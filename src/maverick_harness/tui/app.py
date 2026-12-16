@@ -28,6 +28,7 @@ from maverick_harness.context.compaction import (
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
+    PermissionDecision,
     RulePinned,
     RunError,
     ToolCallFinished,
@@ -39,13 +40,14 @@ from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
 from maverick_harness.permissions.evaluators import PolicyResult
-from maverick_harness.permissions.gate import Approver
+from maverick_harness.permissions.gate import ApprovalReply, Approver
 from maverick_harness.permissions.policy import (
     VALID_PERMISSION_MODES,
     PermissionMode,
     PermissionPolicy,
 )
 from maverick_harness.permissions.summary import (
+    format_decision_counts,
     format_permissions_block,
     format_policy_why,
 )
@@ -94,7 +96,8 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
         args: dict[str, Any],
         *,
         policy_result: PolicyResult | None = None,
-    ) -> bool:
+        return_decision: bool = False,
+    ) -> bool | ApprovalReply:
         eval_res = (
             policy_result
             if policy_result is not None
@@ -133,7 +136,8 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
                 console.print(
                     "[dim]Once-only policy prompt: approved once only (session mode and always-allow list unchanged).[/dim]"
                 )
-                return True
+                reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
+                return reply if return_decision else True
             if (
                 tool_name in {"web_fetch", "web_search"}
                 or tool_name not in BUILTIN_TOOL_NAMES
@@ -147,8 +151,13 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
                 console.print(
                     "[dim]Auto-approve enabled for the rest of this session.[/dim]"
                 )
-            return True
-        return answer in {"y", "yes"}
+            reply = ApprovalReply(decision="allow_session", decided_by="user_terminal")
+            return reply if return_decision else True
+        if answer in {"y", "yes"}:
+            reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
+            return reply if return_decision else True
+        reply = ApprovalReply(decision="deny", decided_by="user_terminal")
+        return reply if return_decision else False
 
     return approve
 
@@ -340,6 +349,10 @@ async def run_tui(
                 policy_block = "\n[dim]Permissions:[/dim]\n" + "\n".join(
                     rich_escape(line) for line in perm_lines
                 )
+                decisions_line = (
+                    f"\n[dim]Decisions:[/dim] "
+                    f"{rich_escape(format_decision_counts(runner.decision_counts))}"
+                )
                 console.print(
                     Panel.fit(
                         f"[dim]Session:[/dim] {active_session_id}   "
@@ -356,7 +369,8 @@ async def run_tui(
                         f"[dim]Trace:[/dim] {trace_text}\n"
                         f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
                         f"{mcp_block}"
-                        f"{policy_block}",
+                        f"{policy_block}"
+                        f"{decisions_line}",
                         title="[bold cyan]Session Status[/bold cyan]",
                         border_style="cyan",
                     )
@@ -718,7 +732,7 @@ async def run_tui(
                 async for event in runner.run_turn(user_input):
                     if tracer:
                         tracer.log_event(event)
-                    if isinstance(event, TurnStarted):
+                    if isinstance(event, (TurnStarted, PermissionDecision)):
                         continue
                     status_active[0] = False
                     status.stop()

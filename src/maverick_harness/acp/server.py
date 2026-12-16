@@ -62,9 +62,11 @@ from maverick_harness.mcp.config import (
 )
 from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.permissions.evaluators import PolicyResult
+from maverick_harness.permissions.gate import ApprovalReply
 from maverick_harness.permissions.policy import PermissionPolicy, build_policy
 from maverick_harness.permissions.risk import classify_tool
 from maverick_harness.permissions.summary import (
+    format_decision_counts,
     format_permissions_block,
     risk_kind_for_acp,
 )
@@ -426,9 +428,11 @@ class MelAcpAgent:
             args: dict[str, Any],
             *,
             policy_result: PolicyResult | None = None,
-        ) -> bool:
+            return_decision: bool = False,
+        ) -> bool | ApprovalReply:
             if self._conn is None or not session_ref:
-                return False
+                denied_reply = ApprovalReply(decision="deny", decided_by="user_zed")
+                return denied_reply if return_decision else False
             sess = session_ref[0]
             policy = sess.runner.agent.policy
             eval_res = (
@@ -447,7 +451,13 @@ class MelAcpAgent:
                 and key is not None
                 and key in sess.always_allowed_tools
             ):
-                return True
+                cached_reply = ApprovalReply(
+                    decision="session_allow",
+                    decided_by="user_zed",
+                    source_override="session_allow_zed",
+                    reason_override="Allowed by Zed session always-allow list.",
+                )
+                return cached_reply if return_decision else True
 
             queued = sess.pending_call_ids.get(tool_name, [])
             call_id: str | None = None
@@ -520,16 +530,23 @@ class MelAcpAgent:
                 )
             except Exception as e:  # noqa: BLE001
                 logger.warning("ACP request_permission failed: %s", e)
-                return False
+                denied_reply = ApprovalReply(decision="deny", decided_by="user_zed")
+                return denied_reply if return_decision else False
 
             outcome = resp.outcome
             if isinstance(outcome, s.AllowedOutcome):
                 if outcome.option_id == "allow_always":
                     if key is not None:
                         sess.always_allowed_tools.add(key)
-                    return True
-                return outcome.option_id == "allow_once"
-            return False
+                    reply = ApprovalReply(
+                        decision="allow_session", decided_by="user_zed"
+                    )
+                    return reply if return_decision else True
+                if outcome.option_id == "allow_once":
+                    reply = ApprovalReply(decision="allow_once", decided_by="user_zed")
+                    return reply if return_decision else True
+            denied_reply = ApprovalReply(decision="deny", decided_by="user_zed")
+            return denied_reply if return_decision else False
 
         return approve
 
@@ -1341,6 +1358,9 @@ class MelAcpAgent:
                 reply += "\nMCP servers:\n" + "\n".join(mcp_lines)
             perm_lines = format_permissions_block(sess.runner.agent.policy)
             reply += "\nPermissions:\n" + "\n".join(perm_lines)
+            reply += (
+                f"\nDecisions: {format_decision_counts(sess.runner.decision_counts)}"
+            )
         elif cmd == "/mcp":
             mcp_statuses = sess.mcp_session.status() if sess.mcp_session else []
             mcp_lines = format_mcp_status(

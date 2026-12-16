@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -211,3 +211,31 @@ def format_permissions_block(
         lines.append("Policy rules:")
         lines.extend(rule_lines)
     return lines
+
+
+_DECISION_OUTCOME_ORDER: tuple[str, ...] = (
+    "allowed_auto",
+    "approved_once",
+    "approved_session",
+    "rejected",
+    "denied_rule",
+    "denied_unattended",
+)
+
+
+def format_decision_counts(counts: Mapping[str, int]) -> str:
+    """Format a compact summary of permission decisions by outcome for /status."""
+    total = sum(v for v in counts.values() if v > 0)
+    if total <= 0:
+        return "(none)"
+    parts: list[str] = []
+    seen: set[str] = set()
+    for key in _DECISION_OUTCOME_ORDER:
+        val = counts.get(key, 0)
+        if val > 0:
+            parts.append(f"{key}: {val}")
+            seen.add(key)
+    for key in sorted(counts):
+        if key not in seen and counts[key] > 0:
+            parts.append(f"{key}: {counts[key]}")
+    return f"{total} total ({', '.join(parts)})"

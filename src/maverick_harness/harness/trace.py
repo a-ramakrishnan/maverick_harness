@@ -3,21 +3,10 @@ import os
 import stat
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 from maverick_harness.agent.factory import default_traces_dir
-from maverick_harness.context.compaction import redact_secrets
+from maverick_harness.context.compaction import redact_structure
 from maverick_harness.harness.events import HarnessEvent
-
-
-def _redact_value(val: Any) -> Any:
-    if isinstance(val, str):
-        return redact_secrets(val)
-    if isinstance(val, list):
-        return [_redact_value(v) for v in val]
-    if isinstance(val, dict):
-        return {k: _redact_value(v) for k, v in val.items()}
-    return val
 
 
 def default_trace_path(agent_name: str = "build") -> Path:
@@ -66,7 +55,7 @@ class TraceLogger:
         record = {
             "ts": datetime.now(UTC).isoformat(),
             "event_type": type(event).__name__,
-            **_redact_value(event.model_dump()),
+            **redact_structure(event.model_dump()),
         }
         is_new = not self.path.exists()
         with self.path.open("a", encoding="utf-8") as f:

@@ -3,7 +3,7 @@ title = "Mel Harness Gitleaks Configuration"
 [extend]
 useDefault = true
 
-[[allowlists]]
+[allowlist]
 description = "Allow synthetic redaction and key-masking test fixtures in tests/"
 condition = "AND"
 paths = [
@@ -28,4 +28,8 @@ regexes = [
   '''ghp_1234567890abcdefghij1234567890''',
   '''AKIAIOSFODNN7EXAMPLE''',
   '''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9''',
+  '''dXNlcjpwYXNz''',
+  '''https://user:pass@host\.example''',
+  '''postgres://admin:dbpass@db\.internal''',
+  '''redis://:redissecret@127\.0\.0\.1''',
 ]

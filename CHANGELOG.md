@@ -5,6 +5,11 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
+- **Approval Audit Log & Key-Based Secret Redaction (M3):**
+  - Added the `PermissionDecision` event (`harness/events.py`) emitted for every tool call decision across built-in tools (with `RunContext`-linked `tool_call_id`), MCP toolsets, and delegated subagents (tagged with their `agent_name`), recording redacted `args`, `risk_class`, `outcome`, `source`, `reason`, and `decided_by`.
+  - Updated terminal, Web UI, and Zed ACP approvers to report exact answer kinds (`allow_once`, `allow_session`, `deny`, and Zed's cached `session_allow_zed`) while preserving backward compatibility for legacy `bool`-returning plugin/test approvers.
+  - Added `redact_structure()` (`context/compaction.py`) to recursively hide string values under secret-like keys (`password`, `token`, `api_key`, `secret`, `authorization`, `cookie`, `private_key`, `client_secret`, etc.) at any depth including JSON-string arguments while leaving numeric token counts intact, applied across `TraceLogger`, Web UI event persistence (`sessions.db`), and `PermissionDecision` records.
+  - Added decision lines and an Audit filter (`All` / `Decisions only` / `Hide decisions`) to the Web UI timeline, **Decisions** counts in TUI and Zed `/status`, and a `jq` audit query guide in `README.md`.
 - **Resume Sessions Everywhere (M35):**
   - Added `~/.maverick/tui_sessions.db` (mode `0600`) with per-session file locks (`~/.maverick/tui_locks/`), secret-redacted session titles, and safe-restore rules (`full_access` resets to `supervised` unless re-passed, session allow lists are cleared, hard floors remain active, and resuming under a different model sanitizes provider-specific history parts).
   - Auto-saved terminal sessions after every turn, `/compact`, `/model`, `/agent`, `/mode`, and on exit (including `Ctrl-C`); added session id to the banner & `/status`, plus `/sessions`, `/resume <n|id>`, and `/clear` (saves old, starts new).

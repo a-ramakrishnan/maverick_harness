@@ -141,24 +141,375 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
     (
-        re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}"),
+        re.compile(
+            r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(Proxy-Authorization|Authorization)[ \t]{0,4}:[ \t]{0,4}(Bearer|Basic|Token|Digest|ApiKey)[ \t]{1,4}[^\s'\"`,;]+"
+        ),
+        r"\1: \2 [REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)\b(Bearer)[ \t]{1,4}[A-Za-z0-9._~+/=-]{16,}"),
         r"\1 [REDACTED]",
     ),
     (
         re.compile(
-            r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|password)\s*([:=])\s*['\"]?[^\s'\",;]{8,}['\"]?"
+            r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^/\s:@'\"`<>]*):([^/\s@'\"`<>]+)@"
         ),
-        r"\1\2[REDACTED]",
+        r"\1\2:[REDACTED]@",
     ),
 )
 
+_QUERY_PARAM_RE = re.compile(
+    r"([?&])([A-Za-z_][A-Za-z0-9_.-]{0,63})(=)([^&#\s'\"`<>)]+)"
+)
+
+_ENV_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])([A-Za-z_][A-Za-z0-9_-]{0,63})([ \t]{0,8}=[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|([^\s'"`,;&|<>()]+))"""
+)
+
+_COLON_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1([ \t]{0,8}:[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|(\[(?:[^\[\]"\n]|"[^"\n]*")*\])|([^\s'"`,;&|<>()]+))"""
+)
+
+# Type names and language literals that appear after `:` / `=` in ordinary source code (F30).
+_CODE_TYPE_OR_LITERAL_VALUES: frozenset[str] = frozenset(
+    {
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "bytearray",
+        "object",
+        "none",
+        "null",
+        "nil",
+        "undefined",
+        "true",
+        "false",
+        "any",
+        "unknown",
+        "never",
+        "void",
+        "string",
+        "number",
+        "boolean",
+        "dict",
+        "list",
+        "set",
+        "tuple",
+        "optional",
+        "union",
+        "mapping",
+        "sequence",
+        "callable",
+        "iterable",
+        "literal",
+        "final",
+        "classvar",
+        "annotated",
+        "self",
+    }
+)
+
+
+_CODE_CLAUSE_PREFIX_KEYWORDS: frozenset[str] = frozenset(
+    {"if", "elif", "while", "lambda", "not", "and", "or", "assert", "case"}
+)
+
+_CODE_COLON_BODY_KEYWORDS: frozenset[str] = frozenset(
+    {"return", "pass", "break", "continue", "raise", "yield", "await", "del"}
+)
+
+
+def _preceded_by_code_clause_keyword(text: str, start: int) -> bool:
+    """Return True when the word right before ``start`` on the same line starts a code clause."""
+    lo = max(0, start - 64)
+    nl = text.rfind("\n", lo, start)
+    before = text[max(nl + 1, lo) : start].rstrip(" \t(")
+    if not before:
+        return False
+    i = len(before)
+    while i > 0 and (before[i - 1].isalnum() or before[i - 1] == "_"):
+        i -= 1
+    return before[i:] in _CODE_CLAUSE_PREFIX_KEYWORDS
+
+
+def _is_code_like_bare_value(
+    bare_val: str, next_char: str, *, allow_dotted: bool
+) -> bool:
+    """Return True when an unquoted value looks like source-code syntax rather than a secret."""
+    if next_char in {"(", "[", "."}:
+        return True
+    if bare_val.lower() in _CODE_TYPE_OR_LITERAL_VALUES:
+        return True
+    if "[" in bare_val:
+        head = bare_val.split("[", 1)[0]
+        if head and all(part.isidentifier() for part in head.split(".")):
+            return True
+    if "." in bare_val:
+        parts = bare_val.split(".")
+        if (
+            len(parts) >= 2
+            and all(part.isidentifier() for part in parts)
+            and (allow_dotted or parts[-1].lower() in _CODE_TYPE_OR_LITERAL_VALUES)
+        ):
+            return True
+    return False
+
+
+_NON_SECRET_TOKEN_KEYS: frozenset[str] = frozenset(
+    {
+        "tokens",
+        "token_count",
+        "token_counter",
+        "max_tokens",
+        "max_context_tokens",
+        "compaction_target_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "context_tokens",
+        "decision_tokens",
+        "estimated_tokens",
+        "tokens_before",
+        "tokens_after",
+        "tokens_saved",
+    }
+)
+
+_SECRET_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "secret",
+        "secrets",
+        "token",
+        "apikey",
+        "api_key",
+        "access_key",
+        "accesskey",
+        "secret_key",
+        "secretkey",
+        "private_key",
+        "privatekey",
+        "client_secret",
+        "clientsecret",
+        "signing_secret",
+        "shared_secret",
+        "encryption_key",
+        "authorization",
+        "proxy_authorization",
+        "cookie",
+        "cookies",
+        "set_cookie",
+        "credential",
+        "credentials",
+        "x_api_key",
+        "x_auth_token",
+    }
+)
+
+# Suffixes requiring an underscore separator (avoids false positives like OLDPWD).
+_SECRET_KEY_UNDERSCORE_SUFFIXES: tuple[str, ...] = (
+    "_pwd",
+    "_pw",
+    "_api_key",
+    "_private_key",
+    "_secret_key",
+    "_access_key",
+    "_signing_key",
+    "_encryption_key",
+    "_credential",
+    "_credentials",
+    "_cookie",
+    "_cookies",
+    "_authorization",
+)
+
+# Suffixes matched with or without a separator (e.g. PGPASSWORD, DB_PASSWORD, AUTHTOKEN).
+_SECRET_KEY_BARE_SUFFIXES: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "secrets",
+    "token",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "signingkey",
+    "encryptionkey",
+)
+
+
+def _normalize_key_for_redaction(key: str) -> str:
+    # Split camelCase before lowercasing so e.g. apiKey -> api_key, clientSecret -> client_secret
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
+    return re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+
+
+def _is_secret_key(key: str) -> bool:
+    norm = _normalize_key_for_redaction(key)
+    if not norm or norm in _NON_SECRET_TOKEN_KEYS:
+        return False
+    if norm in _SECRET_KEY_EXACT:
+        return True
+    return norm.endswith(_SECRET_KEY_UNDERSCORE_SUFFIXES) or norm.endswith(
+        _SECRET_KEY_BARE_SUFFIXES
+    )
+
+
+def _redact_secret_value(value: Any) -> Any:
+    """Redact all non-empty string leaves inside a value stored under a secret key."""
+    if isinstance(value, str):
+        return "[REDACTED]" if value else value
+    if isinstance(value, list):
+        return [_redact_secret_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_secret_value(item) for item in value)
+    if isinstance(value, dict):
+        return {k: _redact_secret_value(v) for k, v in value.items()}
+    return value
+
+
+def _redact_query_param_match(m: re.Match[str]) -> str:
+    prefix, key, eq, val = m.group(1), m.group(2), m.group(3), m.group(4)
+    if not _is_secret_key(key) or val == "[REDACTED]":
+        return m.group(0)
+    return f"{prefix}{key}{eq}[REDACTED]"
+
+
+def _redact_env_assign_match(m: re.Match[str]) -> str:
+    key, sep = m.group(1), m.group(2)
+    dq_val, sq_val, bare_val = m.group(3), m.group(4), m.group(5)
+    if not _is_secret_key(key):
+        return m.group(0)
+    if dq_val is not None:
+        return m.group(0) if dq_val == "[REDACTED]" else f'{key}{sep}"[REDACTED]"'
+    if sq_val is not None:
+        return m.group(0) if sq_val == "[REDACTED]" else f"{key}{sep}'[REDACTED]'"
+    if bare_val is not None:
+        if bare_val.startswith("[REDACTED]"):
+            return m.group(0)
+        next_char = m.string[m.end() : m.end() + 1]
+        if _is_code_like_bare_value(
+            bare_val, next_char, allow_dotted=not key.isupper()
+        ):
+            return m.group(0)
+    return f"{key}{sep}[REDACTED]"
+
+
+def _redact_colon_assign_match(m: re.Match[str]) -> str:
+    quote, key, sep = m.group(1), m.group(2), m.group(3)
+    dq_val, sq_val, list_val, bare_val = (
+        m.group(4),
+        m.group(5),
+        m.group(6),
+        m.group(7),
+    )
+    if not _is_secret_key(key):
+        return m.group(0)
+    if not quote and _preceded_by_code_clause_keyword(m.string, m.start()):
+        return m.group(0)
+    if dq_val is not None:
+        return (
+            m.group(0)
+            if dq_val == "[REDACTED]"
+            else f'{quote}{key}{quote}{sep}"[REDACTED]"'
+        )
+    if sq_val is not None:
+        return (
+            m.group(0)
+            if sq_val == "[REDACTED]"
+            else f"{quote}{key}{quote}{sep}'[REDACTED]'"
+        )
+    if list_val is not None:
+        if list_val == "[REDACTED]":
+            return m.group(0)
+        try:
+            parsed = json.loads(list_val)
+        except (ValueError, TypeError):
+            return f"{quote}{key}{quote}{sep}[REDACTED]"
+        if isinstance(parsed, list):
+            return f"{quote}{key}{quote}{sep}{json.dumps(_redact_secret_value(parsed), ensure_ascii=False)}"
+        return f"{quote}{key}{quote}{sep}[REDACTED]"
+    if bare_val is not None:
+        if bare_val.startswith("[REDACTED]"):
+            return m.group(0)
+        if not quote and bare_val in _CODE_COLON_BODY_KEYWORDS:
+            return m.group(0)
+        next_char = m.string[m.end() : m.end() + 1]
+        if _is_code_like_bare_value(bare_val, next_char, allow_dotted=False):
+            return m.group(0)
+        if bare_val.lower() in {
+            "bearer",
+            "basic",
+            "token",
+            "digest",
+            "apikey",
+        } and m.string[m.end() :].lstrip().startswith("[REDACTED]"):
+            return m.group(0)
+    return f"{quote}{key}{quote}{sep}[REDACTED]"
+
 
 def redact_secrets(text: str) -> str:
-    """Redact common API keys, Bearer tokens, and secret assignments from trace text."""
+    """Redact common API keys, Bearer/Basic tokens, URL credentials, query secrets, and key assignments."""
     out = text
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
+    out = _QUERY_PARAM_RE.sub(_redact_query_param_match, out)
+    out = _ENV_ASSIGN_RE.sub(_redact_env_assign_match, out)
+    out = _COLON_ASSIGN_RE.sub(_redact_colon_assign_match, out)
     return out
+
+
+def redact_structure(value: Any) -> Any:
+    """Recursively redact secrets in dicts, lists, and JSON-encoded strings.
+
+    Hides non-empty string values (including inside lists/nested objects) under
+    secret-like keys (``password``, ``PGPASSWORD``, ``MYSQL_PWD``, ``token``,
+    ``api_key``, ``secret``, ``authorization``, ``cookie``, ``private_key``,
+    ``client_secret``, etc.) at any nesting depth while leaving numeric values
+    such as ``max_tokens: 4096`` untouched, and applies ``redact_secrets`` to all
+    remaining strings.
+    """
+    if isinstance(value, str):
+        stripped = value.strip()
+        if (stripped.startswith("{") and stripped.endswith("}")) or (
+            stripped.startswith("[") and stripped.endswith("]")
+        ):
+            try:
+                parsed = json.loads(value)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                redacted_parsed = redact_structure(parsed)
+                if redacted_parsed != parsed:
+                    return json.dumps(redacted_parsed, ensure_ascii=False)
+                return value
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if _is_secret_key(str(k)):
+                out[k] = _redact_secret_value(v)
+            else:
+                out[k] = redact_structure(v)
+        return out
+    if isinstance(value, list):
+        return [redact_structure(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_structure(item) for item in value)
+    return value
 
 
 def format_trace_summary(
