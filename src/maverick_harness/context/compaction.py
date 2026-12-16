@@ -229,8 +229,9 @@ _CODE_COLON_BODY_KEYWORDS: frozenset[str] = frozenset(
 
 def _preceded_by_code_clause_keyword(text: str, start: int) -> bool:
     """Return True when the word right before ``start`` on the same line starts a code clause."""
-    line_start = text.rfind("\n", 0, start) + 1
-    before = text[line_start:start].rstrip(" \t(")
+    lo = max(0, start - 64)
+    nl = text.rfind("\n", lo, start)
+    before = text[max(nl + 1, lo) : start].rstrip(" \t(")
     if not before:
         return False
     i = len(before)

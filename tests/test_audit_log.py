@@ -311,6 +311,13 @@ def test_redact_secrets_fast_on_long_unbroken_text() -> None:
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.5
 
+    # Many secret-key matches on one 1 MB line stay linear-time (bounded lookback)
+    many_matches = "secret: x " * 100_000
+    t1 = time.perf_counter()
+    redacted_many = redact_secrets(many_matches)
+    assert time.perf_counter() - t1 < 2.0
+    assert redacted_many == "secret: [REDACTED] " * 100_000
+
     # Scheme-bounded URL credential regex still handles multi-char schemes
     assert (
         redact_secrets("git+ssh://alice:pw@git.example/org/repo.git")
