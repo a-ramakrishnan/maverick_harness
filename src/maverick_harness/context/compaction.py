@@ -142,29 +142,95 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
     (
         re.compile(
-            r"(?i)\b(Proxy-Authorization|Authorization)\s*:\s*(Bearer|Basic|Token|Digest|ApiKey)\s+[^\s'\"`,;]+"
+            r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(Proxy-Authorization|Authorization)[ \t]{0,4}:[ \t]{0,4}(Bearer|Basic|Token|Digest|ApiKey)[ \t]{1,4}[^\s'\"`,;]+"
         ),
         r"\1: \2 [REDACTED]",
     ),
     (
-        re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}"),
+        re.compile(r"(?i)\b(Bearer)[ \t]{1,4}[A-Za-z0-9._~+/=-]{16,}"),
         r"\1 [REDACTED]",
     ),
     (
-        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@'\"`<>]*):([^/\s@'\"`<>]+)@"),
+        re.compile(
+            r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^/\s:@'\"`<>]*):([^/\s@'\"`<>]+)@"
+        ),
         r"\1\2:[REDACTED]@",
     ),
 )
 
-_QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z_][A-Za-z0-9_.-]*)(=)([^&#\s'\"`<>)]+)")
+_QUERY_PARAM_RE = re.compile(
+    r"([?&])([A-Za-z_][A-Za-z0-9_.-]{0,63})(=)([^&#\s'\"`<>)]+)"
+)
 
 _ENV_ASSIGN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_./-])([A-Za-z_][A-Za-z0-9_-]*)(\s*=\s*)(?:"([^"\n]+)"|'([^'\n]+)'|([^\s'"`,;&|<>()]+))"""
+    r"""(?<![A-Za-z0-9_./-])([A-Za-z_][A-Za-z0-9_-]{0,63})([ \t]{0,8}=[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|([^\s'"`,;&|<>()]+))"""
 )
 
 _COLON_ASSIGN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]*)\1(\s*:\s*)(?:"([^"\n]+)"|'([^'\n]+)'|(\[(?:[^\[\]"\n]|"[^"\n]*")*\])|([^\s'"`,;&|<>()]+))"""
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1([ \t]{0,8}:[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|(\[(?:[^\[\]"\n]|"[^"\n]*")*\])|([^\s'"`,;&|<>()]+))"""
 )
+
+# Type names and language literals that appear after `:` / `=` in ordinary source code (F30).
+_CODE_TYPE_OR_LITERAL_VALUES: frozenset[str] = frozenset(
+    {
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "bytearray",
+        "object",
+        "none",
+        "null",
+        "nil",
+        "undefined",
+        "true",
+        "false",
+        "any",
+        "unknown",
+        "never",
+        "void",
+        "string",
+        "number",
+        "boolean",
+        "dict",
+        "list",
+        "set",
+        "tuple",
+        "optional",
+        "union",
+        "mapping",
+        "sequence",
+        "callable",
+        "iterable",
+        "literal",
+        "final",
+        "classvar",
+        "annotated",
+        "self",
+    }
+)
+
+_CODE_ACCESS_EXPR_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}|\[[^\]]{0,128}\]?)+$"
+)
+
+
+def _is_code_like_bare_value(bare_val: str, next_char: str) -> bool:
+    """Return True when an unquoted value looks like source-code syntax rather than a secret."""
+    if next_char in {"(", "[", "."}:
+        return True
+    if bare_val.lower() in _CODE_TYPE_OR_LITERAL_VALUES:
+        return True
+    if bare_val.endswith("["):
+        return True
+    return bool(_CODE_ACCESS_EXPR_RE.match(bare_val))
 
 
 _NON_SECRET_TOKEN_KEYS: frozenset[str] = frozenset(
@@ -301,8 +367,12 @@ def _redact_env_assign_match(m: re.Match[str]) -> str:
         return m.group(0) if dq_val == "[REDACTED]" else f'{key}{sep}"[REDACTED]"'
     if sq_val is not None:
         return m.group(0) if sq_val == "[REDACTED]" else f"{key}{sep}'[REDACTED]'"
-    if bare_val is not None and bare_val.startswith("[REDACTED]"):
-        return m.group(0)
+    if bare_val is not None:
+        if bare_val.startswith("[REDACTED]"):
+            return m.group(0)
+        next_char = m.string[m.end() : m.end() + 1]
+        if _is_code_like_bare_value(bare_val, next_char):
+            return m.group(0)
     return f"{key}{sep}[REDACTED]"
 
 
@@ -340,6 +410,9 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
         return f"{quote}{key}{quote}{sep}[REDACTED]"
     if bare_val is not None:
         if bare_val.startswith("[REDACTED]"):
+            return m.group(0)
+        next_char = m.string[m.end() : m.end() + 1]
+        if _is_code_like_bare_value(bare_val, next_char):
             return m.group(0)
         if bare_val.lower() in {
             "bearer",

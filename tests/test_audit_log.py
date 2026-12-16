@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from io import StringIO
@@ -253,6 +254,52 @@ def test_f29_redaction_gaps_keys_lists_shell_urls_and_query_params() -> None:
     for v in redacted.values():
         if isinstance(v, str):
             assert redact_secrets(v) == v
+
+
+def test_f30_ordinary_code_is_not_rewritten_by_redaction() -> None:
+    code = (
+        "def login(password: str, token: Optional[str] = None) -> bool:\n"
+        "    token = get_token()\n"
+        '    api_key = os.environ["API_KEY"]\n'
+        "    secret = config.client_secret\n"
+        "    return bool(password and token and api_key and secret)\n"
+    )
+    assert redact_secrets(code) == code
+    assert redact_structure({"path": "auth.py", "content": code})["content"] == code
+
+    # Real secrets in the same snippet are still redacted
+    mixed = code + '\nPGPASSWORD=hunter2 psql\npassword = "real-secret"\n'
+    redacted_mixed = redact_secrets(mixed)
+    assert (
+        "def login(password: str, token: Optional[str] = None) -> bool:"
+        in redacted_mixed
+    )
+    assert "token = get_token()" in redacted_mixed
+    assert 'api_key = os.environ["API_KEY"]' in redacted_mixed
+    assert "secret = config.client_secret" in redacted_mixed
+    assert "hunter2" not in redacted_mixed
+    assert "real-secret" not in redacted_mixed
+
+
+def test_redact_secrets_fast_on_long_unbroken_text() -> None:
+    letters = "abcdefghij" * 20_000
+    hex_text = "0123456789abcdef" * 12_500
+
+    t0 = time.perf_counter()
+    assert redact_secrets(letters) == letters
+    assert redact_secrets(hex_text) == hex_text
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+
+    # Scheme-bounded URL credential regex still handles multi-char schemes
+    assert (
+        redact_secrets("git+ssh://alice:pw@git.example/org/repo.git")
+        == "git+ssh://alice:[REDACTED]@git.example/org/repo.git"
+    )
+    assert (
+        redact_secrets("ftp://bob:pw@ftp.example/pub")
+        == "ftp://bob:[REDACTED]@ftp.example/pub"
+    )
 
 
 # ---------------------------------------------------------------------------
