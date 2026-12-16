@@ -391,6 +391,7 @@ def test_tui_sessions_command_and_resume_by_number_switches_and_sees_history(
         )
 
         rendered = buf.getvalue()
+        rendered_flat = " ".join(rendered.split())
         # /sessions lists only ws_a, never ws_b
         assert "Alpha investigation" in rendered
         assert "Other folder session" not in rendered
@@ -401,8 +402,9 @@ def test_tui_sessions_command_and_resume_by_number_switches_and_sees_history(
         # Safe restore: full_access reset to supervised, allowed_tools cleared, ThinkingPart sanitized
         assert runner.agent.policy.mode == "supervised"
         assert runner.agent.policy.allowed_tools == set()
-        assert "sanitized 1 provider part" in rendered
-        assert "permission mode reset to supervised" in rendered
+        assert "mode: supervised" in rendered_flat
+        assert "sanitized 1 provider part" in rendered_flat
+        assert "permission mode reset to supervised" in rendered_flat
         # Hard floor still asks
         floor_res = runner.agent.policy.evaluate_detailed(
             "write_file", {"path": ".maverick/mcp.json", "content": "{}"}
@@ -858,5 +860,301 @@ def test_safe_restore_mode_and_restore_history_unit(
         stripped = restore_history_onto_agent(agent, stored)
         assert stripped == 1
         assert agent.policy.allowed_tools == set()
+    finally:
+        mgr.close()
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups F25–F28
+# ---------------------------------------------------------------------------
+
+
+def test_f25_banner_and_resume_show_restored_permission_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F25: Both the TUI banner and /resume line show the active/restored permission mode."""
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _spec: _echo_history_model(),
+    )
+
+    mgr = TuiSessionManager(tmp_path / "tui_sessions.db")
+    try:
+        auto_rec = _seed_terminal_session(
+            mgr,
+            session_id="tui-auto0001",
+            workspace_root=ws,
+            title="Auto-edits session",
+            permission_mode="auto_edits",
+        )
+        _seed_terminal_session(
+            mgr,
+            session_id="tui-auto0002",
+            workspace_root=ws,
+            title="Second auto-edits session",
+            permission_mode="auto_edits",
+        )
+
+        monkeypatch.setattr(
+            "maverick_harness.tui.app.PromptSession",
+            lambda: _FakePromptSession(["/resume tui-auto0002", "/exit"]),
+        )
+
+        agent = CodingAgent(
+            model_spec="openai:gpt-4o",
+            workspace_root=ws,
+            policy=PermissionPolicy(mode="auto_edits", workspace_root=ws),
+        )
+        runner = HarnessRunner(agent)
+        buf = StringIO()
+        console = Console(file=buf, force_terminal=False, width=160)
+        asyncio.run(
+            run_tui(
+                runner,
+                console=console,
+                session_manager=mgr,
+                initial_session=auto_rec,
+            )
+        )
+        rendered = buf.getvalue()
+        # Banner shows auto_edits explicitly
+        assert "auto_edits" in rendered
+        # /resume line also prints mode: auto_edits
+        assert "mode: auto_edits" in rendered
+    finally:
+        mgr.close()
+
+
+def test_f26_damaged_session_gives_clear_error_in_cli_tui_web_and_acp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F26: Broken conversation JSON prints a clear delete hint instead of a raw pydantic error."""
+    import acp
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+
+    mgr = TuiSessionManager()
+    try:
+        broken = StoredSession(
+            session_id="tui-bad00001",
+            title="Corrupted session",
+            agent_name="build",
+            model_spec="openai:gpt-4o",
+            sandbox_type="local",
+            workspace_root=str(ws.resolve()),
+            permission_mode="supervised",
+            turns=1,
+            conversation_json="{not valid json!!!",
+        )
+        mgr.save_session(broken)
+
+        expected = (
+            "Saved session tui-bad00001 is damaged; "
+            "delete it with mel sessions delete tui-bad00001."
+        )
+
+        # 1. CLI --continue
+        cli_runner = CliRunner()
+        res_cli = cli_runner.invoke(main, ["--continue", "--no-mcp"])
+        assert res_cli.exit_code == 1
+        assert expected in res_cli.output
+
+        # 2. TUI /resume keeps user in current session and prints clear error
+        monkeypatch.setattr(
+            "maverick_harness.agent.loop.create_model",
+            lambda _spec: _echo_history_model(),
+        )
+        monkeypatch.setattr(
+            "maverick_harness.tui.app.PromptSession",
+            lambda: _FakePromptSession(["/resume tui-bad00001", "/exit"]),
+        )
+        agent = CodingAgent(
+            model_spec="openai:gpt-4o",
+            workspace_root=ws,
+            policy=PermissionPolicy(mode="supervised", workspace_root=ws),
+        )
+        buf = StringIO()
+        asyncio.run(
+            run_tui(
+                HarnessRunner(agent),
+                console=Console(file=buf, force_terminal=False, width=160),
+                session_manager=mgr,
+                session_id="tui-good0001",
+            )
+        )
+        assert expected in buf.getvalue()
+
+        # 3. Web UI POST /api/terminal-sessions/{id}/open returns 400 with clear message
+        app = create_app(
+            default_workspace_root=ws,
+            default_model="openai:gpt-4o",
+            sessions_db_path=tmp_path / "web.db",
+            tui_sessions_db_path=mgr.db_path,
+            api_token="tok-f26",
+            mcp_enabled=False,
+        )
+
+        async def _check_web() -> None:
+            try:
+                async with (
+                    app.router.lifespan_context(app),
+                    httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app),
+                        base_url="http://127.0.0.1:8420",
+                        headers={"Authorization": "Bearer tok-f26"},
+                    ) as client,
+                ):
+                    r = await client.post("/api/terminal-sessions/tui-bad00001/open")
+                    assert r.status_code == 400
+                    assert expected in r.json()["detail"]
+            finally:
+                app.state.session_store.close()
+
+        asyncio.run(_check_web())
+
+        # 4. Zed ACP load_session raises RequestError with clear message
+        acp_agent = MelAcpAgent(
+            default_model="openai:gpt-4o",
+            acp_db_path=tmp_path / "acp.db",
+            tui_sessions_db_path=mgr.db_path,
+            mcp_enabled=False,
+        )
+
+        async def _check_acp() -> None:
+            try:
+                with pytest.raises(acp.RequestError) as exc_info:
+                    await acp_agent.load_session(cwd=str(ws), session_id="tui-bad00001")
+                assert expected in str(exc_info.value.data)
+            finally:
+                await acp_agent.close_all()
+
+        asyncio.run(_check_acp())
+    finally:
+        mgr.close()
+
+
+def test_f27_web_open_uses_saved_docker_sandbox_type(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F27: Opening a Docker-sandboxed terminal session in Web UI uses DockerSandbox, not LocalSandbox."""
+    ws = tmp_path / "ws_docker"
+    ws.mkdir()
+    tui_db = tmp_path / "tui_sessions.db"
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _spec: _echo_history_model(),
+    )
+
+    docker_calls: list[Path] = []
+
+    class _FakeDockerSandbox:
+        name = "docker"
+
+        def __init__(self, *, workspace_root: Path, **_kwargs: Any) -> None:
+            self.workspace_root = workspace_root
+            docker_calls.append(workspace_root)
+
+        def run(self, command: str, timeout_seconds: int = 30) -> Any:
+            raise AssertionError("not called")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("maverick_harness.server.app.DockerSandbox", _FakeDockerSandbox)
+
+    mgr = TuiSessionManager(tui_db)
+    try:
+        rec = _seed_terminal_session(
+            mgr,
+            session_id="tui-dock0001",
+            workspace_root=ws,
+            title="Docker session",
+        )
+        rec.sandbox_type = "docker"
+        mgr.save_session(rec)
+
+        app = create_app(
+            default_workspace_root=ws,
+            default_model="openai:gpt-4o",
+            sessions_db_path=tmp_path / "web.db",
+            tui_sessions_db_path=tui_db,
+            api_token="tok-f27",
+            mcp_enabled=False,
+        )
+
+        async def _run() -> None:
+            try:
+                async with (
+                    app.router.lifespan_context(app),
+                    httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app),
+                        base_url="http://127.0.0.1:8420",
+                        headers={"Authorization": "Bearer tok-f27"},
+                    ) as client,
+                ):
+                    r = await client.post("/api/terminal-sessions/tui-dock0001/open")
+                    assert r.status_code == 200, r.text
+                    body = r.json()
+                    assert body["sandbox"] == "docker"
+                    assert docker_calls == [ws.resolve()]
+            finally:
+                app.state.session_store.close()
+
+        asyncio.run(_run())
+    finally:
+        mgr.close()
+
+
+def test_f28_zed_acp_refuses_terminal_session_from_other_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F28: Zed ACP load_session rejects loading a terminal session belonging to another folder."""
+    import acp
+
+    ws_a = tmp_path / "folder_a"
+    ws_b = tmp_path / "folder_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    tui_db = tmp_path / "tui_sessions.db"
+
+    mgr = TuiSessionManager(tui_db)
+    try:
+        _seed_terminal_session(
+            mgr,
+            session_id="tui-other099",
+            workspace_root=ws_b,
+            title="Belongs to folder B",
+        )
+
+        acp_agent = MelAcpAgent(
+            default_model="openai:gpt-4o",
+            acp_db_path=tmp_path / "acp.db",
+            tui_sessions_db_path=tui_db,
+            mcp_enabled=False,
+        )
+
+        async def _run() -> None:
+            try:
+                with pytest.raises(acp.RequestError) as exc_info:
+                    await acp_agent.load_session(
+                        cwd=str(ws_a), session_id="tui-other099"
+                    )
+                # resource_not_found (-32002)
+                assert exc_info.value.code == -32002
+                # Must NOT have copied into acp_sessions.db
+                assert acp_agent._store.get_session("tui-other099") is None
+            finally:
+                await acp_agent.close_all()
+
+        asyncio.run(_run())
     finally:
         mgr.close()

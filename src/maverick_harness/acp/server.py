@@ -78,8 +78,10 @@ from maverick_harness.store.sessions import (
     serialize_messages,
 )
 from maverick_harness.store.tui_sessions import (
+    DamagedSessionError,
     TuiSessionManager,
     default_tui_sessions_db_path,
+    load_session_history,
     restore_history_onto_agent,
 )
 from maverick_harness.tools.files import _is_secret_path, validate_workspace_root
@@ -798,6 +800,18 @@ class MelAcpAgent:
             workspace_root = validate_workspace_root(cwd)
         except ValueError as e:
             raise acp.RequestError.invalid_params({"cwd": str(e)}) from e
+
+        if from_terminal:
+            try:
+                stored_ws = Path(stored.workspace_root).expanduser().resolve()
+            except OSError:
+                stored_ws = None
+            if stored_ws != workspace_root.resolve():
+                raise acp.RequestError.resource_not_found(session_id)
+            try:
+                load_session_history(stored)
+            except DamagedSessionError as e:
+                raise acp.RequestError.internal_error({"message": str(e)}) from e
 
         existing = self._sessions.pop(session_id, None)
         if existing is not None:

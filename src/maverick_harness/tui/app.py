@@ -51,10 +51,12 @@ from maverick_harness.permissions.summary import (
 )
 from maverick_harness.store.sessions import StoredSession
 from maverick_harness.store.tui_sessions import (
+    DamagedSessionError,
     SessionInUseError,
     SessionLookupError,
     TuiSessionLock,
     TuiSessionManager,
+    load_session_history,
     redact_session_title,
     restore_history_onto_agent,
     safe_restore_mode,
@@ -245,7 +247,13 @@ async def run_tui(
 
     mode_label = "read-only" if read_only else "full (read/write/bash)"
     trace_line = f"\n[dim]Trace:[/dim] {trace_path}" if trace_path else ""
-    approval_label = "auto" if runner.agent.policy.auto_approve else "ask [y/N/a]"
+    perm_mode = runner.agent.policy.mode
+    if perm_mode == "full_access":
+        approval_label = "full_access (auto)"
+    elif perm_mode == "auto_edits":
+        approval_label = "auto_edits (edits auto, bash ask)"
+    else:
+        approval_label = "supervised (ask [y/N/a])"
     resumed_note = (
         f" [dim](resumed · {total_turns} turn(s))[/dim]"
         if initial_session is not None
@@ -259,7 +267,7 @@ async def run_tui(
             f"[dim]Model:[/dim] {runner.agent.model_spec}   "
             f"[dim]Mode:[/dim] {mode_label}\n"
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
-            f"[dim]Approvals:[/dim] {approval_label}\n"
+            f"[dim]Permissions:[/dim] {approval_label}\n"
             f"[dim]Workspace:[/dim] {runner.agent.workspace_root}{trace_line}\n"
             f"[dim]Commands:[/dim] /help, /status, /sessions, /resume, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
             f"[dim]Pin:[/dim] !PIN -> <rule>",
@@ -437,6 +445,12 @@ async def run_tui(
                     continue
 
                 try:
+                    load_session_history(target)
+                except DamagedSessionError as e:
+                    console.print(f"[bold red]{e}[/bold red]")
+                    continue
+
+                try:
                     new_lock = manager.acquire_lock(target.session_id)
                 except SessionInUseError as e:
                     console.print(f"[bold red]{e}[/bold red]")
@@ -504,7 +518,8 @@ async def run_tui(
                 console.print(
                     f"[cyan]Resumed session '{active_session_id}'[/cyan] — "
                     f"{rich_escape(active_title)} "
-                    f"({total_turns} turn(s), {len(runner.agent.message_history)} msg(s)){note_suffix}."
+                    f"({total_turns} turn(s), {len(runner.agent.message_history)} msg(s), "
+                    f"mode: {restored_mode}){note_suffix}."
                 )
                 continue
             if user_input == "/mcp":

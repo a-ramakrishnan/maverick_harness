@@ -64,6 +64,10 @@ class SessionInUseError(RuntimeError):
     """Raised when a terminal session is currently locked by another process."""
 
 
+class DamagedSessionError(ValueError):
+    """Raised when a saved terminal session's serialized history cannot be decoded."""
+
+
 class SessionLookupError(LookupError):
     """Raised when a session reference matches zero or multiple saved sessions."""
 
@@ -143,6 +147,17 @@ def safe_restore_mode(
     return stored_mode
 
 
+def load_session_history(stored: StoredSession) -> list[ModelMessage]:
+    """Decode ``stored.conversation_json`` or raise a clear ``DamagedSessionError``."""
+    try:
+        return deserialize_messages(stored.conversation_json)
+    except Exception as exc:
+        raise DamagedSessionError(
+            f"Saved session {stored.session_id} is damaged; "
+            f"delete it with mel sessions delete {stored.session_id}."
+        ) from exc
+
+
 def restore_history_onto_agent(agent: CodingAgent, stored: StoredSession) -> int:
     """Restore saved conversation history onto ``agent`` with safe model-switch cleanup.
 
@@ -153,7 +168,7 @@ def restore_history_onto_agent(agent: CodingAgent, stored: StoredSession) -> int
 
     Returns the number of stripped provider-specific parts.
     """
-    history = deserialize_messages(stored.conversation_json)
+    history = load_session_history(stored)
     stripped = 0
     if history and stored.model_spec and stored.model_spec != agent.model_spec:
         transcript = from_pydantic_messages(history)

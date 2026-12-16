@@ -88,11 +88,13 @@ from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.store.sessions import StoredSession
 from maverick_harness.store.tui_sessions import (
+    DamagedSessionError,
     SessionInUseError,
     SessionLookupError,
     TuiSessionLock,
     TuiSessionManager,
     default_tui_sessions_db_path,
+    load_session_history,
     restore_history_onto_agent,
     safe_restore_mode,
     snapshot_agent_session,
@@ -1668,6 +1670,13 @@ def main(
                     click.echo(f"[error] {e}", err=True)
                     _cleanup_resumed()
                     sys.exit(1)
+
+            try:
+                load_session_history(resumed_session)
+            except DamagedSessionError as e:
+                click.echo(f"[error] {e}", err=True)
+                _cleanup_resumed()
+                sys.exit(1)
 
             try:
                 resumed_lock = tui_manager.acquire_lock(resumed_session.session_id)

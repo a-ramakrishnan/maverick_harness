@@ -81,10 +81,12 @@ from maverick_harness.store.sessions import (
     serialize_messages,
 )
 from maverick_harness.store.tui_sessions import (
+    DamagedSessionError,
     SessionInUseError,
     TuiSessionManager,
     build_ui_events_from_history,
     default_tui_sessions_db_path,
+    load_session_history,
     restore_history_onto_agent,
     safe_restore_mode,
 )
@@ -1302,6 +1304,11 @@ def create_app(
                 detail=f"Terminal session '{terminal_session_id}' not found in this workspace.",
             )
 
+        try:
+            load_session_history(stored)
+        except DamagedSessionError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
         new_session_id = f"sess-{uuid.uuid4().hex[:8]}"
         session_ref: list[_ManagedSession] = []
         session_root = server_workspace_root
@@ -1310,8 +1317,14 @@ def create_app(
         agent_name = (
             stored.agent_name if stored.agent_name in BUILTIN_AGENTS else "build"
         )
+        sandbox_type: Literal["local", "docker"] = (
+            "docker" if stored.sandbox_type == "docker" else "local"
+        )
         policy = build_policy(mode=restored_mode, workspace_root=session_root)
-        sandbox = _make_sandbox("local", session_root)
+        try:
+            sandbox = _make_sandbox(sandbox_type, session_root)
+        except RuntimeError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
             workspace_root=session_root,
@@ -1398,7 +1411,7 @@ def create_app(
         sess = _ManagedSession(
             session_id=new_session_id,
             title=stored.title or "Terminal session",
-            sandbox_type="local",
+            sandbox_type=sandbox_type,
             max_steps_override=stored.max_steps,
             workspace_root=session_root,
             context_window=effective_window,
