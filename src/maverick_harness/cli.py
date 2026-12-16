@@ -45,9 +45,13 @@ from maverick_harness.evals.replay import (
     load_trace,
 )
 from maverick_harness.evals.runner import (
+    DEFAULT_EVAL_TRIALS,
+    MAX_EVAL_TRIALS,
     EvalKindFilter,
     EvalRunner,
     filter_cases_by_kind,
+    format_cost_usd,
+    format_duration_seconds,
     load_eval_suite,
 )
 from maverick_harness.evals.workspace import EvalIsolation
@@ -61,6 +65,7 @@ from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, load_swarm_tasks
 from maverick_harness.harness.trace import (
     TraceLogger,
+    default_eval_traces_dir,
     default_trace_path,
     find_latest_trace,
 )
@@ -288,8 +293,17 @@ async def _run_eval_cli(
     keep_eval_workspaces: bool = False,
     eval_include_user_policy: bool = False,
     eval_kind: EvalKindFilter = "all",
+    eval_trials: int = DEFAULT_EVAL_TRIALS,
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
+    if eval_trials > 1 and eval_isolation != "copy":
+        click.echo(
+            "[error] --eval-trials > 1 requires --eval-isolation copy "
+            "so each trial runs in a clean workspace.",
+            err=True,
+        )
+        return 1
+
     try:
         all_cases = load_eval_suite(eval_file)
     except (ValueError, TypeError, OSError) as e:
@@ -298,10 +312,11 @@ async def _run_eval_cli(
 
     cases = filter_cases_by_kind(all_cases, eval_kind)
     kind_note = f" • kind={eval_kind}" if eval_kind != "all" else ""
+    trials_note = f" • trials={eval_trials}" if eval_trials > 1 else ""
     console.print(
         f"[bold cyan]Running Maverick Eval Suite:[/bold cyan] "
-        f"{eval_file.name} • {len(cases)} case(s){kind_note} • concurrency={concurrency} • "
-        f"isolation={eval_isolation} • model={model}"
+        f"{eval_file.name} • {len(cases)} case(s){kind_note}{trials_note} • "
+        f"concurrency={concurrency} • isolation={eval_isolation} • model={model}"
     )
     if not cases:
         console.print(
@@ -341,6 +356,7 @@ async def _run_eval_cli(
         isolation=eval_isolation,
         keep_workspaces=keep_eval_workspaces,
         include_user_policy=eval_include_user_policy,
+        trials=eval_trials,
     )
     report = await runner.run(cases)
 
@@ -348,9 +364,14 @@ async def _run_eval_cli(
     table.add_column("Case ID", style="bold")
     table.add_column("Kind")
     table.add_column("Pass")
+    if report.trials > 1:
+        table.add_column("Trials", justify="right")
     table.add_column("Score", justify="right")
     table.add_column("Steps", justify="right")
+    table.add_column("Tools", justify="right")
     table.add_column("Tokens (in/out)", justify="right")
+    table.add_column("Time", justify="right")
+    table.add_column("Cost", justify="right")
     table.add_column("Failed Checks")
 
     for r in report.results:
@@ -366,15 +387,21 @@ async def _run_eval_cli(
         else:
             pass_cell = "[red]FAIL[/red]"
         failed = ", ".join(c.name for c in r.checks if not c.passed) or "-"
-        table.add_row(
-            r.case_id,
-            kind_cell,
-            pass_cell,
-            f"{r.score:.2f}",
-            str(r.task_result.requests),
-            f"{r.task_result.input_tokens:,}/{r.task_result.output_tokens:,}",
-            failed[:60],
+        row: list[str] = [r.case_id, kind_cell, pass_cell]
+        if report.trials > 1:
+            row.append(f"{r.trials_passed}/{r.trials_total}")
+        row.extend(
+            [
+                f"{r.score:.2f}",
+                str(r.steps),
+                str(r.tool_calls),
+                f"{r.input_tokens:,}/{r.output_tokens:,}",
+                format_duration_seconds(r.duration_seconds),
+                format_cost_usd(r.cost_usd),
+                failed[:60],
+            ]
         )
+        table.add_row(*row)
 
     console.print(table)
     if report.regression_broken:
@@ -385,24 +412,58 @@ async def _run_eval_cli(
     split_parts: list[str] = []
     if report.regression_total > 0:
         reg_style = "bold red" if report.regression_broken else "green"
-        split_parts.append(
-            f"[{reg_style}]Regression: {report.regression_passed}/{report.regression_total} "
-            f"({report.regression_pass_rate * 100:.1f}%)[/{reg_style}]"
-        )
+        if report.trials > 1:
+            split_parts.append(
+                f"[{reg_style}]Regression: pass^{report.trials} "
+                f"{report.regression_passed}/{report.regression_total} "
+                f"({report.regression_pass_rate * 100:.1f}%), "
+                f"pass@{report.trials} {report.regression_pass_at_k}/{report.regression_total} "
+                f"({report.regression_pass_at_k_rate * 100:.1f}%)[/{reg_style}]"
+            )
+        else:
+            split_parts.append(
+                f"[{reg_style}]Regression: {report.regression_passed}/{report.regression_total} "
+                f"({report.regression_pass_rate * 100:.1f}%)[/{reg_style}]"
+            )
     if report.capability_total > 0:
-        split_parts.append(
-            f"Capability: {report.capability_passed}/{report.capability_total} "
-            f"({report.capability_pass_rate * 100:.1f}%)"
-        )
+        if report.trials > 1:
+            split_parts.append(
+                f"Capability: pass^{report.trials} "
+                f"{report.capability_passed}/{report.capability_total} "
+                f"({report.capability_pass_rate * 100:.1f}%), "
+                f"pass@{report.trials} {report.capability_pass_at_k}/{report.capability_total} "
+                f"({report.capability_pass_at_k_rate * 100:.1f}%)"
+            )
+        else:
+            split_parts.append(
+                f"Capability: {report.capability_passed}/{report.capability_total} "
+                f"({report.capability_pass_rate * 100:.1f}%)"
+            )
     split_line = f" • {' • '.join(split_parts)}" if split_parts else ""
+    if report.trials > 1:
+        headline = (
+            f"[bold]pass^{report.trials}:[/bold] {report.pass_pow_k_rate * 100:.1f}% "
+            f"({report.pass_pow_k_count}/{report.total}) • "
+            f"[bold]pass@{report.trials}:[/bold] {report.pass_at_k_rate * 100:.1f}% "
+            f"({report.pass_at_k_count}/{report.total})"
+        )
+    else:
+        headline = (
+            f"[bold]Pass rate:[/bold] {report.pass_rate * 100:.1f}% "
+            f"({report.passed_count}/{report.total})"
+        )
     console.print(
-        f"[bold]Pass rate:[/bold] {report.pass_rate * 100:.1f}% "
-        f"({report.passed_count}/{report.total}){split_line} • "
+        f"{headline}{split_line} • "
         f"[bold]Mean score:[/bold] {report.mean_score:.2f} • "
-        f"[dim]tokens={report.total_input_tokens:,} in "
+        f"[bold]Time:[/bold] {format_duration_seconds(report.total_duration_seconds)} • "
+        f"[bold]Cost:[/bold] {format_cost_usd(report.total_cost_usd)} • "
+        f"[dim]tools={report.total_tool_calls} • tokens={report.total_input_tokens:,} in "
         f"({report.total_cache_read_tokens:,} cached) / "
         f"{report.total_output_tokens:,} out[/dim]"
     )
+
+    if report.traces_dir:
+        console.print(f"[dim]Eval traces saved to {report.traces_dir}[/dim]")
 
     cases_with_decisions = [r for r in report.results if r.decisions]
     if cases_with_decisions:
@@ -1261,6 +1322,14 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help="Filter --eval-file cases by kind: regression, capability, or all.",
 )
 @click.option(
+    "--eval-trials",
+    "eval_trials",
+    type=click.IntRange(1, MAX_EVAL_TRIALS),
+    default=DEFAULT_EVAL_TRIALS,
+    show_default=True,
+    help=f"Run each eval case N times (1–{MAX_EVAL_TRIALS}) and report pass@k and pass^k.",
+)
+@click.option(
     "--serve",
     is_flag=True,
     default=False,
@@ -1394,6 +1463,7 @@ def main(
     keep_eval_workspaces: bool,
     eval_include_user_policy: bool,
     eval_kind: str,
+    eval_trials: int,
     serve: bool,
     open_browser: bool,
     no_browser: bool,
@@ -1441,6 +1511,12 @@ def main(
 
     if mcp_config is not None and no_mcp:
         raise click.UsageError("Cannot combine --mcp-config with --no-mcp.")
+
+    if eval_trials > 1 and eval_isolation != "copy":
+        raise click.UsageError(
+            "--eval-trials > 1 requires --eval-isolation copy "
+            "so each trial runs in a clean workspace."
+        )
 
     if continue_session and resume_session is not None:
         raise click.UsageError("Cannot combine --continue with --resume.")
@@ -1589,6 +1665,9 @@ def main(
         resolved_model = _resolve_startup_model(
             model, interactive=False, console=console
         )
+        resolved_eval_traces_dir = (
+            None if no_trace else (trace or default_eval_traces_dir(eval_file.stem))
+        )
         code = asyncio.run(
             _run_eval_cli(
                 eval_file=eval_file,
@@ -1604,7 +1683,7 @@ def main(
                 container_mode=container_mode,
                 sandbox_type=cast(Literal["local", "docker"], sandbox_type),
                 docker_image=docker_image,
-                traces_dir=trace,
+                traces_dir=resolved_eval_traces_dir,
                 eval_output=eval_output,
                 console=console,
                 mcp_config_path=mcp_config,
@@ -1613,6 +1692,7 @@ def main(
                 keep_eval_workspaces=keep_eval_workspaces,
                 eval_include_user_policy=eval_include_user_policy,
                 eval_kind=cast(EvalKindFilter, eval_kind),
+                eval_trials=eval_trials,
             )
         )
         sys.exit(code)

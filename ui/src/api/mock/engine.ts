@@ -755,18 +755,51 @@ const SUITES: Record<string, CaseSeed[]> = {
   ],
 };
 
-function caseResult(seed: CaseSeed, index: number): EvalCaseResult {
+function caseResult(seed: CaseSeed, index: number, trials = 1): EvalCaseResult {
   const checks = seed.checks.map(([kind, passed, detail]) => ({ kind, passed, detail }));
+  const passed = checks.every((c) => c.passed);
+  const score = checks.filter((c) => c.passed).length / checks.length;
   const input_tokens = seed.steps * (5000 + ((index * 271) % 800));
+  const cache_read_tokens = Math.round(input_tokens * (0.88 + (index % 5) * 0.02));
+  const output_tokens = 260 + seed.steps * 110;
+  const tool_calls = Math.max(1, seed.steps - 1);
+  const duration_seconds = Number((seed.steps * 0.7).toFixed(2));
+  const trace_name = SEED_TRACES[0]?.name ?? null;
+  const trialList = Array.from({ length: trials }, (_, i) => ({
+    trial: i + 1,
+    passed,
+    score,
+    steps: seed.steps,
+    tool_calls,
+    input_tokens,
+    cache_read_tokens,
+    output_tokens,
+    duration_seconds,
+    cost_usd: null,
+    trace_path: trace_name,
+    trace_name,
+    checks,
+    decisions: seed.decisions ?? [],
+  }));
   return {
     case_id: seed.id,
     kind: seed.kind ?? "capability",
-    passed: checks.every((c) => c.passed),
-    score: checks.filter((c) => c.passed).length / checks.length,
-    steps: seed.steps,
-    input_tokens,
-    cache_read_tokens: Math.round(input_tokens * (0.88 + (index % 5) * 0.02)),
-    output_tokens: 260 + seed.steps * 110,
+    passed,
+    score,
+    steps: seed.steps * trials,
+    tool_calls: tool_calls * trials,
+    input_tokens: input_tokens * trials,
+    cache_read_tokens: cache_read_tokens * trials,
+    output_tokens: output_tokens * trials,
+    duration_seconds: Number((duration_seconds * trials).toFixed(2)),
+    cost_usd: null,
+    trace_path: trace_name,
+    trace_name,
+    trials_total: trials,
+    trials_passed: passed ? trials : 0,
+    pass_at_k: passed,
+    pass_pow_k: passed,
+    trials: trialList,
     checks,
     decisions: seed.decisions ?? [],
   };
@@ -777,7 +810,8 @@ const suiteCases = (suite: string) => SUITES[suite] ?? [];
 export const SEED_EVAL_REPORT: EvalReport = {
   suite: "tasks/maverick_evals.json",
   model_spec: "openai:gpt-6.2-sol",
-  results: suiteCases("tasks/maverick_evals.json").map(caseResult),
+  trials: 1,
+  results: suiteCases("tasks/maverick_evals.json").map((s, i) => caseResult(s, i)),
 };
 
 export async function runEvals(
@@ -789,16 +823,18 @@ export async function runEvals(
     req.kind && req.kind !== "all"
       ? rawCases.filter((c) => (c.kind ?? "capability") === req.kind)
       : rawCases;
+  const trials = Math.min(20, Math.max(1, req.trials ?? 1));
   const results: EvalCaseResult[] = [];
   await pool(cases, req.concurrency, async (seed, index) => {
     await sleep(500 + seed.steps * 140);
-    const result = caseResult(seed, index);
+    const result = caseResult(seed, index, trials);
     results.push(result);
     onResult?.(result);
   });
   return {
     suite: req.suite,
     model_spec: req.model_spec,
+    trials,
     results: cases.flatMap((c) => results.filter((r) => r.case_id === c.id)),
   };
 }

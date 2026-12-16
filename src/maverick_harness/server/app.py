@@ -17,7 +17,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic_ai import Agent as PydanticAgent
 from pydantic_ai.messages import ModelMessage
 
@@ -44,6 +44,8 @@ from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
 from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.replay import analyze_trace, load_trace
 from maverick_harness.evals.runner import (
+    DEFAULT_EVAL_TRIALS,
+    MAX_EVAL_TRIALS,
     EvalKindFilter,
     EvalRunner,
     filter_cases_by_kind,
@@ -58,6 +60,7 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
+from maverick_harness.harness.trace import default_eval_traces_dir
 from maverick_harness.mcp.approval import (
     APPROVAL_MISMATCH_DETAIL,
     ApprovalFingerprintMismatchError,
@@ -332,6 +335,8 @@ class EvalRunRequest(BaseModel):
     keep_workspaces: bool = False
     include_user_policy: bool = False
     kind: EvalKindFilter = "all"
+    trials: int = Field(default=DEFAULT_EVAL_TRIALS, ge=1, le=MAX_EVAL_TRIALS)
+    save_traces: bool = True
 
     def resolved_eval_file(self) -> str:
         return self.eval_file or self.suite or "tasks/maverick_evals.json"
@@ -2506,6 +2511,14 @@ def create_app(
 
     @app.post("/api/evals/run")
     async def run_evals(req: EvalRunRequest) -> dict[str, Any]:
+        if req.trials > 1 and req.isolation != "copy":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Multiple eval trials (trials > 1) require isolation='copy' "
+                    "so each trial runs in a clean workspace."
+                ),
+            )
         # Eval suites are repo-level runs anchored deliberately to the server's start folder.
         target_name = req.resolved_eval_file()
         eval_path = (server_workspace_root / target_name).resolve()
@@ -2539,69 +2552,64 @@ def create_app(
                     "require --allow-api-auto-approve."
                 ),
             )
+        eval_traces_dir = (
+            default_eval_traces_dir(eval_path.stem, base_dir=traces_roots[0])
+            if req.save_traces
+            else None
+        )
         runner = EvalRunner(
             suite_name=eval_path.stem,
             default_model=req.model_spec or default_model,
             max_concurrency=req.concurrency,
             read_only=req.read_only,
             workspace=server_workspace_root,
+            traces_dir=eval_traces_dir,
+            traces_root=traces_roots[0],
             mcp_config_path=mcp_config_path,
             mcp_enabled=mcp_enabled,
             isolation=req.isolation,
             keep_workspaces=req.keep_workspaces,
             include_user_policy=req.include_user_policy,
+            trials=req.trials,
         )
         report = await runner.run(cases)
         return report.model_dump()
 
-    @app.get("/api/traces")
-    async def list_traces() -> list[dict[str, Any]]:
-        candidates: list[Path] = []
-        seen_names: set[str] = set()
+    def _index_traces() -> dict[str, Path]:
+        index: dict[str, Path] = {}
         for root in traces_roots:
             if not root.is_dir():
                 continue
-            for p in root.glob("*.jsonl"):
-                if p.name in seen_names:
-                    continue
+            for p in root.rglob("*.jsonl"):
                 resolved = p.resolve()
                 if not resolved.is_relative_to(root) or not resolved.is_file():
                     continue
-                seen_names.add(p.name)
-                candidates.append(p)
+                rel_name = p.relative_to(root).as_posix()
+                if rel_name not in index:
+                    index[rel_name] = resolved
+        return index
+
+    @app.get("/api/traces")
+    async def list_traces() -> list[dict[str, Any]]:
         files = sorted(
-            candidates,
-            key=lambda p: p.stat().st_mtime,
+            _index_traces().items(),
+            key=lambda item: item[1].stat().st_mtime,
             reverse=True,
         )
         return [
             {
-                "name": p.name,
+                "name": rel_name,
                 "size_bytes": p.stat().st_size,
                 "modified_at": datetime.fromtimestamp(
                     p.stat().st_mtime, tz=UTC
                 ).isoformat(),
             }
-            for p in files
+            for rel_name, p in files
         ]
 
-    @app.get("/api/traces/{trace_name}/analyze")
+    @app.get("/api/traces/{trace_name:path}/analyze")
     async def inspect_trace(trace_name: str) -> dict[str, Any]:
-        if (
-            not trace_name.endswith(".jsonl")
-            or "/" in trace_name
-            or "\\" in trace_name
-            or Path(trace_name).name != trace_name
-        ):
-            raise HTTPException(
-                status_code=404, detail=f"Trace '{trace_name}' not found."
-            )
-        target: Path | None = None
-        for root in traces_roots:
-            candidate = (root / trace_name).resolve()
-            if candidate.is_relative_to(root) and candidate.is_file():
-                target = candidate
-                break
+        target = _index_traces().get(trace_name)
         if target is None:
             raise HTTPException(
                 status_code=404, detail=f"Trace '{trace_name}' not found."

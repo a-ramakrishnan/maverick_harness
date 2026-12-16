@@ -498,15 +498,42 @@ export interface EvalCheckResult {
   detail: string;
 }
 
+export interface EvalTrialResult {
+  trial: number;
+  passed: boolean;
+  score: number;
+  steps: number;
+  tool_calls: number;
+  input_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  duration_seconds: number;
+  cost_usd: number | null;
+  trace_path: string | null;
+  trace_name: string | null;
+  checks: EvalCheckResult[];
+  decisions: EvalDecisionRecord[];
+}
+
 export interface EvalCaseResult {
   case_id: string;
   kind: EvalKind;
   passed: boolean;
   score: number;
   steps: number;
+  tool_calls: number;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
+  duration_seconds: number;
+  cost_usd: number | null;
+  trace_path?: string | null;
+  trace_name?: string | null;
+  trials_total: number;
+  trials_passed: number;
+  pass_at_k: boolean;
+  pass_pow_k: boolean;
+  trials: EvalTrialResult[];
   checks: EvalCheckResult[];
   decisions: EvalDecisionRecord[];
 }
@@ -516,11 +543,14 @@ export interface EvalRunRequest {
   model_spec: string;
   concurrency: number;
   kind?: EvalKindFilter;
+  trials?: number;
 }
 
 export interface EvalReport {
   suite: string;
   model_spec: string;
+  trials?: number;
+  traces_dir?: string | null;
   results: EvalCaseResult[];
 }
 
@@ -985,9 +1015,29 @@ export const EVAL_SUITES = [
   "tasks/mcp_evals.json",
 ] as const;
 
+interface RawEvalTrial {
+  trial: number;
+  passed: boolean;
+  score: number;
+  checks: { name: string; passed: boolean; detail: string }[];
+  decisions?: EvalDecisionRecord[];
+  steps?: number;
+  tool_calls?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  duration_seconds?: number;
+  cost_usd?: number | null;
+  trace_path?: string | null;
+  trace_name?: string | null;
+  task_result?: RawSwarmTaskResult & { decisions?: EvalDecisionRecord[] };
+}
+
 interface RawEvalReport {
   suite_name: string;
   model_spec: string;
+  trials?: number;
+  traces_dir?: string | null;
   results: {
     case_id: string;
     kind?: EvalKind;
@@ -995,7 +1045,25 @@ interface RawEvalReport {
     score: number;
     checks: { name: string; passed: boolean; detail: string }[];
     decisions?: EvalDecisionRecord[];
-    task_result: RawSwarmTaskResult & { decisions?: EvalDecisionRecord[] };
+    steps?: number;
+    tool_calls?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_tokens?: number;
+    duration_seconds?: number;
+    cost_usd?: number | null;
+    trace_path?: string | null;
+    trace_name?: string | null;
+    trials_total?: number;
+    trials_passed?: number;
+    pass_at_k?: boolean;
+    pass_pow_k?: boolean;
+    trials?: RawEvalTrial[];
+    task_result: RawSwarmTaskResult & {
+      decisions?: EvalDecisionRecord[];
+      tool_calls?: string[];
+      trace_path?: string | null;
+    };
   }[];
 }
 
@@ -1019,6 +1087,14 @@ function mapCheckKind(name: string): EvalCheckKind {
   return "worker_ok";
 }
 
+function mapChecks(checks: { name: string; passed: boolean; detail: string }[]): EvalCheckResult[] {
+  return checks.map((c) => ({
+    kind: mapCheckKind(c.name),
+    passed: c.passed,
+    detail: c.detail ? `${c.name}: ${c.detail}` : c.name,
+  }));
+}
+
 export async function runEvals(
   req: EvalRunRequest,
   onResult?: (result: EvalCaseResult) => void,
@@ -1029,25 +1105,56 @@ export async function runEvals(
     model_spec: req.model_spec,
     concurrency: req.concurrency,
     ...(req.kind && req.kind !== "all" ? { kind: req.kind } : {}),
+    ...(req.trials && req.trials > 1 ? { trials: req.trials } : {}),
   });
-  const results: EvalCaseResult[] = raw.results.map((r) => ({
-    case_id: r.case_id,
-    kind: r.kind ?? "capability",
-    passed: r.passed,
-    score: r.score,
-    steps: r.task_result.requests,
-    input_tokens: r.task_result.input_tokens,
-    cache_read_tokens: r.task_result.cache_read_tokens ?? 0,
-    output_tokens: r.task_result.output_tokens,
-    checks: r.checks.map((c) => ({
-      kind: mapCheckKind(c.name),
-      passed: c.passed,
-      detail: c.detail ? `${c.name}: ${c.detail}` : c.name,
-    })),
-    decisions: r.decisions ?? r.task_result.decisions ?? [],
-  }));
+  const results: EvalCaseResult[] = raw.results.map((r) => {
+    const mappedTrials: EvalTrialResult[] = (r.trials ?? []).map((t) => ({
+      trial: t.trial,
+      passed: t.passed,
+      score: t.score,
+      steps: t.steps ?? t.task_result?.requests ?? 0,
+      tool_calls: t.tool_calls ?? 0,
+      input_tokens: t.input_tokens ?? t.task_result?.input_tokens ?? 0,
+      cache_read_tokens: t.cache_read_tokens ?? t.task_result?.cache_read_tokens ?? 0,
+      output_tokens: t.output_tokens ?? t.task_result?.output_tokens ?? 0,
+      duration_seconds: t.duration_seconds ?? t.task_result?.duration_seconds ?? 0,
+      cost_usd: t.cost_usd ?? null,
+      trace_path: t.trace_path ?? null,
+      trace_name: t.trace_name ?? null,
+      checks: mapChecks(t.checks),
+      decisions: t.decisions ?? t.task_result?.decisions ?? [],
+    }));
+    return {
+      case_id: r.case_id,
+      kind: r.kind ?? "capability",
+      passed: r.passed,
+      score: r.score,
+      steps: r.steps ?? r.task_result.requests,
+      tool_calls: r.tool_calls ?? r.task_result.tool_calls?.length ?? 0,
+      input_tokens: r.input_tokens ?? r.task_result.input_tokens,
+      cache_read_tokens: r.cache_read_tokens ?? r.task_result.cache_read_tokens ?? 0,
+      output_tokens: r.output_tokens ?? r.task_result.output_tokens,
+      duration_seconds: r.duration_seconds ?? r.task_result.duration_seconds ?? 0,
+      cost_usd: r.cost_usd ?? null,
+      trace_path: r.trace_path ?? r.task_result.trace_path ?? null,
+      trace_name: r.trace_name ?? null,
+      trials_total: r.trials_total ?? Math.max(1, mappedTrials.length),
+      trials_passed: r.trials_passed ?? (r.passed ? 1 : 0),
+      pass_at_k: r.pass_at_k ?? r.passed,
+      pass_pow_k: r.pass_pow_k ?? r.passed,
+      trials: mappedTrials,
+      checks: mapChecks(r.checks),
+      decisions: r.decisions ?? r.task_result.decisions ?? [],
+    };
+  });
   results.forEach((r) => onResult?.(r));
-  return { suite: raw.suite_name, model_spec: raw.model_spec, results };
+  return {
+    suite: raw.suite_name,
+    model_spec: raw.model_spec,
+    trials: raw.trials ?? 1,
+    traces_dir: raw.traces_dir ?? null,
+    results,
+  };
 }
 
 // ---- Traces ----
@@ -1066,8 +1173,9 @@ interface RawTraceAnalysis {
 
 export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse> {
   if (USE_MOCK_DATA) return mock.analyzeTraceFile(name);
+  const encodedPath = name.split("/").map(encodeURIComponent).join("/");
   const raw = await http<{ analysis: RawTraceAnalysis; events: HarnessEvent[] }>(
-    `/api/traces/${encodeURIComponent(name)}/analyze`,
+    `/api/traces/${encodedPath}/analyze`,
   );
   const a = raw.analysis;
   return {

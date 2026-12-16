@@ -78,6 +78,9 @@ Thumbs.db
 traces/
 jobs/
 
+# Local reference notes
+docs/openworker_sdk_review.md
+
 # Frontend (ui/)
 ui/node_modules/
 ui/.output/
