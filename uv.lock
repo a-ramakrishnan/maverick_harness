@@ -1864,7 +1864,7 @@ requires-dist = [
     { name = "harbor", extras = ["modal"], marker = "extra == 'bench'", specifier = ">=0.28.0" },
     { name = "prompt-toolkit", specifier = ">=3.0.53" },
     { name = "pydantic", specifier = ">=2.14.4" },
-    { name = "pydantic-ai-slim", extras = ["openai", "openrouter", "anthropic", "mcp", "web-fetch", "duckduckgo"], specifier = ">=2.80.0" },
+    { name = "pydantic-ai-slim", extras = ["openai", "openrouter", "anthropic", "mcp", "web-fetch", "duckduckgo"], specifier = ">=2.80.0,<2.81.0" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "uvicorn", specifier = ">=0.56.0" },

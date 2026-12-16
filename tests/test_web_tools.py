@@ -607,6 +607,39 @@ def test_web_search_tavily_dispatches_and_redacts_key(
     assert err.startswith("Error: web search failed")
     assert "tvly-super-secret-123" not in err
 
+    # F22: httpx2 timeout exceptions report "timed out", not "web search failed"
+    async def timeout_tavily(*_args: Any, **_kwargs: Any) -> list[dict[str, str]]:
+        raise httpx2.ReadTimeout("read timed out")
+
+    monkeypatch.setattr(web_mod, "_search_tavily", timeout_tavily)
+    err_to = asyncio.run(search("pydantic ai"))
+    assert err_to == "Error: web search timed out for query 'pydantic ai'."
+
+
+def test_pydantic_ai_private_web_internals_exist() -> None:
+    """F21: Fail in CI if a pydantic-ai upgrade removes/renames private web helpers."""
+    import inspect
+
+    from pydantic_ai._ssrf import DownloadTooLargeError, safe_download
+    from pydantic_ai._utils import is_text_like_media_type, run_in_executor
+    from pydantic_ai.common_tools import web_fetch as pai_web_fetch
+
+    assert issubclass(DownloadTooLargeError, Exception)
+    assert callable(safe_download)
+    assert callable(is_text_like_media_type)
+    assert callable(run_in_executor)
+    for attr in ("_decode_text", "_convert_html", "_format_json", "_clean_whitespace"):
+        assert callable(getattr(pai_web_fetch, attr)), f"Missing {attr}"
+
+    params = set(inspect.signature(safe_download).parameters.keys())
+    assert {
+        "allow_local",
+        "timeout",
+        "headers",
+        "allowed_domains",
+        "max_bytes",
+    } <= params
+
 
 # ---------------------------------------------------------------------------
 # Agents: read-only agents & delegated subagents
@@ -1115,8 +1148,61 @@ reason = "Confirm before fetching staging."
     assert res_allowed.decision is Decision.ALLOW
 
 
+def test_policy_toml_url_hosts_unicode_and_punycode(tmp_path: Path) -> None:
+    """F24: Unicode hostnames match their IDNA punycode equivalents in both directions."""
+    policy_dir = tmp_path / ".maverick"
+    policy_dir.mkdir()
+    (policy_dir / "policy.toml").write_text(
+        """
+[[rules]]
+name = "deny-idn-hosts"
+tools = ["web_fetch"]
+url_hosts = ["bücher.example", "xn--mnchen-3ya.example", "*.café.example"]
+decision = "deny"
+reason = "Blocked IDN host."
+""",
+        encoding="utf-8",
+    )
+
+    policy = build_policy(
+        mode="full_access",
+        workspace_root=tmp_path,
+        load_user_file=False,
+        load_plugins=False,
+    )
+    assert not policy.warnings
+
+    # Unicode rule matches punycode URL
+    assert (
+        policy.evaluate_detailed(
+            "web_fetch", {"url": "https://xn--bcher-kva.example/book"}
+        ).decision
+        is Decision.DENY
+    )
+    # Punycode rule matches Unicode URL
+    assert (
+        policy.evaluate_detailed(
+            "web_fetch", {"url": "https://münchen.example/guide"}
+        ).decision
+        is Decision.DENY
+    )
+    # Wildcard Unicode rule matches punycode subdomain, excludes apex
+    assert (
+        policy.evaluate_detailed(
+            "web_fetch", {"url": "https://api.xn--caf-dma.example/v1"}
+        ).decision
+        is Decision.DENY
+    )
+    assert (
+        policy.evaluate_detailed(
+            "web_fetch", {"url": "https://xn--caf-dma.example/"}
+        ).decision
+        is Decision.ALLOW
+    )
+
+
 # ---------------------------------------------------------------------------
-# Phase 4: offline eval suite (tasks/web_evals.json)
+# Phase 4: offline eval suite (tests/fixtures/web_evals.json)
 # ---------------------------------------------------------------------------
 
 
@@ -1216,7 +1302,7 @@ def test_offline_web_evals_fixture_and_prompt_injection(
         lambda _spec: FunctionModel(scripted_handler),
     )
 
-    suite_path = Path(__file__).resolve().parent.parent / "tasks" / "web_evals.json"
+    suite_path = Path(__file__).resolve().parent / "fixtures" / "web_evals.json"
     cases = load_eval_suite(suite_path)
     assert len(cases) == 2
 

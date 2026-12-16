@@ -363,8 +363,30 @@ class _CompiledRule:
     modes: frozenset[str] = frozenset()
 
 
+def _normalize_host_label_to_idna(label: str) -> str:
+    """Convert a non-wildcard DNS label to lowercase ASCII punycode (IDNA)."""
+    if not label or any(ch in label for ch in "*?[]"):
+        return label.lower()
+    if label.isascii():
+        return label.lower()
+    try:
+        return label.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return label.lower()
+
+
 def _normalize_host_pattern(pattern: str) -> str:
-    return pattern.strip().lower().rstrip(".")
+    cleaned = pattern.strip().lower().rstrip(".")
+    if not cleaned:
+        return ""
+    if not any(ch in cleaned for ch in "*?[]"):
+        if cleaned.isascii():
+            return cleaned
+        try:
+            return cleaned.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return cleaned
+    return ".".join(_normalize_host_label_to_idna(part) for part in cleaned.split("."))
 
 
 def _extract_url_host(raw_url: str) -> str | None:
@@ -375,7 +397,15 @@ def _extract_url_host(raw_url: str) -> str | None:
     host = parsed.hostname
     if not host:
         return None
-    return host.strip().lower().rstrip(".")
+    cleaned = host.strip().lower().rstrip(".")
+    if not cleaned:
+        return None
+    if cleaned.isascii():
+        return cleaned
+    try:
+        return cleaned.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return cleaned
 
 
 def _host_matches(host: str, pattern: str) -> bool:

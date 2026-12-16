@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import os
 import re
@@ -109,7 +108,7 @@ def _classify_fetch_error(url: str, exc: Exception, *, timeout: int) -> str:
     """Convert low-level SSRF / HTTP / timeout exceptions into concise model-facing messages."""
     if isinstance(exc, DownloadTooLargeError):
         return f"Error: response too large for {url}: {exc}"
-    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+    if isinstance(exc, (TimeoutError, httpx2.TimeoutException)):
         return f"Error: request timed out after {timeout}s for {url}."
     if isinstance(exc, httpx2.HTTPStatusError):
         code = exc.response.status_code if exc.response is not None else "unknown"
@@ -468,7 +467,7 @@ def make_web_search_tool(
                 )
             else:
                 items = await _search_duckduckgo(cleaned, clamped)
-        except TimeoutError:
+        except (TimeoutError, httpx2.TimeoutException):
             return f"Error: web search timed out for query '{cleaned}'."
         except httpx2.HTTPStatusError as exc:
             code = exc.response.status_code if exc.response is not None else "unknown"
