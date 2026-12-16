@@ -141,15 +141,29 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
     (
+        re.compile(
+            r"(?i)\b(Proxy-Authorization|Authorization)\s*:\s*(Bearer|Basic|Token|Digest|ApiKey)\s+[^\s'\"`,;]+"
+        ),
+        r"\1: \2 [REDACTED]",
+    ),
+    (
         re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}"),
         r"\1 [REDACTED]",
     ),
     (
-        re.compile(
-            r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|password)\s*([:=])\s*['\"]?[^\s'\",;]{8,}['\"]?"
-        ),
-        r"\1\2[REDACTED]",
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@'\"`<>]*):([^/\s@'\"`<>]+)@"),
+        r"\1\2:[REDACTED]@",
     ),
+)
+
+_QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z_][A-Za-z0-9_.-]*)(=)([^&#\s'\"`<>)]+)")
+
+_ENV_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])([A-Za-z_][A-Za-z0-9_-]*)(\s*=\s*)(?:"([^"\n]+)"|'([^'\n]+)'|([^\s'"`,;&|<>()]+))"""
+)
+
+_COLON_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]*)\1(\s*:\s*)(?:"([^"\n]+)"|'([^'\n]+)'|(\[(?:[^\[\]"\n]|"[^"\n]*")*\])|([^\s'"`,;&|<>()]+))"""
 )
 
 
@@ -185,15 +199,20 @@ _SECRET_KEY_EXACT: frozenset[str] = frozenset(
         "apikey",
         "api_key",
         "access_key",
+        "accesskey",
         "secret_key",
+        "secretkey",
         "private_key",
+        "privatekey",
         "client_secret",
+        "clientsecret",
         "signing_secret",
         "shared_secret",
         "encryption_key",
         "authorization",
         "proxy_authorization",
         "cookie",
+        "cookies",
         "set_cookie",
         "credential",
         "credentials",
@@ -202,20 +221,37 @@ _SECRET_KEY_EXACT: frozenset[str] = frozenset(
     }
 )
 
-_SECRET_KEY_SUFFIXES: tuple[str, ...] = (
-    "_password",
-    "_passwd",
-    "_passphrase",
-    "_secret",
-    "_token",
+# Suffixes requiring an underscore separator (avoids false positives like OLDPWD).
+_SECRET_KEY_UNDERSCORE_SUFFIXES: tuple[str, ...] = (
+    "_pwd",
+    "_pw",
     "_api_key",
-    "_apikey",
     "_private_key",
     "_secret_key",
     "_access_key",
+    "_signing_key",
+    "_encryption_key",
     "_credential",
     "_credentials",
     "_cookie",
+    "_cookies",
+    "_authorization",
+)
+
+# Suffixes matched with or without a separator (e.g. PGPASSWORD, DB_PASSWORD, AUTHTOKEN).
+_SECRET_KEY_BARE_SUFFIXES: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "secrets",
+    "token",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "signingkey",
+    "encryptionkey",
 )
 
 
@@ -231,21 +267,107 @@ def _is_secret_key(key: str) -> bool:
         return False
     if norm in _SECRET_KEY_EXACT:
         return True
-    return norm.endswith(_SECRET_KEY_SUFFIXES)
+    return norm.endswith(_SECRET_KEY_UNDERSCORE_SUFFIXES) or norm.endswith(
+        _SECRET_KEY_BARE_SUFFIXES
+    )
+
+
+def _redact_secret_value(value: Any) -> Any:
+    """Redact all non-empty string leaves inside a value stored under a secret key."""
+    if isinstance(value, str):
+        return "[REDACTED]" if value else value
+    if isinstance(value, list):
+        return [_redact_secret_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_secret_value(item) for item in value)
+    if isinstance(value, dict):
+        return {k: _redact_secret_value(v) for k, v in value.items()}
+    return value
+
+
+def _redact_query_param_match(m: re.Match[str]) -> str:
+    prefix, key, eq, val = m.group(1), m.group(2), m.group(3), m.group(4)
+    if not _is_secret_key(key) or val == "[REDACTED]":
+        return m.group(0)
+    return f"{prefix}{key}{eq}[REDACTED]"
+
+
+def _redact_env_assign_match(m: re.Match[str]) -> str:
+    key, sep = m.group(1), m.group(2)
+    dq_val, sq_val, bare_val = m.group(3), m.group(4), m.group(5)
+    if not _is_secret_key(key):
+        return m.group(0)
+    if dq_val is not None:
+        return m.group(0) if dq_val == "[REDACTED]" else f'{key}{sep}"[REDACTED]"'
+    if sq_val is not None:
+        return m.group(0) if sq_val == "[REDACTED]" else f"{key}{sep}'[REDACTED]'"
+    if bare_val is not None and bare_val.startswith("[REDACTED]"):
+        return m.group(0)
+    return f"{key}{sep}[REDACTED]"
+
+
+def _redact_colon_assign_match(m: re.Match[str]) -> str:
+    quote, key, sep = m.group(1), m.group(2), m.group(3)
+    dq_val, sq_val, list_val, bare_val = (
+        m.group(4),
+        m.group(5),
+        m.group(6),
+        m.group(7),
+    )
+    if not _is_secret_key(key):
+        return m.group(0)
+    if dq_val is not None:
+        return (
+            m.group(0)
+            if dq_val == "[REDACTED]"
+            else f'{quote}{key}{quote}{sep}"[REDACTED]"'
+        )
+    if sq_val is not None:
+        return (
+            m.group(0)
+            if sq_val == "[REDACTED]"
+            else f"{quote}{key}{quote}{sep}'[REDACTED]'"
+        )
+    if list_val is not None:
+        if list_val == "[REDACTED]":
+            return m.group(0)
+        try:
+            parsed = json.loads(list_val)
+        except (ValueError, TypeError):
+            return f"{quote}{key}{quote}{sep}[REDACTED]"
+        if isinstance(parsed, list):
+            return f"{quote}{key}{quote}{sep}{json.dumps(_redact_secret_value(parsed), ensure_ascii=False)}"
+        return f"{quote}{key}{quote}{sep}[REDACTED]"
+    if bare_val is not None:
+        if bare_val.startswith("[REDACTED]"):
+            return m.group(0)
+        if bare_val.lower() in {
+            "bearer",
+            "basic",
+            "token",
+            "digest",
+            "apikey",
+        } and m.string[m.end() :].lstrip().startswith("[REDACTED]"):
+            return m.group(0)
+    return f"{quote}{key}{quote}{sep}[REDACTED]"
 
 
 def redact_secrets(text: str) -> str:
-    """Redact common API keys, Bearer tokens, and secret assignments from trace text."""
+    """Redact common API keys, Bearer/Basic tokens, URL credentials, query secrets, and key assignments."""
     out = text
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
+    out = _QUERY_PARAM_RE.sub(_redact_query_param_match, out)
+    out = _ENV_ASSIGN_RE.sub(_redact_env_assign_match, out)
+    out = _COLON_ASSIGN_RE.sub(_redact_colon_assign_match, out)
     return out
 
 
 def redact_structure(value: Any) -> Any:
     """Recursively redact secrets in dicts, lists, and JSON-encoded strings.
 
-    Hides non-empty string values under secret-like keys (``password``, ``token``,
+    Hides non-empty string values (including inside lists/nested objects) under
+    secret-like keys (``password``, ``PGPASSWORD``, ``MYSQL_PWD``, ``token``,
     ``api_key``, ``secret``, ``authorization``, ``cookie``, ``private_key``,
     ``client_secret``, etc.) at any nesting depth while leaving numeric values
     such as ``max_tokens: 4096`` untouched, and applies ``redact_secrets`` to all
@@ -269,8 +391,8 @@ def redact_structure(value: Any) -> Any:
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         for k, v in value.items():
-            if isinstance(v, str) and _is_secret_key(str(k)):
-                out[k] = "[REDACTED]" if v else v
+            if _is_secret_key(str(k)):
+                out[k] = _redact_secret_value(v)
             else:
                 out[k] = redact_structure(v)
         return out

@@ -28,7 +28,7 @@ from rich.console import Console
 from maverick_harness.acp.server import MelAcpAgent
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.delegate import build_agent_from_spec
-from maverick_harness.context.compaction import redact_structure
+from maverick_harness.context.compaction import redact_secrets, redact_structure
 from maverick_harness.harness.events import (
     PermissionDecision,
     ToolCallStarted,
@@ -173,6 +173,86 @@ def test_redact_structure_hides_secret_keys_and_preserves_numbers() -> None:
     assert parsed_args["max_tokens"] == 4096
     assert parsed_args["input_tokens"] == 512
     assert parsed_args["safe"] == "hello"
+
+
+def test_f29_redaction_gaps_keys_lists_shell_urls_and_query_params() -> None:
+    sample = {
+        "PGPASSWORD": "pg-secret",
+        "MYSQL_PWD": "my-sql-secret",
+        "APISECRET": "no-sep-secret",
+        "AUTHTOKEN": "no-sep-token",
+        "OLDPWD": "/tmp/previous-dir",
+        "secret": ["a", "b"],
+        "credentials": {"primary": "cred-1", "backup": ["cred-2", "cred-3"]},
+        "json_list": json.dumps({"secret": ["x", "y"], "PGPASSWORD": "pw1"}),
+        "cmd_pg": "PGPASSWORD=hunter2 psql -h prod -U admin",
+        "cmd_mysql": "MYSQL_PWD='my pass' mysql -u root",
+        "cmd_url": "curl https://user:pass@host.example/api?token=tok99&page=2",
+        "cmd_pg_url": "psql postgres://admin:dbpass@db.internal:5432/app",
+        "cmd_redis_url": "redis-cli -u redis://:redissecret@127.0.0.1:6379/0",
+        "cmd_query": "curl 'https://api.example.com/v1?foo=1&access_token=t1&api_key=k1&max_tokens=100#top'",
+        "cmd_basic": "curl -H 'Authorization: Basic dXNlcjpwYXNz' https://example.com:8443/users/alice@example.com",
+        "cmd_json": """curl -d '{"secret": ["s1", "s2"], "password": "pw2"}' https://example.com""",
+    }
+
+    redacted = redact_structure(sample)
+
+    # Keys without separators + MYSQL_PWD; OLDPWD stays intact
+    assert redacted["PGPASSWORD"] == "[REDACTED]"
+    assert redacted["MYSQL_PWD"] == "[REDACTED]"
+    assert redacted["APISECRET"] == "[REDACTED]"
+    assert redacted["AUTHTOKEN"] == "[REDACTED]"
+    assert redacted["OLDPWD"] == "/tmp/previous-dir"
+
+    # Lists & nested structures under secret keys
+    assert redacted["secret"] == ["[REDACTED]", "[REDACTED]"]
+    assert redacted["credentials"] == {
+        "primary": "[REDACTED]",
+        "backup": ["[REDACTED]", "[REDACTED]"],
+    }
+    assert json.loads(redacted["json_list"]) == {
+        "secret": ["[REDACTED]", "[REDACTED]"],
+        "PGPASSWORD": "[REDACTED]",
+    }
+
+    # Plain-string shell env assignments
+    assert redacted["cmd_pg"] == "PGPASSWORD=[REDACTED] psql -h prod -U admin"
+    assert redacted["cmd_mysql"] == "MYSQL_PWD='[REDACTED]' mysql -u root"
+
+    # URLs with passwords and query params
+    assert (
+        redacted["cmd_url"]
+        == "curl https://user:[REDACTED]@host.example/api?token=[REDACTED]&page=2"
+    )
+    assert (
+        redacted["cmd_pg_url"]
+        == "psql postgres://admin:[REDACTED]@db.internal:5432/app"
+    )
+    assert (
+        redacted["cmd_redis_url"] == "redis-cli -u redis://:[REDACTED]@127.0.0.1:6379/0"
+    )
+    assert (
+        redacted["cmd_query"]
+        == "curl 'https://api.example.com/v1?foo=1&access_token=[REDACTED]&api_key=[REDACTED]&max_tokens=100#top'"
+    )
+
+    # Basic auth header redacted; port + email-in-path URL untouched
+    assert (
+        redacted["cmd_basic"]
+        == "curl -H 'Authorization: Basic [REDACTED]' https://example.com:8443/users/alice@example.com"
+    )
+
+    # Embedded JSON in shell string
+    assert "s1" not in redacted["cmd_json"]
+    assert "s2" not in redacted["cmd_json"]
+    assert "pw2" not in redacted["cmd_json"]
+    assert "[REDACTED]" in redacted["cmd_json"]
+
+    # Idempotency check
+    assert redact_structure(redacted) == redacted
+    for v in redacted.values():
+        if isinstance(v, str):
+            assert redact_secrets(v) == v
 
 
 # ---------------------------------------------------------------------------
