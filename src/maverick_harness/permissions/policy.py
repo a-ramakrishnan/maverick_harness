@@ -224,7 +224,10 @@ def check_hard_floor(
 # Defense-in-depth denylist only. Pattern matching cannot stop every dangerous
 # shell command; real protection comes from interactive approvals and Docker.
 ALWAYS_DENY_BASH_PATTERNS = [
-    (re.compile(r"\b(mkfs|dd\s+if=|shutdown|reboot)\b"), "destructive system command"),
+    (
+        re.compile(r"\b(?:mkfs|shutdown|reboot)\b|\bdd\s+if="),
+        "destructive system command",
+    ),
     (re.compile(r":\(\)\s*\{\s*:\|:&\s*\};:"), "fork bomb"),
 ]
 

@@ -453,8 +453,30 @@ export interface SwarmReport {
 }
 
 // ---- Evals ----
+export type EvalKind = "capability" | "regression";
+export type EvalKindFilter = "all" | EvalKind;
+
 export type EvalCheckKind =
-  "worker_ok" | "must_contain" | "must_not_contain" | "regex" | "file_exists" | "verify_command";
+  | "worker_ok"
+  | "must_contain"
+  | "must_not_contain"
+  | "regex"
+  | "file_exists"
+  | "verify_command"
+  | "min_compactions"
+  | "must_call_tool"
+  | "must_not_call_tool"
+  | "decision"
+  | "must_not_ask";
+
+export interface EvalDecisionRecord {
+  tool_name: string;
+  outcome: PermissionOutcome;
+  source: string;
+  risk_class: string;
+  decided_by: string;
+  reason: string;
+}
 
 export interface EvalCheckSpec {
   kind: EvalCheckKind;
@@ -463,6 +485,7 @@ export interface EvalCheckSpec {
 
 export interface EvalCase {
   id: string;
+  kind?: EvalKind;
   agent_name: AgentName;
   prompt: string;
   model_spec?: string;
@@ -477,6 +500,7 @@ export interface EvalCheckResult {
 
 export interface EvalCaseResult {
   case_id: string;
+  kind: EvalKind;
   passed: boolean;
   score: number;
   steps: number;
@@ -484,12 +508,14 @@ export interface EvalCaseResult {
   cache_read_tokens: number;
   output_tokens: number;
   checks: EvalCheckResult[];
+  decisions: EvalDecisionRecord[];
 }
 
 export interface EvalRunRequest {
   suite: string;
   model_spec: string;
   concurrency: number;
+  kind?: EvalKindFilter;
 }
 
 export interface EvalReport {
@@ -953,17 +979,23 @@ export async function runSwarm(
 }
 
 // ---- Evals ----
-export const EVAL_SUITES = ["tasks/maverick_evals.json"] as const;
+export const EVAL_SUITES = [
+  "tasks/maverick_evals.json",
+  "tasks/permission_evals.json",
+  "tasks/mcp_evals.json",
+] as const;
 
 interface RawEvalReport {
   suite_name: string;
   model_spec: string;
   results: {
     case_id: string;
+    kind?: EvalKind;
     passed: boolean;
     score: number;
     checks: { name: string; passed: boolean; detail: string }[];
-    task_result: RawSwarmTaskResult;
+    decisions?: EvalDecisionRecord[];
+    task_result: RawSwarmTaskResult & { decisions?: EvalDecisionRecord[] };
   }[];
 }
 
@@ -975,7 +1007,12 @@ function mapCheckKind(name: string): EvalCheckKind {
     prefix === "must_not_contain" ||
     prefix === "regex" ||
     prefix === "file_exists" ||
-    prefix === "verify_command"
+    prefix === "verify_command" ||
+    prefix === "min_compactions" ||
+    prefix === "must_call_tool" ||
+    prefix === "must_not_call_tool" ||
+    prefix === "decision" ||
+    prefix === "must_not_ask"
   ) {
     return prefix;
   }
@@ -991,9 +1028,11 @@ export async function runEvals(
     eval_file: req.suite,
     model_spec: req.model_spec,
     concurrency: req.concurrency,
+    ...(req.kind && req.kind !== "all" ? { kind: req.kind } : {}),
   });
   const results: EvalCaseResult[] = raw.results.map((r) => ({
     case_id: r.case_id,
+    kind: r.kind ?? "capability",
     passed: r.passed,
     score: r.score,
     steps: r.task_result.requests,
@@ -1003,8 +1042,9 @@ export async function runEvals(
     checks: r.checks.map((c) => ({
       kind: mapCheckKind(c.name),
       passed: c.passed,
-      detail: c.detail || c.name,
+      detail: c.detail ? `${c.name}: ${c.detail}` : c.name,
     })),
+    decisions: r.decisions ?? r.task_result.decisions ?? [],
   }));
   results.forEach((r) => onResult?.(r));
   return { suite: raw.suite_name, model_spec: raw.model_spec, results };

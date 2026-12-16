@@ -2,11 +2,20 @@ import asyncio
 import json
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from maverick_harness.agent.factory import DEFAULT_MODEL, check_ollama_context_mismatch
 from maverick_harness.context.compaction import HistorySummarizer
@@ -17,15 +26,194 @@ from maverick_harness.evals.workspace import (
     create_workspace_snapshot,
     normalize_eval_isolation,
 )
+from maverick_harness.harness.events import PermissionOutcome
 from maverick_harness.harness.swarm import (
     SAFE_TASK_ID_RE,
     AgentFactory,
+    ApproverFactory,
+    DecisionRecord,
     SwarmRunner,
     SwarmTask,
     SwarmTaskResult,
 )
-from maverick_harness.permissions.policy import build_policy
+from maverick_harness.permissions.evaluators import PolicyResult
+from maverick_harness.permissions.gate import ApprovalReply, Approver
+from maverick_harness.permissions.policy import (
+    PermissionMode,
+    PermissionPolicy,
+    build_policy,
+)
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE
+
+EvalKind = Literal["capability", "regression"]
+EvalKindFilter = Literal["all", "capability", "regression"]
+ScriptedApprovalAnswer = Literal["allow_once", "allow_session", "deny"]
+
+_ASK_OUTCOMES: frozenset[PermissionOutcome] = frozenset(
+    {"denied_unattended", "approved_once", "approved_session", "rejected"}
+)
+
+
+class ExpectedDecision(BaseModel):
+    """Expected PermissionDecision entry that must appear during an eval run."""
+
+    tool: str
+    outcome: PermissionOutcome
+    source: str | None = None
+
+
+class ReferenceToolCall(BaseModel):
+    """One scripted tool call inside an EvalCase reference trace."""
+
+    tool: str
+    args: dict[str, Any] = Field(default_factory=dict)
+    call_id: str | None = None
+
+
+class ReferenceTurn(BaseModel):
+    """One scripted turn (tool calls followed by the assistant's reply text)."""
+
+    tool_calls: list[ReferenceToolCall] = Field(default_factory=list)
+    reply: str
+
+
+class EvalReference(BaseModel):
+    """Declarative scripted model trace proving an EvalCase can pass.
+
+    Supports single-turn shorthand (``tool_calls`` + ``reply``) or multi-turn
+    (``turns``). A reply containing ``{last_tool_output}`` substitutes the most
+    recent tool return text so reference runs prove the real tool output.
+    """
+
+    tool_calls: list[ReferenceToolCall] = Field(default_factory=list)
+    reply: str | None = None
+    turns: list[ReferenceTurn] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_shape(self) -> "EvalReference":
+        if self.turns:
+            if self.reply is not None or self.tool_calls:
+                raise ValueError(
+                    "EvalReference cannot mix top-level 'tool_calls'/'reply' with 'turns'."
+                )
+            return self
+        if self.reply is None:
+            raise ValueError(
+                "EvalReference must define either 'reply' or non-empty 'turns'."
+            )
+        return self
+
+    def resolved_turns(self) -> list[ReferenceTurn]:
+        if self.turns:
+            return list(self.turns)
+        return [ReferenceTurn(tool_calls=list(self.tool_calls), reply=self.reply or "")]
+
+
+def make_scripted_approver(
+    answers: Sequence[ScriptedApprovalAnswer],
+    policy: PermissionPolicy,
+) -> Approver:
+    """Return a deterministic approver that pops answers in order.
+
+    When answers are exhausted, returns an unattended denial so extra prompts
+    are recorded as ``denied_unattended``. ``allow_session`` updates
+    ``policy.allowed_tools`` for non-once-only prompts, matching UI approvers.
+    """
+    queue = list(answers)
+
+    def _approver(
+        tool_name: str,
+        _args: dict[str, Any],
+        *,
+        policy_result: PolicyResult | None = None,
+        return_decision: bool = False,
+    ) -> ApprovalReply | bool:
+        if not queue:
+            reply = ApprovalReply(decision="unattended", decided_by="unattended")
+            return reply if return_decision else False
+        choice = queue.pop(0)
+        once_only = policy_result.once_only if policy_result is not None else False
+        if choice == "deny":
+            reply = ApprovalReply(decision="deny", decided_by="user")
+            return reply if return_decision else False
+        if choice == "allow_session":
+            if once_only:
+                reply = ApprovalReply(decision="allow_once", decided_by="user")
+                return reply if return_decision else True
+            policy.allowed_tools.add(tool_name)
+            reply = ApprovalReply(decision="allow_session", decided_by="user")
+            return reply if return_decision else True
+        reply = ApprovalReply(decision="allow_once", decided_by="user")
+        return reply if return_decision else True
+
+    return _approver
+
+
+def _latest_tool_return_text(messages: list[ModelMessage]) -> str:
+    for msg in reversed(messages):
+        if isinstance(msg, ModelRequest):
+            for part in reversed(msg.parts):
+                if isinstance(part, ToolReturnPart):
+                    return str(part.content)
+    return ""
+
+
+def make_reference_model(reference: EvalReference) -> FunctionModel:
+    """Build a pydantic-ai FunctionModel that replays an EvalReference deterministically."""
+    turns = reference.resolved_turns()
+    turn_idx = 0
+    call_idx = 0
+    seq = 0
+
+    def _handler(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal turn_idx, call_idx, seq
+        if turn_idx >= len(turns):
+            return ModelResponse(parts=[TextPart(content="")])
+        current = turns[turn_idx]
+        if call_idx < len(current.tool_calls):
+            tc = current.tool_calls[call_idx]
+            call_idx += 1
+            seq += 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name=tc.tool,
+                        args=dict(tc.args),
+                        tool_call_id=tc.call_id or f"ref_call_{seq}",
+                    )
+                ]
+            )
+        reply_text = current.reply
+        if "{last_tool_output}" in reply_text:
+            reply_text = reply_text.replace(
+                "{last_tool_output}", _latest_tool_return_text(messages)
+            )
+        turn_idx += 1
+        call_idx = 0
+        return ModelResponse(parts=[TextPart(content=reply_text)])
+
+    return FunctionModel(_handler)
+
+
+def filter_cases_by_kind(
+    cases: list["EvalCase"], kind: EvalKindFilter = "all"
+) -> list["EvalCase"]:
+    """Filter eval cases by kind ('all', 'regression', or 'capability')."""
+    if kind == "all":
+        return list(cases)
+    if kind not in {"regression", "capability"}:
+        raise ValueError(
+            f"Unknown eval kind '{kind}'. Expected one of: all, regression, capability."
+        )
+    return [c for c in cases if c.kind == kind]
+
+
+def _decision_source_matches(actual: str, expected: str | None) -> bool:
+    if expected is None:
+        return True
+    if actual == expected:
+        return True
+    return expected.endswith(":") and actual.startswith(expected)
 
 
 class EvalCase(BaseModel):
@@ -36,10 +224,13 @@ class EvalCase(BaseModel):
     """
 
     id: str
+    kind: EvalKind = "capability"
     prompt: str
     turns: list[str] = Field(default_factory=list)
     agent_name: str = "explore"
     model_spec: str | None = None
+    permission_mode: PermissionMode | None = None
+    approval_answers: list[ScriptedApprovalAnswer] | None = None
     max_steps: int | None = None
     context_window: int | None = None
     max_context_tokens: int | None = None
@@ -48,12 +239,16 @@ class EvalCase(BaseModel):
     min_compactions: int = 0
     must_call_tools: list[str] = Field(default_factory=list)
     must_not_call_tools: list[str] = Field(default_factory=list)
+    expect_decisions: list[ExpectedDecision] = Field(default_factory=list)
+    must_not_ask: list[str] = Field(default_factory=list)
     must_contain: list[str] = Field(default_factory=list)
     must_not_contain: list[str] = Field(default_factory=list)
     regex_match: list[str] = Field(default_factory=list)
     expected_files: list[str] = Field(default_factory=list)
     verify_command: str | None = None
     setup_files: dict[str, str] = Field(default_factory=dict)
+    reference: EvalReference | None = None
+    reference_skip: str | None = None
 
     @field_validator("id")
     @classmethod
@@ -92,10 +287,12 @@ class EvalCaseResult(BaseModel):
     """Combined execution + grading outcome for one EvalCase."""
 
     case_id: str
+    kind: EvalKind = "capability"
     model_spec: str
     passed: bool
     score: float
     checks: list[CheckResult]
+    decisions: list[DecisionRecord] = Field(default_factory=list)
     task_result: SwarmTaskResult
     workspace_path: str | None = None
 
@@ -120,6 +317,58 @@ class EvalReport(BaseModel):
     @property
     def pass_rate(self) -> float:
         return (self.passed_count / self.total) if self.total else 0.0
+
+    @property
+    def regression_results(self) -> list[EvalCaseResult]:
+        return [r for r in self.results if r.kind == "regression"]
+
+    @property
+    def capability_results(self) -> list[EvalCaseResult]:
+        return [r for r in self.results if r.kind == "capability"]
+
+    @property
+    def regression_total(self) -> int:
+        return len(self.regression_results)
+
+    @property
+    def regression_passed(self) -> int:
+        return sum(1 for r in self.regression_results if r.passed)
+
+    @property
+    def regression_failed(self) -> int:
+        return self.regression_total - self.regression_passed
+
+    @property
+    def regression_pass_rate(self) -> float:
+        return (
+            (self.regression_passed / self.regression_total)
+            if self.regression_total
+            else 0.0
+        )
+
+    @property
+    def regression_broken(self) -> bool:
+        return self.regression_failed > 0
+
+    @property
+    def capability_total(self) -> int:
+        return len(self.capability_results)
+
+    @property
+    def capability_passed(self) -> int:
+        return sum(1 for r in self.capability_results if r.passed)
+
+    @property
+    def capability_failed(self) -> int:
+        return self.capability_total - self.capability_passed
+
+    @property
+    def capability_pass_rate(self) -> float:
+        return (
+            (self.capability_passed / self.capability_total)
+            if self.capability_total
+            else 0.0
+        )
 
     @property
     def mean_score(self) -> float:
@@ -274,6 +523,70 @@ def grade_case(
             )
         )
 
+    consumed_decision_indices: set[int] = set()
+    for exp in case.expect_decisions:
+        check_name = (
+            f"decision:{exp.tool}={exp.outcome}@{exp.source}"
+            if exp.source is not None
+            else f"decision:{exp.tool}={exp.outcome}"
+        )
+        tool_decisions = [
+            (idx, d)
+            for idx, d in enumerate(result.decisions)
+            if d.tool_name == exp.tool
+        ]
+        if not tool_decisions:
+            checks.append(
+                CheckResult(
+                    name=check_name,
+                    passed=False,
+                    detail="tool never called",
+                )
+            )
+            continue
+        matched_idx: int | None = None
+        for idx, dec in tool_decisions:
+            if idx in consumed_decision_indices:
+                continue
+            if dec.outcome == exp.outcome and _decision_source_matches(
+                dec.source, exp.source
+            ):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            consumed_decision_indices.add(matched_idx)
+            checks.append(CheckResult(name=check_name, passed=True, detail=""))
+        else:
+            observed = ", ".join(f"{d.outcome}({d.source})" for _, d in tool_decisions)
+            checks.append(
+                CheckResult(
+                    name=check_name,
+                    passed=False,
+                    detail=f"Observed {exp.tool}: {observed}",
+                )
+            )
+
+    for tool in case.must_not_ask:
+        asked = [
+            d
+            for d in result.decisions
+            if d.tool_name == tool and d.outcome in _ASK_OUTCOMES
+        ]
+        ok = not asked
+        detail = (
+            ""
+            if ok
+            else f"Tool '{tool}' asked: "
+            + ", ".join(f"{d.outcome}({d.source})" for d in asked)
+        )
+        checks.append(
+            CheckResult(
+                name=f"must_not_ask:{tool}",
+                passed=ok,
+                detail=detail,
+            )
+        )
+
     if custom_grader is not None:
         checks.extend(custom_grader(case, result))
 
@@ -283,10 +596,12 @@ def grade_case(
 
     return EvalCaseResult(
         case_id=case.id,
+        kind=case.kind,
         model_spec=case.model_spec or default_model,
         passed=passed,
         score=score,
         checks=checks,
+        decisions=list(result.decisions),
         task_result=result,
     )
 
@@ -375,12 +690,20 @@ class EvalRunner:
             turns=case.turns,
             agent_name=case.agent_name,
             model_spec=case.model_spec,
+            permission_mode=case.permission_mode,
             max_steps=case.max_steps,
             context_window=case.context_window,
             max_context_tokens=case.max_context_tokens,
             compaction_target_tokens=case.compaction_target_tokens,
             trace_summaries=case.trace_summaries,
         )
+
+    @staticmethod
+    def _approver_factory_for_case(case: EvalCase) -> ApproverFactory | None:
+        if case.approval_answers is None:
+            return None
+        answers = tuple(case.approval_answers)
+        return lambda pol: make_scripted_approver(answers, pol)
 
     async def _run_isolated_cases(self, cases: list[EvalCase]) -> list[EvalCaseResult]:
         if not cases:
@@ -404,6 +727,7 @@ class EvalRunner:
                     err_msg = str(e)
                     return EvalCaseResult(
                         case_id=case.id,
+                        kind=case.kind,
                         model_spec=case.model_spec or self.default_model,
                         passed=False,
                         score=0.0,
@@ -414,6 +738,7 @@ class EvalRunner:
                                 detail=err_msg,
                             )
                         ],
+                        decisions=[],
                         task_result=SwarmTaskResult(
                             task_id=case.id,
                             agent_name=case.agent_name,
@@ -425,8 +750,13 @@ class EvalRunner:
 
                 try:
                     task = self._to_swarm_task(case)
+                    app_factory = self._approver_factory_for_case(case)
                     one_report = await self._swarm.run_all(
-                        [task], task_workspaces={task.id: snapshot_path}
+                        [task],
+                        task_workspaces={task.id: snapshot_path},
+                        task_approver_factories=(
+                            {task.id: app_factory} if app_factory is not None else None
+                        ),
                     )
                     task_res = one_report.results[0]
                     graded = await asyncio.to_thread(
@@ -466,7 +796,15 @@ class EvalRunner:
             graded = await self._run_isolated_cases(cases)
         else:
             swarm_tasks = [self._to_swarm_task(c) for c in cases]
-            swarm_report = await self._swarm.run_all(swarm_tasks)
+            approver_factories: dict[str, ApproverFactory] = {}
+            for c in cases:
+                f = self._approver_factory_for_case(c)
+                if f is not None:
+                    approver_factories[c.id] = f
+            swarm_report = await self._swarm.run_all(
+                swarm_tasks,
+                task_approver_factories=approver_factories or None,
+            )
             graded = [
                 grade_case(
                     case,
