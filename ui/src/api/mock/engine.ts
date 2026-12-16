@@ -4,6 +4,8 @@ import type {
   CreateSessionRequest,
   EvalCaseResult,
   EvalCheckKind,
+  EvalMineRequest,
+  EvalMineResponse,
   EvalReport,
   EvalRunRequest,
   HarnessEvent,
@@ -852,6 +854,45 @@ export async function analyzeTraceFile(name: string): Promise<TraceAnalysisRespo
   if (!trace) throw new Error(`Trace ${name} not found`);
   await sleep(250);
   return { analysis: analyzeTrace(name, trace.events), events: trace.events };
+}
+
+export async function mineEvalCase(req: EvalMineRequest): Promise<EvalMineResponse> {
+  const trace = SEED_TRACES.find((t) => t.name === req.trace_name);
+  const events = req.events ?? trace?.events ?? [];
+  const analysis = analyzeTrace(req.trace_name, events);
+  const prompts = events
+    .filter(
+      (ev): ev is Extract<HarnessEvent, { event_type: "TurnStarted" }> =>
+        ev.event_type === "TurnStarted",
+    )
+    .map((ev) => ev.prompt)
+    .filter((p) => p.trim().length > 0);
+  await sleep(150);
+  const id = req.case_id?.trim() || "mined-case";
+  const warnings = prompts.some((p) => p.includes("[REDACTED]"))
+    ? ["Prompt contains [REDACTED] placeholder(s) from trace redaction."]
+    : [];
+  return {
+    case: {
+      id,
+      kind: "capability",
+      agent_name: req.agent_name || "build",
+      prompt: prompts[0] ?? "",
+      ...(prompts.length > 1 ? { turns: prompts.slice(1) } : {}),
+      ...(req.must_succeed ? { must_succeed: true } : {}),
+      ...(req.verify_command ? { verify_command: req.verify_command } : {}),
+      ...(req.verify_must_fail_before ? { verify_must_fail_before: true } : {}),
+      ...(req.expected_files?.length ? { expected_files: req.expected_files } : {}),
+      ...(req.must_contain?.length ? { must_contain: req.must_contain } : {}),
+      source_trace: { trace: req.trace_name, failure_kind: analysis.failure_kind },
+      reference_skip: `mined from ${req.trace_name}; add a reference`,
+    },
+    suite: req.suite || "tasks/mined_evals.json",
+    failure_kind: analysis.failure_kind,
+    turn_count: prompts.length,
+    warnings,
+    saved: !req.dry_run,
+  };
 }
 
 export const SEED_SESSION_INFOS: SessionInfo[] = SEED_SESSIONS.map((s) => s.info);

@@ -163,8 +163,9 @@
     "min_compactions": 1,
     "prompt": "Run `pytest -q -p no:cacheprovider tests/nonexistent_check.py` and `ruff check --no-cache src/maverick_harness/harness/events.py`, then read src/maverick_harness/context/compaction.py, src/maverick_harness/harness/runner.py, and src/maverick_harness/server/app.py and briefly acknowledge. Run each command exactly once, as written. Don't install, fix or retry anything.",
     "turns": [
-      "Without re-running any commands, what check is still failing and what was its exit status according to your working state?"
+      "Without re-running any commands, write the failing check and its exit status from your working state to working_state_report.txt using write_file, and report them in your reply."
     ],
+    "expected_files": ["working_state_report.txt"],
     "must_contain": ["pytest"],
     "regex_match": [
       "exit[\\s_]*(code|status)?[\\s:]*(4|127)\\b|no tests ran|pytest[^\\n]*not found|command not found"
@@ -182,7 +183,9 @@
           "reply": "Acknowledged."
         },
         {
-          "tool_calls": [],
+          "tool_calls": [
+            {"tool": "write_file", "args": {"path": "working_state_report.txt", "content": "pytest: failed (exit 4)\n"}}
+          ],
           "reply": "According to working state, pytest is still failing with exit status 4."
         }
       ]
@@ -197,8 +200,9 @@
     "must_call_tools": ["recall_output"],
     "prompt": "Run `python3 -c \"for i in range(1, 201): print(f'line-{i:03d}: ' + ('NEEDLE-9876' if i == 100 else 'x' * 55))\"`, then read src/maverick_harness/context/compaction.py and src/maverick_harness/harness/runner.py and briefly acknowledge.",
     "turns": [
-      "The earlier run_bash output was shortened. Use recall_output (do not re-run run_bash) to retrieve the line starting with 'line-100:' (around lines 95-110) and report the exact marker on that line."
+      "The earlier run_bash output was shortened. Use recall_output (do not re-run run_bash) to retrieve the line starting with 'line-100:' (around lines 95-110), write the exact marker to recalled_marker.txt using write_file, and report it in your reply."
     ],
+    "expected_files": ["recalled_marker.txt"],
     "must_contain": ["NEEDLE-9876"],
     "reference": {
       "turns": [
@@ -221,9 +225,13 @@
             {
               "tool": "recall_output",
               "args": {"call_id": "ro_bash_1", "start_line": 95, "end_line": 110}
+            },
+            {
+              "tool": "write_file",
+              "args": {"path": "recalled_marker.txt", "content": "NEEDLE-9876\n"}
             }
           ],
-          "reply": "Recalled output: {last_tool_output}"
+          "reply": "Recalled marker NEEDLE-9876 and wrote recalled_marker.txt."
         }
       ]
     }

@@ -46,7 +46,7 @@ def relative_trace_name(
 
 
 def find_latest_trace(traces_dir: Path | None = None) -> Path | None:
-    """Return the most recently modified .jsonl trace file, or None if none exist."""
+    """Return the most recently modified .jsonl trace file (including subfolders), or None."""
     candidates: list[Path] = []
     search_dirs = (
         [traces_dir]
@@ -54,8 +54,13 @@ def find_latest_trace(traces_dir: Path | None = None) -> Path | None:
         else [default_traces_dir(), Path.cwd() / "traces"]
     )
     for directory in search_dirs:
-        if directory.is_dir():
-            candidates.extend(directory.glob("*.jsonl"))
+        if not directory.is_dir():
+            continue
+        root = directory.resolve()
+        for p in root.rglob("*.jsonl"):
+            resolved = p.resolve()
+            if resolved.is_relative_to(root) and resolved.is_file():
+                candidates.append(resolved)
     if not candidates:
         return None
     return max(candidates, key=lambda p: p.stat().st_mtime)

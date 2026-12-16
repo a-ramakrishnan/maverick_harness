@@ -42,6 +42,14 @@ from maverick_harness.context.compaction import (
 )
 from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
 from maverick_harness.context.skills import discover_skills
+from maverick_harness.evals.mine import (
+    DuplicateEvalCaseError,
+    InvalidSuitePathError,
+    append_case_to_suite,
+    mine_trace_events,
+    resolve_workspace_suite_path,
+    serialize_eval_case,
+)
 from maverick_harness.evals.replay import analyze_trace, load_trace
 from maverick_harness.evals.runner import (
     DEFAULT_EVAL_TRIALS,
@@ -323,6 +331,20 @@ class SwarmRunRequest(BaseModel):
     workspace_root: str | None = None
     auto_approve: bool = False
     read_only: bool = False
+
+
+class EvalMineRequest(BaseModel):
+    trace_name: str
+    events: list[dict[str, Any]] | None = None
+    case_id: str | None = None
+    suite: str = "tasks/mined_evals.json"
+    agent_name: str | None = None
+    verify_command: str | None = None
+    verify_must_fail_before: bool = False
+    expected_files: list[str] = Field(default_factory=list)
+    must_contain: list[str] = Field(default_factory=list)
+    must_succeed: bool | None = None
+    dry_run: bool = False
 
 
 class EvalRunRequest(BaseModel):
@@ -2588,6 +2610,87 @@ def create_app(
                 if rel_name not in index:
                     index[rel_name] = resolved
         return index
+
+    @app.post("/api/evals/mine")
+    async def mine_eval_case(req: EvalMineRequest) -> dict[str, Any]:
+        if (
+            req.verify_command
+            and req.verify_command.strip()
+            and not allow_api_auto_approve
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Mining an eval case with verify_command requires "
+                    "--allow-api-auto-approve."
+                ),
+            )
+        if req.verify_must_fail_before and not (
+            req.verify_command and req.verify_command.strip()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="verify_must_fail_before requires verify_command to be set.",
+            )
+        try:
+            suite_path = resolve_workspace_suite_path(server_workspace_root, req.suite)
+        except InvalidSuitePathError:
+            raise HTTPException(
+                status_code=400,
+                detail="Suite path must be a relative .json file inside the workspace.",
+            ) from None
+
+        target = _index_traces().get(req.trace_name)
+        if target is not None:
+            trace_events = load_trace(target)
+        elif req.events is not None:
+            trace_events = req.events
+        else:
+            raise HTTPException(
+                status_code=404,
+                detail="Trace not found.",
+            )
+
+        try:
+            draft = mine_trace_events(
+                trace_events,
+                trace_label=req.trace_name,
+                case_id=req.case_id,
+                agent_name=req.agent_name,
+                verify_command=req.verify_command,
+                verify_must_fail_before=req.verify_must_fail_before,
+                expected_files=req.expected_files,
+                must_contain=req.must_contain,
+                must_succeed=req.must_succeed,
+            )
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid eval case parameters or trace has no TurnStarted prompts.",
+            ) from None
+
+        if not req.dry_run:
+            try:
+                append_case_to_suite(draft.case, suite_path)
+            except DuplicateEvalCaseError:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Eval case id '{draft.case.id}' already exists in '{req.suite}'.",
+                ) from None
+            except (ValueError, TypeError, OSError, json.JSONDecodeError):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Target eval suite file is invalid or could not be updated.",
+                ) from None
+
+        return {
+            "case": serialize_eval_case(draft.case),
+            "suite": req.suite,
+            "failure_kind": draft.failure_kind,
+            "turn_count": draft.turn_count,
+            "warnings": draft.warnings,
+            "saved": not req.dry_run,
+        }
 
     @app.get("/api/traces")
     async def list_traces() -> list[dict[str, Any]]:

@@ -256,6 +256,13 @@ def _decision_source_matches(actual: str, expected: str | None) -> bool:
     return expected.endswith(":") and actual.startswith(expected)
 
 
+class TraceSource(BaseModel):
+    """Provenance metadata recording which failed trace an eval case was mined from."""
+
+    trace: str
+    failure_kind: str
+
+
 class EvalCase(BaseModel):
     """One declarative evaluation task with composable deterministic checks.
 
@@ -277,6 +284,7 @@ class EvalCase(BaseModel):
     compaction_target_tokens: int | None = None
     trace_summaries: bool = False
     min_compactions: int = 0
+    must_succeed: bool = False
     must_call_tools: list[str] = Field(default_factory=list)
     must_not_call_tools: list[str] = Field(default_factory=list)
     expect_decisions: list[ExpectedDecision] = Field(default_factory=list)
@@ -286,7 +294,9 @@ class EvalCase(BaseModel):
     regex_match: list[str] = Field(default_factory=list)
     expected_files: list[str] = Field(default_factory=list)
     verify_command: str | None = None
+    verify_must_fail_before: bool = False
     setup_files: dict[str, str] = Field(default_factory=dict)
+    source_trace: TraceSource | str | None = None
     reference: EvalReference | None = None
     reference_skip: str | None = None
 
@@ -313,6 +323,16 @@ class EvalCase(BaseModel):
             except re.error as e:
                 raise ValueError(f"Invalid regex '{pattern}': {e}") from e
         return patterns
+
+    @model_validator(mode="after")
+    def _validate_verify_precheck(self) -> "EvalCase":
+        if self.verify_must_fail_before and not (
+            self.verify_command and self.verify_command.strip()
+        ):
+            raise ValueError(
+                "verify_must_fail_before requires verify_command to be set."
+            )
+        return self
 
 
 class CheckResult(BaseModel):
@@ -554,6 +574,43 @@ class EvalReport(BaseModel):
 CustomGrader = Callable[[EvalCase, SwarmTaskResult], list[CheckResult]]
 
 
+def _run_verify_must_fail_before(command: str, snapshot_path: Path) -> CheckResult:
+    """Run verify_command on a fresh workspace copy before the agent runs; must fail (exit != 0)."""
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=snapshot_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CheckResult(
+            name="verify_must_fail_before",
+            passed=False,
+            detail="verify_command timed out after 60s before the agent ran",
+        )
+    except OSError as e:
+        return CheckResult(
+            name="verify_must_fail_before",
+            passed=False,
+            detail=f"verify_command failed to start before the agent ran: {e}",
+        )
+    if proc.returncode == 0:
+        return CheckResult(
+            name="verify_must_fail_before",
+            passed=False,
+            detail="verify_command already passed (exit=0) before the agent ran",
+        )
+    return CheckResult(
+        name="verify_must_fail_before",
+        passed=True,
+        detail="",
+    )
+
+
 def grade_case(
     case: EvalCase,
     result: SwarmTaskResult,
@@ -563,10 +620,11 @@ def grade_case(
     custom_grader: CustomGrader | None = None,
     trial: int = 1,
     traces_root: Path | None = None,
+    pre_checks: Sequence[CheckResult] | None = None,
 ) -> EvalCaseResult:
     """Grade one SwarmTaskResult against an EvalCase's deterministic checks."""
     root = (workspace or Path.cwd()).resolve()
-    checks: list[CheckResult] = []
+    checks: list[CheckResult] = list(pre_checks or [])
     output_lower = result.output.lower()
 
     checks.append(
@@ -576,6 +634,20 @@ def grade_case(
             detail="" if result.status == "ok" else result.error,
         )
     )
+
+    if case.must_succeed:
+        succeeded = result.status == "ok" and not result.error.strip()
+        checks.append(
+            CheckResult(
+                name="must_succeed",
+                passed=succeeded,
+                detail=(
+                    ""
+                    if succeeded
+                    else (result.error or f"Run ended with status '{result.status}'")
+                ),
+            )
+        )
 
     for needle in case.must_contain:
         ok = needle.lower() in output_lower
@@ -1020,6 +1092,32 @@ class EvalRunner:
                     )
 
                 try:
+                    pre_checks: list[CheckResult] = []
+                    if case.verify_must_fail_before and case.verify_command:
+                        pre_check = await asyncio.to_thread(
+                            _run_verify_must_fail_before,
+                            case.verify_command,
+                            snapshot_path,
+                        )
+                        pre_checks.append(pre_check)
+                        if not pre_check.passed:
+                            return EvalTrialResult(
+                                trial=trial_num,
+                                passed=False,
+                                score=0.0,
+                                checks=pre_checks,
+                                decisions=[],
+                                task_result=SwarmTaskResult(
+                                    task_id=case.id,
+                                    agent_name=case.agent_name,
+                                    status="error",
+                                    error=pre_check.detail,
+                                ),
+                                workspace_path=(
+                                    str(snapshot_path) if self.keep_workspaces else None
+                                ),
+                            )
+
                     task = self._to_swarm_task(case)
                     app_factory = self._approver_factory_for_case(case)
                     t_path = self._trace_path_for(case.id, trial_num)
@@ -1043,6 +1141,7 @@ class EvalRunner:
                         custom_grader=self.custom_grader,
                         trial=trial_num,
                         traces_root=self.traces_root,
+                        pre_checks=pre_checks,
                     )
                     trial_res = graded.trials[0]
                     if self.keep_workspaces:
@@ -1082,33 +1181,66 @@ class EvalRunner:
         if not cases:
             return []
         by_case: dict[str, list[EvalTrialResult]] = {c.id: [] for c in cases}
-        for trial_num in range(1, self.trials + 1):
-            swarm_tasks = [self._to_swarm_task(c) for c in cases]
-            approver_factories: dict[str, ApproverFactory] = {}
-            trace_paths: dict[str, Path] = {}
-            for c in cases:
-                f = self._approver_factory_for_case(c)
-                if f is not None:
-                    approver_factories[c.id] = f
-                tp = self._trace_path_for(c.id, trial_num)
-                if tp is not None:
-                    trace_paths[c.id] = tp
-            swarm_report = await self._swarm.run_all(
-                swarm_tasks,
-                task_approver_factories=approver_factories or None,
-                task_trace_paths=trace_paths or None,
-            )
-            for case, task_res in zip(cases, swarm_report.results, strict=True):
-                graded = grade_case(
-                    case,
-                    task_res,
-                    default_model=self.default_model,
-                    workspace=self.workspace,
-                    custom_grader=self.custom_grader,
-                    trial=trial_num,
-                    traces_root=self.traces_root,
+        runnable_cases: list[EvalCase] = []
+        for c in cases:
+            if c.verify_must_fail_before:
+                detail = (
+                    "verify_must_fail_before requires isolation='copy' and will not "
+                    "run on the live workspace."
                 )
-                by_case[case.id].append(graded.trials[0])
+                by_case[c.id].append(
+                    EvalTrialResult(
+                        trial=1,
+                        passed=False,
+                        score=0.0,
+                        checks=[
+                            CheckResult(
+                                name="verify_must_fail_before",
+                                passed=False,
+                                detail=detail,
+                            )
+                        ],
+                        decisions=[],
+                        task_result=SwarmTaskResult(
+                            task_id=c.id,
+                            agent_name=c.agent_name,
+                            status="error",
+                            error=detail,
+                        ),
+                    )
+                )
+            else:
+                runnable_cases.append(c)
+        if runnable_cases:
+            for trial_num in range(1, self.trials + 1):
+                swarm_tasks = [self._to_swarm_task(c) for c in runnable_cases]
+                approver_factories: dict[str, ApproverFactory] = {}
+                trace_paths: dict[str, Path] = {}
+                for c in runnable_cases:
+                    f = self._approver_factory_for_case(c)
+                    if f is not None:
+                        approver_factories[c.id] = f
+                    tp = self._trace_path_for(c.id, trial_num)
+                    if tp is not None:
+                        trace_paths[c.id] = tp
+                swarm_report = await self._swarm.run_all(
+                    swarm_tasks,
+                    task_approver_factories=approver_factories or None,
+                    task_trace_paths=trace_paths or None,
+                )
+                for case, task_res in zip(
+                    runnable_cases, swarm_report.results, strict=True
+                ):
+                    graded = grade_case(
+                        case,
+                        task_res,
+                        default_model=self.default_model,
+                        workspace=self.workspace,
+                        custom_grader=self.custom_grader,
+                        trial=trial_num,
+                        traces_root=self.traces_root,
+                    )
+                    by_case[case.id].append(graded.trials[0])
         return [
             _aggregate_trials(case, by_case[case.id], default_model=self.default_model)
             for case in cases

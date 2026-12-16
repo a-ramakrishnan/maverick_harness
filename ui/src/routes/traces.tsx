@@ -1,10 +1,20 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { ChevronRight, ClipboardCheck, Copy, FlaskConical, Loader2, Upload } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronRight,
+  ClipboardCheck,
+  Copy,
+  FlaskConical,
+  Loader2,
+  Save,
+  Upload,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 
 import * as api from "@/api/client";
-import type { HarnessEvent } from "@/api/client";
+import type { FailureKind, HarnessEvent } from "@/api/client";
 import { BarList } from "@/components/common/BarList";
 import { MonoSelect } from "@/components/common/MonoSelect";
 import { PageHeader, StatCard } from "@/components/common/PageHeader";
@@ -19,7 +29,13 @@ import {
 } from "@/components/ui/dialog";
 import { formatTime, formatTokens, summarizeArgs } from "@/lib/harness/format";
 import { isToolError } from "@/lib/harness/timeline";
-import { analyzeTrace, evalCaseFromTrace, parseJsonl } from "@/lib/harness/trace";
+import {
+  AUTO_MUST_SUCCEED_FAILURES,
+  analyzeTrace,
+  buildMinedEvalDraft,
+  parseJsonl,
+  suggestMinedCaseId,
+} from "@/lib/harness/trace";
 import { cachedPct } from "@/lib/harness/usage";
 import { cn } from "@/lib/utils";
 
@@ -147,53 +163,290 @@ function EventRow({ ev }: { ev: HarnessEvent }) {
   );
 }
 
-function PromoteDialog({
+function parseLines(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+export function MakeEvalCaseDialog({
   name,
   events,
+  failureKind,
+  isUploaded,
   onClose,
 }: {
   name: string;
   events: HarnessEvent[];
+  failureKind: FailureKind;
+  isUploaded?: boolean;
   onClose: () => void;
 }) {
-  const [json, setJson] = useState(() => JSON.stringify(evalCaseFromTrace(name, events), null, 2));
+  const [caseId, setCaseId] = useState(() => suggestMinedCaseId(name));
+  const [suite, setSuite] = useState("tasks/mined_evals.json");
+  const [verifyCommand, setVerifyCommand] = useState("");
+  const [verifyMustFailBefore, setVerifyMustFailBefore] = useState(false);
+  const [expectedFilesText, setExpectedFilesText] = useState("");
+  const [mustContainText, setMustContainText] = useState("");
+  const [mustSucceed, setMustSucceed] = useState(() =>
+    AUTO_MUST_SUCCEED_FAILURES.includes(failureKind),
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const expectedFiles = useMemo(() => parseLines(expectedFilesText), [expectedFilesText]);
+  const mustContain = useMemo(() => parseLines(mustContainText), [mustContainText]);
+
+  const { draft, hasRedactedPrompt, turnCount } = useMemo(
+    () =>
+      buildMinedEvalDraft({
+        traceName: name,
+        events,
+        failureKind,
+        caseId,
+        verifyCommand,
+        verifyMustFailBefore,
+        expectedFiles,
+        mustContain,
+        mustSucceed,
+      }),
+    [
+      name,
+      events,
+      failureKind,
+      caseId,
+      verifyCommand,
+      verifyMustFailBefore,
+      expectedFiles,
+      mustContain,
+      mustSucceed,
+    ],
+  );
+
+  const previewJson = useMemo(() => JSON.stringify(draft, null, 2), [draft]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    setSavedNotice(null);
+    try {
+      const trimmedId = caseId.trim();
+      const trimmedVerify = verifyCommand.trim();
+      const res = await api.mineEvalCase({
+        trace_name: name,
+        ...(isUploaded ? { events } : {}),
+        ...(trimmedId ? { case_id: trimmedId } : {}),
+        suite: suite.trim() || "tasks/mined_evals.json",
+        ...(trimmedVerify ? { verify_command: trimmedVerify } : {}),
+        verify_must_fail_before: Boolean(trimmedVerify && verifyMustFailBefore),
+        expected_files: expectedFiles,
+        must_contain: mustContain,
+        must_succeed: mustSucceed,
+      });
+      const savedId = typeof res.case["id"] === "string" ? res.case["id"] : caseId;
+      setSavedNotice(`Saved '${savedId}' to ${res.suite}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save eval case.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto">
         <DialogHeader>
-          <DialogTitle className="text-sm">Promote to Eval Case</DialogTitle>
+          <DialogTitle className="text-sm">Make eval case</DialogTitle>
           <DialogDescription>
-            An EvalCase drafted from <span className="font-mono">{name}</span>. Edit it, then add it
-            to your suite file.
+            Mine <span className="font-mono">{name}</span> ({turnCount} turn
+            {turnCount === 1 ? "" : "s"}, failure: <span className="font-mono">{failureKind}</span>)
+            into a capability eval case. Mined cases run against the current repo copy.
           </DialogDescription>
         </DialogHeader>
-        <textarea
-          aria-label="EvalCase JSON"
-          value={json}
-          onChange={(e) => {
-            setJson(e.target.value);
-            setCopied(false);
-          }}
-          spellCheck={false}
-          className="h-80 w-full resize-none rounded-md border border-border bg-background p-3 font-mono text-[11.5px] leading-relaxed outline-hidden focus:border-primary/60"
-        />
-        <div className="flex justify-end gap-2">
-          <Button variant="outline" size="sm" className="h-8 text-xs" onClick={onClose}>
-            Close
-          </Button>
-          <Button
-            size="sm"
-            className="h-8 gap-1.5 text-xs"
-            onClick={async () => {
-              await navigator.clipboard.writeText(json);
-              setCopied(true);
-            }}
-          >
-            {copied ? <ClipboardCheck className="size-3.5" /> : <Copy className="size-3.5" />}
-            {copied ? "Copied" : "Copy JSON"}
-          </Button>
-        </div>
+
+        <form onSubmit={(e) => void handleSave(e)} className="space-y-3">
+          {hasRedactedPrompt && (
+            <div
+              role="status"
+              className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning"
+            >
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>
+                Prompt contains <span className="font-mono">[REDACTED]</span> placeholder(s) from
+                trace redaction. Replace them with safe decoy values after saving.
+              </span>
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="space-y-1 text-xs">
+              <span className="font-medium text-muted-foreground">Case ID</span>
+              <input
+                type="text"
+                aria-label="Case ID"
+                value={caseId}
+                onChange={(e) => {
+                  setCaseId(e.target.value);
+                  setSavedNotice(null);
+                  setError(null);
+                }}
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-hidden focus:border-primary/60"
+              />
+            </label>
+            <label className="space-y-1 text-xs">
+              <span className="font-medium text-muted-foreground">Suite file</span>
+              <input
+                type="text"
+                aria-label="Suite file"
+                value={suite}
+                onChange={(e) => {
+                  setSuite(e.target.value);
+                  setSavedNotice(null);
+                  setError(null);
+                }}
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-hidden focus:border-primary/60"
+              />
+            </label>
+          </div>
+
+          <label className="block space-y-1 text-xs">
+            <span className="font-medium text-muted-foreground">
+              Verify command <span className="font-normal">(optional shell check)</span>
+            </span>
+            <input
+              type="text"
+              aria-label="Verify command"
+              placeholder="e.g. pytest -q tests/test_something.py"
+              value={verifyCommand}
+              onChange={(e) => {
+                setVerifyCommand(e.target.value);
+                if (!e.target.value.trim()) setVerifyMustFailBefore(false);
+              }}
+              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-hidden focus:border-primary/60"
+            />
+          </label>
+
+          <div className="flex flex-wrap gap-4 text-xs">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={mustSucceed}
+                onChange={(e) => setMustSucceed(e.target.checked)}
+              />
+              <span>Require clean run (must_succeed)</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                disabled={!verifyCommand.trim()}
+                checked={verifyMustFailBefore}
+                onChange={(e) => setVerifyMustFailBefore(e.target.checked)}
+              />
+              <span className={cn(!verifyCommand.trim() && "text-muted-foreground")}>
+                Verify must fail before run (fail-to-pass)
+              </span>
+            </label>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="space-y-1 text-xs">
+              <span className="font-medium text-muted-foreground">
+                Expected files <span className="font-normal">(one per line)</span>
+              </span>
+              <textarea
+                aria-label="Expected files"
+                rows={2}
+                placeholder="src/example.py"
+                value={expectedFilesText}
+                onChange={(e) => setExpectedFilesText(e.target.value)}
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-hidden focus:border-primary/60"
+              />
+            </label>
+            <label className="space-y-1 text-xs">
+              <span className="font-medium text-muted-foreground">
+                Must contain <span className="font-normal">(one per line)</span>
+              </span>
+              <textarea
+                aria-label="Must contain"
+                rows={2}
+                placeholder="expected output text"
+                value={mustContainText}
+                onChange={(e) => setMustContainText(e.target.value)}
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs outline-hidden focus:border-primary/60"
+              />
+            </label>
+          </div>
+
+          <div className="space-y-1">
+            <span className="text-xs font-medium text-muted-foreground">Preview</span>
+            <pre
+              aria-label="EvalCase JSON preview"
+              className="max-h-56 overflow-auto rounded-md border border-border bg-background p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap"
+            >
+              {previewJson}
+            </pre>
+          </div>
+
+          {error && (
+            <p
+              role="alert"
+              className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
+              {error}
+            </p>
+          )}
+          {savedNotice && (
+            <p
+              role="status"
+              className="flex items-center gap-1.5 rounded-md border border-success/40 bg-success/10 px-3 py-2 text-xs text-success"
+            >
+              <CheckCircle2 className="size-3.5 shrink-0" />
+              {savedNotice}
+            </p>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs"
+              onClick={onClose}
+            >
+              Close
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 text-xs"
+              onClick={async () => {
+                await navigator.clipboard.writeText(previewJson);
+                setCopied(true);
+              }}
+            >
+              {copied ? <ClipboardCheck className="size-3.5" /> : <Copy className="size-3.5" />}
+              {copied ? "Copied" : "Copy JSON"}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              className="h-8 gap-1.5 text-xs"
+              disabled={saving || turnCount === 0}
+            >
+              {saving ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Save className="size-3.5" />
+              )}
+              {saving ? "Saving…" : "Save eval case"}
+            </Button>
+          </div>
+        </form>
       </DialogContent>
     </Dialog>
   );
@@ -273,7 +526,7 @@ function TracesView() {
           disabled={!data}
           onClick={() => setPromoting(true)}
         >
-          <FlaskConical className="size-3.5" /> Promote to Eval Case
+          <FlaskConical className="size-3.5" /> Make eval case
         </Button>
       </PageHeader>
 
@@ -419,8 +672,14 @@ function TracesView() {
         )}
       </div>
 
-      {promoting && data && (
-        <PromoteDialog name={selected} events={data.events} onClose={() => setPromoting(false)} />
+      {promoting && data && a && (
+        <MakeEvalCaseDialog
+          name={selected}
+          events={data.events}
+          failureKind={a.failure_kind}
+          isUploaded={Boolean(upload)}
+          onClose={() => setPromoting(false)}
+        />
       )}
     </div>
   );
