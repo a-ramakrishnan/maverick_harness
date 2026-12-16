@@ -319,6 +319,127 @@ def test_server_evals_api_respects_kind_filter_and_returns_decisions(
     assert data["results"][0]["decisions"][0]["outcome"] == "denied_unattended"
 
 
+def test_f33_server_evals_api_guards_allowing_approval_answers_without_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+
+    allow_suite = tmp_path / "allow_evals.json"
+    allow_suite.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "a1",
+                    "kind": "regression",
+                    "agent_name": "build",
+                    "permission_mode": "supervised",
+                    "approval_answers": ["allow_once"],
+                    "prompt": "Write file",
+                    "must_contain": ["done"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    deny_suite = tmp_path / "deny_evals.json"
+    deny_suite.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "d1",
+                    "kind": "regression",
+                    "agent_name": "build",
+                    "permission_mode": "supervised",
+                    "approval_answers": ["deny"],
+                    "prompt": "Write file",
+                    "must_contain": ["done"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _spec: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="done")])
+        ),
+    )
+
+    # Without --allow-api-auto-approve:
+    # - isolation="none" with allow_once -> 403
+    # - isolation="none" with deny only -> 200
+    # - isolation="copy" with allow_once -> 200
+    app_guarded = create_app(
+        default_workspace_root=tmp_path,
+        default_model="openai:gpt-4o",
+        sessions_db_path=tmp_path / "sessions_guarded.db",
+        api_token="f33-tok",
+        allow_api_auto_approve=False,
+        mcp_enabled=False,
+    )
+
+    # With --allow-api-auto-approve: isolation="none" with allow_once -> 200
+    app_allowed = create_app(
+        default_workspace_root=tmp_path,
+        default_model="openai:gpt-4o",
+        sessions_db_path=tmp_path / "sessions_allowed.db",
+        api_token="f33-tok",
+        allow_api_auto_approve=True,
+        mcp_enabled=False,
+    )
+
+    async def _run() -> None:
+        try:
+            async with (
+                app_guarded.router.lifespan_context(app_guarded),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app_guarded),
+                    base_url="http://127.0.0.1:8420",
+                    headers={"Authorization": "Bearer f33-tok"},
+                ) as client,
+            ):
+                r_blocked = await client.post(
+                    "/api/evals/run",
+                    json={"eval_file": "allow_evals.json", "isolation": "none"},
+                )
+                assert r_blocked.status_code == 403
+                assert "allow-api-auto-approve" in r_blocked.json()["detail"]
+
+                r_deny_ok = await client.post(
+                    "/api/evals/run",
+                    json={"eval_file": "deny_evals.json", "isolation": "none"},
+                )
+                assert r_deny_ok.status_code == 200
+
+                r_copy_ok = await client.post(
+                    "/api/evals/run",
+                    json={"eval_file": "allow_evals.json", "isolation": "copy"},
+                )
+                assert r_copy_ok.status_code == 200
+
+            async with (
+                app_allowed.router.lifespan_context(app_allowed),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app_allowed),
+                    base_url="http://127.0.0.1:8420",
+                    headers={"Authorization": "Bearer f33-tok"},
+                ) as client,
+            ):
+                r_opt_in = await client.post(
+                    "/api/evals/run",
+                    json={"eval_file": "allow_evals.json", "isolation": "none"},
+                )
+                assert r_opt_in.status_code == 200
+        finally:
+            app_guarded.state.session_store.close()
+            app_allowed.state.session_store.close()
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # Phase 2: decision checks, must_not_ask, approval_answers, permission_mode
 # ---------------------------------------------------------------------------

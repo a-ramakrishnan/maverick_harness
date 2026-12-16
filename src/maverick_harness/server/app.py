@@ -2523,6 +2523,22 @@ def create_app(
                 status_code=403,
                 detail="Eval suites with shell verify_command require --allow-api-auto-approve.",
             )
+        if (
+            not allow_api_auto_approve
+            and req.isolation == "none"
+            and any(
+                ans in {"allow_once", "allow_session"}
+                for c in cases
+                for ans in (c.approval_answers or ())
+            )
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Eval suites with allowing approval_answers in isolation='none' "
+                    "require --allow-api-auto-approve."
+                ),
+            )
         runner = EvalRunner(
             suite_name=eval_path.stem,
             default_model=req.model_spec or default_model,
