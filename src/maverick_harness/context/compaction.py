@@ -217,10 +217,6 @@ _CODE_TYPE_OR_LITERAL_VALUES: frozenset[str] = frozenset(
     }
 )
 
-_CODE_ACCESS_EXPR_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}|\[[^\[\]]{0,128}\]?)+$"
-)
-
 
 def _is_code_like_bare_value(bare_val: str, next_char: str) -> bool:
     """Return True when an unquoted value looks like source-code syntax rather than a secret."""
@@ -228,9 +224,15 @@ def _is_code_like_bare_value(bare_val: str, next_char: str) -> bool:
         return True
     if bare_val.lower() in _CODE_TYPE_OR_LITERAL_VALUES:
         return True
-    if bare_val.endswith("["):
-        return True
-    return bool(_CODE_ACCESS_EXPR_RE.match(bare_val))
+    if "[" in bare_val:
+        head = bare_val.split("[", 1)[0]
+        if head and all(part.isidentifier() for part in head.split(".")):
+            return True
+    if "." in bare_val:
+        parts = bare_val.split(".")
+        if len(parts) >= 2 and all(part.isidentifier() for part in parts):
+            return True
+    return False
 
 
 _NON_SECRET_TOKEN_KEYS: frozenset[str] = frozenset(
