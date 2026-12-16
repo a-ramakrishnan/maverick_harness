@@ -218,7 +218,30 @@ _CODE_TYPE_OR_LITERAL_VALUES: frozenset[str] = frozenset(
 )
 
 
-def _is_code_like_bare_value(bare_val: str, next_char: str) -> bool:
+_CODE_CLAUSE_PREFIX_KEYWORDS: frozenset[str] = frozenset(
+    {"if", "elif", "while", "lambda", "not", "and", "or", "assert", "case"}
+)
+
+_CODE_COLON_BODY_KEYWORDS: frozenset[str] = frozenset(
+    {"return", "pass", "break", "continue", "raise", "yield", "await", "del"}
+)
+
+
+def _preceded_by_code_clause_keyword(text: str, start: int) -> bool:
+    """Return True when the word right before ``start`` on the same line starts a code clause."""
+    line_start = text.rfind("\n", 0, start) + 1
+    before = text[line_start:start].rstrip(" \t(")
+    if not before:
+        return False
+    i = len(before)
+    while i > 0 and (before[i - 1].isalnum() or before[i - 1] == "_"):
+        i -= 1
+    return before[i:] in _CODE_CLAUSE_PREFIX_KEYWORDS
+
+
+def _is_code_like_bare_value(
+    bare_val: str, next_char: str, *, allow_dotted: bool
+) -> bool:
     """Return True when an unquoted value looks like source-code syntax rather than a secret."""
     if next_char in {"(", "[", "."}:
         return True
@@ -230,7 +253,11 @@ def _is_code_like_bare_value(bare_val: str, next_char: str) -> bool:
             return True
     if "." in bare_val:
         parts = bare_val.split(".")
-        if len(parts) >= 2 and all(part.isidentifier() for part in parts):
+        if (
+            len(parts) >= 2
+            and all(part.isidentifier() for part in parts)
+            and (allow_dotted or parts[-1].lower() in _CODE_TYPE_OR_LITERAL_VALUES)
+        ):
             return True
     return False
 
@@ -373,7 +400,9 @@ def _redact_env_assign_match(m: re.Match[str]) -> str:
         if bare_val.startswith("[REDACTED]"):
             return m.group(0)
         next_char = m.string[m.end() : m.end() + 1]
-        if _is_code_like_bare_value(bare_val, next_char):
+        if _is_code_like_bare_value(
+            bare_val, next_char, allow_dotted=not key.isupper()
+        ):
             return m.group(0)
     return f"{key}{sep}[REDACTED]"
 
@@ -387,6 +416,8 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
         m.group(7),
     )
     if not _is_secret_key(key):
+        return m.group(0)
+    if not quote and _preceded_by_code_clause_keyword(m.string, m.start()):
         return m.group(0)
     if dq_val is not None:
         return (
@@ -413,8 +444,10 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
     if bare_val is not None:
         if bare_val.startswith("[REDACTED]"):
             return m.group(0)
+        if not quote and bare_val in _CODE_COLON_BODY_KEYWORDS:
+            return m.group(0)
         next_char = m.string[m.end() : m.end() + 1]
-        if _is_code_like_bare_value(bare_val, next_char):
+        if _is_code_like_bare_value(bare_val, next_char, allow_dotted=False):
             return m.group(0)
         if bare_val.lower() in {
             "bearer",

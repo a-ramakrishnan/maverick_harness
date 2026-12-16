@@ -281,6 +281,26 @@ def test_f30_ordinary_code_is_not_rewritten_by_redaction() -> None:
     assert "real-secret" not in redacted_mixed
 
 
+def test_f31_code_clauses_preserved_and_dotted_secrets_redacted() -> None:
+    clauses = (
+        "if token: return token\n"
+        "elif secret: pass\n"
+        "while token: refresh()\n"
+        "fn = lambda token: token.strip()\n"
+        "if not password: return\n"
+    )
+    assert redact_secrets(clauses) == clauses
+
+    # Dotted secrets under ALL-CAPS env vars or colon-separated configs are still redacted
+    assert redact_secrets("API_KEY=sk.abc.def cmd") == "API_KEY=[REDACTED] cmd"
+    assert redact_secrets("secret: foo.bar") == "secret: [REDACTED]"
+    # Lowercase dotted attribute access on `=` remains code
+    assert (
+        redact_secrets("secret = config.client_secret")
+        == "secret = config.client_secret"
+    )
+
+
 def test_redact_secrets_fast_on_long_unbroken_text() -> None:
     letters = "abcdefghij" * 20_000
     hex_text = "0123456789abcdef" * 12_500
