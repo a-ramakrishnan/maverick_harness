@@ -45,9 +45,10 @@ from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.mine import (
     DuplicateEvalCaseError,
     InvalidSuitePathError,
+    UnreachableModelTraceError,
     append_case_to_suite,
     mine_trace_events,
-    resolve_workspace_suite_path,
+    resolve_api_suite_path,
     serialize_eval_case,
 )
 from maverick_harness.evals.replay import analyze_trace, load_trace
@@ -344,6 +345,7 @@ class EvalMineRequest(BaseModel):
     expected_files: list[str] = Field(default_factory=list)
     must_contain: list[str] = Field(default_factory=list)
     must_succeed: bool | None = None
+    allow_unreachable: bool = False
     dry_run: bool = False
 
 
@@ -2633,11 +2635,11 @@ def create_app(
                 detail="verify_must_fail_before requires verify_command to be set.",
             )
         try:
-            suite_path = resolve_workspace_suite_path(server_workspace_root, req.suite)
+            suite_path = resolve_api_suite_path(server_workspace_root, req.suite)
         except InvalidSuitePathError:
             raise HTTPException(
                 status_code=400,
-                detail="Suite path must be a relative .json file inside the workspace.",
+                detail="Suite path must match tasks/<name>_evals.json inside the workspace.",
             ) from None
 
         target = _index_traces().get(req.trace_name)
@@ -2662,7 +2664,16 @@ def create_app(
                 expected_files=req.expected_files,
                 must_contain=req.must_contain,
                 must_succeed=req.must_succeed,
+                allow_unreachable=req.allow_unreachable,
             )
+        except UnreachableModelTraceError:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Trace failed because the model was never reached (model_unreachable); "
+                    "pass allow_unreachable=true to mine it anyway."
+                ),
+            ) from None
         except ValueError:
             raise HTTPException(
                 status_code=400,

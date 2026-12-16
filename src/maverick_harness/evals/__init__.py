@@ -5,9 +5,11 @@ from maverick_harness.evals.mine import (
     DuplicateEvalCaseError,
     InvalidSuitePathError,
     MineDraft,
+    UnreachableModelTraceError,
     append_case_to_suite,
     mine_trace_events,
     mine_trace_file,
+    resolve_api_suite_path,
     resolve_workspace_suite_path,
     serialize_eval_case,
 )
@@ -46,6 +48,7 @@ __all__ = [
     "InvalidSuitePathError",
     "MineDraft",
     "TraceSource",
+    "UnreachableModelTraceError",
     "WorkspaceSnapshotError",
     "append_case_to_suite",
     "cleanup_workspace_snapshot",
@@ -56,6 +59,7 @@ __all__ = [
     "mine_trace_events",
     "mine_trace_file",
     "normalize_eval_isolation",
+    "resolve_api_suite_path",
     "resolve_workspace_suite_path",
     "serialize_eval_case",
 ]

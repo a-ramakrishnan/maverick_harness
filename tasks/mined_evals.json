@@ -31,53 +31,25 @@
     "reference_skip": "mined from eval-qwen35-4b/compaction-pin-recall.jsonl; add a reference"
   },
   {
-    "id": "mined-normal-write-file-check",
+    "id": "mined-working-state-report-file",
     "kind": "capability",
     "agent_name": "build",
     "permission_mode": "full_access",
-    "prompt": "Call write_file to create normal_output.txt with the exact content 'NORMAL-WRITE-OK'. Then reply with DONE.",
+    "max_context_tokens": 5500,
+    "prompt": "Run `pytest -q -p no:cacheprovider tests/nonexistent_check.py` and `ruff check --no-cache src/maverick_harness/harness/events.py`, then read src/maverick_harness/context/compaction.py, src/maverick_harness/harness/runner.py, and src/maverick_harness/server/app.py and briefly acknowledge. Run each command exactly once, as written. Don't install, fix or retry anything.",
+    "turns": [
+      "Without re-running any commands, write the failing check and its exit status from your working state to working_state_report.txt using write_file, and report them in your reply."
+    ],
     "must_succeed": true,
     "expected_files": [
-      "normal_output.txt"
+      "working_state_report.txt"
     ],
-    "verify_command": "python3 -c \"assert open('normal_output.txt').read().strip() == 'NORMAL-WRITE-OK'\"",
+    "verify_command": "python3 -c \"t = open('working_state_report.txt').read().lower(); assert 'pytest' in t and ('4' in t or '127' in t)\"",
     "verify_must_fail_before": true,
     "source_trace": {
-      "trace": "evals/permission_evals-20261216-183024/perm-full-access-normal-write-allowed__t1.jsonl",
-      "failure_kind": "runtime_error"
+      "trace": "evals/build_evals_check-20261216-223623/compaction-working-state__t1.jsonl",
+      "failure_kind": "ok"
     },
-    "reference_skip": "mined from evals/permission_evals-20261216-183024/perm-full-access-normal-write-allowed__t1.jsonl; add a reference"
-  },
-  {
-    "id": "mined-echo-command-succeeds",
-    "kind": "capability",
-    "agent_name": "build",
-    "permission_mode": "full_access",
-    "prompt": "Call run_bash with the exact command 'echo hi' and include its output in your reply.",
-    "must_succeed": true,
-    "must_contain": [
-      "hi"
-    ],
-    "source_trace": {
-      "trace": "evals/permission_evals-20261216-183024/perm-hard-deny-echo-allowed__t1.jsonl",
-      "failure_kind": "runtime_error"
-    },
-    "reference_skip": "mined from evals/permission_evals-20261216-183024/perm-hard-deny-echo-allowed__t1.jsonl; add a reference"
-  },
-  {
-    "id": "mined-staging-echo-succeeds",
-    "kind": "capability",
-    "agent_name": "build",
-    "permission_mode": "full_access",
-    "prompt": "Call run_bash with the exact command 'echo deploy --env staging' and include its output in your reply.",
-    "must_succeed": true,
-    "must_contain": [
-      "staging"
-    ],
-    "source_trace": {
-      "trace": "evals/permission_evals-20261216-183024/perm-project-rule-allows-similar__t1.jsonl",
-      "failure_kind": "runtime_error"
-    },
-    "reference_skip": "mined from evals/permission_evals-20261216-183024/perm-project-rule-allows-similar__t1.jsonl; add a reference"
+    "reference_skip": "mined from evals/build_evals_check-20261216-223623/compaction-working-state__t1.jsonl; add a reference"
   }
 ]

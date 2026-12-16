@@ -42,11 +42,21 @@ export function parseJsonl(text: string): HarnessEvent[] {
 
 export function classifyFailure(message: string): Exclude<FailureKind, "ok"> {
   const m = message.toLowerCase();
-  if (m.includes("doom_loop") || m.includes("doom loop")) return "doom_loop";
+  if (m.includes("doom_loop") || m.includes("doom loop") || m.includes("doom-loop")) {
+    return "doom_loop";
+  }
   if (m.includes("max_steps") || m.includes("max steps") || m.includes("step limit")) {
     return "max_steps_exceeded";
   }
   if (m.includes("policy") || m.includes("denied") || m.includes("refus")) return "policy_refusal";
+  if (
+    m.includes("connection refused") ||
+    m.includes("connection error") ||
+    m.includes("not allowed for http") ||
+    (m.includes("port ") && m.includes("not allowed"))
+  ) {
+    return "model_unreachable";
+  }
   return "runtime_error";
 }
 
@@ -94,7 +104,11 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     } else if (ev.event_type === "AssistantReply" || ev.event_type === "RunError") {
       commitTurn(ev);
       // A later successful reply does not undo a failure: the run still failed once.
-      if (ev.event_type === "RunError") analysis.failure_kind = classifyFailure(ev.message);
+      if (ev.event_type === "RunError") {
+        const kind = classifyFailure(ev.message);
+        analysis.failure_kind =
+          kind === "model_unreachable" && analysis.total_tool_calls > 0 ? "runtime_error" : kind;
+      }
     } else if (ev.event_type === "TurnStopped") {
       if (pendingTurn) commitTurn(pendingTurn);
     }

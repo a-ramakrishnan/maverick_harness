@@ -38,6 +38,10 @@ class InvalidSuitePathError(ValueError):
     """Raised when a suite path escapes the workspace or has an invalid format."""
 
 
+class UnreachableModelTraceError(ValueError):
+    """Raised when a trace failed because the model endpoint was never reached."""
+
+
 class MineDraft(BaseModel):
     """Drafted EvalCase mined from a trace, plus diagnostic metadata and warnings."""
 
@@ -211,6 +215,22 @@ def resolve_workspace_suite_path(workspace_root: Path, suite_rel: str) -> Path:
     return resolved
 
 
+def resolve_api_suite_path(workspace_root: Path, suite_rel: str) -> Path:
+    """Restrict Web API mining targets strictly to `tasks/<name>_evals.json` inside the workspace."""
+    resolved = resolve_workspace_suite_path(workspace_root, suite_rel)
+    pure = PurePosixPath(suite_rel.strip())
+    if (
+        len(pure.parts) != 2
+        or pure.parts[0] != "tasks"
+        or not pure.parts[1].endswith("_evals.json")
+        or len(pure.parts[1]) <= len("_evals.json")
+    ):
+        raise InvalidSuitePathError(
+            f"Suite path '{suite_rel}' must match tasks/<name>_evals.json."
+        )
+    return resolved
+
+
 def mine_trace_events(
     events: list[dict[str, Any]],
     *,
@@ -225,9 +245,15 @@ def mine_trace_events(
     must_not_contain: Sequence[str] | None = None,
     setup_files: dict[str, str] | None = None,
     must_succeed: bool | None = None,
+    allow_unreachable: bool = False,
 ) -> MineDraft:
     """Build a draft EvalCase and warnings from loaded JSONL trace events."""
     analysis = analyze_trace(events)
+    if analysis.failure_kind == "model_unreachable" and not allow_unreachable:
+        raise UnreachableModelTraceError(
+            f"Trace '{trace_label}' failed because the model was never reached "
+            "(model_unreachable, 0 tool calls). Pass --allow-unreachable to mine it anyway."
+        )
     turn_prompts, detected_agent = extract_trace_turns(events)
     if not turn_prompts:
         raise ValueError(
@@ -299,6 +325,7 @@ def mine_trace_file(
     must_not_contain: Sequence[str] | None = None,
     setup_files: dict[str, str] | None = None,
     must_succeed: bool | None = None,
+    allow_unreachable: bool = False,
 ) -> MineDraft:
     """Load a trace JSONL file and mine it into a draft EvalCase."""
     resolved = trace_path.resolve()
@@ -321,6 +348,7 @@ def mine_trace_file(
         must_not_contain=must_not_contain,
         setup_files=setup_files,
         must_succeed=must_succeed,
+        allow_unreachable=allow_unreachable,
     )
 
 

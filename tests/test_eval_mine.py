@@ -19,10 +19,13 @@ from maverick_harness.cli import main
 from maverick_harness.evals.mine import (
     DuplicateEvalCaseError,
     InvalidSuitePathError,
+    UnreachableModelTraceError,
     append_case_to_suite,
     mine_trace_file,
+    resolve_api_suite_path,
     resolve_workspace_suite_path,
 )
+from maverick_harness.evals.replay import analyze_trace
 from maverick_harness.evals.runner import (
     EvalCase,
     EvalRunner,
@@ -129,7 +132,7 @@ def test_mine_records_turns_agent_source_auto_must_succeed_and_reference_skip(
     # Step-limit and runtime-error traces also auto-enable must_succeed; ok traces do not.
     for msg, expected_kind, expected_ms in [
         ("Reached max step limit (15).", "max_steps_exceeded", True),
-        ("Connection refused", "runtime_error", True),
+        ("Unexpected internal KeyError: 'foo'", "runtime_error", True),
         (None, "ok", False),
     ]:
         evs: list[dict[str, Any]] = [
@@ -529,7 +532,7 @@ def test_server_evals_mine_api_saves_guards_verify_and_refuses_outside_paths(
                 )
                 assert v_resp.status_code == 403
 
-                # 4. Suite paths outside workspace (or unsafe targets) return 400
+                # 4. Suite paths outside workspace or outside tasks/<name>_evals.json return 400 (F36)
                 for bad_suite in [
                     "../outside.json",
                     "/tmp/outside.json",
@@ -537,6 +540,10 @@ def test_server_evals_mine_api_saves_guards_verify_and_refuses_outside_paths(
                     ".git/hooks.json",
                     ".maverick/mcp.json",
                     "tasks/not_json.txt",
+                    "src/new_config.json",
+                    "tasks/plain.json",
+                    "tasks/_evals.json",
+                    "tasks/sub/nested_evals.json",
                 ]:
                     bad_resp = await client.post(
                         "/api/evals/mine",
@@ -606,9 +613,117 @@ def test_resolve_workspace_suite_path_rejects_escapes(tmp_path: Path) -> None:
     ws.mkdir()
     ok = resolve_workspace_suite_path(ws, "tasks/mined_evals.json")
     assert ok == (ws / "tasks" / "mined_evals.json").resolve()
+    assert (
+        resolve_api_suite_path(ws, "tasks/custom_evals.json")
+        == (ws / "tasks" / "custom_evals.json").resolve()
+    )
     for bad in ["../x.json", "/etc/passwd.json", "a\\b.json", ".git/a.json"]:
         with pytest.raises(InvalidSuitePathError):
             resolve_workspace_suite_path(ws, bad)
+    for bad_api in [
+        "src/new_config.json",
+        "tasks/plain.json",
+        "tasks/_evals.json",
+        "tasks/sub/x_evals.json",
+    ]:
+        with pytest.raises(InvalidSuitePathError):
+            resolve_api_suite_path(ws, bad_api)
+
+
+# ---------------------------------------------------------------------------
+# F35: model_unreachable classification and opt-in mining
+# ---------------------------------------------------------------------------
+
+
+def test_f35_model_unreachable_classified_and_refused_unless_allowed(
+    tmp_path: Path,
+) -> None:
+    unreachable_events = [
+        {
+            "event_type": "TurnStarted",
+            "prompt": "Call write_file to create out.txt",
+            "agent_name": "build",
+        },
+        {
+            "event_type": "RunError",
+            "message": "status_code: 403, model_name: qwen3.5:4b, body: Port 11434 not allowed for HTTP",
+        },
+    ]
+    assert analyze_trace(unreachable_events).failure_kind == "model_unreachable"
+
+    # If tools already ran before a network error, classify as runtime_error instead
+    mid_run_events = [
+        unreachable_events[0],
+        {"event_type": "ToolCallStarted", "tool_name": "read_file", "args": {}},
+        unreachable_events[1],
+    ]
+    assert analyze_trace(mid_run_events).failure_kind == "runtime_error"
+
+    trace_path = _write_trace(tmp_path / "blocked_conn.jsonl", unreachable_events)
+    with pytest.raises(UnreachableModelTraceError):
+        mine_trace_file(trace_path)
+
+    # Explicit opt-in still allows mining
+    allowed = mine_trace_file(trace_path, allow_unreachable=True)
+    assert allowed.failure_kind == "model_unreachable"
+    assert allowed.case.must_succeed is False
+
+    # CLI refuses by default, succeeds with --allow-unreachable --dry-run
+    runner = CliRunner()
+    refused_cli = runner.invoke(main, ["evals", "mine", str(trace_path), "--dry-run"])
+    assert refused_cli.exit_code == 1
+    assert "model_unreachable" in refused_cli.output
+
+    allowed_cli = runner.invoke(
+        main,
+        ["evals", "mine", str(trace_path), "--allow-unreachable", "--dry-run"],
+    )
+    assert allowed_cli.exit_code == 0, allowed_cli.output
+
+    # Web API returns 400 by default, succeeds with allow_unreachable=True
+    ws = tmp_path / "api_ws"
+    ws.mkdir()
+    traces_root = tmp_path / "api_traces"
+    _write_trace(traces_root / "blocked.jsonl", unreachable_events)
+    app = create_app(
+        default_workspace_root=ws,
+        traces_dir=traces_root,
+        default_model="openai:gpt-4o",
+        sessions_db_path=tmp_path / "f35.db",
+        api_token="f35-tok",
+        mcp_enabled=False,
+    )
+
+    async def _check_api() -> None:
+        try:
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://127.0.0.1:8420",
+                    headers={"Authorization": "Bearer f35-tok"},
+                ) as client,
+            ):
+                r_refused = await client.post(
+                    "/api/evals/mine",
+                    json={"trace_name": "blocked.jsonl", "case_id": "u1"},
+                )
+                assert r_refused.status_code == 400
+                assert "model_unreachable" in r_refused.json()["detail"]
+
+                r_ok = await client.post(
+                    "/api/evals/mine",
+                    json={
+                        "trace_name": "blocked.jsonl",
+                        "case_id": "u1",
+                        "allow_unreachable": True,
+                    },
+                )
+                assert r_ok.status_code == 200
+        finally:
+            app.state.session_store.close()
+
+    asyncio.run(_check_api())
 
 
 # ---------------------------------------------------------------------------
@@ -616,12 +731,15 @@ def test_resolve_workspace_suite_path_rejects_escapes(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_repo_mined_evals_suite_has_five_cases_and_valid_reference_skips() -> None:
+def test_repo_mined_evals_suite_has_real_failures_and_valid_reference_skips() -> None:
     suite_path = REPO_ROOT / "tasks" / "mined_evals.json"
     cases = load_eval_suite(suite_path)
-    assert len(cases) >= 5
+    assert len(cases) >= 3
+    assert any(c.verify_must_fail_before and c.verify_command for c in cases)
     for case in cases:
         assert case.kind == "capability"
         assert case.source_trace is not None
+        assert not isinstance(case.source_trace, str)
+        assert case.source_trace.failure_kind != "model_unreachable"
         assert case.reference_skip is not None and "mined from" in case.reference_skip
         assert case.must_succeed is True

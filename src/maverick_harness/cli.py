@@ -2591,6 +2591,12 @@ def evals_group() -> None:
     help="Require the run to finish without error (auto-enabled for error traces).",
 )
 @click.option(
+    "--allow-unreachable",
+    is_flag=True,
+    default=False,
+    help="Allow mining traces whose failure_kind is model_unreachable (model never reached).",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
@@ -2607,6 +2613,7 @@ def evals_mine_cmd(
     must_contain: tuple[str, ...],
     setup_files: tuple[str, ...],
     must_succeed: bool | None,
+    allow_unreachable: bool,
     dry_run: bool,
 ) -> None:
     """Mine a real failed JSONL trace into an EvalCase in tasks/mined_evals.json."""
@@ -2648,6 +2655,7 @@ def evals_mine_cmd(
             must_contain=must_contain,
             setup_files=loaded_setup,
             must_succeed=must_succeed,
+            allow_unreachable=allow_unreachable,
         )
     except (ValueError, OSError, json.JSONDecodeError) as e:
         click.echo(f"[error] Could not mine trace '{target_trace}': {e}", err=True)

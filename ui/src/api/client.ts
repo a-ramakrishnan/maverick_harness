@@ -402,7 +402,13 @@ export type HarnessEvent =
 export type Sandbox = SessionInfo["sandbox"];
 export type ApprovalDecision = "allow" | "allow_session" | "deny";
 export type FailureKind =
-  "ok" | "no_reply" | "doom_loop" | "max_steps_exceeded" | "policy_refusal" | "runtime_error";
+  | "ok"
+  | "no_reply"
+  | "doom_loop"
+  | "max_steps_exceeded"
+  | "policy_refusal"
+  | "model_unreachable"
+  | "runtime_error";
 
 export interface CreateSessionRequest {
   agent_name: AgentName;
