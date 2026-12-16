@@ -19,7 +19,21 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ),
     ("/mode", "Switch permission mode", "/mode auto_edits"),
     ("/compact", "Manually compact conversation history now", "/compact"),
-    ("/clear", "Clear conversation history and session counters", "/clear"),
+    (
+        "/sessions",
+        "List saved terminal sessions for this folder",
+        "/sessions",
+    ),
+    (
+        "/resume",
+        "Save current session and switch to another by number or id",
+        "/resume 2",
+    ),
+    (
+        "/clear",
+        "Save current session and start a fresh one",
+        "/clear",
+    ),
     ("/exit", "Exit the session and print usage totals", "/exit"),
     ("/quit", "Alias for /exit", "/quit"),
 )

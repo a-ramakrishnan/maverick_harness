@@ -77,6 +77,11 @@ from maverick_harness.store.sessions import (
     deserialize_messages,
     serialize_messages,
 )
+from maverick_harness.store.tui_sessions import (
+    TuiSessionManager,
+    default_tui_sessions_db_path,
+    restore_history_onto_agent,
+)
 from maverick_harness.tools.files import _is_secret_path, validate_workspace_root
 
 logger = logging.getLogger(__name__)
@@ -346,6 +351,7 @@ class MelAcpAgent:
         agent_builder: AgentBuilder | None = None,
         startup_notice: str | None = None,
         acp_db_path: Path | None = None,
+        tui_sessions_db_path: Path | None = None,
         mcp_config_path: Path | None = None,
         mcp_enabled: bool = True,
         mcp_client_overrides: Mapping[str, Any] | None = None,
@@ -358,6 +364,7 @@ class MelAcpAgent:
         self._agent_builder = agent_builder or build_agent_from_spec
         self._startup_notice = startup_notice
         self._notice_sent = False
+        self._tui_sessions_db_path = tui_sessions_db_path
         self._mcp_config_path = mcp_config_path
         self._mcp_enabled = mcp_enabled
         self._mcp_client_overrides = dict(mcp_client_overrides or {})
@@ -734,6 +741,39 @@ class MelAcpAgent:
             config_options=list(self._session_config_options(sess)),
         )
 
+    def _resolved_tui_db_path(self) -> Path:
+        return (
+            (self._tui_sessions_db_path or default_tui_sessions_db_path())
+            .expanduser()
+            .resolve()
+        )
+
+    def _list_terminal_sessions(self) -> list[StoredSession]:
+        db = self._resolved_tui_db_path()
+        if not db.exists():
+            return []
+        mgr = TuiSessionManager(db)
+        try:
+            return mgr.list_all()
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Could not read terminal sessions from %s: %s", db, e)
+            return []
+        finally:
+            mgr.close()
+
+    def _get_terminal_session(self, session_id: str) -> StoredSession | None:
+        db = self._resolved_tui_db_path()
+        if not db.exists():
+            return None
+        mgr = TuiSessionManager(db)
+        try:
+            return mgr.get_session(session_id)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Could not read terminal session %s: %s", session_id, e)
+            return None
+        finally:
+            mgr.close()
+
     async def load_session(
         self,
         cwd: str,
@@ -746,8 +786,12 @@ class MelAcpAgent:
     ) -> s.LoadSessionResponse:
         del additional_directories, system_prompt, config_options, kwargs
         stored = self._store.get_session(session_id)
+        from_terminal = False
         if stored is None:
-            raise acp.RequestError.resource_not_found(session_id)
+            stored = self._get_terminal_session(session_id)
+            if stored is None:
+                raise acp.RequestError.resource_not_found(session_id)
+            from_terminal = True
         if not cwd or not cwd.strip():
             raise acp.RequestError.invalid_params({"cwd": "cwd is required"})
         try:
@@ -761,19 +805,46 @@ class MelAcpAgent:
                 await existing.mcp_session.aclose()
             existing.runner.agent.close()
 
-        sess = await self._open_session(
-            session_id,
-            workspace_root,
-            stored.model_spec or self._default_model,
-            agent_name=stored.agent_name or self._agent_name,
-            mcp_servers=mcp_servers,
+        target_model = stored.model_spec or self._default_model
+        target_agent = (
+            stored.agent_name
+            if stored.agent_name in BUILTIN_AGENTS
+            else self._agent_name
         )
-        history = deserialize_messages(stored.conversation_json)
-        sess.runner.agent.message_history = history
+        try:
+            sess = await self._open_session(
+                session_id,
+                workspace_root,
+                target_model,
+                agent_name=target_agent,
+                mcp_servers=mcp_servers,
+            )
+        except (ValueError, RuntimeError, acp.RequestError):
+            if target_model != self._default_model:
+                sess = await self._open_session(
+                    session_id,
+                    workspace_root,
+                    self._default_model,
+                    agent_name=target_agent,
+                    mcp_servers=mcp_servers,
+                )
+            else:
+                raise
+
+        if from_terminal:
+            restore_history_onto_agent(sess.runner.agent, stored)
+            history = list(sess.runner.agent.message_history)
+        else:
+            history = deserialize_messages(stored.conversation_json)
+            sess.runner.agent.message_history = history
         sess.title = stored.title
         sess.turns = stored.turns
         if stored.created_at:
             sess.created_at = stored.created_at
+
+        if from_terminal:
+            # Copy into acp_sessions.db while leaving tui_sessions.db untouched.
+            await self._persist_session(sess)
 
         await self._replay_history(session_id, history)
 
@@ -918,19 +989,17 @@ class MelAcpAgent:
         **kwargs: Any,
     ) -> s.ListSessionsResponse:
         del cursor, archived, kwargs
-        all_stored = sorted(
-            self._store.list_sessions(),
-            key=lambda x: x.updated_at or x.created_at,
-            reverse=True,
-        )
+        acp_stored = self._store.list_sessions()
+        acp_ids = {rec.session_id for rec in acp_stored}
         target_cwd: Path | None = None
         if cwd and cwd.strip():
             try:
                 target_cwd = Path(cwd).expanduser().resolve()
             except OSError:
                 target_cwd = None
-        items: list[s.SessionInfo] = []
-        for stored in all_stored:
+
+        candidates: list[tuple[str, s.SessionInfo]] = []
+        for stored in acp_stored:
             if target_cwd is not None:
                 try:
                     stored_cwd = Path(stored.workspace_root).expanduser().resolve()
@@ -938,16 +1007,47 @@ class MelAcpAgent:
                     continue
                 if stored_cwd != target_cwd:
                     continue
-            items.append(
-                s.SessionInfo(
-                    session_id=stored.session_id,
-                    cwd=stored.workspace_root,
-                    title=stored.title or None,
-                    updated_at=stored.updated_at or None,
+            sort_ts = stored.updated_at or stored.created_at or ""
+            candidates.append(
+                (
+                    sort_ts,
+                    s.SessionInfo(
+                        session_id=stored.session_id,
+                        cwd=stored.workspace_root,
+                        title=stored.title or None,
+                        updated_at=stored.updated_at or None,
+                    ),
                 )
             )
-            if len(items) >= 50:
-                break
+
+        for t_stored in self._list_terminal_sessions():
+            if t_stored.session_id in acp_ids:
+                continue
+            if target_cwd is not None:
+                try:
+                    t_cwd = Path(t_stored.workspace_root).expanduser().resolve()
+                except OSError:
+                    continue
+                if t_cwd != target_cwd:
+                    continue
+            sort_ts = t_stored.updated_at or t_stored.created_at or ""
+            marked_title = (
+                f"[terminal] {t_stored.title}" if t_stored.title else "[terminal]"
+            )
+            candidates.append(
+                (
+                    sort_ts,
+                    s.SessionInfo(
+                        session_id=t_stored.session_id,
+                        cwd=t_stored.workspace_root,
+                        title=marked_title,
+                        updated_at=t_stored.updated_at or None,
+                    ),
+                )
+            )
+
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        items = [info for _, info in candidates[:50]]
         return s.ListSessionsResponse(sessions=items)
 
     async def delete_session(

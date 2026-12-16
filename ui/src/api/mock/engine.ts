@@ -16,6 +16,7 @@ import type {
   SwarmResult,
   SwarmRunRequest,
   SwarmTask,
+  TerminalSessionInfo,
   TraceAnalysisResponse,
   TraceFile,
 } from "../client";
@@ -23,9 +24,15 @@ import { needsApproval } from "@/lib/harness/approval";
 import { analyzeTrace } from "@/lib/harness/trace";
 import type { TimelineEntry } from "@/lib/harness/timeline";
 import { finished, started, usageFor, type Step } from "./script";
-import { SEED_RESUMES, SEED_SESSIONS, SEED_TRACES, WORKSPACE_CONTEXT } from "./seed";
+import {
+  SEED_RESUMES,
+  SEED_SESSIONS,
+  SEED_TERMINAL_SESSIONS,
+  SEED_TRACES,
+  WORKSPACE_CONTEXT,
+} from "./seed";
 
-export { WORKSPACE_CONTEXT };
+export { SEED_TERMINAL_SESSIONS, WORKSPACE_CONTEXT };
 
 interface MockSession {
   agent_name: string;
@@ -322,6 +329,56 @@ function pickScript(prompt: string, agent: string): Step[] {
       text: `## Done: ${topic}\n\nI made the change in \`src/pipeline/worker.py\` and verified it with the worker tests.\n\n- Added a \`Metrics\` instance to \`BatchWorker\`\n- Fixed the missing import the diagnostics flagged\n\n\`\`\`python\nclass BatchWorker:\n    def __init__(self, queue: Queue, clock: Clock = clock):\n        self.queue = queue\n        self.metrics = Metrics(namespace="worker")\n\`\`\`\n\n\`pytest -q tests/test_worker.py\` → **11 passed**.`,
     },
   ];
+}
+
+const terminalSessions = new Map<string, TerminalSessionInfo>(
+  SEED_TERMINAL_SESSIONS.map((s) => [s.session_id, { ...s }]),
+);
+
+export async function listTerminalSessions(): Promise<TerminalSessionInfo[]> {
+  return Array.from(terminalSessions.values());
+}
+
+export async function openTerminalSession(id: string): Promise<SessionInfo> {
+  const src = terminalSessions.get(id);
+  if (!src) throw new Error(`Terminal session '${id}' not found.`);
+  const session_id = nextId("s");
+  sessions.set(session_id, {
+    agent_name: src.agent_name,
+    model_spec: src.model_spec,
+    permission_mode: "supervised",
+    auto_approve: false,
+    allowed: new Set(),
+    messages: src.turns * 2,
+    contextTokens: 6000 + src.turns * 2400,
+  });
+  return {
+    session_id,
+    title: src.title,
+    agent_name: src.agent_name,
+    model_spec: src.model_spec,
+    sandbox: "local",
+    workspace_root: src.workspace_root,
+    permission_mode: "supervised",
+    auto_approve: false,
+    status: "idle",
+    turns: src.turns,
+    input_tokens: src.input_tokens,
+    output_tokens: src.output_tokens,
+    cache_read_tokens: src.cache_read_tokens,
+    requests: src.requests,
+    compactions: src.compactions,
+  };
+}
+
+export async function deleteTerminalSession(id: string): Promise<{ deleted: string }> {
+  const src = terminalSessions.get(id);
+  if (!src) throw new Error(`Terminal session '${id}' not found.`);
+  if (src.in_use) {
+    throw new Error(`Session '${id}' is currently in use and cannot be deleted.`);
+  }
+  terminalSessions.delete(id);
+  return { deleted: id };
 }
 
 // ---- Sessions ----

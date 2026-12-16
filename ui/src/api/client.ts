@@ -504,6 +504,23 @@ export interface WorkspaceContext {
   skills: string[];
 }
 
+export interface TerminalSessionInfo {
+  session_id: string;
+  title: string;
+  agent_name: AgentName;
+  model_spec: string;
+  workspace_root: string;
+  turns: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  requests: number;
+  compactions: number;
+  created_at: string;
+  updated_at: string;
+  in_use: boolean;
+}
+
 // ---- HTTP helpers ----
 function authHeaders(extra?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -629,6 +646,19 @@ export const getHealth = (): Promise<HealthInfo> =>
 
 export const listSessions = (): Promise<SessionInfo[]> =>
   USE_MOCK_DATA ? mock.listSessions() : http("/api/sessions");
+
+export const listTerminalSessions = (): Promise<TerminalSessionInfo[]> =>
+  USE_MOCK_DATA ? mock.listTerminalSessions() : http("/api/terminal-sessions");
+
+export const openTerminalSession = (id: string): Promise<SessionInfo> =>
+  USE_MOCK_DATA
+    ? mock.openTerminalSession(id)
+    : post(`/api/terminal-sessions/${encodeURIComponent(id)}/open`, {});
+
+export const deleteTerminalSession = (id: string): Promise<{ deleted: string }> =>
+  USE_MOCK_DATA
+    ? mock.deleteTerminalSession(id)
+    : http(`/api/terminal-sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
 
 export async function getSessionEvents(id: string): Promise<HarnessEvent[]> {
   if (USE_MOCK_DATA) return [];

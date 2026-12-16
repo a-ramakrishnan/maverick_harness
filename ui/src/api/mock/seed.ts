@@ -1,4 +1,4 @@
-import type { HarnessEvent, SessionInfo, WorkspaceContext } from "../client";
+import type { HarnessEvent, SessionInfo, TerminalSessionInfo, WorkspaceContext } from "../client";
 import { applyEvent } from "@/lib/harness/session";
 import type { TimelineEntry } from "@/lib/harness/timeline";
 import { playScript, type Step } from "./script";
@@ -366,6 +366,41 @@ export const SEED_SESSIONS = [
   seed("s-toml", "Migrate config loader to TOML", "build", TERRA, tomlEvents),
   seed("s-review", "Review PR #214 retry logic", "reviewer", SOL, reviewEvents),
   seed("s-plan", "Plan: split harness into packages", "plan", TERRA, planEvents),
+];
+
+export const SEED_TERMINAL_SESSIONS: TerminalSessionInfo[] = [
+  {
+    session_id: "tui-1a2b3c4d",
+    title: "Inspect flaky retry backoff in worker",
+    agent_name: "build",
+    model_spec: TERRA,
+    workspace_root: WORKSPACE_CONTEXT.workspace,
+    turns: 3,
+    input_tokens: 4820,
+    output_tokens: 910,
+    cache_read_tokens: 1200,
+    requests: 4,
+    compactions: 0,
+    created_at: "2026-12-16T08:10:00.000Z",
+    updated_at: "2026-12-16T08:25:00.000Z",
+    in_use: false,
+  },
+  {
+    session_id: "tui-5e6f7a8b",
+    title: "Profile startup latency in CLI",
+    agent_name: "explore",
+    model_spec: SONNET,
+    workspace_root: WORKSPACE_CONTEXT.workspace,
+    turns: 2,
+    input_tokens: 3100,
+    output_tokens: 640,
+    cache_read_tokens: 800,
+    requests: 2,
+    compactions: 0,
+    created_at: "2026-12-16T09:00:00.000Z",
+    updated_at: "2026-12-16T09:12:00.000Z",
+    in_use: true,
+  },
 ];
 
 /** Scripts that continue the seeded sessions which were left mid-turn. */

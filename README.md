@@ -376,6 +376,37 @@ Mel ships built-in **`web_fetch`** and **`web_search`** tools so agents can look
   reason = "Fetching internal or blocked hosts is not allowed."
   ```
 
+### 8. Resuming Sessions
+
+Interactive terminal sessions are saved automatically to `~/.maverick/tui_sessions.db` (mode `0600`) after every turn, after `/compact`, `/model`, `/agent`, and `/mode`, and on exit (including `Ctrl-C`). Titles are derived from your first prompt with API keys and secrets redacted.
+
+- **From the command line:**
+  ```bash
+  mel --continue                  # reopen the newest session for this folder
+  mel --resume                    # pick a saved session for this folder interactively
+  mel --resume <id-or-prefix>     # reopen a specific session by id or unique prefix
+  mel --continue --prompt "..."   # add one headless turn to the last session and save
+  mel sessions list [--all]       # list saved terminal sessions (current folder or all)
+  mel sessions delete <id>        # delete a saved session (refused while in use)
+  ```
+  Plain `mel --prompt "..."` without `--continue` or `--resume` stays ephemeral and does not write to `tui_sessions.db`.
+- **Inside a terminal session:**
+  - The banner and `/status` display the active session id.
+  - `/sessions` lists this folder's saved sessions with numbers and `in use` status.
+  - `/resume <number or id>` saves the current session and switches to the chosen one.
+  - `/clear` saves the current session and starts a fresh session with a new id.
+- **In the Web UI:**
+  - The sidebar includes a **Terminal sessions** section for the current workspace.
+  - **Open in Web UI** copies the terminal session into a new Web UI session and continues there (the terminal original stays untouched, even if it is currently **in use**).
+  - **Delete** asks for confirmation first and is disabled while a terminal has the session open.
+- **In Zed (`mel acp`):**
+  - Terminal sessions for the open folder appear in Zed's thread history marked **`[terminal]`**.
+  - Opening one copies it into `~/.maverick/acp_sessions.db` and replays the earlier conversation while leaving the terminal original untouched. Subsequent listings show the Zed copy once, without a duplicate.
+- **Safety & locking rules everywhere:**
+  - Only one terminal can hold a session open at a time (per-session advisory file lock under `~/.maverick/tui_locks/`).
+  - **`full_access` is never restored automatically** (it comes back as `supervised` unless you pass `--auto-approve` / `--permission-mode full_access` again), session "allow always" lists are always cleared, and hard floors remain active.
+  - Resuming with a different model automatically cleans provider-specific history parts (such as `ThinkingPart`) using the same sanitizer as `/model`.
+
 ---
 
 ## Troubleshooting
