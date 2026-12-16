@@ -1,6 +1,7 @@
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   Activity,
+  ExternalLink,
   FlaskConical,
   GitBranch,
   KeyRound,
@@ -9,6 +10,7 @@ import {
   PanelLeft,
   Plus,
   Terminal,
+  Trash2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -60,6 +62,7 @@ export function AppSidebar() {
   const store = useHarnessStore();
   const {
     sessions,
+    terminalSessions = [],
     sandbox,
     useWorktree,
     permissionMode,
@@ -71,6 +74,7 @@ export function AppSidebar() {
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Start collapsed on narrow screens so the chat keeps its room.
   useEffect(() => {
@@ -248,6 +252,110 @@ export function AppSidebar() {
                 </li>
               ))}
             </ul>
+            {terminalSessions.length > 0 && (
+              <div
+                aria-label="Terminal sessions"
+                className="border-t border-sidebar-border/80 pt-3 pb-2"
+              >
+                <div className="flex items-center justify-between px-4 pb-2">
+                  <span className="flex items-center gap-1.5 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+                    <Terminal className="size-3" />
+                    Terminal sessions
+                  </span>
+                  <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                    {terminalSessions.length}
+                  </span>
+                </div>
+                <ul className="max-h-48 space-y-1.5 overflow-y-auto px-3">
+                  {terminalSessions.map((ts) => {
+                    const confirming = confirmDeleteId === ts.session_id;
+                    return (
+                      <li
+                        key={ts.session_id}
+                        className="rounded-lg border border-border/60 bg-card/60 px-2.5 py-2"
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className="min-w-0 flex-1 truncate text-xs font-medium">
+                            {ts.title}
+                          </span>
+                          <span
+                            className="font-mono text-[10px] text-muted-foreground"
+                            title="Turns"
+                          >
+                            {ts.turns}t
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
+                            {shortModel(ts.model_spec)}
+                          </Tag>
+                          {ts.in_use && <Tag tone="warning">in use</Tag>}
+                        </div>
+                        {confirming ? (
+                          <div className="mt-2 flex items-center gap-1.5">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="destructive"
+                              className="h-6 flex-1 px-2 text-[10px]"
+                              onClick={async () => {
+                                setConfirmDeleteId(null);
+                                await store.deleteTerminalSession(ts.session_id);
+                              }}
+                            >
+                              Confirm delete
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-6 px-2 text-[10px]"
+                              onClick={() => setConfirmDeleteId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="mt-2 flex items-center gap-1.5">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-6 flex-1 justify-center gap-1 px-2 text-[10px]"
+                              onClick={async () => {
+                                const info = await store.openTerminalSession(ts.session_id);
+                                if (info) {
+                                  void navigate({ to: "/", search: { session: info.session_id } });
+                                }
+                              }}
+                            >
+                              <ExternalLink className="size-2.5" />
+                              Open in Web UI
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={ts.in_use}
+                              aria-label={`Delete ${ts.title}`}
+                              title={
+                                ts.in_use
+                                  ? "Cannot delete while open in a terminal"
+                                  : "Delete terminal session"
+                              }
+                              className="h-6 px-1.5 text-[10px] text-muted-foreground hover:text-destructive"
+                              onClick={() => setConfirmDeleteId(ts.session_id)}
+                            >
+                              <Trash2 className="size-3" />
+                            </Button>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
           </>
         )}
       </div>

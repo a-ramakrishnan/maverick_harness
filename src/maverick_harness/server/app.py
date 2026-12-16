@@ -80,6 +80,16 @@ from maverick_harness.store.sessions import (
     deserialize_messages,
     serialize_messages,
 )
+from maverick_harness.store.tui_sessions import (
+    DamagedSessionError,
+    SessionInUseError,
+    TuiSessionManager,
+    build_ui_events_from_history,
+    default_tui_sessions_db_path,
+    load_session_history,
+    restore_history_onto_agent,
+    safe_restore_mode,
+)
 from maverick_harness.tools.files import validate_workspace_root
 from maverick_harness.vcs.checkpoints import (
     CheckpointError,
@@ -227,6 +237,27 @@ class TurnRequest(BaseModel):
 
 class ApprovalDecisionRequest(BaseModel):
     decision: Literal["allow", "allow_session", "deny"]
+
+
+class OpenTerminalSessionRequest(BaseModel):
+    model_spec: str | None = None
+
+
+class TerminalSessionInfo(BaseModel):
+    session_id: str
+    title: str
+    agent_name: str
+    model_spec: str
+    workspace_root: str
+    turns: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    requests: int = 0
+    compactions: int = 0
+    created_at: str = ""
+    updated_at: str = ""
+    in_use: bool = False
 
 
 class ProjectMcpApprovalRequest(BaseModel):
@@ -462,6 +493,7 @@ def create_app(
     static_ui_dir: Path | None = None,
     session_store: SessionStore | None = None,
     sessions_db_path: Path | None = None,
+    tui_sessions_db_path: Path | None = None,
     acquire_db_lock: bool = True,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
@@ -1200,6 +1232,247 @@ def create_app(
         _persist_session(sess)
         await _record_checkpoint(sess, 0)
         return sess.to_info()
+
+    def _tui_db_path() -> Path:
+        return (
+            (tui_sessions_db_path or default_tui_sessions_db_path())
+            .expanduser()
+            .resolve()
+        )
+
+    @app.get("/api/terminal-sessions", response_model=list[TerminalSessionInfo])
+    async def list_terminal_sessions() -> list[TerminalSessionInfo]:
+        db = _tui_db_path()
+        if not db.exists():
+            return []
+        mgr = TuiSessionManager(db)
+        try:
+            items = mgr.list_for_workspace(server_workspace_root)
+            return [
+                TerminalSessionInfo(
+                    session_id=s.session_id,
+                    title=s.title,
+                    agent_name=s.agent_name,
+                    model_spec=s.model_spec,
+                    workspace_root=s.workspace_root,
+                    turns=s.turns,
+                    input_tokens=s.input_tokens,
+                    output_tokens=s.output_tokens,
+                    cache_read_tokens=s.cache_read_tokens,
+                    requests=s.requests,
+                    compactions=s.compactions,
+                    created_at=s.created_at,
+                    updated_at=s.updated_at,
+                    in_use=mgr.is_in_use(s.session_id),
+                )
+                for s in items
+            ]
+        finally:
+            mgr.close()
+
+    @app.post(
+        "/api/terminal-sessions/{terminal_session_id}/open",
+        response_model=SessionInfo,
+    )
+    async def open_terminal_session(
+        terminal_session_id: str,
+        req: OpenTerminalSessionRequest | None = None,
+    ) -> SessionInfo:
+        db = _tui_db_path()
+        if not db.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Terminal session '{terminal_session_id}' not found.",
+            )
+        mgr = TuiSessionManager(db)
+        try:
+            stored = mgr.get_session(terminal_session_id)
+        finally:
+            mgr.close()
+        if stored is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Terminal session '{terminal_session_id}' not found.",
+            )
+        try:
+            stored_ws = Path(stored.workspace_root).expanduser().resolve()
+        except OSError:
+            stored_ws = None
+        if stored_ws != server_workspace_root:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Terminal session '{terminal_session_id}' not found in this workspace.",
+            )
+
+        try:
+            load_session_history(stored)
+        except DamagedSessionError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        new_session_id = f"sess-{uuid.uuid4().hex[:8]}"
+        session_ref: list[_ManagedSession] = []
+        session_root = server_workspace_root
+        # Safe-restore rule: full_access is never restored automatically; allowed_tools is empty.
+        restored_mode = safe_restore_mode(stored.permission_mode, None)
+        agent_name = (
+            stored.agent_name if stored.agent_name in BUILTIN_AGENTS else "build"
+        )
+        sandbox_type: Literal["local", "docker"] = (
+            "docker" if stored.sandbox_type == "docker" else "local"
+        )
+        policy = build_policy(mode=restored_mode, workspace_root=session_root)
+        try:
+            sandbox = _make_sandbox(sandbox_type, session_root)
+        except RuntimeError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        approver_cb = _make_async_approver(session_ref)
+        mcp_cfg = resolve_mcp_config(
+            workspace_root=session_root,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+        )
+        _emit_mcp_warnings(mcp_cfg)
+        proj_approval: ApprovalState | None = approval_state_for_config(
+            mcp_cfg, session_root
+        )
+        mcp_session = McpSession.from_config(
+            mcp_cfg,
+            policy=policy,
+            approver=approver_cb,
+            project_approval=proj_approval,
+            interactive_project_approval=True,
+            client_overrides=mcp_client_overrides,
+        )
+        await mcp_session.connect()
+
+        target_model = (
+            req.model_spec
+            if req is not None and req.model_spec
+            else (stored.model_spec or default_model)
+        )
+        try:
+            agent = _build_session_agent(
+                agent_name,
+                model_spec=target_model,
+                max_steps_override=stored.max_steps,
+                policy=policy,
+                approver=approver_cb,
+                sandbox=sandbox,
+                workspace_root=session_root,
+                autonomous=False,
+                mcp_session=mcp_session,
+            )
+        except (ValueError, RuntimeError) as first_err:
+            if target_model != default_model:
+                try:
+                    agent = _build_session_agent(
+                        agent_name,
+                        model_spec=default_model,
+                        max_steps_override=stored.max_steps,
+                        policy=policy,
+                        approver=approver_cb,
+                        sandbox=sandbox,
+                        workspace_root=session_root,
+                        autonomous=False,
+                        mcp_session=mcp_session,
+                    )
+                except (ValueError, RuntimeError) as second_err:
+                    await mcp_session.aclose()
+                    sandbox.close()
+                    raise HTTPException(
+                        status_code=400, detail=str(second_err)
+                    ) from second_err
+            else:
+                await mcp_session.aclose()
+                sandbox.close()
+                raise HTTPException(
+                    status_code=400, detail=str(first_err)
+                ) from first_err
+
+        effective_window = (
+            stored.context_window
+            if stored.context_window is not None
+            else default_context_window
+        )
+        effective_target = (
+            stored.compaction_target_tokens
+            if stored.compaction_target_tokens is not None
+            else default_compaction_target
+        )
+        agent.trace_summaries = stored.trace_summaries or default_trace_summaries
+        agent.summarizer = default_summarizer
+        stripped = restore_history_onto_agent(agent, stored)
+
+        ui_events = build_ui_events_from_history(
+            agent.message_history,
+            agent_name=agent.agent_name,
+            model_spec=agent.model_spec,
+        )
+        sess = _ManagedSession(
+            session_id=new_session_id,
+            title=stored.title or "Terminal session",
+            sandbox_type=sandbox_type,
+            max_steps_override=stored.max_steps,
+            workspace_root=session_root,
+            context_window=effective_window,
+            max_context_tokens=stored.max_context_tokens,
+            compaction_target_tokens=effective_target,
+            trace_summaries=agent.trace_summaries,
+            runner=HarnessRunner(
+                agent,
+                max_context_tokens=stored.max_context_tokens,
+                context_window=effective_window,
+                compaction_target_tokens=effective_target,
+            ),
+            mcp_session=mcp_session,
+            turns=stored.turns,
+            input_tokens=stored.input_tokens,
+            output_tokens=stored.output_tokens,
+            cache_read_tokens=stored.cache_read_tokens,
+            requests=stored.requests,
+            compactions=stored.compactions,
+            events=ui_events,
+        )
+        session_ref.append(sess)
+        sessions[new_session_id] = sess
+        _persist_session(sess)
+        for ev in ui_events:
+            store.append_event(new_session_id, ev, max_events=MAX_SESSION_EVENTS)
+        await _record_checkpoint(sess, stored.turns)
+        return sess.to_info(stripped_parts=stripped)
+
+    @app.delete("/api/terminal-sessions/{terminal_session_id}")
+    async def delete_terminal_session(terminal_session_id: str) -> dict[str, Any]:
+        db = _tui_db_path()
+        if not db.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Terminal session '{terminal_session_id}' not found.",
+            )
+        mgr = TuiSessionManager(db)
+        try:
+            stored = mgr.get_session(terminal_session_id)
+            if stored is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Terminal session '{terminal_session_id}' not found.",
+                )
+            try:
+                stored_ws = Path(stored.workspace_root).expanduser().resolve()
+            except OSError:
+                stored_ws = None
+            if stored_ws != server_workspace_root:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Terminal session '{terminal_session_id}' not found in this workspace.",
+                )
+            try:
+                mgr.delete_session(terminal_session_id)
+            except SessionInUseError as e:
+                raise HTTPException(status_code=409, detail=str(e)) from e
+            return {"deleted": terminal_session_id}
+        finally:
+            mgr.close()
 
     def _session_tool_names(sess: _ManagedSession) -> list[str]:
         agent = sess.runner.agent

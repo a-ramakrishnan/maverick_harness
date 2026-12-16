@@ -9,6 +9,7 @@ import type { HarnessState } from "@/store/harness-store";
 const mockRefresh = vi.fn().mockResolvedValue(undefined);
 let mockState: HarnessState = {
   sessions: [],
+  terminalSessions: [],
   events: {},
   sandbox: "local",
   useWorktree: false,
@@ -50,6 +51,7 @@ describe("AppSidebar live connection & token", () => {
     mockRefresh.mockClear();
     mockState = {
       sessions: [],
+      terminalSessions: [],
       events: {},
       sandbox: "local",
       useWorktree: false,

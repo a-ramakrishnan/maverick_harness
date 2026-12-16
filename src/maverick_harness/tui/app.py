@@ -1,6 +1,7 @@
 import asyncio
 import time
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -41,11 +42,25 @@ from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import (
     VALID_PERMISSION_MODES,
+    PermissionMode,
     PermissionPolicy,
 )
 from maverick_harness.permissions.summary import (
     format_permissions_block,
     format_policy_why,
+)
+from maverick_harness.store.sessions import StoredSession
+from maverick_harness.store.tui_sessions import (
+    DamagedSessionError,
+    SessionInUseError,
+    SessionLookupError,
+    TuiSessionLock,
+    TuiSessionManager,
+    load_session_history,
+    redact_session_title,
+    restore_history_onto_agent,
+    safe_restore_mode,
+    snapshot_agent_session,
 )
 
 
@@ -146,17 +161,75 @@ async def run_tui(
     trace_path: Path | None = None,
     mcp_session: McpSession | None = None,
     console: Console | None = None,
+    session_manager: TuiSessionManager | None = None,
+    initial_session: StoredSession | None = None,
+    session_id: str | None = None,
+    session_lock: TuiSessionLock | None = None,
+    explicit_permission_mode: PermissionMode | None = None,
 ) -> None:
     """Interactive terminal REPL connected to the headless HarnessRunner."""
     console = console or Console()
     session: PromptSession[str] = PromptSession()
     tracer = TraceLogger(trace_path) if trace_path else None
-    total_in = 0
-    total_out = 0
-    total_cache = 0
-    total_requests = 0
-    total_compactions = 0
+
+    owned_manager = session_manager is None
+    manager = session_manager or TuiSessionManager()
+
+    active_session_id = (
+        initial_session.session_id
+        if initial_session is not None
+        else (session_id or manager.generate_session_id())
+    )
+    active_created_at = (
+        initial_session.created_at
+        if initial_session is not None and initial_session.created_at
+        else datetime.now(UTC).isoformat()
+    )
+    active_title = initial_session.title if initial_session is not None else ""
+    already_persisted = initial_session is not None
+
+    active_lock: TuiSessionLock | None = session_lock
+    if active_lock is None:
+        active_lock = manager.acquire_lock(active_session_id)
+
+    total_turns = initial_session.turns if initial_session is not None else 0
+    total_in = initial_session.input_tokens if initial_session is not None else 0
+    total_out = initial_session.output_tokens if initial_session is not None else 0
+    total_cache = (
+        initial_session.cache_read_tokens if initial_session is not None else 0
+    )
+    total_requests = initial_session.requests if initial_session is not None else 0
+    total_compactions = (
+        initial_session.compactions if initial_session is not None else 0
+    )
     total_cost_usd: float | None = None
+    last_listed_sessions: list[StoredSession] = []
+
+    def _save_current_session() -> bool:
+        nonlocal already_persisted, active_title
+        if (
+            not already_persisted
+            and not runner.agent.message_history
+            and total_turns == 0
+        ):
+            return False
+        record = snapshot_agent_session(
+            runner.agent,
+            session_id=active_session_id,
+            title=active_title,
+            created_at=active_created_at,
+            turns=total_turns,
+            input_tokens=total_in,
+            output_tokens=total_out,
+            cache_read_tokens=total_cache,
+            requests=total_requests,
+            compactions=total_compactions,
+            max_steps=max_steps_override,
+        )
+        active_title = record.title
+        manager.save_session(record)
+        already_persisted = True
+        return True
 
     def _print_session_summary() -> None:
         if total_requests <= 0:
@@ -167,19 +240,36 @@ async def run_tui(
             f"{total_in:,} in ({total_cache:,} cached) / {total_out:,} out{cost_part}[/dim]"
         )
 
+    def _short_time(iso_ts: str) -> str:
+        if not iso_ts:
+            return ""
+        return iso_ts.replace("T", " ")[:19]
+
     mode_label = "read-only" if read_only else "full (read/write/bash)"
     trace_line = f"\n[dim]Trace:[/dim] {trace_path}" if trace_path else ""
-    approval_label = "auto" if runner.agent.policy.auto_approve else "ask [y/N/a]"
+    perm_mode = runner.agent.policy.mode
+    if perm_mode == "full_access":
+        approval_label = "full_access (auto)"
+    elif perm_mode == "auto_edits":
+        approval_label = "auto_edits (edits auto, bash ask)"
+    else:
+        approval_label = "supervised (ask [y/N/a])"
+    resumed_note = (
+        f" [dim](resumed · {total_turns} turn(s))[/dim]"
+        if initial_session is not None
+        else ""
+    )
     console.print(
         Panel.fit(
             f"[bold cyan]Maverick Harness[/bold cyan]\n"
+            f"[dim]Session:[/dim] {active_session_id}{resumed_note}\n"
             f"[dim]Agent:[/dim] {runner.agent.agent_name}   "
             f"[dim]Model:[/dim] {runner.agent.model_spec}   "
             f"[dim]Mode:[/dim] {mode_label}\n"
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
-            f"[dim]Approvals:[/dim] {approval_label}\n"
+            f"[dim]Permissions:[/dim] {approval_label}\n"
             f"[dim]Workspace:[/dim] {runner.agent.workspace_root}{trace_line}\n"
-            f"[dim]Commands:[/dim] /help, /status, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
+            f"[dim]Commands:[/dim] /help, /status, /sessions, /resume, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
             f"[dim]Pin:[/dim] !PIN -> <rule>",
             border_style="cyan",
         )
@@ -190,163 +280,319 @@ async def run_tui(
     if ctx_warning:
         console.print(f"[bold yellow]Warning:[/bold yellow] {ctx_warning}")
 
-    while True:
-        try:
-            user_input = (await session.prompt_async("\nyou > ")).strip()
-        except (EOFError, KeyboardInterrupt):
-            console.print()
-            _print_session_summary()
-            console.print("[dim]Goodbye![/dim]")
-            break
-
-        if not user_input:
-            continue
-        if user_input in {"/exit", "/quit"}:
-            _print_session_summary()
-            console.print("[dim]Goodbye![/dim]")
-            break
-        if user_input == "/help":
-            help_tbl = Table(title="Mel Harness — Slash Commands", show_header=True)
-            help_tbl.add_column("Command", style="bold cyan")
-            help_tbl.add_column("Action")
-            help_tbl.add_column("Example", style="dim")
-            for cmd, desc, ex in TUI_COMMANDS:
-                help_tbl.add_row(cmd, desc, ex)
-            help_tbl.add_row(
-                "!PIN -> <rule>",
-                "Pin a rule in any prompt so it survives compaction",
-                "!PIN -> Always run pytest before finishing",
-            )
-            console.print(help_tbl)
-            continue
-        if user_input == "/status":
-            transcript = from_pydantic_messages(runner.agent.message_history)
-            ov = runner.agent.measured_overhead_tokens()
-            est = estimate_tokens(transcript, overhead_tokens=ov)
-            trigger = runner.agent.effective_max_context_tokens()
-            window = runner.agent.effective_context_window()
-            pct = (est / trigger * 100.0) if trigger > 0 else 0.0
-            pins = extract_pinned_instructions(transcript)
-            pins_text = ", ".join(pins) if pins else "(none)"
-            cost_text = (
-                f" (~${total_cost_usd:.4f})" if total_cost_usd is not None else ""
-            )
-            trace_text = str(trace_path) if trace_path else "disabled (--no-trace)"
-            mcp_lines = (
-                format_mcp_status(mcp_session.status(), runner.agent.sandbox.name)
-                if mcp_session is not None
-                else []
-            )
-            mcp_block = (
-                "\n[dim]MCP servers:[/dim]\n"
-                + "\n".join(rich_escape(line) for line in mcp_lines)
-                if mcp_lines
-                else "\n[dim]MCP servers:[/dim] (none)"
-            )
-            perm_lines = format_permissions_block(runner.agent.policy)
-            policy_block = "\n[dim]Permissions:[/dim]\n" + "\n".join(
-                rich_escape(line) for line in perm_lines
-            )
-            console.print(
-                Panel.fit(
-                    f"[dim]Agent:[/dim] {runner.agent.agent_name}   "
-                    f"[dim]Model:[/dim] {runner.agent.model_spec}\n"
-                    f"[dim]Context:[/dim] ~{est:,} / {trigger:,} trigger tokens "
-                    f"({pct:.1f}% of trigger · window {window:,})   "
-                    f"[dim]Compactions:[/dim] {total_compactions}\n"
-                    f"[dim]Tokens:[/dim] {total_in:,} in ({total_cache:,} cached) / "
-                    f"{total_out:,} out ({total_requests} steps){cost_text}\n"
-                    f"[dim]Messages:[/dim] {len(runner.agent.message_history)}   "
-                    f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
-                    f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
-                    f"[dim]Trace:[/dim] {trace_text}\n"
-                    f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
-                    f"{mcp_block}"
-                    f"{policy_block}",
-                    title="[bold cyan]Session Status[/bold cyan]",
-                    border_style="cyan",
-                )
-            )
-            continue
-        if user_input == "/mcp":
-            mcp_lines = (
-                format_mcp_status(
-                    mcp_session.status(),
-                    runner.agent.sandbox.name,
-                    include_tools=True,
-                )
-                if mcp_session is not None
-                else []
-            )
-            body = (
-                "\n".join(rich_escape(line) for line in mcp_lines)
-                if mcp_lines
-                else "No MCP servers configured."
-            )
-            console.print(
-                Panel.fit(
-                    body,
-                    title="[bold cyan]MCP Servers[/bold cyan]",
-                    border_style="cyan",
-                )
-            )
-            continue
-        if user_input == "/models" or user_input == "/model":
-            avail = list_available_models(runner.agent.model_spec)
-            tbl = Table(title="Available Models")
-            tbl.add_column("Provider", style="bold")
-            tbl.add_column("Model Spec")
-            tbl.add_column("Active")
-            for spec in avail:
-                prov = spec.split(":", 1)[0] if ":" in spec else ""
-                active = "[green]*[/green]" if spec == runner.agent.model_spec else ""
-                tbl.add_row(prov, spec, active)
-            console.print(tbl)
-            example = avail[0] if avail else runner.agent.model_spec
-            console.print(
-                f"[dim]Switch anytime with: /model <provider:model> (e.g. /model {example})[/dim]"
-            )
-            continue
-        if user_input == "/clear":
-            runner.reset()
-            total_in = total_out = total_cache = total_requests = total_compactions = 0
-            total_cost_usd = None
-            console.print("[yellow]Conversation history cleared.[/yellow]")
-            continue
-        if user_input == "/compact":
-            before, after = runner.compact_now()
-            total_compactions += 1
-            rep = runner.last_compaction_report
-            stage_note = (
-                " ["
-                + ", ".join(f"{s['stage']}: -{s['tokens_saved']:,}" for s in rep.stages)
-                + "]"
-                if rep and rep.stages
-                else ""
-            )
-            console.print(
-                f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens{stage_note}.[/magenta]"
-            )
-            continue
-        if user_input.startswith("/model "):
-            parts = user_input.split(maxsplit=1)
-            new_spec = parts[1].strip()
-            if not new_spec:
-                continue
+    try:
+        while True:
             try:
-                stripped = runner.agent.switch_model(new_spec)
-            except (ValueError, RuntimeError) as e:
-                console.print(f"[bold red]Cannot switch model:[/bold red] {e}")
+                user_input = (await session.prompt_async("\nyou > ")).strip()
+            except (EOFError, KeyboardInterrupt):
+                console.print()
+                _save_current_session()
+                _print_session_summary()
+                console.print("[dim]Goodbye![/dim]")
+                break
+
+            if not user_input:
                 continue
-            note = (
-                f" (sanitized {stripped} provider-specific part(s))" if stripped else ""
-            )
-            console.print(
-                f"[cyan]Switched model to '{new_spec}' — history preserved{note}.[/cyan]"
-            )
-            if runner.agent.last_compaction is not None:
-                before_m, after_m, before_t, after_t = runner.agent.last_compaction
-                rep = runner.agent.last_compaction_report
+            if user_input in {"/exit", "/quit"}:
+                _save_current_session()
+                _print_session_summary()
+                console.print("[dim]Goodbye![/dim]")
+                break
+            if user_input == "/help":
+                help_tbl = Table(title="Mel Harness — Slash Commands", show_header=True)
+                help_tbl.add_column("Command", style="bold cyan")
+                help_tbl.add_column("Action")
+                help_tbl.add_column("Example", style="dim")
+                for cmd, desc, ex in TUI_COMMANDS:
+                    help_tbl.add_row(cmd, desc, ex)
+                help_tbl.add_row(
+                    "!PIN -> <rule>",
+                    "Pin a rule in any prompt so it survives compaction",
+                    "!PIN -> Always run pytest before finishing",
+                )
+                console.print(help_tbl)
+                continue
+            if user_input == "/status":
+                transcript = from_pydantic_messages(runner.agent.message_history)
+                ov = runner.agent.measured_overhead_tokens()
+                est = estimate_tokens(transcript, overhead_tokens=ov)
+                trigger = runner.agent.effective_max_context_tokens()
+                window = runner.agent.effective_context_window()
+                pct = (est / trigger * 100.0) if trigger > 0 else 0.0
+                pins = extract_pinned_instructions(transcript)
+                pins_text = ", ".join(pins) if pins else "(none)"
+                cost_text = (
+                    f" (~${total_cost_usd:.4f})" if total_cost_usd is not None else ""
+                )
+                trace_text = str(trace_path) if trace_path else "disabled (--no-trace)"
+                mcp_lines = (
+                    format_mcp_status(mcp_session.status(), runner.agent.sandbox.name)
+                    if mcp_session is not None
+                    else []
+                )
+                mcp_block = (
+                    "\n[dim]MCP servers:[/dim]\n"
+                    + "\n".join(rich_escape(line) for line in mcp_lines)
+                    if mcp_lines
+                    else "\n[dim]MCP servers:[/dim] (none)"
+                )
+                perm_lines = format_permissions_block(runner.agent.policy)
+                policy_block = "\n[dim]Permissions:[/dim]\n" + "\n".join(
+                    rich_escape(line) for line in perm_lines
+                )
+                console.print(
+                    Panel.fit(
+                        f"[dim]Session:[/dim] {active_session_id}   "
+                        f"[dim]Agent:[/dim] {runner.agent.agent_name}   "
+                        f"[dim]Model:[/dim] {runner.agent.model_spec}\n"
+                        f"[dim]Context:[/dim] ~{est:,} / {trigger:,} trigger tokens "
+                        f"({pct:.1f}% of trigger · window {window:,})   "
+                        f"[dim]Compactions:[/dim] {total_compactions}\n"
+                        f"[dim]Tokens:[/dim] {total_in:,} in ({total_cache:,} cached) / "
+                        f"{total_out:,} out ({total_requests} steps){cost_text}\n"
+                        f"[dim]Messages:[/dim] {len(runner.agent.message_history)}   "
+                        f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
+                        f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
+                        f"[dim]Trace:[/dim] {trace_text}\n"
+                        f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
+                        f"{mcp_block}"
+                        f"{policy_block}",
+                        title="[bold cyan]Session Status[/bold cyan]",
+                        border_style="cyan",
+                    )
+                )
+                continue
+            if user_input == "/sessions":
+                _save_current_session()
+                last_listed_sessions = manager.list_for_workspace(
+                    runner.agent.workspace_root
+                )
+                if not last_listed_sessions:
+                    console.print(
+                        f"[dim]No saved terminal sessions for {runner.agent.workspace_root}.[/dim]"
+                    )
+                    continue
+                tbl = Table(
+                    title=f"Terminal Sessions ({runner.agent.workspace_root.name})"
+                )
+                tbl.add_column("#", justify="right", style="bold cyan")
+                tbl.add_column("Session ID", style="cyan", no_wrap=True)
+                tbl.add_column("Title")
+                tbl.add_column("Model", style="dim")
+                tbl.add_column("Turns", justify="right")
+                tbl.add_column("Updated", style="dim")
+                tbl.add_column("Status")
+                for idx, s in enumerate(last_listed_sessions, start=1):
+                    if s.session_id == active_session_id:
+                        st_label = "[green]current[/green]"
+                    elif manager.is_in_use(s.session_id):
+                        st_label = "[yellow]in use[/yellow]"
+                    else:
+                        st_label = "[dim]idle[/dim]"
+                    tbl.add_row(
+                        str(idx),
+                        s.session_id,
+                        rich_escape(s.title),
+                        rich_escape(s.model_spec),
+                        str(s.turns),
+                        _short_time(s.updated_at or s.created_at),
+                        st_label,
+                    )
+                console.print(tbl)
+                console.print(
+                    "[dim]Switch with: /resume <number or id> (e.g. /resume 2)[/dim]"
+                )
+                continue
+            if user_input == "/resume" or user_input.startswith("/resume "):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) < 2 or not parts[1].strip():
+                    console.print(
+                        "[yellow]Usage: /resume <number or session-id> (run /sessions to list)[/yellow]"
+                    )
+                    continue
+                ref = parts[1].strip()
+                target: StoredSession | None = None
+                if ref.isdigit():
+                    num = int(ref)
+                    pool = (
+                        last_listed_sessions
+                        if last_listed_sessions
+                        else manager.list_for_workspace(runner.agent.workspace_root)
+                    )
+                    if 1 <= num <= len(pool):
+                        target = manager.get_session(pool[num - 1].session_id)
+                        if target is None:
+                            target = pool[num - 1]
+                    else:
+                        console.print(
+                            f"[bold red]Invalid session number '{ref}'.[/bold red] "
+                            f"Run /sessions (1..{len(pool)})."
+                        )
+                        continue
+                else:
+                    try:
+                        target = manager.resolve_session(
+                            ref, workspace_root=runner.agent.workspace_root
+                        )
+                    except SessionLookupError as e:
+                        console.print(f"[bold red]{e}[/bold red]")
+                        continue
+
+                if target.session_id == active_session_id:
+                    console.print(
+                        f"[dim]Already in session '{active_session_id}'.[/dim]"
+                    )
+                    continue
+
+                try:
+                    load_session_history(target)
+                except DamagedSessionError as e:
+                    console.print(f"[bold red]{e}[/bold red]")
+                    continue
+
+                try:
+                    new_lock = manager.acquire_lock(target.session_id)
+                except SessionInUseError as e:
+                    console.print(f"[bold red]{e}[/bold red]")
+                    continue
+
+                _save_current_session()
+                if active_lock is not None:
+                    active_lock.release()
+                active_lock = new_lock
+
+                prev_mode = target.permission_mode
+                restored_mode = safe_restore_mode(prev_mode, explicit_permission_mode)
+                runner.agent.policy.mode = restored_mode
+                runner.agent.policy.allowed_tools.clear()
+
+                if (
+                    target.agent_name != runner.agent.agent_name
+                    and target.agent_name in BUILTIN_AGENTS
+                ):
+                    approver = (
+                        None
+                        if runner.agent.policy.auto_approve
+                        else make_terminal_approver(console, runner.agent.policy)
+                    )
+                    if mcp_session is not None:
+                        mcp_session.set_policy(runner.agent.policy)
+                        mcp_session.set_approver(approver)
+                    runner.agent = build_agent_from_spec(
+                        target.agent_name,
+                        model_spec=runner.agent.model_spec,
+                        read_only_override=read_only,
+                        max_steps_override=max_steps_override,
+                        policy=runner.agent.policy,
+                        approver=approver,
+                        sandbox=runner.agent.sandbox,
+                        workspace_root=runner.agent.workspace_root,
+                        autonomous=False,
+                        context_window=runner.agent.context_window,
+                        max_context_tokens=runner.agent.max_context_tokens,
+                        compaction_target_tokens=runner.agent.compaction_target_tokens,
+                        summarizer=runner.agent.summarizer,
+                        trace_summaries=runner.agent.trace_summaries,
+                        mcp_session=mcp_session,
+                    )
+
+                stripped = restore_history_onto_agent(runner.agent, target)
+                active_session_id = target.session_id
+                active_created_at = target.created_at or datetime.now(UTC).isoformat()
+                active_title = target.title
+                total_turns = target.turns
+                total_in = target.input_tokens
+                total_out = target.output_tokens
+                total_cache = target.cache_read_tokens
+                total_requests = target.requests
+                total_compactions = target.compactions
+                total_cost_usd = None
+                already_persisted = True
+
+                extra_notes: list[str] = []
+                if stripped:
+                    extra_notes.append(f"sanitized {stripped} provider part(s)")
+                if prev_mode == "full_access" and restored_mode != "full_access":
+                    extra_notes.append(f"permission mode reset to {restored_mode}")
+                note_suffix = f" ({'; '.join(extra_notes)})" if extra_notes else ""
+                console.print(
+                    f"[cyan]Resumed session '{active_session_id}'[/cyan] — "
+                    f"{rich_escape(active_title)} "
+                    f"({total_turns} turn(s), {len(runner.agent.message_history)} msg(s), "
+                    f"mode: {restored_mode}){note_suffix}."
+                )
+                continue
+            if user_input == "/mcp":
+                mcp_lines = (
+                    format_mcp_status(
+                        mcp_session.status(),
+                        runner.agent.sandbox.name,
+                        include_tools=True,
+                    )
+                    if mcp_session is not None
+                    else []
+                )
+                body = (
+                    "\n".join(rich_escape(line) for line in mcp_lines)
+                    if mcp_lines
+                    else "No MCP servers configured."
+                )
+                console.print(
+                    Panel.fit(
+                        body,
+                        title="[bold cyan]MCP Servers[/bold cyan]",
+                        border_style="cyan",
+                    )
+                )
+                continue
+            if user_input == "/models" or user_input == "/model":
+                avail = list_available_models(runner.agent.model_spec)
+                tbl = Table(title="Available Models")
+                tbl.add_column("Provider", style="bold")
+                tbl.add_column("Model Spec")
+                tbl.add_column("Active")
+                for spec in avail:
+                    prov = spec.split(":", 1)[0] if ":" in spec else ""
+                    active = (
+                        "[green]*[/green]" if spec == runner.agent.model_spec else ""
+                    )
+                    tbl.add_row(prov, spec, active)
+                console.print(tbl)
+                example = avail[0] if avail else runner.agent.model_spec
+                console.print(
+                    f"[dim]Switch anytime with: /model <provider:model> (e.g. /model {example})[/dim]"
+                )
+                continue
+            if user_input == "/clear":
+                saved_old = _save_current_session()
+                old_id = active_session_id
+                if active_lock is not None:
+                    active_lock.release()
+                runner.reset()
+                active_session_id = manager.generate_session_id()
+                active_lock = manager.acquire_lock(active_session_id)
+                active_created_at = datetime.now(UTC).isoformat()
+                active_title = ""
+                already_persisted = False
+                total_turns = 0
+                total_in = total_out = total_cache = total_requests = (
+                    total_compactions
+                ) = 0
+                total_cost_usd = None
+                if saved_old:
+                    console.print(
+                        f"[yellow]Saved session '{old_id}' and started new session '{active_session_id}'.[/yellow]"
+                    )
+                else:
+                    console.print(
+                        f"[yellow]Conversation history cleared (session '{active_session_id}').[/yellow]"
+                    )
+                continue
+            if user_input == "/compact":
+                before, after = runner.compact_now()
+                total_compactions += 1
+                _save_current_session()
+                rep = runner.last_compaction_report
                 stage_note = (
                     " ["
                     + ", ".join(
@@ -357,189 +603,239 @@ async def run_tui(
                     else ""
                 )
                 console.print(
-                    f"  [magenta]📦 Context compacted for '{new_spec}': "
-                    f"{before_m} -> {after_m} msgs "
-                    f"(~{before_t:,} -> ~{after_t:,} tokens){stage_note}[/magenta]"
-                )
-            continue
-        if user_input.startswith("/agent"):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2 or parts[1].strip() not in BUILTIN_AGENTS:
-                names = ", ".join(sorted(BUILTIN_AGENTS))
-                console.print(
-                    f"[yellow]Usage: /agent <name>  (available: {names})[/yellow]"
+                    f"[magenta]📦 Compacted context: ~{before:,} -> ~{after:,} tokens{stage_note}.[/magenta]"
                 )
                 continue
-            new_name = parts[1].strip()
-            approver = (
-                None
-                if runner.agent.policy.auto_approve
-                else make_terminal_approver(console, runner.agent.policy)
-            )
-            if mcp_session is not None:
-                mcp_session.set_policy(runner.agent.policy)
-                mcp_session.set_approver(approver)
-            runner.agent = build_agent_from_spec(
-                new_name,
-                model_spec=runner.agent.model_spec,
-                read_only_override=read_only,
-                max_steps_override=max_steps_override,
-                policy=runner.agent.policy,
-                approver=approver,
-                sandbox=runner.agent.sandbox,
-                workspace_root=runner.agent.workspace_root,
-                autonomous=False,
-                context_window=runner.agent.context_window,
-                max_context_tokens=runner.agent.max_context_tokens,
-                compaction_target_tokens=runner.agent.compaction_target_tokens,
-                summarizer=runner.agent.summarizer,
-                trace_summaries=runner.agent.trace_summaries,
-                mcp_session=mcp_session,
-            )
-            console.print(
-                f"[cyan]Switched active agent to '{new_name}' "
-                f"(max_steps={runner.agent.max_steps}, fresh context).[/cyan]"
-            )
-            continue
-        if user_input == "/mode" or user_input.startswith("/mode "):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                modes = ", ".join(sorted(VALID_PERMISSION_MODES))
-                console.print(
-                    f"[cyan]Permission mode:[/cyan] {runner.agent.policy.mode} "
-                    f"(available: {modes})"
-                )
-                continue
-            new_mode = parts[1].strip()
-            if new_mode not in VALID_PERMISSION_MODES:
-                modes = ", ".join(sorted(VALID_PERMISSION_MODES))
-                console.print(
-                    f"[yellow]Usage: /mode <mode>  (available: {modes})[/yellow]"
-                )
-                continue
-            runner.agent.policy.mode = new_mode  # type: ignore[assignment]
-            console.print(f"[cyan]Switched permission mode to '{new_mode}'.[/cyan]")
-            continue
-
-        console.print()
-        turn_t0 = time.monotonic()
-        status = console.status("[cyan]Thinking... 0.0s[/cyan]", spinner="dots")
-        status_active = [True]
-        status.start()
-        timer_task = asyncio.create_task(
-            _tick_thinking_status(status, turn_t0, status_active)
-        )
-        try:
-            async for event in runner.run_turn(user_input):
-                if tracer:
-                    tracer.log_event(event)
-                if isinstance(event, TurnStarted):
+            if user_input.startswith("/model "):
+                parts = user_input.split(maxsplit=1)
+                new_spec = parts[1].strip()
+                if not new_spec:
                     continue
-                status_active[0] = False
-                status.stop()
-                if isinstance(event, ToolCallStarted):
-                    console.print(
-                        f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
-                        f"[dim]{event.args}[/dim]"
-                    )
-                elif isinstance(event, ToolCallFinished):
-                    first_line = (
-                        event.output_preview.splitlines()[0]
-                        if event.output_preview
-                        else ""
-                    )
-                    console.print(
-                        f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]"
-                    )
-                    status_active[0] = True
-                    status.start()
-                elif isinstance(event, AssistantReply):
-                    total_in += event.input_tokens
-                    total_out += event.output_tokens
-                    total_cache += event.cache_read_tokens
-                    total_requests += event.requests
-                    elapsed_ms = (
-                        event.duration_ms
-                        if event.duration_ms > 0
-                        else int((time.monotonic() - turn_t0) * 1000)
-                    )
-                    active_model = event.model_spec or runner.agent.model_spec
-                    turn_cost = estimate_cost_usd(
-                        active_model,
-                        event.input_tokens,
-                        event.output_tokens,
-                        event.cache_read_tokens,
-                    )
-                    if turn_cost is not None:
-                        total_cost_usd = (total_cost_usd or 0.0) + turn_cost
-                        cost_str = f" • ~${turn_cost:.4f}"
-                    elif active_model.lower().startswith(("ollama:", "lmstudio:")):
-                        cost_str = ""
-                    else:
-                        cost_str = " • cost unknown"
-                    subtitle = (
-                        f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
-                        f"steps: {event.requests} • "
-                        f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
-                        f"{event.output_tokens:,} out{cost_str}[/dim]"
-                    )
-                    console.print(
-                        Panel(
-                            Markdown(event.text),
-                            title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
-                            subtitle=subtitle,
-                            border_style="blue",
-                        )
-                    )
-                elif isinstance(event, RulePinned):
-                    for rule in event.rules:
-                        console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
-                    if event.dropped:
-                        console.print(
-                            f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
-                        )
-                    status_active[0] = True
-                    status.start()
-                elif isinstance(event, ContextCompacted):
-                    total_compactions += 1
+                try:
+                    stripped = runner.agent.switch_model(new_spec)
+                except (ValueError, RuntimeError) as e:
+                    console.print(f"[bold red]Cannot switch model:[/bold red] {e}")
+                    continue
+                _save_current_session()
+                note = (
+                    f" (sanitized {stripped} provider-specific part(s))"
+                    if stripped
+                    else ""
+                )
+                console.print(
+                    f"[cyan]Switched model to '{new_spec}' — history preserved{note}.[/cyan]"
+                )
+                if runner.agent.last_compaction is not None:
+                    before_m, after_m, before_t, after_t = runner.agent.last_compaction
+                    rep = runner.agent.last_compaction_report
                     stage_note = (
                         " ["
                         + ", ".join(
-                            f"{s['stage']}: -{s['tokens_saved']:,}"
-                            for s in event.stages
+                            f"{s['stage']}: -{s['tokens_saved']:,}" for s in rep.stages
                         )
                         + "]"
-                        if event.stages
-                        else ""
-                    )
-                    who = (
-                        f"[{event.agent_name}] "
-                        if event.agent_name
-                        and event.agent_name != runner.agent.agent_name
+                        if rep and rep.stages
                         else ""
                     )
                     console.print(
-                        f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
-                        f"{event.before_messages} -> {event.after_messages} msgs "
-                        f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
+                        f"  [magenta]📦 Context compacted for '{new_spec}': "
+                        f"{before_m} -> {after_m} msgs "
+                        f"(~{before_t:,} -> ~{after_t:,} tokens){stage_note}[/magenta]"
                     )
-                    status_active[0] = True
-                    status.start()
-                elif isinstance(event, RunError):
-                    elapsed_ms = (
-                        event.duration_ms
-                        if event.duration_ms > 0
-                        else int((time.monotonic() - turn_t0) * 1000)
-                    )
+                continue
+            if user_input.startswith("/agent"):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) < 2 or parts[1].strip() not in BUILTIN_AGENTS:
+                    names = ", ".join(sorted(BUILTIN_AGENTS))
                     console.print(
-                        f"[bold red]Error:[/bold red] {event.message}\n"
-                        f"  [dim]{format_duration(elapsed_ms)} • "
-                        f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
-                        f"{event.output_tokens:,} out[/dim]"
+                        f"[yellow]Usage: /agent <name>  (available: {names})[/yellow]"
                     )
-        finally:
-            status_active[0] = False
-            timer_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await timer_task
-            status.stop()
+                    continue
+                new_name = parts[1].strip()
+                approver = (
+                    None
+                    if runner.agent.policy.auto_approve
+                    else make_terminal_approver(console, runner.agent.policy)
+                )
+                if mcp_session is not None:
+                    mcp_session.set_policy(runner.agent.policy)
+                    mcp_session.set_approver(approver)
+                runner.agent = build_agent_from_spec(
+                    new_name,
+                    model_spec=runner.agent.model_spec,
+                    read_only_override=read_only,
+                    max_steps_override=max_steps_override,
+                    policy=runner.agent.policy,
+                    approver=approver,
+                    sandbox=runner.agent.sandbox,
+                    workspace_root=runner.agent.workspace_root,
+                    autonomous=False,
+                    context_window=runner.agent.context_window,
+                    max_context_tokens=runner.agent.max_context_tokens,
+                    compaction_target_tokens=runner.agent.compaction_target_tokens,
+                    summarizer=runner.agent.summarizer,
+                    trace_summaries=runner.agent.trace_summaries,
+                    mcp_session=mcp_session,
+                )
+                _save_current_session()
+                console.print(
+                    f"[cyan]Switched active agent to '{new_name}' "
+                    f"(max_steps={runner.agent.max_steps}, fresh context).[/cyan]"
+                )
+                continue
+            if user_input == "/mode" or user_input.startswith("/mode "):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) < 2 or not parts[1].strip():
+                    modes = ", ".join(sorted(VALID_PERMISSION_MODES))
+                    console.print(
+                        f"[cyan]Permission mode:[/cyan] {runner.agent.policy.mode} "
+                        f"(available: {modes})"
+                    )
+                    continue
+                new_mode = parts[1].strip()
+                if new_mode not in VALID_PERMISSION_MODES:
+                    modes = ", ".join(sorted(VALID_PERMISSION_MODES))
+                    console.print(
+                        f"[yellow]Usage: /mode <mode>  (available: {modes})[/yellow]"
+                    )
+                    continue
+                runner.agent.policy.mode = new_mode  # type: ignore[assignment]
+                _save_current_session()
+                console.print(f"[cyan]Switched permission mode to '{new_mode}'.[/cyan]")
+                continue
+
+            if not active_title:
+                active_title = redact_session_title(user_input)
+            console.print()
+            turn_t0 = time.monotonic()
+            status = console.status("[cyan]Thinking... 0.0s[/cyan]", spinner="dots")
+            status_active = [True]
+            status.start()
+            timer_task = asyncio.create_task(
+                _tick_thinking_status(status, turn_t0, status_active)
+            )
+            try:
+                async for event in runner.run_turn(user_input):
+                    if tracer:
+                        tracer.log_event(event)
+                    if isinstance(event, TurnStarted):
+                        continue
+                    status_active[0] = False
+                    status.stop()
+                    if isinstance(event, ToolCallStarted):
+                        console.print(
+                            f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
+                            f"[dim]{event.args}[/dim]"
+                        )
+                    elif isinstance(event, ToolCallFinished):
+                        first_line = (
+                            event.output_preview.splitlines()[0]
+                            if event.output_preview
+                            else ""
+                        )
+                        console.print(
+                            f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]"
+                        )
+                        status_active[0] = True
+                        status.start()
+                    elif isinstance(event, AssistantReply):
+                        total_turns += 1
+                        total_in += event.input_tokens
+                        total_out += event.output_tokens
+                        total_cache += event.cache_read_tokens
+                        total_requests += event.requests
+                        elapsed_ms = (
+                            event.duration_ms
+                            if event.duration_ms > 0
+                            else int((time.monotonic() - turn_t0) * 1000)
+                        )
+                        active_model = event.model_spec or runner.agent.model_spec
+                        turn_cost = estimate_cost_usd(
+                            active_model,
+                            event.input_tokens,
+                            event.output_tokens,
+                            event.cache_read_tokens,
+                        )
+                        if turn_cost is not None:
+                            total_cost_usd = (total_cost_usd or 0.0) + turn_cost
+                            cost_str = f" • ~${turn_cost:.4f}"
+                        elif active_model.lower().startswith(("ollama:", "lmstudio:")):
+                            cost_str = ""
+                        else:
+                            cost_str = " • cost unknown"
+                        subtitle = (
+                            f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
+                            f"steps: {event.requests} • "
+                            f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
+                            f"{event.output_tokens:,} out{cost_str}[/dim]"
+                        )
+                        console.print(
+                            Panel(
+                                Markdown(event.text),
+                                title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
+                                subtitle=subtitle,
+                                border_style="blue",
+                            )
+                        )
+                    elif isinstance(event, RulePinned):
+                        for rule in event.rules:
+                            console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
+                        if event.dropped:
+                            console.print(
+                                f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
+                            )
+                        status_active[0] = True
+                        status.start()
+                    elif isinstance(event, ContextCompacted):
+                        total_compactions += 1
+                        stage_note = (
+                            " ["
+                            + ", ".join(
+                                f"{s['stage']}: -{s['tokens_saved']:,}"
+                                for s in event.stages
+                            )
+                            + "]"
+                            if event.stages
+                            else ""
+                        )
+                        who = (
+                            f"[{event.agent_name}] "
+                            if event.agent_name
+                            and event.agent_name != runner.agent.agent_name
+                            else ""
+                        )
+                        console.print(
+                            f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
+                            f"{event.before_messages} -> {event.after_messages} msgs "
+                            f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
+                        )
+                        status_active[0] = True
+                        status.start()
+                    elif isinstance(event, RunError):
+                        elapsed_ms = (
+                            event.duration_ms
+                            if event.duration_ms > 0
+                            else int((time.monotonic() - turn_t0) * 1000)
+                        )
+                        console.print(
+                            f"[bold red]Error:[/bold red] {event.message}\n"
+                            f"  [dim]{format_duration(elapsed_ms)} • "
+                            f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
+                            f"{event.output_tokens:,} out[/dim]"
+                        )
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Interrupted.[/yellow]")
+            finally:
+                status_active[0] = False
+                timer_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await timer_task
+                status.stop()
+                _save_current_session()
+    finally:
+        with suppress(Exception):
+            _save_current_session()
+        if active_lock is not None:
+            active_lock.release()
+        if owned_manager:
+            manager.close()

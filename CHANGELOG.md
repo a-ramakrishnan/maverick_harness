@@ -5,6 +5,12 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
+- **Resume Sessions Everywhere (M35):**
+  - Added `~/.maverick/tui_sessions.db` (mode `0600`) with per-session file locks (`~/.maverick/tui_locks/`), secret-redacted session titles, and safe-restore rules (`full_access` resets to `supervised` unless re-passed, session allow lists are cleared, hard floors remain active, and resuming under a different model sanitizes provider-specific history parts).
+  - Auto-saved terminal sessions after every turn, `/compact`, `/model`, `/agent`, `/mode`, and on exit (including `Ctrl-C`); added session id to the banner & `/status`, plus `/sessions`, `/resume <n|id>`, and `/clear` (saves old, starts new).
+  - Added CLI flags `--continue`, `--resume [id]`, headless `--prompt` continuation (leaving plain `--prompt` unsaved), `mel sessions list|delete`, and a **Terminal sessions** row in `mel doctor`.
+  - Added Bearer-protected Web API endpoints (`GET /api/terminal-sessions`, `POST /api/terminal-sessions/{id}/open`, `DELETE /api/terminal-sessions/{id}`) and a **Terminal sessions** sidebar section in the Web UI (with **Open in Web UI**, confirmed **Delete**, **in use** badge, and offline mock data).
+  - Integrated terminal sessions into Zed ACP (`list_sessions` surfaces workspace terminal sessions marked `[terminal]`; `load_session` copies into `acp_sessions.db` and replays history without duplicating on subsequent listings or mutating the terminal original).
 - **Built-in Web Fetch & Web Search (`web_fetch`, `web_search`, M34):**
   - Added SSRF-guarded `web_fetch(url)` (`tools/web.py`, built on `pydantic-ai-slim[web-fetch]` / `_ssrf.safe_download` with `allow_local=False`) that fetches `http(s)` pages with no cookies/credentials, blocks private/local/cloud-metadata addresses including redirects, enforces timeout and download byte caps, refuses binary payloads (PDFs/images), converts HTML/JSON to readable text, spills oversized text into `OutputStore` for `recall_output`, prepends an untrusted-content marker, and logs only URL/status/size metadata in traces without duplicating page bodies.
   - Added `web_search(query, max_results)` backed by Tavily when `TAVILY_API_KEY` is configured (and offered as optional setup choice `[5]` in `mel init`), falling back to DuckDuckGo (`ddgs`) without a key, or omitting the tool with a `mel doctor` **Web** row explaining why.

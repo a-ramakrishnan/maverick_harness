@@ -9,6 +9,7 @@ import type {
   PermissionMode,
   Sandbox,
   SessionInfo,
+  TerminalSessionInfo,
 } from "@/api/client";
 import * as mock from "@/api/mock/engine";
 import { applyEvent } from "@/lib/harness/session";
@@ -16,6 +17,7 @@ import { pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
 
 export interface HarnessState {
   sessions: SessionInfo[];
+  terminalSessions?: TerminalSessionInfo[];
   events: Record<string, TimelineEntry[]>;
   sandbox: Sandbox;
   useWorktree: boolean;
@@ -36,6 +38,7 @@ function initialState(): HarnessState {
     : [];
   return {
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
+    terminalSessions: api.USE_MOCK_DATA ? [...mock.SEED_TERMINAL_SESSIONS] : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
     sandbox: "local",
     useWorktree: false,
@@ -105,7 +108,11 @@ export class HarnessStore {
   async refresh() {
     if (api.USE_MOCK_DATA) return;
     try {
-      const [health, sessions] = await Promise.all([api.getHealth(), api.listSessions()]);
+      const [health, sessions, terminalSessions] = await Promise.all([
+        api.getHealth(),
+        api.listSessions(),
+        api.listTerminalSessions().catch(() => [] as TerminalSessionInfo[]),
+      ]);
       const historyEntries = await Promise.all(
         sessions.map(
           async (s) => [s.session_id, await api.getSessionEvents(s.session_id)] as const,
@@ -116,6 +123,7 @@ export class HarnessStore {
       this.set((s) => ({
         ...s,
         sessions,
+        terminalSessions,
         events: { ...s.events, ...eventsMap },
         defaultModel: health.default_model || s.defaultModel,
         models:
@@ -219,6 +227,43 @@ export class HarnessStore {
       const msg = error instanceof Error ? error.message : "Failed to create session";
       toast.error(msg);
       return null;
+    }
+  }
+
+  async openTerminalSession(terminalSessionId: string): Promise<SessionInfo | null> {
+    try {
+      const info = await api.openTerminalSession(terminalSessionId);
+      const loadedEvents = api.USE_MOCK_DATA
+        ? []
+        : await api.getSessionEvents(info.session_id).catch(() => [] as HarnessEvent[]);
+      this.set((s) => ({
+        ...s,
+        connectionError: null,
+        sessions: [info, ...s.sessions.filter((item) => item.session_id !== info.session_id)],
+        events: { ...s.events, [info.session_id]: loadedEvents },
+      }));
+      return info;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to open terminal session";
+      toast.error(msg);
+      return null;
+    }
+  }
+
+  async deleteTerminalSession(terminalSessionId: string): Promise<boolean> {
+    try {
+      await api.deleteTerminalSession(terminalSessionId);
+      this.set((s) => ({
+        ...s,
+        terminalSessions: (s.terminalSessions ?? []).filter(
+          (item) => item.session_id !== terminalSessionId,
+        ),
+      }));
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to delete terminal session";
+      toast.error(msg);
+      return false;
     }
   }
 

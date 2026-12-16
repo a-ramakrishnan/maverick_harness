@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 import click
+from click.core import ParameterSource
 from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
@@ -47,6 +48,7 @@ from maverick_harness.evals.runner import EvalRunner, load_eval_suite
 from maverick_harness.evals.workspace import EvalIsolation
 from maverick_harness.harness.events import (
     AssistantReply,
+    ContextCompacted,
     RunError,
     ToolCallStarted,
 )
@@ -84,6 +86,19 @@ from maverick_harness.permissions.policy import PermissionMode, build_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.store.sessions import StoredSession
+from maverick_harness.store.tui_sessions import (
+    DamagedSessionError,
+    SessionInUseError,
+    SessionLookupError,
+    TuiSessionLock,
+    TuiSessionManager,
+    default_tui_sessions_db_path,
+    load_session_history,
+    restore_history_onto_agent,
+    safe_restore_mode,
+    snapshot_agent_session,
+)
 from maverick_harness.tools.web import detect_web_search_backend
 from maverick_harness.tui.app import make_terminal_approver, run_tui
 
@@ -92,6 +107,8 @@ async def _run_headless(
     runner: HarnessRunner,
     prompt: str,
     trace_path: Path | None = None,
+    *,
+    stats: dict[str, int] | None = None,
 ) -> int:
     """Execute one non-interactive turn (ideal for benchmarks & CI). Returns exit code."""
     tracer = TraceLogger(trace_path) if trace_path else None
@@ -103,7 +120,22 @@ async def _run_headless(
 
         if isinstance(event, ToolCallStarted):
             click.echo(f"[tool] {event.tool_name} {event.args}", err=True)
+        elif isinstance(event, ContextCompacted):
+            if stats is not None:
+                stats["compactions"] = stats.get("compactions", 0) + 1
         elif isinstance(event, AssistantReply):
+            if stats is not None:
+                stats["turns"] = stats.get("turns", 0) + 1
+                stats["input_tokens"] = (
+                    stats.get("input_tokens", 0) + event.input_tokens
+                )
+                stats["output_tokens"] = (
+                    stats.get("output_tokens", 0) + event.output_tokens
+                )
+                stats["cache_read_tokens"] = (
+                    stats.get("cache_read_tokens", 0) + event.cache_read_tokens
+                )
+                stats["requests"] = stats.get("requests", 0) + event.requests
             click.echo(event.text)
             click.echo(
                 f"[usage] steps={event.requests} "
@@ -905,6 +937,35 @@ def _run_doctor(
             "\n".join(rich_escape(line) for line in policy_lines),
         )
 
+    tui_db = default_tui_sessions_db_path()
+    if tui_db.exists():
+        try:
+            mgr = TuiSessionManager(tui_db)
+            try:
+                all_tui = mgr.list_all()
+                ws_tui = mgr.list_for_workspace(Path.cwd())
+                in_use_cnt = sum(1 for s in all_tui if mgr.is_in_use(s.session_id))
+            finally:
+                mgr.close()
+            in_use_note = f", {in_use_cnt} in use" if in_use_cnt else ""
+            table.add_row(
+                "Terminal sessions",
+                "[green]OK[/green]",
+                f"{len(all_tui)} saved ({len(ws_tui)} in this folder{in_use_note}) — {tui_db}",
+            )
+        except Exception as e:  # noqa: BLE001
+            table.add_row(
+                "Terminal sessions",
+                "[yellow]WARN[/yellow]",
+                f"Could not read {tui_db}: {str(e)[:80]}",
+            )
+    else:
+        table.add_row(
+            "Terminal sessions",
+            "[dim]None[/dim]",
+            f"No saved terminal sessions yet ({tui_db})",
+        )
+
     console.print(table)
     return 1 if has_blocker else 0
 
@@ -1224,6 +1285,21 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     default=False,
     help="Disable all MCP servers for this run.",
 )
+@click.option(
+    "--continue",
+    "continue_session",
+    is_flag=True,
+    default=False,
+    help="Reopen the most recent saved terminal session for this folder.",
+)
+@click.option(
+    "--resume",
+    "resume_session",
+    is_flag=False,
+    flag_value="__PICK__",
+    default=None,
+    help="Pick a saved terminal session for this folder, or pass a session id/prefix directly.",
+)
 def main(
     ctx: click.Context,
     agent_name: str,
@@ -1262,6 +1338,8 @@ def main(
     allow_api_auto_approve: bool,
     mcp_config: Path | None,
     no_mcp: bool,
+    continue_session: bool,
+    resume_session: str | None,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     if ctx.invoked_subcommand is not None:
@@ -1299,6 +1377,22 @@ def main(
     if mcp_config is not None and no_mcp:
         raise click.UsageError("Cannot combine --mcp-config with --no-mcp.")
 
+    if continue_session and resume_session is not None:
+        raise click.UsageError("Cannot combine --continue with --resume.")
+
+    wants_resume = continue_session or resume_session is not None
+    if wants_resume and (
+        serve or swarm_file is not None or eval_file is not None or doctor
+    ):
+        raise click.UsageError(
+            "Cannot combine --continue/--resume with --serve, --swarm-file, --eval-file, or --doctor."
+        )
+    if resume_session == "__PICK__" and prompt is not None:
+        raise click.UsageError(
+            "Cannot combine interactive --resume (without an id) with --prompt; "
+            "pass --resume <id> or --continue instead."
+        )
+
     if (
         auto_approve
         and permission_mode is not None
@@ -1307,11 +1401,16 @@ def main(
         raise click.UsageError(
             f"Cannot combine --auto-approve with --permission-mode {permission_mode}."
         )
-    resolved_permission_mode: PermissionMode = (
+    explicit_permission_mode: PermissionMode | None = (
         "full_access"
         if auto_approve
-        else cast(PermissionMode, permission_mode or "supervised")
+        else (
+            cast(PermissionMode, permission_mode)
+            if permission_mode is not None
+            else None
+        )
     )
+    resolved_permission_mode: PermissionMode = explicit_permission_mode or "supervised"
 
     console = Console()
 
@@ -1323,6 +1422,7 @@ def main(
     if profile == "safe":
         sandbox_type = "docker"
         auto_approve = False
+        explicit_permission_mode = "supervised"
         resolved_permission_mode = "supervised"
         console.print(
             "[bold green]Profile: safe[/bold green] "
@@ -1485,9 +1585,126 @@ def main(
         )
         sys.exit(code)
 
-    resolved_model = _resolve_startup_model(
-        model, interactive=(prompt is None), console=console
-    )
+    cwd_resolved = Path.cwd().resolve()
+    tui_manager: TuiSessionManager | None = None
+    resumed_session: StoredSession | None = None
+    resumed_lock: TuiSessionLock | None = None
+
+    def _cleanup_resumed() -> None:
+        if resumed_lock is not None:
+            resumed_lock.release()
+        if tui_manager is not None:
+            tui_manager.close()
+
+    if wants_resume:
+        tui_manager = TuiSessionManager()
+        try:
+            if continue_session:
+                resumed_session = tui_manager.latest_for_workspace(cwd_resolved)
+                if resumed_session is None:
+                    click.echo(
+                        f"[error] No saved terminal sessions found for {cwd_resolved}.",
+                        err=True,
+                    )
+                    _cleanup_resumed()
+                    sys.exit(1)
+            elif resume_session == "__PICK__":
+                ws_sessions = tui_manager.list_for_workspace(cwd_resolved)
+                if not ws_sessions:
+                    click.echo(
+                        f"[error] No saved terminal sessions found for {cwd_resolved}.",
+                        err=True,
+                    )
+                    _cleanup_resumed()
+                    sys.exit(1)
+                pick_tbl = Table(title=f"Saved Terminal Sessions ({cwd_resolved.name})")
+                pick_tbl.add_column("#", justify="right", style="bold cyan")
+                pick_tbl.add_column("Session ID", style="cyan", no_wrap=True)
+                pick_tbl.add_column("Title")
+                pick_tbl.add_column("Model", style="dim")
+                pick_tbl.add_column("Turns", justify="right")
+                pick_tbl.add_column("Status")
+                for idx, s in enumerate(ws_sessions, start=1):
+                    st_label = (
+                        "[yellow]in use[/yellow]"
+                        if tui_manager.is_in_use(s.session_id)
+                        else "[dim]idle[/dim]"
+                    )
+                    pick_tbl.add_row(
+                        str(idx),
+                        s.session_id,
+                        rich_escape(s.title),
+                        rich_escape(s.model_spec),
+                        str(s.turns),
+                        st_label,
+                    )
+                console.print(pick_tbl)
+                try:
+                    raw_pick = console.input(
+                        f"[bold]Choose session [1-{len(ws_sessions)}] (or q to cancel): [/bold]"
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    _cleanup_resumed()
+                    sys.exit(0)
+                if not raw_pick or raw_pick.lower() in {"q", "quit", "cancel"}:
+                    _cleanup_resumed()
+                    sys.exit(0)
+                if raw_pick.isdigit() and 1 <= int(raw_pick) <= len(ws_sessions):
+                    resumed_session = ws_sessions[int(raw_pick) - 1]
+                else:
+                    try:
+                        resumed_session = tui_manager.resolve_session(
+                            raw_pick, workspace_root=cwd_resolved
+                        )
+                    except SessionLookupError as e:
+                        click.echo(f"[error] {e}", err=True)
+                        _cleanup_resumed()
+                        sys.exit(1)
+            else:
+                assert resume_session is not None
+                try:
+                    resumed_session = tui_manager.resolve_session(
+                        resume_session, workspace_root=cwd_resolved
+                    )
+                except SessionLookupError as e:
+                    click.echo(f"[error] {e}", err=True)
+                    _cleanup_resumed()
+                    sys.exit(1)
+
+            try:
+                load_session_history(resumed_session)
+            except DamagedSessionError as e:
+                click.echo(f"[error] {e}", err=True)
+                _cleanup_resumed()
+                sys.exit(1)
+
+            try:
+                resumed_lock = tui_manager.acquire_lock(resumed_session.session_id)
+            except SessionInUseError as e:
+                click.echo(f"[error] {e}", err=True)
+                _cleanup_resumed()
+                sys.exit(1)
+
+            resolved_permission_mode = safe_restore_mode(
+                resumed_session.permission_mode, explicit_permission_mode
+            )
+            if (
+                ctx.get_parameter_source("agent_name") == ParameterSource.DEFAULT
+                and resumed_session.agent_name in BUILTIN_AGENTS
+            ):
+                agent_name = resumed_session.agent_name
+        except SystemExit:
+            raise
+        except Exception:
+            _cleanup_resumed()
+            raise
+
+    if resumed_session is not None and model is None and resumed_session.model_spec:
+        resolved_model = resumed_session.model_spec
+    else:
+        resolved_model = _resolve_startup_model(
+            model, interactive=(prompt is None), console=console
+        )
 
     is_interactive = prompt is None
     _maybe_show_first_run_safety_notice(
@@ -1501,6 +1718,7 @@ def main(
         try:
             _confirm_local_auto_approve(console, interactive=is_interactive, yes=yes)
         except RuntimeError as e:
+            _cleanup_resumed()
             click.echo(f"[error] {e}", err=True)
             sys.exit(1)
 
@@ -1513,6 +1731,7 @@ def main(
         if sandbox_type == "docker":
             _check_docker_ready(interactive=is_interactive)
     except (ValueError, RuntimeError) as e:
+        _cleanup_resumed()
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
 
@@ -1535,12 +1754,13 @@ def main(
             )
         )
     except RuntimeError as e:
+        _cleanup_resumed()
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
     policy = build_policy(
         mode=resolved_permission_mode,
         container_mode=container_mode,
-        workspace_root=Path.cwd(),
+        workspace_root=cwd_resolved,
     )
     for policy_warn in policy.warnings:
         click.echo(f"[warning] {policy_warn}", err=True)
@@ -1553,7 +1773,7 @@ def main(
             click.echo(f"[warning] {ctx_warning}", err=True)
 
         async def _run_headless_with_mcp() -> int:
-            cwd = Path.cwd()
+            cwd = cwd_resolved
             mcp_cfg = resolve_mcp_config(
                 workspace_root=cwd,
                 mcp_config_path=mcp_config,
@@ -1584,6 +1804,7 @@ def main(
                     policy=policy,
                     approver=None,
                     sandbox=sandbox,
+                    workspace_root=cwd,
                     autonomous=True,
                     context_window=context_window,
                     compaction_target_tokens=compaction_target,
@@ -1591,11 +1812,38 @@ def main(
                     trace_summaries=trace_summaries,
                     mcp_session=mcp_session,
                 )
+                if resumed_session is not None:
+                    restore_history_onto_agent(agent, resumed_session)
                 runner = HarnessRunner(agent)
+                turn_stats: dict[str, int] = {}
                 try:
-                    return await _run_headless(
-                        runner, prompt, trace_path=effective_trace
+                    rc = await _run_headless(
+                        runner,
+                        prompt,
+                        trace_path=effective_trace,
+                        stats=turn_stats if resumed_session is not None else None,
                     )
+                    if resumed_session is not None and tui_manager is not None:
+                        updated_rec = snapshot_agent_session(
+                            agent,
+                            session_id=resumed_session.session_id,
+                            title=resumed_session.title,
+                            created_at=resumed_session.created_at,
+                            turns=resumed_session.turns + turn_stats.get("turns", 0),
+                            input_tokens=resumed_session.input_tokens
+                            + turn_stats.get("input_tokens", 0),
+                            output_tokens=resumed_session.output_tokens
+                            + turn_stats.get("output_tokens", 0),
+                            cache_read_tokens=resumed_session.cache_read_tokens
+                            + turn_stats.get("cache_read_tokens", 0),
+                            requests=resumed_session.requests
+                            + turn_stats.get("requests", 0),
+                            compactions=resumed_session.compactions
+                            + turn_stats.get("compactions", 0),
+                            max_steps=max_steps,
+                        )
+                        tui_manager.save_session(updated_rec)
+                    return rc
                 finally:
                     agent.close()
 
@@ -1605,12 +1853,14 @@ def main(
             sandbox.close()
             click.echo(f"[error] {e}", err=True)
             sys.exit(1)
+        finally:
+            _cleanup_resumed()
         sys.exit(code)
 
     approver = make_terminal_approver(console, policy)
 
     async def _run_tui_with_mcp() -> None:
-        cwd = Path.cwd()
+        cwd = cwd_resolved
         mcp_cfg = resolve_mcp_config(
             workspace_root=cwd,
             mcp_config_path=mcp_config,
@@ -1649,6 +1899,7 @@ def main(
                 policy=policy,
                 approver=approver,
                 sandbox=sandbox,
+                workspace_root=cwd,
                 autonomous=False,
                 context_window=context_window,
                 compaction_target_tokens=compaction_target,
@@ -1656,6 +1907,8 @@ def main(
                 trace_summaries=trace_summaries,
                 mcp_session=mcp_session,
             )
+            if resumed_session is not None:
+                restore_history_onto_agent(agent, resumed_session)
             runner = HarnessRunner(agent)
             try:
                 await run_tui(
@@ -1665,6 +1918,10 @@ def main(
                     trace_path=effective_trace,
                     mcp_session=mcp_session,
                     console=console,
+                    session_manager=tui_manager,
+                    initial_session=resumed_session,
+                    session_lock=resumed_lock,
+                    explicit_permission_mode=explicit_permission_mode,
                 )
             finally:
                 agent.close()
@@ -1675,6 +1932,8 @@ def main(
         sandbox.close()
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
+    finally:
+        _cleanup_resumed()
 
 
 @main.command("doctor")
@@ -2015,6 +2274,95 @@ def mcp_revoke_cmd(config_path: Path | None, workspace: Path | None) -> None:
         click.echo(f"Revoked approval for: {target}")
     else:
         click.echo(f"No stored approval found for: {target}")
+
+
+@main.group("sessions")
+def sessions_group() -> None:
+    """List and manage saved terminal sessions."""
+
+
+@sessions_group.command("list")
+@click.option(
+    "--all",
+    "show_all",
+    is_flag=True,
+    default=False,
+    help="List saved terminal sessions across all folders (default: current folder only).",
+)
+def sessions_list_cmd(show_all: bool) -> None:
+    """List saved terminal sessions."""
+    console = Console()
+    cwd = Path.cwd().resolve()
+    mgr = TuiSessionManager()
+    try:
+        items = mgr.list_all() if show_all else mgr.list_for_workspace(cwd)
+        if not items:
+            scope = "anywhere" if show_all else f"for {cwd}"
+            console.print(f"[dim]No saved terminal sessions {scope}.[/dim]")
+            return
+        tbl = Table(
+            title="Saved Terminal Sessions"
+            if show_all
+            else f"Saved Terminal Sessions ({cwd.name})"
+        )
+        tbl.add_column("Session ID", style="bold cyan", no_wrap=True)
+        tbl.add_column("Title")
+        tbl.add_column("Agent", style="dim")
+        tbl.add_column("Model", style="dim")
+        tbl.add_column("Turns", justify="right")
+        if show_all:
+            tbl.add_column("Workspace", style="dim")
+        tbl.add_column("Updated", style="dim")
+        tbl.add_column("Status")
+        for s in items:
+            updated = (s.updated_at or s.created_at).replace("T", " ")[:19]
+            st_label = (
+                "[yellow]in use[/yellow]"
+                if mgr.is_in_use(s.session_id)
+                else "[dim]idle[/dim]"
+            )
+            row = [
+                s.session_id,
+                rich_escape(s.title),
+                rich_escape(s.agent_name),
+                rich_escape(s.model_spec),
+                str(s.turns),
+            ]
+            if show_all:
+                row.append(rich_escape(s.workspace_root))
+            row.extend([updated, st_label])
+            tbl.add_row(*row)
+        console.print(tbl)
+    finally:
+        mgr.close()
+
+
+@sessions_group.command("delete")
+@click.argument("session_ref")
+def sessions_delete_cmd(session_ref: str) -> None:
+    """Delete a saved terminal session by id or unique prefix."""
+    cwd = Path.cwd().resolve()
+    mgr = TuiSessionManager()
+    try:
+        try:
+            target = mgr.resolve_session(session_ref, workspace_root=cwd)
+        except SessionLookupError as ws_err:
+            if ws_err.kind == "ambiguous":
+                click.echo(f"[error] {ws_err}", err=True)
+                sys.exit(1)
+            try:
+                target = mgr.resolve_session(session_ref, workspace_root=None)
+            except SessionLookupError as all_err:
+                click.echo(f"[error] {all_err}", err=True)
+                sys.exit(1)
+        try:
+            mgr.delete_session(target.session_id)
+        except SessionInUseError as e:
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
+        click.echo(f"Deleted terminal session: {target.session_id}")
+    finally:
+        mgr.close()
 
 
 if __name__ == "__main__":
