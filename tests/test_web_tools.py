@@ -137,8 +137,10 @@ def test_web_fetch_ssrf_and_scheme_blocks(blocked_url: str) -> None:
 def test_web_fetch_blocks_public_redirect_to_private_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Exercise safe_download's real redirect validation loop offline."""
+    """Exercise safe_download's redirect & DNS-rebinding guards offline."""
     import pydantic_ai._ssrf as ssrf_mod
+
+    sent_hosts: list[str] = []
 
     async def fake_resolve_hostname(hostname: str) -> list[str]:
         if hostname == "public.example":
@@ -151,6 +153,7 @@ def test_web_fetch_blocks_public_redirect_to_private_address(
         client: Any,
         request: httpx2.Request,
     ) -> httpx2.Response:
+        sent_hosts.append(str(request.url.host))
         assert request.url.host == "93.184.216.34"
         return httpx2.Response(
             status_code=302,
@@ -163,9 +166,213 @@ def test_web_fetch_blocks_public_redirect_to_private_address(
 
     fetch = make_web_fetch_tool()
     out = asyncio.run(fetch("https://public.example/go"))
-    assert out.startswith("Error: blocked address")
-    assert "force_download" not in out
-    assert "private" in out.lower() or "127.0.0.1" in out
+    assert (
+        out
+        == "Error: https://public.example/go redirected to a different host (127.0.0.1); "
+        "call web_fetch with a URL on that host so it is checked and approved."
+    )
+    assert sent_hosts == ["93.184.216.34"]
+
+    # Same-host DNS rebinding on hop 2 must still be blocked by SSRF IP validation
+    rebind_calls = 0
+
+    async def rebinding_resolve(hostname: str) -> list[str]:
+        nonlocal rebind_calls
+        assert hostname == "rebind.example"
+        rebind_calls += 1
+        return ["93.184.216.34"] if rebind_calls == 1 else ["127.0.0.1"]
+
+    async def rebinding_send(
+        client: Any,
+        request: httpx2.Request,
+    ) -> httpx2.Response:
+        return httpx2.Response(
+            status_code=302,
+            headers={"location": "https://rebind.example/step2"},
+            request=request,
+        )
+
+    monkeypatch.setattr(ssrf_mod, "resolve_hostname", rebinding_resolve)
+    monkeypatch.setattr(ssrf_mod, "_send_request", rebinding_send)
+
+    out_rebind = asyncio.run(fetch("https://rebind.example/step1"))
+    assert out_rebind.startswith("Error: blocked address")
+    assert "force_download" not in out_rebind
+    assert "127.0.0.1" in out_rebind
+
+
+def test_web_fetch_blocks_cross_host_redirect_against_url_hosts_rule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-host 302 from good.example -> blocked.example is refused without contacting blocked.example."""
+    import pydantic_ai._ssrf as ssrf_mod
+
+    policy_dir = tmp_path / ".maverick"
+    policy_dir.mkdir()
+    (policy_dir / "policy.toml").write_text(
+        """
+[[rules]]
+name = "deny-blocked"
+tools = ["web_fetch"]
+url_hosts = ["blocked.example"]
+decision = "deny"
+reason = "Fetching blocked.example is forbidden."
+""",
+        encoding="utf-8",
+    )
+    policy = build_policy(
+        mode="full_access",
+        workspace_root=tmp_path,
+        load_user_file=False,
+        load_plugins=False,
+    )
+    assert (
+        policy.evaluate_detailed(
+            "web_fetch", {"url": "https://blocked.example/secret"}
+        ).decision
+        is Decision.DENY
+    )
+    assert (
+        policy.evaluate_detailed(
+            "web_fetch", {"url": "https://good.example/r"}
+        ).decision
+        is Decision.ALLOW
+    )
+
+    resolved_hostnames: list[str] = []
+    contacted_hosts: list[str] = []
+
+    async def fake_resolve_hostname(hostname: str) -> list[str]:
+        resolved_hostnames.append(hostname)
+        if hostname == "good.example":
+            return ["93.184.215.14"]
+        if hostname == "blocked.example":
+            return ["93.184.215.99"]
+        raise AssertionError(f"Unexpected DNS lookup: {hostname}")
+
+    async def fake_send_request(
+        client: Any,
+        request: httpx2.Request,
+    ) -> httpx2.Response:
+        contacted_hosts.append(request.headers.get("host", str(request.url.host)))
+        if request.url.path == "/r":
+            return httpx2.Response(
+                status_code=302,
+                headers={"location": "https://blocked.example/secret"},
+                request=request,
+            )
+        raise AssertionError(f"Should never contact redirected host: {request.url}")
+
+    monkeypatch.setattr(ssrf_mod, "resolve_hostname", fake_resolve_hostname)
+    monkeypatch.setattr(ssrf_mod, "_send_request", fake_send_request)
+
+    fetch = make_web_fetch_tool()
+    out = asyncio.run(fetch("https://good.example/r"))
+    assert (
+        out
+        == "Error: https://good.example/r redirected to a different host (blocked.example); "
+        "call web_fetch with a URL on that host so it is checked and approved."
+    )
+    assert "blocked.example" not in resolved_hostnames
+    assert "blocked.example" not in contacted_hosts
+    assert contacted_hosts == ["good.example"]
+
+
+def test_web_fetch_same_host_redirect_and_display_url_hides_resolved_ip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same-host redirects succeed and both tool output and trace metadata show the hostname, never the IP."""
+    import pydantic_ai._ssrf as ssrf_mod
+
+    async def fake_resolve_hostname(hostname: str) -> list[str]:
+        assert hostname == "good.example"
+        return ["93.184.215.14"]
+
+    async def fake_send_request(
+        client: Any,
+        request: httpx2.Request,
+    ) -> httpx2.Response:
+        # safe_download connects to the resolved IP with Host: good.example
+        assert request.url.host == "93.184.215.14"
+        assert request.headers.get("host") == "good.example"
+        if request.url.path == "/r":
+            return httpx2.Response(
+                status_code=302,
+                headers={"location": "/docs/final?v=2"},
+                request=request,
+            )
+        assert request.url.path == "/docs/final"
+        return httpx2.Response(
+            status_code=200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            content=b"<html><head><title>Final</title></head><body><p>Reached same host</p></body></html>",
+            request=request,
+        )
+
+    monkeypatch.setattr(ssrf_mod, "resolve_hostname", fake_resolve_hostname)
+    monkeypatch.setattr(ssrf_mod, "_send_request", fake_send_request)
+
+    # Direct tool check
+    fetch = make_web_fetch_tool()
+    out = asyncio.run(fetch("https://good.example/r"))
+    assert out.startswith(UNTRUSTED_WEB_HEADER)
+    assert "URL: https://good.example/docs/final?v=2" in out
+    assert "Reached same host" in out
+    assert "93.184.215.14" not in out
+
+    # End-to-end runner + trace metadata check
+    def handler(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        has_ret = any(
+            isinstance(p, ToolReturnPart)
+            for m in messages
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+        )
+        if not has_ret:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="web_fetch",
+                        args={"url": "https://good.example/r"},
+                        tool_call_id="wf_same_host_1",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Fetched ok")])
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _spec: FunctionModel(handler),
+    )
+
+    agent = CodingAgent(
+        model_spec="openai:gpt-4o",
+        read_only=True,
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="full_access", workspace_root=tmp_path),
+    )
+    runner = HarnessRunner(agent)
+    trace_file = tmp_path / "same_host_trace.jsonl"
+    tracer = TraceLogger(trace_file)
+
+    async def run() -> list[ToolCallFinished]:
+        finished: list[ToolCallFinished] = []
+        async for ev in runner.run_turn("Fetch good.example"):
+            tracer.log_event(ev)
+            if isinstance(ev, ToolCallFinished):
+                finished.append(ev)
+        return finished
+
+    events = asyncio.run(run())
+    assert len(events) == 1
+    assert events[0].metadata is not None
+    assert events[0].metadata["url"] == "https://good.example/docs/final?v=2"
+    assert "93.184.215.14" not in events[0].output_preview
+    raw_trace = trace_file.read_text(encoding="utf-8")
+    assert "https://good.example/docs/final?v=2" in raw_trace
+    assert "93.184.215.14" not in raw_trace
 
 
 # ---------------------------------------------------------------------------
@@ -182,9 +389,11 @@ def test_web_fetch_html_markdown_headers_and_no_credentials() -> None:
         allow_local: bool = False,
         timeout: int = 20,
         headers: dict[str, str] | None = None,
+        allowed_domains: list[str] | None = None,
         max_bytes: int | None = None,
     ) -> httpx2.Response:
         assert allow_local is False
+        assert allowed_domains == ["example.com"]
         assert max_bytes is not None and max_bytes > 0
         captured_headers.update(headers or {})
         html = (

@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import anyio.to_thread
 import httpx2
@@ -49,6 +50,9 @@ _FETCH_URL_LINE_RE = re.compile(r"^URL:\s*(.+)$", re.MULTILINE)
 _FETCH_STATUS_LINE_RE = re.compile(
     r"^Status:\s*(\d+)\s*\|\s*Size:\s*([\d,]+)\s*bytes(?:\s*\|\s*Type:\s*(.+))?$",
     re.MULTILINE,
+)
+_DISALLOWED_DOMAIN_RE = re.compile(
+    r"^Domain ['\"]([^'\"]+)['\"] is not in the allowed domains list\b"
 )
 
 
@@ -120,6 +124,18 @@ def _classify_fetch_error(url: str, exc: Exception, *, timeout: int) -> str:
     if isinstance(exc, ValueError):
         msg = str(exc)
         lower = msg.lower()
+        if "is not in the allowed domains list" in lower:
+            m = _DISALLOWED_DOMAIN_RE.match(msg)
+            if m is not None:
+                redirected_host = m.group(1)
+                return (
+                    f"Error: {url} redirected to a different host ({redirected_host}); "
+                    "call web_fetch with a URL on that host so it is checked and approved."
+                )
+            return (
+                f"Error: {url} redirected to a different host; "
+                "call web_fetch with a URL on that host so it is checked and approved."
+            )
         if "protocol" in lower or "scheme" in lower:
             return f"Error: invalid URL scheme for '{url}' — only http:// and https:// URLs are allowed."
         if (
@@ -201,6 +217,58 @@ def parse_web_fetch_trace_summary(
     return preview, meta
 
 
+def _build_display_url(requested_url: str, response: httpx2.Response) -> str:
+    """Reconstruct a hostname-preserving display URL without leaking resolved IPs.
+
+    ``pydantic_ai._ssrf.safe_download`` connects to the resolved IP address while
+    preserving the hostname (and non-default port) in the request's ``Host`` header.
+    Because ``web_fetch`` restricts redirects to the requested host, combining the
+    scheme, the request's ``Host`` header, and the final path/query preserves the
+    user-facing hostname and any same-host redirect path.
+    """
+    parsed_req = urlparse(requested_url)
+    scheme = parsed_req.scheme or "https"
+    host_header = ""
+    final_path = parsed_req.path or "/"
+    final_query = parsed_req.query
+
+    try:
+        req = response.request
+    except RuntimeError:
+        req = None
+
+    if req is not None:
+        req_headers = getattr(req, "headers", None)
+        if req_headers is not None:
+            host_header = str(req_headers.get("host", "") or "").strip()
+        req_url = getattr(req, "url", None)
+        if req_url is not None:
+            req_scheme = str(getattr(req_url, "scheme", "") or "").lower()
+            if req_scheme in {"http", "https"}:
+                scheme = req_scheme
+            parsed_final = urlparse(str(req_url))
+            if parsed_final.path:
+                final_path = parsed_final.path
+            final_query = parsed_final.query
+
+    host = host_header or parsed_req.netloc
+    if not host:
+        return requested_url
+
+    path_part = final_path if final_path.startswith("/") else f"/{final_path}"
+    if (
+        path_part == "/"
+        and not parsed_req.path
+        and not final_query
+        and host.lower() == parsed_req.netloc.lower()
+        and scheme == parsed_req.scheme
+    ):
+        return requested_url
+
+    query_part = f"?{final_query}" if final_query else ""
+    return f"{scheme}://{host}{path_part}{query_part}"
+
+
 def make_web_fetch_tool(
     *,
     store: OutputStore | None = None,
@@ -225,11 +293,17 @@ def make_web_fetch_tool(
         effective_download: DownloadFn = download_fn or safe_download
         request_headers = {"Accept": "text/markdown, text/html;q=0.9, */*;q=0.8"}
         try:
+            requested_host = urlparse(cleaned).hostname
+        except ValueError:
+            requested_host = None
+        allowed_domains = [requested_host] if requested_host else None
+        try:
             response = await effective_download(
                 cleaned,
                 allow_local=False,
                 timeout=timeout,
                 headers=request_headers,
+                allowed_domains=allowed_domains,
                 max_bytes=max_download_bytes,
             )
         except Exception as exc:  # noqa: BLE001
@@ -241,8 +315,7 @@ def make_web_fetch_tool(
         media_type = (
             response.headers.get("content-type", "").split(";")[0].strip().lower()
         )
-        resp_url = getattr(response, "url", None)
-        final_url = str(resp_url) if resp_url else cleaned
+        final_url = _build_display_url(cleaned, response)
 
         try:
             converted = await _convert_response(final_url, response)
