@@ -6,7 +6,7 @@
     <title>Mel Harness — Model-Switchable Coding Agent Harness</title>
     <meta
       name="description"
-      content="A domain-agnostic coding agent harness with live mid-session model switching, MCP servers with project-config approvals, Zed ACP support, secured embedded Web UI, and Terminal-Bench pilot runs."
+      content="A domain-agnostic coding agent harness with live mid-session model switching, risk-based permissions & policy.toml rules, MCP servers with project-config approvals, Zed ACP support, secured embedded Web UI, and isolated evals."
     />
     <style>
       :root {
@@ -303,10 +303,11 @@
 
     <main class="container">
       <section class="hero">
-        <div class="pill">v0.4.0 · Python 3.12 · Embedded Web UI · Zed ACP · MCP Client</div>
+        <div class="pill">v0.5.0 · Python 3.12 · Embedded Web UI · Zed ACP · MCP · Risk Policy</div>
         <h1>A transparent, model-switchable coding agent harness.</h1>
         <p class="lead">
           Built from scratch on <code>pydantic-ai</code> with live mid-session provider switching,
+          risk-based permission policies with hard floors and <code>policy.toml</code> rules,
           MCP servers with fingerprint-checked project approvals, Zed editor ACP integration,
           hardened sandboxes, git worktrees &amp; rollback, and an embedded local Web UI.
         </p>
@@ -363,29 +364,39 @@
             </p>
           </div>
           <div class="card">
+            <h3>Risk-Based Policy &amp; Hard Floors</h3>
+            <p>
+              Five tool risk classes (<code>read</code>, <code>write_local</code>, <code>exec</code>,
+              <code>egress</code>, <code>external</code>), approve-once hard floors on
+              <code>.maverick/</code>, <code>.git/</code>, and <code>.env*</code>, stricter-only
+              <code>policy.toml</code> &amp; plugin evaluators, per-server MCP <code>risk</code> and
+              <code>always_ask</code>, and risk/reason transparency across TUI, Web UI, and Zed.
+            </p>
+          </div>
+          <div class="card">
             <h3>MCP Client &amp; Project Approvals</h3>
             <p>
               Connect stdio, HTTP, and SSE MCP servers from <code>~/.maverick/mcp.json</code>,
               <code>.maverick/mcp.json</code>, or Zed. Project configs require explicit fingerprint
-              approval (including workspace scripts) before starting, managed via TUI, Web UI, Zed,
-              or <code>mel mcp</code>.
+              approval (including workspace scripts and <code>read</code> risk overrides) before
+              starting, managed via TUI, Web UI, Zed, or <code>mel mcp</code>.
             </p>
           </div>
           <div class="card">
             <h3>Embedded Web UI &amp; Zed ACP</h3>
             <p>
               Secured local Control Plane (<code>mel --serve</code>) with worktrees, hidden turn
-              checkpoints &amp; rollback, unified diffs, PR drafting, and queue/steer — plus
-              <code>mel acp</code> for Zed with saved threads and tool-call replay.
+              checkpoints &amp; rollback, unified diffs, PR drafting, queue/steer, and Inspector
+              Permissions panel — plus <code>mel acp</code> for Zed with saved threads and tool-call
+              replay.
             </p>
           </div>
           <div class="card">
-            <h3>Sandboxes, Compaction &amp; Evals</h3>
+            <h3>Sandboxes, Compaction &amp; Isolated Evals</h3>
             <p>
-              Local and Docker sandboxes, per-thread permission modes, adaptive compaction with
-              <code>!PIN</code> rules and <code>recall_output</code>, parallel
-              <code>SwarmRunner</code>, declarative <code>EvalRunner</code>, and redacted JSONL
-              trace replay.
+              Local and Docker sandboxes, adaptive compaction with <code>!PIN</code> rules and
+              <code>recall_output</code>, parallel <code>SwarmRunner</code>, per-case isolated copy
+              workspaces in <code>EvalRunner</code>, and redacted JSONL trace replay.
             </p>
           </div>
         </div>
@@ -439,8 +450,12 @@ mel --eval-file tasks/mcp_evals.json \
             <span><strong>Track 1a (v0.4.0):</strong> MCP client (stdio/HTTP/SSE across CLI, Web UI, Zed, Swarm &amp; Evals), script-fingerprinted project approvals, <code>mel mcp status|approve|revoke</code>, and MCP eval suite.</span>
           </li>
           <li>
+            <span class="tag tag-done">Done</span>
+            <span><strong>Track 1b (v0.5.0):</strong> Risk-based permission policy (5 risk classes, approve-once hard floors, stricter-only <code>policy.toml</code> &amp; entry-point evaluators, per-server MCP <code>risk</code>/<code>always_ask</code>, risk &amp; reason shown in TUI, Web UI, and Zed) plus per-case isolated eval workspaces.</span>
+          </li>
+          <li>
             <span class="tag tag-next">Next</span>
-            <span><strong>Track 1 (OpenWorker):</strong> Declarative worker profiles (<code>.maverick/workers/*.toml</code>) and pluggable policy evaluators.</span>
+            <span><strong>Track 1 (OpenWorker):</strong> Declarative worker profiles (<code>.maverick/workers/*.toml</code>).</span>
           </li>
         </ul>
       </section>

@@ -383,6 +383,7 @@ Run the full backend and UI test suites:
 # Backend (Python)
 uv run ruff format --check src tests benchmarks
 uv run ruff check src tests benchmarks
+uv run pyright src
 PYTHONPATH=. uv run pytest -q
 
 # Control Plane UI (TypeScript / React)

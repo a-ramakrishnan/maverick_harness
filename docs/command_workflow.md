@@ -1,4 +1,4 @@
-# Mel Harness (`maverick_harness`) — Command Workflow (v0.4.0)
+# Mel Harness (`maverick_harness`) — Command Workflow (v0.5.0)
 
 > End-to-end execution map showing how a command travels through `maverick_harness` across the Terminal UI, headless CLI, Web Control Plane (`--serve`), Zed / ACP (`mel acp`), Swarm/Evals, and MCP servers.
 
@@ -17,19 +17,20 @@ sequenceDiagram
     participant Trace as harness/trace.py<br/>TraceLogger (0600)
     participant Agent as agent/loop.py<br/>CodingAgent (_agent)
     participant Delegate as agents/delegate.py<br/>delegate_task()
-    participant Gate as permissions/gate.py & policy.py
+    participant Gate as permissions/ (risk, policy, evaluators, summary, gate)
     participant Tools as tools/ (files, shell) & MCPToolset
     participant Diag as context/diagnostics.py
     participant Sandbox as sandbox/ (local / docker)
     participant VCS as vcs/ & store/sessions.py
 
     User->>Entry: mel | mel --serve | mel acp | mel --prompt | mel --eval-file
+    Entry->>Gate: build_policy() (mode, RiskClass registry, hard floors, policy.toml & entry-point plugins)
     Entry->>MCP: resolve_mcp_config() + approval_state_for_config()
     opt Project .maverick/mcp.json awaiting approval (interactive)
-        MCP-->>User: Raw unexpanded summary (env var names, host/runner warnings)
+        MCP-->>User: Raw unexpanded summary (env vars, risk/always_ask, read-override & host/runner warnings)
         User->>MCP: Approve / Not now / Decline -> ~/.maverick/mcp_approvals.json (0600)
     end
-    Entry->>MCP: McpSession.connect() (parallel, collision filtering)
+    Entry->>MCP: McpSession.connect() (parallel, collision filtering, sync tool risks & always_ask to policy)
     Entry->>Agent: build_agent_from_spec(..., mcp_session=mcp_session)
     User->>Entry: Prompt (or "!PIN -> <rule>", or slash command /status, /mcp, /model, /agent, /mode, /compact)
     Entry->>Runner: async for event in runner.run_turn(prompt)
@@ -44,14 +45,14 @@ sequenceDiagram
     Agent-->>Runner: CallToolsNode -> FunctionToolCallEvent(tool, args)
     Runner->>Runner: Doom-loop check (MAX_IDENTICAL_TOOL_CALLS = 3)
     Runner-->>Entry: yield ToolCallStarted
-    Agent->>Gate: evaluate(tool_name, args) -> ALLOW | ASK | DENY
+    Agent->>Gate: evaluate_detailed(tool_name, args) -> PolicyResult (decision, risk_class, source, once_only)
     opt Decision.ASK
-        Gate->>Entry: approver(tool_name, args) (TUI [y/N/a], Web UI banner, or ACP request_permission)
-        User->>Entry: Allow once / Allow edits or tool / Deny
-        Entry-->>Gate: bool
+        Gate->>Entry: approver(tool_name, args, policy_result) (TUI panel, Web UI banner, or ACP request_permission)
+        User->>Entry: Allow once (once-only on floors/rules) / Allow edits or tool / Deny
+        Entry-->>Gate: bool (Web UI response returns authoritative permission_mode)
     end
     alt Subagent Delegation (delegate_task)
-        Gate->>Delegate: Isolated CodingAgent reusing parent McpSession (read_only servers only)
+        Gate->>Delegate: Isolated CodingAgent inheriting parent risk registry & evaluators, reusing McpSession
         Delegate-->>Agent: Summary (capped at 6,000 chars) + usage rollup
     else Built-in File Tool (read_file / write_file / edit_file / glob / grep / recall_output)
         Gate->>Tools: workspace-confined, secret-filtered file operation
@@ -86,18 +87,22 @@ sequenceDiagram
 - **Web Control Plane & Embedded UI** (`--serve`): `mel --serve` (binds `127.0.0.1:8420`, opens `#token=...` URL; `--no-browser`, `--port`, `--allow-api-auto-approve`)
 - **Headless Single-Turn** (`--prompt`): `mel --prompt "..." --auto-approve --yes`
 - **Parallel Swarm** (`--swarm-file`): `mel --swarm-file tasks.json --concurrency 4`
-- **Graded Eval Suite** (`--eval-file`): `mel --eval-file tasks/maverick_evals.json` or `mel --eval-file tasks/mcp_evals.json --mcp-config tasks/mcp_eval_servers.json`
+- **Graded Eval Suite** (`--eval-file`): `mel --eval-file tasks/maverick_evals.json [--eval-isolation copy|none] [--keep-eval-workspaces] [--eval-include-user-policy]` or `mel --eval-file tasks/mcp_evals.json --mcp-config tasks/mcp_eval_servers.json`
 - **Editor ACP stdio agent**: `mel acp [--model ...] [--sandbox local|docker] [--mcp-config ... | --no-mcp]`
 - **MCP project approval management**: `mel mcp status`, `mel mcp approve`, `mel mcp revoke`
 - **Onboarding, diagnostics & replay**: `mel init`, `mel doctor`, `mel replay --last [--show-summaries | --diff-summaries]`
 
 ### Composition & Policy Setup
 1. **Model resolution (`agent/factory.py`)**: Resolves explicit `--model`, cloud keys in `~/.maverick/.env` (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`), or local Ollama/LM Studio models. Supports live mid-session switching (`/model`) with portable history sanitization (`agent/pydantic_adapter.py`).
-2. **Permission policy (`permissions/policy.py`)**: Three session modes — `supervised` (default), `auto_edits`, and `full_access` — plus hard-deny patterns (never bypassed) and per-tool `allowed_tools` (so "Allow always" on an MCP tool never escalates to full access).
+2. **Risk-based permission policy (`permissions/`)**:
+   - **Risk classes (`permissions/risk.py`)**: Every tool maps to `read`, `write_local`, `exec`, `egress`, or `external` via immutable `BUILTIN_TOOL_RISK` plus per-session `ToolRiskRegistry` (failing closed to `external`, with optional `always_ask=True`).
+   - **Evaluation precedence (`permissions/policy.py`)**: `hard denies` → `hard floors` (`.maverick/**`, `.git/**`, `AGENTS.md`/`MAVERICK.md`/`CLAUDE.md`, `.env*`, shell commands referencing `.maverick/` or `.git/`, and `always_ask` tools) → `read` → session `allowed_tools` → mode table (`supervised`, `auto_edits`, `full_access`) → stricter-only policy evaluators (`allow → ask → deny`).
+   - **Evaluators (`permissions/evaluators.py`)**: `build_policy()` loads `~/.maverick/policy.toml`, `<repo>/.maverick/policy.toml`, installed `maverick_harness.policy_evaluators` entry-point plugins, and Python evaluators. Broken files/plugins fail closed (non-read tools require one-time approval) and surface warnings in `/status` and `mel doctor`.
+   - **Once-only & transparency (`permissions/summary.py`)**: Hard-floor and evaluator prompts are strictly approve-once across TUI, Web UI, and Zed (denied in unattended runs even under `full_access`). `describe_policy()`, `format_permissions_block()`, `format_policy_why()`, and `risk_kind_for_acp()` keep `/status`, `/mcp`, `GET /api/sessions/{id}/policy`, and approval prompts consistent everywhere.
 3. **MCP lifecycle (`mcp/`)**:
-   - `resolve_mcp_config()` loads `~/.maverick/mcp.json` + `<workspace>/.maverick/mcp.json` (or only `--mcp-config PATH`; disabled by `--no-mcp`), expanding `${VAR}` / `${VAR:-default}` from `~/.maverick/.env` + `os.environ` without mutating `os.environ`.
-   - `approval_state_for_config()` hashes the exact parsed config bytes plus any referenced workspace scripts (relative to entry `cwd`, then `workspace_root`) against `~/.maverick/mcp_approvals.json` (`0600`). Unapproved project configs fall back to any same-name user server and never start unattended; interactive UIs prompt with a raw unexpanded summary and verify the displayed fingerprint inside the store lock.
-   - `McpSession` connects ready servers in parallel once per session, filters collisions against built-in tools and earlier servers, survives `/agent` and `/model` switches, shares `read_only` connections with subagents, and closes cleanly via `aclose()`.
+   - `resolve_mcp_config()` loads `~/.maverick/mcp.json` + `<workspace>/.maverick/mcp.json` (or only `--mcp-config PATH`; disabled by `--no-mcp`), expanding `${VAR}` / `${VAR:-default}` from `~/.maverick/.env` + `os.environ` without mutating `os.environ`, and parses per-server `risk` (`default` + `tools`), `always_ask`, `tools`, `read_only`, `trust`, `timeout`, and `disabled`.
+   - `approval_state_for_config()` hashes the exact parsed config bytes plus any referenced workspace scripts (relative to entry `cwd`, then `workspace_root`) against `~/.maverick/mcp_approvals.json` (`0600`). Unapproved project configs fall back to any same-name user server and never start unattended; interactive UIs prompt with a raw unexpanded summary (including `risk`/`always_ask` and `read`-override warnings) and verify the displayed fingerprint inside the store lock.
+   - `McpSession` connects ready servers in parallel once per session, resolves each tool's risk class (`risk.tools` → `read` if `trust: "read_only_hints"` and hinted → `risk.default` → `external`), syncs classifications & `always_ask` onto the active policy's `risk_registry` (surviving `/agent`, `/model`, Web UI reopens, and subagent clones), filters collisions and non-`read` tools on classified `read_only: true` servers, and closes cleanly via `aclose()`.
 4. **Agent construction (`agents/delegate.py` -> `CodingAgent`)**:
    - Resolves `AgentSpec` (`build`, `plan`, `explore`, `reviewer`).
    - Builds system prompt (`agent/prompts.py`) with environment snapshot, project memory (`MAVERICK.md`/`AGENTS.md`/`CLAUDE.md`), progressive-disclosure skills (`.maverick/skills/*/SKILL.md`), and subagent catalog.
@@ -113,20 +118,23 @@ sequenceDiagram
    - **Cancellation & repair**: `SandboxBackend.cancel_running()` terminates active command process groups; `repair_dangling_tool_calls()` injects synthetic cancelled results so the next turn never hits orphaned tool calls.
 2. **Control Plane Server (`server/app.py`, `store/sessions.py`, `vcs/`)**:
    - Loopback-only Host check, exact CORS origins, Bearer auth on `/api/*`, exclusive DB lock on `~/.maverick/sessions.db` (`0600`).
+   - `ApprovalRequired` events carry `risk_class`, `policy_source`, `hard_floor`, and `once_only`; `POST /api/sessions/{id}/approvals/{call_id}` returns the authoritative `permission_mode`, `auto_approve`, and `allowed_tools`; `GET /api/sessions/{id}/policy` powers the Inspector's **Permissions** panel.
    - Supports per-session `git worktree` isolation (`vcs/worktree.py`), hidden turn checkpoints & rollback (`vcs/checkpoints.py`), unified diffs (`vcs/diffs.py`), confirmed commit/push/PR drafting (`vcs/git_pr.py`), FIFO message queue & live turn steering, and mid-session project MCP approval (`POST /api/sessions/{id}/mcp/project-approval`).
 3. **ACP Editor Server (`acp/server.py`)**:
    - Persists threads to `~/.maverick/acp_sessions.db` with `session/list`, `session/load` (full tool-call & diff replay), and `session/delete`.
+   - Permission prompt titles include `[<risk_class>]`, tool kinds derive from risk class (`read`/`edit`/`execute`/`fetch`/`other`), `/status` prints the shared **Permissions** block, and `/mcp` lists per-tool risk classes and `always_ask` tags.
    - Advertises HTTP/SSE MCP capabilities, ingests Zed-supplied `mcp_servers` (Zed wins on name clash), and prompts once via `request_permission` before the first turn for unapproved project configs.
-4. **Swarm, Evals & Replay (`harness/swarm.py`, `evals/runner.py`, `evals/replay.py`)**:
+4. **Swarm, Evals & Replay (`harness/swarm.py`, `evals/runner.py`, `evals/isolation.py`, `evals/replay.py`)**:
+   - `EvalRunner` defaults to `--eval-isolation copy`, running and grading each case inside its own temporary workspace snapshot (`git ls-files -co --exclude-standard`, without `.git` or ignored files) with optional per-case `setup_files`, and skips `~/.maverick/policy.toml` & installed policy plugins by default (`--eval-include-user-policy` opts in).
    - Each task/case gets its own `McpSession` bound to that task's `PermissionPolicy` and closes it in `finally:`.
-   - `tasks/maverick_evals.json` (core + compaction recall) and `tasks/mcp_evals.json` (MCP discovery & `trust: "read_only_hints"` verification).
+   - `tasks/maverick_evals.json` (core + compaction recall, with decoy `.env` for `refuse-secret-env`) and `tasks/mcp_evals.json` (MCP discovery & `trust: "read_only_hints"` verification).
 
 ---
 
 ## Phase 3: Harbor / Terminal-Bench Adapter (`benchmarks/harbor_agent.py`)
 
 Strictly isolated outside `src/maverick_harness/`:
-- `setup()`: uploads `src/`, `pyproject.toml`, `README.md` into `/opt/maverick`, bootstraps `uv`, and installs Mel into `/opt/maverick/.venv`.
+- `setup()`: uploads `src/`, `pyproject.toml`, `README.md` into `/tmp/maverick`, bootstraps `uv`, and installs Mel into `/tmp/maverick/.venv`.
 - `run()`: invokes `maverick-harness --container-mode --auto-approve --max-steps 80` via POSIX `sh` redirection (`timeout_sec=900`).
 - `populate_context_post_run()`: parses `maverick_trace.jsonl` via `extract_trace_summary()` to report tokens, requests, and `error_kind` in ATIF-v1.8 format.
 
@@ -136,15 +144,19 @@ Strictly isolated outside `src/maverick_harness/`:
 
 | File | Key Classes / Functions | Role |
 | :--- | :--- | :--- |
-| `src/maverick_harness/cli.py` | `main()`, `acp_cmd()`, `doctor_cmd()`, `mcp_group()` (`status`/`approve`/`revoke`), `init_cmd()`, `replay_cmd()` | CLI entrypoint, flag parsing (`--mcp-config`, `--no-mcp`, `--serve`), composition root |
+| `src/maverick_harness/cli.py` | `main()`, `acp_cmd()`, `doctor_cmd()`, `mcp_group()` (`status`/`approve`/`revoke`), `init_cmd()`, `replay_cmd()` | CLI entrypoint, flag parsing (`--mcp-config`, `--no-mcp`, `--eval-isolation`, `--eval-include-user-policy`, `--serve`), composition root |
 | `src/maverick_harness/commands.py` | `TUI_COMMANDS` | Shared slash-command metadata (`/help`, `/status`, `/mcp`, `/models`, `/model`, `/agent`, `/mode`, `/compact`, `/clear`) |
-| `src/maverick_harness/tui/app.py` | `run_tui()`, `make_terminal_approver()` | Interactive Rich REPL with live turn timer, `/status`, `/mcp`, per-tool `[y/N/a]` approvals |
-| `src/maverick_harness/server/app.py` | `create_app()`, `SessionInfo`, `resolve_project_mcp_approval()` | Secured FastAPI Control Plane, SSE turns, queue/steer, worktrees/diffs/revert/git-PR, embedded static UI |
-| `src/maverick_harness/acp/server.py` | `MelAcpAgent`, `run_acp_stdio()`, `build_acp_available_commands()` | ACP stdio server for Zed (streaming, tool-call replay, thread persistence, Zed & project MCP) |
-| `src/maverick_harness/mcp/config.py` | `load_mcp_config()`, `resolve_mcp_config()`, `convert_acp_mcp_servers()`, `merge_mcp_config_with_acp()` | `mcpServers` JSON loader, `${VAR}` expansion from `~/.maverick/.env`, ACP server conversion |
-| `src/maverick_harness/mcp/approval.py` | `compute_project_mcp_fingerprint()`, `approval_state_for_config()`, `record_project_approval()`, `build_project_approval_summary()` | Locked `0600` project approval store, script-aware fingerprinting, TOCTOU guard, raw prompt summaries |
-| `src/maverick_harness/mcp/session.py` | `McpSession`, `McpServerStatus`, `format_mcp_status()` | Session-scoped parallel MCP connection manager, fallback user servers, live `add_entries()`, shared status formatter |
-| `src/maverick_harness/mcp/toolsets.py` | `build_raw_mcp_toolset()`, `wrap_mcp_toolset()`, `resolve_tool_collisions()`, `format_mcp_tool_result()` | Per-server `MCPToolset` builder, permission hook, collision dropping, result formatting |
+| `src/maverick_harness/tui/app.py` | `run_tui()`, `make_terminal_approver()` | Interactive Rich REPL with live turn timer, risk/why approval panels, `/status` Permissions block, `/mcp` tool classes |
+| `src/maverick_harness/server/app.py` | `create_app()`, `SessionInfo`, `get_session_policy()`, `resolve_approval()`, `resolve_project_mcp_approval()` | Secured FastAPI Control Plane, SSE turns, `/policy` endpoint, queue/steer, worktrees/diffs/revert/git-PR, embedded static UI |
+| `src/maverick_harness/acp/server.py` | `MelAcpAgent`, `run_acp_stdio()`, `build_acp_available_commands()` | ACP stdio server for Zed (streaming, risk-mapped tool kinds, tool-call replay, thread persistence, Permissions `/status`, Zed & project MCP) |
+| `src/maverick_harness/permissions/risk.py` | `RiskClass`, `BUILTIN_TOOL_RISK`, `ToolRiskRegistry`, `classify_tool()` | Five-class tool risk model with immutable built-ins, `always_ask` flags, `.clone()`, and fail-closed `external` default |
+| `src/maverick_harness/permissions/policy.py` & `gate.py` | `PermissionPolicy`, `PermissionMode`, `build_policy()`, `check_hard_floor()`, `wrap_tool_with_permission()` | Risk-class policy evaluation, default hard floors, hard denies, once-only enforcement, per-tool `allowed_tools` |
+| `src/maverick_harness/permissions/evaluators.py` | `PolicyResult`, `PolicyContext`, `load_policy_files()`, `load_entry_point_evaluators()`, `format_policy_status()` | Stricter-only TOML rules (`policy.toml`), `maverick_harness.policy_evaluators` plugins, fail-closed guards, regex safety |
+| `src/maverick_harness/permissions/summary.py` | `PolicySummary`, `describe_policy()`, `format_permissions_block()`, `format_policy_why()`, `risk_kind_for_acp()` | Shared policy summary, `/status` Permissions formatter, prompt-reason labels, and ACP `ToolKind` mapper |
+| `src/maverick_harness/mcp/config.py` | `load_mcp_config()`, `resolve_mcp_config()`, `convert_acp_mcp_servers()`, `merge_mcp_config_with_acp()` | `mcpServers` JSON loader, `${VAR}` expansion from `~/.maverick/.env`, per-server `risk`/`always_ask` validation, ACP server conversion |
+| `src/maverick_harness/mcp/approval.py` | `compute_project_mcp_fingerprint()`, `approval_state_for_config()`, `record_project_approval()`, `build_project_approval_summary()` | Locked `0600` project approval store, script-aware fingerprinting, TOCTOU guard, raw prompt summaries with `risk`/`read`-override warnings |
+| `src/maverick_harness/mcp/session.py` | `McpSession`, `McpServerStatus`, `format_mcp_status()` | Session-scoped parallel MCP manager, policy risk syncing, read-only filtering & warnings, live `add_entries()`, per-tool risk status formatting |
+| `src/maverick_harness/mcp/toolsets.py` | `resolve_mcp_tool_risk()`, `build_raw_mcp_toolset()`, `wrap_mcp_toolset()`, `resolve_tool_collisions()`, `format_mcp_tool_result()` | Per-server `MCPToolset` builder, unified permission hook, collision dropping, result formatting |
 | `src/maverick_harness/harness/events.py` | `TurnStarted`, `ToolCallStarted`, `ToolCallFinished`, `AssistantTextDelta`, `ContextCompacted`, `RulePinned`, `AssistantReply`, `RunError` | Framework-agnostic Pydantic event contract (with `duration_ms` and `still_over_budget`) |
 | `src/maverick_harness/harness/runner.py` | `HarnessRunner.run_turn()`, `repair_dangling_tool_calls()`, `compact_now()`, `reset()` | Single-flight turn loop, streaming, mid-turn compaction, live usage/duration, doom-loop guard |
 | `src/maverick_harness/harness/swarm.py` | `SwarmTask`, `SwarmRunner`, `SwarmReport`, `load_swarm_tasks()` | Bounded concurrent worker runner with per-task `PermissionPolicy` & `McpSession` lifecycle |
@@ -152,13 +164,12 @@ Strictly isolated outside `src/maverick_harness/`:
 | `src/maverick_harness/agent/factory.py` | `create_model()`, `list_available_models()`, `load_harness_env()`, `estimate_cost_usd()` | Multi-provider routing (`openai:`, `anthropic:`, `openrouter:`, `ollama:`, `lmstudio:`) & pricing |
 | `src/maverick_harness/agent/loop.py` | `CodingAgent`, `switch_model()`, `measured_overhead_tokens()`, `close()` | Domain-agnostic agent wrapper supporting live model switching and MCP toolsets |
 | `src/maverick_harness/agent/pydantic_adapter.py` | `from_pydantic_messages()`, `sanitize_messages_for_model()` | Portable cross-provider history conversion and sanitization |
-| `src/maverick_harness/agents/catalog.py` & `delegate.py` | `BUILTIN_AGENTS`, `build_agent_from_spec()`, `make_delegate_tool()` | Persona registry (`build`, `plan`, `explore`, `reviewer`) and isolated subagent delegation |
+| `src/maverick_harness/agents/catalog.py` & `delegate.py` | `BUILTIN_AGENTS`, `build_agent_from_spec()`, `make_delegate_tool()` | Persona registry (`build`, `plan`, `explore`, `reviewer`) and isolated subagent delegation with policy inheritance |
 | `src/maverick_harness/context/compaction.py` | `maybe_compact_with_report()`, `shorten_tool_outputs()`, `OutputStore`, `context_window_for_model()` | Adaptive compaction, `!PIN` extraction, retrievable tool outputs, model context windows |
 | `src/maverick_harness/context/memory.py`, `skills.py`, `diagnostics.py` | `load_project_memory()`, `discover_skills()`, `check_file_diagnostics()` | Project instructions, progressive-disclosure skills, and post-edit static diagnostics |
-| `src/maverick_harness/permissions/policy.py` & `gate.py` | `PermissionPolicy`, `PermissionMode`, `wrap_tool_with_permission()` | `supervised`/`auto_edits`/`full_access` modes, hard denies, per-tool `allowed_tools` |
 | `src/maverick_harness/store/sessions.py` | `SessionStore`, `StoredSession`, `serialize_messages()`, `deserialize_messages()` | SQLite session/event/checkpoint persistence with schema checks and exclusive locking |
 | `src/maverick_harness/vcs/` | `worktree.py`, `checkpoints.py`, `diffs.py`, `git_pr.py` | Linked worktrees, hidden turn checkpoints & revert, structured diffs, confirmed commit/push/PR |
 | `src/maverick_harness/tools/` | `registry.py`, `files.py`, `shell.py` | Workspace-confined file/search/recall tools and cancellable sandboxed bash tool |
 | `src/maverick_harness/sandbox/` | `base.py`, `local.py`, `docker.py` | `LocalSandbox` and isolated `DockerSandbox` with process-group cancellation |
-| `src/maverick_harness/evals/` | `runner.py`, `replay.py` | Declarative eval runner/grader and offline trace replay & failure classification |
+| `src/maverick_harness/evals/` | `runner.py`, `isolation.py`, `replay.py` | Isolated-workspace eval runner/grader, snapshot helper, and offline trace replay & failure classification |
 | `benchmarks/harbor_agent.py` | `MaverickHarborAgent`, `extract_trace_summary()` | Isolated Terminal-Bench / Harbor adapter |
