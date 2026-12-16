@@ -286,6 +286,7 @@ class SwarmRunner:
         *,
         workspace_root: Path | None = None,
         approver_factory: ApproverFactory | None = None,
+        trace_path: Path | None = None,
     ) -> SwarmTaskResult:
         async with semaphore:
             start = time.monotonic()
@@ -295,9 +296,13 @@ class SwarmRunner:
                 else self.workspace_root
             )
             trace_file = (
-                self.traces_dir / f"{task.id}.jsonl"
-                if self.traces_dir is not None
-                else None
+                trace_path
+                if trace_path is not None
+                else (
+                    self.traces_dir / f"{task.id}.jsonl"
+                    if self.traces_dir is not None
+                    else None
+                )
             )
             tracer = TraceLogger(trace_file) if trace_file is not None else None
 
@@ -494,6 +499,7 @@ class SwarmRunner:
         *,
         task_workspaces: Mapping[str, Path] | None = None,
         task_approver_factories: Mapping[str, ApproverFactory] | None = None,
+        task_trace_paths: Mapping[str, Path] | None = None,
     ) -> SwarmReport:
         """Execute all tasks concurrently (up to max_concurrency) and return a SwarmReport."""
         _ensure_unique_ids(tasks)
@@ -511,6 +517,11 @@ class SwarmRunner:
                     approver_factory=(
                         task_approver_factories.get(task.id)
                         if task_approver_factories is not None
+                        else None
+                    ),
+                    trace_path=(
+                        task_trace_paths.get(task.id)
+                        if task_trace_paths is not None
                         else None
                     ),
                 )

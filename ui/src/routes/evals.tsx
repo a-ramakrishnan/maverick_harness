@@ -1,6 +1,6 @@
 import { useMutation } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { Check, ChevronRight, Loader2, Play, X } from "lucide-react";
+import { Check, ChevronRight, ExternalLink, Loader2, Play, X } from "lucide-react";
 import { Fragment, useState } from "react";
 
 import * as api from "@/api/client";
@@ -41,11 +41,31 @@ export const Route = createFileRoute("/evals")({
 
 const SUITE_OPTIONS = api.EVAL_SUITES.map((value) => ({ value }));
 const CONCURRENCY_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ value: String(n) }));
+const TRIAL_OPTIONS = [1, 2, 3, 5, 10, 20].map((n) => ({ value: String(n) }));
 const KIND_OPTIONS: { value: EvalKindFilter; label: string }[] = [
   { value: "all", label: "All kinds" },
   { value: "regression", label: "Regression" },
   { value: "capability", label: "Capability" },
 ];
+
+function formatEvalCost(costUsd: number | null | undefined): string {
+  if (costUsd == null) return "–";
+  if (costUsd === 0) return "$0.00";
+  if (costUsd < 0.01) return `$${costUsd.toFixed(4)}`;
+  return `$${costUsd.toFixed(2)}`;
+}
+
+function formatEvalDuration(seconds: number | undefined): string {
+  const s = seconds ?? 0;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const mins = Math.floor(Math.round(s) / 60);
+  const rem = Math.round(s) % 60;
+  return `${mins}m ${String(rem).padStart(2, "0")}s`;
+}
+
+function traceHref(traceName: string): string {
+  return `/traces?trace=${encodeURIComponent(traceName)}`;
+}
 
 function decisionTone(outcome: string): "success" | "warning" | "danger" | "info" | "neutral" {
   if (outcome === "allowed_auto" || outcome === "approved_once" || outcome === "approved_session") {
@@ -63,9 +83,11 @@ export function EvalsView() {
   const [modelOverride, setModel] = useState<string | null>(seed?.model_spec ?? null);
   const model = modelOverride ?? harness.defaultModel;
   const [concurrency, setConcurrency] = useState("4");
+  const [trials, setTrials] = useState(String(seed?.trials ?? 1));
   const [kindFilter, setKindFilter] = useState<EvalKindFilter>("all");
   const [results, setResults] = useState<EvalCaseResult[]>(seed?.results ?? []);
   const [reportOf, setReportOf] = useState(seed ? `${seed.suite} · ${seed.model_spec}` : "");
+  const [tracesDir, setTracesDir] = useState<string | null>(seed?.traces_dir ?? null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
 
   const run = useMutation({
@@ -74,29 +96,44 @@ export function EvalsView() {
     onMutate: (req) => {
       setResults([]);
       setExpanded(new Set());
+      setTracesDir(null);
       setReportOf(`${req.suite} · ${req.model_spec}`);
     },
-    onSuccess: (report) => setResults(report.results),
+    onSuccess: (report) => {
+      setResults(report.results);
+      setTracesDir(report.traces_dir ?? null);
+    },
   });
 
   const visibleResults =
     kindFilter === "all" ? results : results.filter((r) => r.kind === kindFilter);
   const kpis = evalKpis(visibleResults);
+  const showTrials = visibleResults.some((r) => (r.trials_total ?? 1) > 1);
+  const totalTools = visibleResults.reduce((sum, r) => sum + (r.tool_calls ?? 0), 0);
+  const totalDuration = visibleResults.reduce((sum, r) => sum + (r.duration_seconds ?? 0), 0);
+  const knownCosts = visibleResults
+    .map((r) => r.cost_usd)
+    .filter((c): c is number => typeof c === "number");
+  const totalCost = knownCosts.length > 0 ? knownCosts.reduce((a, b) => a + b, 0) : null;
+  const passAtKCount = visibleResults.filter((r) => r.pass_at_k ?? r.passed).length;
+  const passAtKRate =
+    visibleResults.length > 0 ? Math.round((passAtKCount / visibleResults.length) * 100) : 0;
   const regCases = results.filter((r) => r.kind === "regression");
   const regFailed = regCases.filter((r) => !r.passed);
   const capCases = results.filter((r) => r.kind === "capability");
+  const splitHintParts: string[] = [];
+  if (showTrials) {
+    splitHintParts.push(`pass@k ${passAtKRate}% (${passAtKCount}/${visibleResults.length})`);
+  }
+  if (regCases.length > 0) {
+    splitHintParts.push(`Reg ${regCases.length - regFailed.length}/${regCases.length}`);
+  }
+  if (capCases.length > 0) {
+    splitHintParts.push(`Cap ${capCases.filter((r) => r.passed).length}/${capCases.length}`);
+  }
   const splitHint =
-    regCases.length > 0 || capCases.length > 0
-      ? [
-          regCases.length > 0
-            ? `Reg ${regCases.length - regFailed.length}/${regCases.length}`
-            : null,
-          capCases.length > 0
-            ? `Cap ${capCases.filter((r) => r.passed).length}/${capCases.length}`
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" · ")
+    splitHintParts.length > 0
+      ? splitHintParts.join(" · ")
       : `${visibleResults.filter((r) => r.passed).length} of ${visibleResults.length} cases`;
   const toggle = (id: string) =>
     setExpanded((prev) => {
@@ -104,6 +141,7 @@ export function EvalsView() {
       if (!next.delete(id)) next.add(id);
       return next;
     });
+  const colSpanTotal = showTrials ? 11 : 10;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -124,6 +162,13 @@ export function EvalsView() {
         />
         <ModelSelect value={model} onChange={setModel} className="w-56" />
         <MonoSelect
+          label="Trials"
+          value={trials}
+          options={TRIAL_OPTIONS}
+          onChange={setTrials}
+          className="w-16"
+        />
+        <MonoSelect
           label="Concurrency"
           value={concurrency}
           options={CONCURRENCY_OPTIONS}
@@ -140,6 +185,7 @@ export function EvalsView() {
               model_spec: model,
               concurrency: Number(concurrency),
               kind: kindFilter,
+              trials: Number(trials),
             })
           }
         >
@@ -153,8 +199,8 @@ export function EvalsView() {
       </PageHeader>
 
       <div className="mx-auto max-w-[1600px] space-y-6 p-5 sm:p-7">
-        <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-          <StatCard label="Pass Rate" hint={splitHint}>
+        <div className="grid grid-cols-2 gap-3 xl:grid-cols-5">
+          <StatCard label={showTrials ? "pass^k Rate" : "Pass Rate"} hint={splitHint}>
             <span
               className={
                 regFailed.length > 0
@@ -172,8 +218,11 @@ export function EvalsView() {
           <StatCard label="Mean Score" hint="Passed checks ÷ all checks, averaged">
             {kpis.meanScore.toFixed(2)}
           </StatCard>
-          <StatCard label="Total Steps" hint="Model requests across all cases">
+          <StatCard label="Steps / Tools" hint={`${totalTools} tool calls across visible cases`}>
             {kpis.totalSteps}
+          </StatCard>
+          <StatCard label="Time / Cost" hint={`Est. cost: ${formatEvalCost(totalCost)}`}>
+            {formatEvalDuration(totalDuration)}
           </StatCard>
           <StatCard label="Prompt Cache Hit" hint="Cached share of input tokens">
             <span className="text-success">{kpis.cacheHit}%</span>
@@ -189,6 +238,11 @@ export function EvalsView() {
               Scorecard
             </h2>
             <span className="truncate font-mono text-[11px] text-muted-foreground">{reportOf}</span>
+            {tracesDir && (
+              <span className="truncate font-mono text-[11px] text-muted-foreground">
+                · traces: {tracesDir}
+              </span>
+            )}
             <div
               className="ml-auto flex items-center gap-1"
               role="group"
@@ -241,16 +295,21 @@ export function EvalsView() {
                   <TableHead>Case ID</TableHead>
                   <TableHead>Kind</TableHead>
                   <TableHead>Result</TableHead>
+                  {showTrials && <TableHead className="text-right">Trials</TableHead>}
                   <TableHead className="text-right">Score</TableHead>
                   <TableHead className="text-right">Steps</TableHead>
+                  <TableHead className="text-right">Tools</TableHead>
                   <TableHead className="text-right">Tokens</TableHead>
+                  <TableHead className="text-right">Time</TableHead>
+                  <TableHead className="text-right">Cost</TableHead>
+                  <TableHead className="text-right">Trace</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {visibleResults.length === 0 && (
                   <TableRow>
                     <TableCell
-                      colSpan={7}
+                      colSpan={colSpanTotal + 1}
                       className="py-8 text-center text-xs text-muted-foreground"
                     >
                       {run.isPending
@@ -264,6 +323,7 @@ export function EvalsView() {
                 {visibleResults.map((r) => {
                   const open = expanded.has(r.case_id);
                   const regBroken = r.kind === "regression" && !r.passed;
+                  const caseTraceName = r.trace_name ?? r.trials?.[0]?.trace_name ?? null;
                   return (
                     <Fragment key={r.case_id}>
                       <TableRow
@@ -295,18 +355,87 @@ export function EvalsView() {
                             {r.passed ? "PASS" : regBroken ? "REGRESSION BROKEN" : "FAIL"}
                           </Tag>
                         </TableCell>
+                        {showTrials && (
+                          <TableCell className="text-right tabular-nums">
+                            {r.trials_passed}/{r.trials_total}
+                          </TableCell>
+                        )}
                         <TableCell className="text-right tabular-nums">
                           {r.score.toFixed(2)}
                         </TableCell>
                         <TableCell className="text-right tabular-nums">{r.steps}</TableCell>
                         <TableCell className="text-right tabular-nums">
+                          {r.tool_calls ?? 0}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
                           {formatTokens(r.input_tokens + r.output_tokens)}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {formatEvalDuration(r.duration_seconds)}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {formatEvalCost(r.cost_usd)}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {caseTraceName ? (
+                            <a
+                              href={traceHref(caseTraceName)}
+                              onClick={(e) => e.stopPropagation()}
+                              aria-label={`Trace for ${r.case_id}`}
+                              className="inline-flex items-center gap-1 text-info underline-offset-2 hover:underline"
+                            >
+                              trace
+                              <ExternalLink className="size-3" />
+                            </a>
+                          ) : (
+                            <span className="text-muted-foreground">–</span>
+                          )}
                         </TableCell>
                       </TableRow>
                       {open && (
                         <TableRow className="bg-background hover:bg-background">
                           <TableCell />
-                          <TableCell colSpan={6} className="space-y-3 py-3">
+                          <TableCell colSpan={colSpanTotal} className="space-y-3 py-3">
+                            {r.trials && r.trials.length > 1 && (
+                              <div className="border-b border-border/60 pb-2">
+                                <p className="mb-1.5 font-mono text-[11px] font-medium text-muted-foreground uppercase">
+                                  Trials ({r.trials_passed}/{r.trials_total} passed · pass@k:{" "}
+                                  {r.pass_at_k ? "yes" : "no"} · pass^k:{" "}
+                                  {r.pass_pow_k ? "yes" : "no"})
+                                </p>
+                                <ul className="space-y-1">
+                                  {r.trials.map((t) => (
+                                    <li
+                                      key={t.trial}
+                                      className="flex flex-wrap items-center gap-2 font-mono text-[11px]"
+                                    >
+                                      <span className="text-muted-foreground">#{t.trial}</span>
+                                      <Tag tone={t.passed ? "success" : "danger"}>
+                                        {t.passed ? "PASS" : "FAIL"}
+                                      </Tag>
+                                      <span className="tabular-nums">
+                                        score {t.score.toFixed(2)}
+                                      </span>
+                                      <span className="text-muted-foreground tabular-nums">
+                                        {t.steps} steps · {t.tool_calls} tools ·{" "}
+                                        {formatEvalDuration(t.duration_seconds)} ·{" "}
+                                        {formatEvalCost(t.cost_usd)}
+                                      </span>
+                                      {t.trace_name && (
+                                        <a
+                                          href={traceHref(t.trace_name)}
+                                          aria-label={`Trace for ${r.case_id} trial ${t.trial}`}
+                                          className="inline-flex items-center gap-1 text-info underline-offset-2 hover:underline"
+                                        >
+                                          trace
+                                          <ExternalLink className="size-3" />
+                                        </a>
+                                      )}
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
                             <ul className="space-y-1.5">
                               {r.checks.map((c, i) => (
                                 <li key={i} className="flex items-start gap-2 text-xs">

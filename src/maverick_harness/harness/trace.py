@@ -16,6 +16,35 @@ def default_trace_path(agent_name: str = "build") -> Path:
     return default_traces_dir() / f"{stamp}-{safe_agent}.jsonl"
 
 
+def default_eval_traces_dir(
+    suite_name: str = "eval", *, base_dir: Path | None = None
+) -> Path:
+    """Build a timestamped default eval traces folder under ~/.maverick/traces/evals/."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    safe_suite = (
+        "".join(c if c.isalnum() or c in "-_" else "_" for c in suite_name).strip("_")
+        or "eval"
+    )
+    root = base_dir if base_dir is not None else default_traces_dir()
+    return root / "evals" / f"{safe_suite}-{stamp}"
+
+
+def relative_trace_name(
+    trace_path: Path, *, traces_root: Path | None = None
+) -> str | None:
+    """Return a POSIX path relative to the traces root (for Web UI trace links), or None."""
+    resolved = trace_path.resolve()
+    roots: list[Path] = []
+    if traces_root is not None:
+        roots.append(traces_root.resolve())
+    roots.append(default_traces_dir().resolve())
+    roots.append((Path.cwd() / "traces").resolve())
+    for root in roots:
+        if resolved.is_relative_to(root):
+            return resolved.relative_to(root).as_posix()
+    return None
+
+
 def find_latest_trace(traces_dir: Path | None = None) -> Path | None:
     """Return the most recently modified .jsonl trace file, or None if none exist."""
     candidates: list[Path] = []

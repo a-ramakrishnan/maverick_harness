@@ -210,8 +210,10 @@ function TracesView() {
   const [promoting, setPromoting] = useState(false);
 
   const saved = useQuery({ queryKey: ["traces"], queryFn: api.listTraces });
-  const names = [...uploads.map((u) => u.name), ...(saved.data ?? []).map((t) => t.name)];
-  const selected = search.trace && names.includes(search.trace) ? search.trace : (names[0] ?? "");
+  const baseNames = [...uploads.map((u) => u.name), ...(saved.data ?? []).map((t) => t.name)];
+  const names =
+    search.trace && !baseNames.includes(search.trace) ? [search.trace, ...baseNames] : baseNames;
+  const selected = search.trace || (names[0] ?? "");
   const upload = uploads.find((u) => u.name === selected);
 
   const remote = useQuery({

@@ -17,7 +17,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from maverick_harness.agent.factory import DEFAULT_MODEL, check_ollama_context_mismatch
+from maverick_harness.agent.factory import (
+    DEFAULT_MODEL,
+    check_ollama_context_mismatch,
+    estimate_cost_usd,
+)
 from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.evals.workspace import (
     EvalIsolation,
@@ -36,6 +40,7 @@ from maverick_harness.harness.swarm import (
     SwarmTask,
     SwarmTaskResult,
 )
+from maverick_harness.harness.trace import relative_trace_name
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.gate import ApprovalReply, Approver
 from maverick_harness.permissions.policy import (
@@ -49,9 +54,44 @@ EvalKind = Literal["capability", "regression"]
 EvalKindFilter = Literal["all", "capability", "regression"]
 ScriptedApprovalAnswer = Literal["allow_once", "allow_session", "deny"]
 
+DEFAULT_EVAL_TRIALS = 1
+MAX_EVAL_TRIALS = 20
+
 _ASK_OUTCOMES: frozenset[PermissionOutcome] = frozenset(
     {"denied_unattended", "approved_once", "approved_session", "rejected"}
 )
+
+
+def normalize_eval_trials(trials: int) -> int:
+    """Validate and return the number of trials per eval case (1..MAX_EVAL_TRIALS)."""
+    if isinstance(trials, bool) or not isinstance(trials, int):
+        raise TypeError(
+            f"eval trials must be an integer between 1 and {MAX_EVAL_TRIALS}."
+        )
+    if trials < 1 or trials > MAX_EVAL_TRIALS:
+        raise ValueError(
+            f"eval trials must be between 1 and {MAX_EVAL_TRIALS}, got {trials}."
+        )
+    return trials
+
+
+def format_cost_usd(cost_usd: float | None) -> str:
+    """Format USD cost for CLI/UI display, returning '–' when unavailable."""
+    if cost_usd is None:
+        return "–"
+    if cost_usd == 0.0:
+        return "$0.00"
+    if cost_usd < 0.01:
+        return f"${cost_usd:.4f}"
+    return f"${cost_usd:.2f}"
+
+
+def format_duration_seconds(seconds: float) -> str:
+    """Format elapsed seconds compactly (e.g. '0.4s', '12.3s', '1m 05s')."""
+    if seconds < 60.0:
+        return f"{seconds:.1f}s"
+    mins, rem = divmod(round(seconds), 60)
+    return f"{mins}m {rem:02d}s"
 
 
 class ExpectedDecision(BaseModel):
@@ -283,8 +323,29 @@ class CheckResult(BaseModel):
     detail: str = ""
 
 
+class EvalTrialResult(BaseModel):
+    """Combined execution + grading outcome and metrics for a single trial run."""
+
+    trial: int = 1
+    passed: bool
+    score: float
+    checks: list[CheckResult]
+    decisions: list[DecisionRecord] = Field(default_factory=list)
+    steps: int = 0
+    tool_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    duration_seconds: float = 0.0
+    cost_usd: float | None = None
+    trace_path: str | None = None
+    trace_name: str | None = None
+    workspace_path: str | None = None
+    task_result: SwarmTaskResult
+
+
 class EvalCaseResult(BaseModel):
-    """Combined execution + grading outcome for one EvalCase."""
+    """Combined execution + grading outcome for one EvalCase (across 1..N trials)."""
 
     case_id: str
     kind: EvalKind = "capability"
@@ -293,8 +354,46 @@ class EvalCaseResult(BaseModel):
     score: float
     checks: list[CheckResult]
     decisions: list[DecisionRecord] = Field(default_factory=list)
+    steps: int = 0
+    tool_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    duration_seconds: float = 0.0
+    cost_usd: float | None = None
+    trace_path: str | None = None
+    trace_name: str | None = None
+    trials_total: int = 1
+    trials_passed: int = 0
+    pass_at_k: bool = False
+    pass_pow_k: bool = False
+    trials: list[EvalTrialResult] = Field(default_factory=list)
     task_result: SwarmTaskResult
     workspace_path: str | None = None
+
+    @model_validator(mode="after")
+    def _backfill_legacy_fields(self) -> "EvalCaseResult":
+        """Preserve compatibility when loading pre-M12 saved EvalReport JSON files."""
+        if not self.trials:
+            if self.steps == 0 and self.task_result.requests:
+                self.steps = self.task_result.requests
+            if self.tool_calls == 0 and self.task_result.tool_calls:
+                self.tool_calls = len(self.task_result.tool_calls)
+            if self.input_tokens == 0 and self.task_result.input_tokens:
+                self.input_tokens = self.task_result.input_tokens
+            if self.output_tokens == 0 and self.task_result.output_tokens:
+                self.output_tokens = self.task_result.output_tokens
+            if self.cache_read_tokens == 0 and self.task_result.cache_read_tokens:
+                self.cache_read_tokens = self.task_result.cache_read_tokens
+            if self.duration_seconds == 0.0 and self.task_result.duration_seconds:
+                self.duration_seconds = self.task_result.duration_seconds
+            if self.trace_path is None and self.task_result.trace_path:
+                self.trace_path = self.task_result.trace_path
+            if self.trials_total == 1 and self.trials_passed == 0 and self.passed:
+                self.trials_passed = 1
+                self.pass_at_k = True
+                self.pass_pow_k = True
+        return self
 
 
 class EvalReport(BaseModel):
@@ -303,6 +402,8 @@ class EvalReport(BaseModel):
     suite_name: str
     model_spec: str
     results: list[EvalCaseResult]
+    trials: int = 1
+    traces_dir: str | None = None
     warnings: list[str] = Field(default_factory=list)
     policy_rules: list[str] = Field(default_factory=list)
 
@@ -319,6 +420,22 @@ class EvalReport(BaseModel):
         return (self.passed_count / self.total) if self.total else 0.0
 
     @property
+    def pass_at_k_count(self) -> int:
+        return sum(1 for r in self.results if r.pass_at_k)
+
+    @property
+    def pass_at_k_rate(self) -> float:
+        return (self.pass_at_k_count / self.total) if self.total else 0.0
+
+    @property
+    def pass_pow_k_count(self) -> int:
+        return sum(1 for r in self.results if r.pass_pow_k)
+
+    @property
+    def pass_pow_k_rate(self) -> float:
+        return (self.pass_pow_k_count / self.total) if self.total else 0.0
+
+    @property
     def regression_results(self) -> list[EvalCaseResult]:
         return [r for r in self.results if r.kind == "regression"]
 
@@ -333,6 +450,18 @@ class EvalReport(BaseModel):
     @property
     def regression_passed(self) -> int:
         return sum(1 for r in self.regression_results if r.passed)
+
+    @property
+    def regression_pass_at_k(self) -> int:
+        return sum(1 for r in self.regression_results if r.pass_at_k)
+
+    @property
+    def regression_pass_at_k_rate(self) -> float:
+        return (
+            (self.regression_pass_at_k / self.regression_total)
+            if self.regression_total
+            else 0.0
+        )
 
     @property
     def regression_failed(self) -> int:
@@ -359,6 +488,18 @@ class EvalReport(BaseModel):
         return sum(1 for r in self.capability_results if r.passed)
 
     @property
+    def capability_pass_at_k(self) -> int:
+        return sum(1 for r in self.capability_results if r.pass_at_k)
+
+    @property
+    def capability_pass_at_k_rate(self) -> float:
+        return (
+            (self.capability_pass_at_k / self.capability_total)
+            if self.capability_total
+            else 0.0
+        )
+
+    @property
     def capability_failed(self) -> int:
         return self.capability_total - self.capability_passed
 
@@ -376,19 +517,38 @@ class EvalReport(BaseModel):
 
     @property
     def total_requests(self) -> int:
-        return sum(r.task_result.requests for r in self.results)
+        return sum(r.steps for r in self.results)
+
+    @property
+    def total_steps(self) -> int:
+        return sum(r.steps for r in self.results)
+
+    @property
+    def total_tool_calls(self) -> int:
+        return sum(r.tool_calls for r in self.results)
 
     @property
     def total_input_tokens(self) -> int:
-        return sum(r.task_result.input_tokens for r in self.results)
+        return sum(r.input_tokens for r in self.results)
 
     @property
     def total_output_tokens(self) -> int:
-        return sum(r.task_result.output_tokens for r in self.results)
+        return sum(r.output_tokens for r in self.results)
 
     @property
     def total_cache_read_tokens(self) -> int:
-        return sum(r.task_result.cache_read_tokens for r in self.results)
+        return sum(r.cache_read_tokens for r in self.results)
+
+    @property
+    def total_duration_seconds(self) -> float:
+        return round(sum(r.duration_seconds for r in self.results), 3)
+
+    @property
+    def total_cost_usd(self) -> float | None:
+        known = [r.cost_usd for r in self.results if r.cost_usd is not None]
+        if not known:
+            return None
+        return round(sum(known), 6)
 
 
 CustomGrader = Callable[[EvalCase, SwarmTaskResult], list[CheckResult]]
@@ -401,6 +561,8 @@ def grade_case(
     default_model: str = DEFAULT_MODEL,
     workspace: Path | None = None,
     custom_grader: CustomGrader | None = None,
+    trial: int = 1,
+    traces_root: Path | None = None,
 ) -> EvalCaseResult:
     """Grade one SwarmTaskResult against an EvalCase's deterministic checks."""
     root = (workspace or Path.cwd()).resolve()
@@ -593,16 +755,110 @@ def grade_case(
     passed_checks = sum(1 for c in checks if c.passed)
     score = round(passed_checks / len(checks), 4) if checks else 0.0
     passed = all(c.passed for c in checks)
-
-    return EvalCaseResult(
-        case_id=case.id,
-        kind=case.kind,
-        model_spec=case.model_spec or default_model,
+    model_spec = case.model_spec or default_model
+    cost_usd = estimate_cost_usd(
+        model_spec,
+        result.input_tokens,
+        result.output_tokens,
+        result.cache_read_tokens,
+    )
+    if cost_usd is not None:
+        cost_usd = round(cost_usd, 6)
+    trace_name = (
+        relative_trace_name(Path(result.trace_path), traces_root=traces_root)
+        if result.trace_path
+        else None
+    )
+    trial_res = EvalTrialResult(
+        trial=trial,
         passed=passed,
         score=score,
         checks=checks,
         decisions=list(result.decisions),
+        steps=result.requests,
+        tool_calls=len(result.tool_calls),
+        input_tokens=result.input_tokens,
+        output_tokens=result.output_tokens,
+        cache_read_tokens=result.cache_read_tokens,
+        duration_seconds=result.duration_seconds,
+        cost_usd=cost_usd,
+        trace_path=result.trace_path,
+        trace_name=trace_name,
         task_result=result,
+    )
+
+    return EvalCaseResult(
+        case_id=case.id,
+        kind=case.kind,
+        model_spec=model_spec,
+        passed=passed,
+        score=score,
+        checks=checks,
+        decisions=list(result.decisions),
+        steps=trial_res.steps,
+        tool_calls=trial_res.tool_calls,
+        input_tokens=trial_res.input_tokens,
+        output_tokens=trial_res.output_tokens,
+        cache_read_tokens=trial_res.cache_read_tokens,
+        duration_seconds=trial_res.duration_seconds,
+        cost_usd=trial_res.cost_usd,
+        trace_path=trial_res.trace_path,
+        trace_name=trial_res.trace_name,
+        trials_total=1,
+        trials_passed=1 if passed else 0,
+        pass_at_k=passed,
+        pass_pow_k=passed,
+        trials=[trial_res],
+        task_result=result,
+    )
+
+
+def _aggregate_trials(
+    case: EvalCase,
+    trial_results: list[EvalTrialResult],
+    *,
+    default_model: str,
+) -> EvalCaseResult:
+    """Aggregate 1..N EvalTrialResults for one EvalCase into a single EvalCaseResult."""
+    ordered = sorted(trial_results, key=lambda t: t.trial)
+    model_spec = case.model_spec or default_model
+    trials_total = len(ordered)
+    trials_passed = sum(1 for t in ordered if t.passed)
+    pass_at_k = trials_passed >= 1
+    pass_pow_k = trials_total > 0 and trials_passed == trials_total
+    passed = pass_pow_k
+    mean_score = (
+        round(sum(t.score for t in ordered) / trials_total, 4) if trials_total else 0.0
+    )
+    # Use the first failing trial (if any) as the representative checks/task_result so
+    # existing report readers surface failures immediately; otherwise trial 1.
+    representative = next((t for t in ordered if not t.passed), ordered[0])
+    known_costs = [t.cost_usd for t in ordered if t.cost_usd is not None]
+    total_cost = round(sum(known_costs), 6) if known_costs else None
+    return EvalCaseResult(
+        case_id=case.id,
+        kind=case.kind,
+        model_spec=model_spec,
+        passed=passed,
+        score=mean_score,
+        checks=list(representative.checks),
+        decisions=list(representative.decisions),
+        steps=sum(t.steps for t in ordered),
+        tool_calls=sum(t.tool_calls for t in ordered),
+        input_tokens=sum(t.input_tokens for t in ordered),
+        output_tokens=sum(t.output_tokens for t in ordered),
+        cache_read_tokens=sum(t.cache_read_tokens for t in ordered),
+        duration_seconds=round(sum(t.duration_seconds for t in ordered), 3),
+        cost_usd=total_cost,
+        trace_path=representative.trace_path,
+        trace_name=representative.trace_name,
+        trials_total=trials_total,
+        trials_passed=trials_passed,
+        pass_at_k=pass_at_k,
+        pass_pow_k=pass_pow_k,
+        trials=ordered,
+        task_result=representative.task_result,
+        workspace_path=representative.workspace_path,
     )
 
 
@@ -642,6 +898,7 @@ class EvalRunner:
         sandbox_type: Literal["local", "docker"] = "local",
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         traces_dir: Path | None = None,
+        traces_root: Path | None = None,
         workspace: Path | None = None,
         agent_factory: AgentFactory | None = None,
         custom_grader: CustomGrader | None = None,
@@ -651,6 +908,7 @@ class EvalRunner:
         isolation: EvalIsolation = "copy",
         keep_workspaces: bool = False,
         include_user_policy: bool = False,
+        trials: int = DEFAULT_EVAL_TRIALS,
     ) -> None:
         self.suite_name = suite_name
         self.default_model = default_model
@@ -659,6 +917,8 @@ class EvalRunner:
         self.isolation: EvalIsolation = normalize_eval_isolation(isolation)
         self.keep_workspaces = keep_workspaces
         self.include_user_policy = include_user_policy
+        self.trials: int = normalize_eval_trials(trials)
+        self.traces_root = traces_root
         self._swarm = SwarmRunner(
             default_model=default_model,
             max_concurrency=max_concurrency,
@@ -705,6 +965,11 @@ class EvalRunner:
         answers = tuple(case.approval_answers)
         return lambda pol: make_scripted_approver(answers, pol)
 
+    def _trace_path_for(self, case_id: str, trial_num: int) -> Path | None:
+        if self._swarm.traces_dir is None:
+            return None
+        return self._swarm.traces_dir / f"{case_id}__t{trial_num}.jsonl"
+
     async def _run_isolated_cases(self, cases: list[EvalCase]) -> list[EvalCaseResult]:
         if not cases:
             return []
@@ -712,23 +977,24 @@ class EvalRunner:
         base_dir = await asyncio.to_thread(create_eval_base_dir, self.suite_name)
         semaphore = asyncio.Semaphore(self._swarm.max_concurrency)
 
-        async def _run_one_case(case: EvalCase) -> EvalCaseResult:
+        async def _run_one_trial(case: EvalCase, trial_num: int) -> EvalTrialResult:
             async with semaphore:
                 snapshot_path: Path | None = None
+                snapshot_label = (
+                    f"{case.id}__t{trial_num}" if self.trials > 1 else case.id
+                )
                 try:
                     snapshot_path = await asyncio.to_thread(
                         create_workspace_snapshot,
                         source_root,
                         base_dir=base_dir,
-                        case_id=case.id,
+                        case_id=snapshot_label,
                         setup_files=case.setup_files or None,
                     )
                 except Exception as e:  # noqa: BLE001
                     err_msg = str(e)
-                    return EvalCaseResult(
-                        case_id=case.id,
-                        kind=case.kind,
-                        model_spec=case.model_spec or self.default_model,
+                    return EvalTrialResult(
+                        trial=trial_num,
                         passed=False,
                         score=0.0,
                         checks=[
@@ -751,11 +1017,15 @@ class EvalRunner:
                 try:
                     task = self._to_swarm_task(case)
                     app_factory = self._approver_factory_for_case(case)
+                    t_path = self._trace_path_for(case.id, trial_num)
                     one_report = await self._swarm.run_all(
                         [task],
                         task_workspaces={task.id: snapshot_path},
                         task_approver_factories=(
                             {task.id: app_factory} if app_factory is not None else None
+                        ),
+                        task_trace_paths=(
+                            {task.id: t_path} if t_path is not None else None
                         ),
                     )
                     task_res = one_report.results[0]
@@ -766,10 +1036,13 @@ class EvalRunner:
                         default_model=self.default_model,
                         workspace=snapshot_path,
                         custom_grader=self.custom_grader,
+                        trial=trial_num,
+                        traces_root=self.traces_root,
                     )
+                    trial_res = graded.trials[0]
                     if self.keep_workspaces:
-                        graded.workspace_path = str(snapshot_path)
-                    return graded
+                        trial_res.workspace_path = str(snapshot_path)
+                    return trial_res
                 finally:
                     if not self.keep_workspaces and snapshot_path is not None:
                         await asyncio.to_thread(
@@ -777,12 +1050,64 @@ class EvalRunner:
                         )
 
         try:
-            return list(await asyncio.gather(*(_run_one_case(c) for c in cases)))
+            jobs = [
+                (case, trial_num)
+                for case in cases
+                for trial_num in range(1, self.trials + 1)
+            ]
+            flat_trials = list(
+                await asyncio.gather(*(_run_one_trial(c, t) for c, t in jobs))
+            )
+            by_case: dict[str, list[EvalTrialResult]] = {c.id: [] for c in cases}
+            for (case, _), tr in zip(jobs, flat_trials, strict=True):
+                by_case[case.id].append(tr)
+            return [
+                _aggregate_trials(
+                    case, by_case[case.id], default_model=self.default_model
+                )
+                for case in cases
+            ]
         finally:
             if not self.keep_workspaces or (
                 base_dir.exists() and not any(base_dir.iterdir())
             ):
                 await asyncio.to_thread(cleanup_workspace_snapshot, base_dir)
+
+    async def _run_shared_cases(self, cases: list[EvalCase]) -> list[EvalCaseResult]:
+        if not cases:
+            return []
+        by_case: dict[str, list[EvalTrialResult]] = {c.id: [] for c in cases}
+        for trial_num in range(1, self.trials + 1):
+            swarm_tasks = [self._to_swarm_task(c) for c in cases]
+            approver_factories: dict[str, ApproverFactory] = {}
+            trace_paths: dict[str, Path] = {}
+            for c in cases:
+                f = self._approver_factory_for_case(c)
+                if f is not None:
+                    approver_factories[c.id] = f
+                tp = self._trace_path_for(c.id, trial_num)
+                if tp is not None:
+                    trace_paths[c.id] = tp
+            swarm_report = await self._swarm.run_all(
+                swarm_tasks,
+                task_approver_factories=approver_factories or None,
+                task_trace_paths=trace_paths or None,
+            )
+            for case, task_res in zip(cases, swarm_report.results, strict=True):
+                graded = grade_case(
+                    case,
+                    task_res,
+                    default_model=self.default_model,
+                    workspace=self.workspace,
+                    custom_grader=self.custom_grader,
+                    trial=trial_num,
+                    traces_root=self.traces_root,
+                )
+                by_case[case.id].append(graded.trials[0])
+        return [
+            _aggregate_trials(case, by_case[case.id], default_model=self.default_model)
+            for case in cases
+        ]
 
     async def run(self, cases: list[EvalCase]) -> EvalReport:
         """Run all eval cases in parallel and return a graded EvalReport."""
@@ -795,26 +1120,7 @@ class EvalRunner:
         if self.isolation == "copy":
             graded = await self._run_isolated_cases(cases)
         else:
-            swarm_tasks = [self._to_swarm_task(c) for c in cases]
-            approver_factories: dict[str, ApproverFactory] = {}
-            for c in cases:
-                f = self._approver_factory_for_case(c)
-                if f is not None:
-                    approver_factories[c.id] = f
-            swarm_report = await self._swarm.run_all(
-                swarm_tasks,
-                task_approver_factories=approver_factories or None,
-            )
-            graded = [
-                grade_case(
-                    case,
-                    task_res,
-                    default_model=self.default_model,
-                    workspace=self.workspace,
-                    custom_grader=self.custom_grader,
-                )
-                for case, task_res in zip(cases, swarm_report.results, strict=True)
-            ]
+            graded = await self._run_shared_cases(cases)
         used_models = {r.model_spec for r in graded}
         report_model = (
             (next(iter(used_models)) if len(used_models) == 1 else "mixed")
@@ -851,6 +1157,12 @@ class EvalRunner:
             suite_name=self.suite_name,
             model_spec=report_model,
             results=graded,
+            trials=self.trials,
+            traces_dir=(
+                str(self._swarm.traces_dir)
+                if self._swarm.traces_dir is not None
+                else None
+            ),
             warnings=warnings,
             policy_rules=policy_rules,
         )
