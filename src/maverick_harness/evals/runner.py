@@ -918,6 +918,11 @@ class EvalRunner:
         self.keep_workspaces = keep_workspaces
         self.include_user_policy = include_user_policy
         self.trials: int = normalize_eval_trials(trials)
+        if self.trials > 1 and self.isolation != "copy":
+            raise ValueError(
+                "Multiple eval trials (trials > 1) require isolation='copy' "
+                "so each trial runs in a clean workspace."
+            )
         self.traces_root = traces_root
         self._swarm = SwarmRunner(
             default_model=default_model,

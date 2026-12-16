@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -2511,6 +2511,14 @@ def create_app(
 
     @app.post("/api/evals/run")
     async def run_evals(req: EvalRunRequest) -> dict[str, Any]:
+        if req.trials > 1 and req.isolation != "copy":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Multiple eval trials (trials > 1) require isolation='copy' "
+                    "so each trial runs in a clean workspace."
+                ),
+            )
         # Eval suites are repo-level runs anchored deliberately to the server's start folder.
         target_name = req.resolved_eval_file()
         eval_path = (server_workspace_root / target_name).resolve()
@@ -2567,10 +2575,8 @@ def create_app(
         report = await runner.run(cases)
         return report.model_dump()
 
-    @app.get("/api/traces")
-    async def list_traces() -> list[dict[str, Any]]:
-        candidates: list[tuple[str, Path]] = []
-        seen_names: set[str] = set()
+    def _index_traces() -> dict[str, Path]:
+        index: dict[str, Path] = {}
         for root in traces_roots:
             if not root.is_dir():
                 continue
@@ -2579,12 +2585,14 @@ def create_app(
                 if not resolved.is_relative_to(root) or not resolved.is_file():
                     continue
                 rel_name = p.relative_to(root).as_posix()
-                if rel_name in seen_names:
-                    continue
-                seen_names.add(rel_name)
-                candidates.append((rel_name, p))
+                if rel_name not in index:
+                    index[rel_name] = resolved
+        return index
+
+    @app.get("/api/traces")
+    async def list_traces() -> list[dict[str, Any]]:
         files = sorted(
-            candidates,
+            _index_traces().items(),
             key=lambda item: item[1].stat().st_mtime,
             reverse=True,
         )
@@ -2601,24 +2609,7 @@ def create_app(
 
     @app.get("/api/traces/{trace_name:path}/analyze")
     async def inspect_trace(trace_name: str) -> dict[str, Any]:
-        pure = PurePosixPath(trace_name)
-        if (
-            not trace_name
-            or not trace_name.endswith(".jsonl")
-            or "\\" in trace_name
-            or "\x00" in trace_name
-            or pure.is_absolute()
-            or any(part in {"", ".", ".."} for part in pure.parts)
-        ):
-            raise HTTPException(
-                status_code=404, detail=f"Trace '{trace_name}' not found."
-            )
-        target: Path | None = None
-        for root in traces_roots:
-            candidate = (root / pure).resolve()
-            if candidate.is_relative_to(root) and candidate.is_file():
-                target = candidate
-                break
+        target = _index_traces().get(trace_name)
         if target is None:
             raise HTTPException(
                 status_code=404, detail=f"Trace '{trace_name}' not found."

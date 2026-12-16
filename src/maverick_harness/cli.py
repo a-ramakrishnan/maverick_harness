@@ -296,6 +296,14 @@ async def _run_eval_cli(
     eval_trials: int = DEFAULT_EVAL_TRIALS,
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
+    if eval_trials > 1 and eval_isolation != "copy":
+        click.echo(
+            "[error] --eval-trials > 1 requires --eval-isolation copy "
+            "so each trial runs in a clean workspace.",
+            err=True,
+        )
+        return 1
+
     try:
         all_cases = load_eval_suite(eval_file)
     except (ValueError, TypeError, OSError) as e:
@@ -1503,6 +1511,12 @@ def main(
 
     if mcp_config is not None and no_mcp:
         raise click.UsageError("Cannot combine --mcp-config with --no-mcp.")
+
+    if eval_trials > 1 and eval_isolation != "copy":
+        raise click.UsageError(
+            "--eval-trials > 1 requires --eval-isolation copy "
+            "so each trial runs in a clean workspace."
+        )
 
     if continue_session and resume_session is not None:
         raise click.UsageError("Cannot combine --continue with --resume.")

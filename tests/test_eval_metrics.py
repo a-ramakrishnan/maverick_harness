@@ -357,6 +357,9 @@ def test_cli_eval_traces_redaction_no_trace_and_regression_broken_trials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir()
+    monkeypatch.chdir(ws_dir)
     suite_path = tmp_path / "trace_evals.json"
     suite_path.write_text(
         json.dumps(
@@ -427,7 +430,7 @@ def test_cli_eval_traces_redaction_no_trace_and_regression_broken_trials(
             eval_output=tmp_path / "report.json",
             console=Console(file=buf, force_terminal=False, width=180),
             mcp_enabled=False,
-            eval_isolation="none",
+            eval_isolation="copy",
             eval_trials=2,
         )
     )
@@ -544,7 +547,7 @@ def test_server_evals_saves_subfolder_traces_and_traces_api_lists_and_opens_them
                     json={
                         "eval_file": "web_evals.json",
                         "trials": 2,
-                        "isolation": "none",
+                        "isolation": "copy",
                     },
                 )
                 assert eval_resp.status_code == 200
@@ -581,6 +584,15 @@ def test_server_evals_saves_subfolder_traces_and_traces_api_lists_and_opens_them
                 ).status_code == 404
                 assert (
                     await client.get("/api/traces/evals/..%2Foutside.jsonl/analyze")
+                ).status_code == 404
+                assert (
+                    await client.get("/api/traces/..%2Foutside.jsonl/analyze")
+                ).status_code == 404
+                assert (
+                    await client.get("/api/traces/evals%5Cbad.jsonl/analyze")
+                ).status_code == 404
+                assert (
+                    await client.get("/api/traces/does-not-exist.jsonl/analyze")
                 ).status_code == 404
         finally:
             app.state.session_store.close()
@@ -636,3 +648,110 @@ def test_legacy_saved_eval_report_still_loads_and_computes_totals() -> None:
     assert report.total_steps == 3
     assert report.total_tool_calls == 2
     assert report.total_duration_seconds == 1.5
+
+
+# ---------------------------------------------------------------------------
+# F34: Multiple trials require isolation="copy"
+# ---------------------------------------------------------------------------
+
+
+def test_f34_multiple_trials_rejected_without_copy_isolation(
+    tmp_path: Path,
+) -> None:
+    # 1. EvalRunner rejects trials > 1 with isolation="none"
+    with pytest.raises(ValueError, match="isolation='copy'"):
+        EvalRunner(trials=2, isolation="none")
+
+    # 2. CLI rejects --eval-trials > 1 with --eval-isolation none
+    suite_path = tmp_path / "f34.json"
+    suite_path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "f34-case",
+                    "kind": "capability",
+                    "agent_name": "explore",
+                    "prompt": "Hi",
+                    "must_contain": ["hi"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    res = runner.invoke(
+        main,
+        [
+            "--eval-file",
+            str(suite_path),
+            "--eval-trials",
+            "2",
+            "--eval-isolation",
+            "none",
+        ],
+    )
+    assert res.exit_code != 0
+    assert "--eval-isolation copy" in res.output
+
+    # Direct _run_eval_cli call also refuses trials > 1 without copy isolation
+    buf = StringIO()
+    direct_code = asyncio.run(
+        _run_eval_cli(
+            eval_file=suite_path,
+            model="openai:gpt-4o",
+            concurrency=1,
+            read_only=False,
+            max_steps=4,
+            context_window=None,
+            compaction_target=None,
+            summarizer=None,
+            trace_summaries=False,
+            auto_approve=False,
+            container_mode=False,
+            sandbox_type="local",
+            docker_image="unused",
+            traces_dir=None,
+            eval_output=None,
+            console=Console(file=buf, force_terminal=False, width=180),
+            mcp_enabled=False,
+            eval_isolation="none",
+            eval_trials=2,
+        )
+    )
+    assert direct_code == 1
+
+    # 3. Web API returns 400 for trials > 1 with isolation="none"
+    app = create_app(
+        default_workspace_root=tmp_path,
+        traces_dir=tmp_path / "traces",
+        default_model="openai:gpt-4o",
+        sessions_db_path=tmp_path / "sessions.db",
+        api_token="tok-f34",
+        mcp_enabled=False,
+    )
+
+    async def _post_invalid() -> tuple[int, dict[str, Any]]:
+        try:
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://127.0.0.1:8420",
+                    headers={"Authorization": "Bearer tok-f34"},
+                ) as client,
+            ):
+                resp = await client.post(
+                    "/api/evals/run",
+                    json={
+                        "eval_file": "f34.json",
+                        "trials": 2,
+                        "isolation": "none",
+                    },
+                )
+                return resp.status_code, resp.json()
+        finally:
+            app.state.session_store.close()
+
+    status_code, payload = asyncio.run(_post_invalid())
+    assert status_code == 400
+    assert "isolation='copy'" in payload["detail"]
