@@ -218,7 +218,7 @@ _CODE_TYPE_OR_LITERAL_VALUES: frozenset[str] = frozenset(
 )
 
 _CODE_ACCESS_EXPR_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}|\[[^\]]{0,128}\]?)+$"
+    r"^[A-Za-z_][A-Za-z0-9_]{0,63}(?:\.[A-Za-z_][A-Za-z0-9_]{0,63}|\[[^\[\]]{0,128}\]?)+$"
 )
 
 

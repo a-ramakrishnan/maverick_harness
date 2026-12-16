@@ -3,7 +3,7 @@ title = "Mel Harness Gitleaks Configuration"
 [extend]
 useDefault = true
 
-[[allowlists]]
+[allowlist]
 description = "Allow synthetic redaction and key-masking test fixtures in tests/"
 condition = "AND"
 paths = [
