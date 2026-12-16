@@ -56,9 +56,19 @@ function ChatView() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [focusTick, setFocusTick] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [decisionFilter, setDecisionFilter] = useState<"all" | "only" | "hide">("all");
   const endRef = useRef<HTMLDivElement>(null);
 
   const items = useMemo(() => buildTimeline(events), [events]);
+  const decisionCount = useMemo(
+    () => items.filter((item) => item.kind === "decision").length,
+    [items],
+  );
+  const visibleItems = useMemo(() => {
+    if (decisionFilter === "only") return items.filter((item) => item.kind === "decision");
+    if (decisionFilter === "hide") return items.filter((item) => item.kind !== "decision");
+    return items;
+  }, [items, decisionFilter]);
   const approval = useMemo(
     () => (session ? pendingApproval(events, session.status) : null),
     [events, session],
@@ -140,7 +150,36 @@ function ChatView() {
             role="log"
           >
             <div className="mx-auto flex max-w-4xl flex-col gap-3 px-4 py-5 sm:px-7 sm:py-6">
-              {items.length === 0 ? (
+              {decisionCount > 0 && (
+                <div
+                  aria-label="Timeline filter"
+                  className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                >
+                  <span className="mr-1 font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
+                    Audit ({decisionCount})
+                  </span>
+                  {(
+                    [
+                      ["all", "All"],
+                      ["only", "Decisions only"],
+                      ["hide", "Hide decisions"],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <Button
+                      key={mode}
+                      type="button"
+                      size="sm"
+                      variant={decisionFilter === mode ? "secondary" : "ghost"}
+                      className="h-6 px-2 text-[11px]"
+                      aria-pressed={decisionFilter === mode}
+                      onClick={() => setDecisionFilter(mode)}
+                    >
+                      {label}
+                    </Button>
+                  ))}
+                </div>
+              )}
+              {visibleItems.length === 0 && items.length === 0 ? (
                 <div className="py-16 text-center">
                   <Terminal className="mx-auto size-8 text-muted-foreground" />
                   <p className="mt-3 text-sm font-medium">Start a turn</p>
@@ -166,7 +205,7 @@ function ChatView() {
                 (() => {
                   let assistantTurn = 0;
                   const checkpoints = new Set(session.checkpoints ?? []);
-                  return items.map((item) => {
+                  return visibleItems.map((item) => {
                     let checkpointTurn: number | undefined;
                     if (item.kind === "assistant") {
                       assistantTurn += 1;

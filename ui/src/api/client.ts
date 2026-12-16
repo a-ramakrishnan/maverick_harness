@@ -51,6 +51,15 @@ export function setApiToken(token: string): void {
 export type AgentName = "build" | "plan" | "explore" | "reviewer";
 export type PermissionMode = "supervised" | "auto_edits" | "full_access";
 export type RiskClass = "read" | "write_local" | "exec" | "egress" | "external";
+export type PermissionOutcome =
+  | "allowed_auto"
+  | "approved_once"
+  | "approved_session"
+  | "rejected"
+  | "denied_rule"
+  | "denied_unattended";
+export type PermissionDecider =
+  "policy" | "user" | "user_terminal" | "user_web" | "user_zed" | "unattended";
 
 export interface PolicyToolEntry {
   name: string;
@@ -310,6 +319,19 @@ export type HarnessEvent =
       output_tokens: number;
       cache_read_tokens: number;
       requests: number;
+    }
+  | {
+      event_type: "PermissionDecision";
+      ts: string;
+      tool_name: string;
+      tool_call_id?: string;
+      args?: Record<string, unknown>;
+      risk_class?: RiskClass | string;
+      outcome: PermissionOutcome;
+      source: string;
+      reason: string;
+      decided_by: PermissionDecider;
+      agent_name?: string;
     }
   | {
       event_type: "ApprovalRequired";

@@ -52,12 +52,14 @@ from maverick_harness.harness.events import (
     AssistantTextDelta,
     ContextCompacted,
     HarnessEvent,
+    PermissionDecision,
     RulePinned,
     RunError,
     ToolCallFinished,
     ToolCallStarted,
     TurnStarted,
 )
+from maverick_harness.permissions.gate import ACTIVE_DECISION_CONTEXT
 from maverick_harness.tools.web import parse_web_fetch_trace_summary
 
 MAX_IDENTICAL_TOOL_CALLS = 3
@@ -178,6 +180,7 @@ class HarnessRunner:
         self._last_request_message_count = 0
         self.last_compaction_report: CompactionReport | None = None
         self.live_messages: list[ModelMessage] | None = None
+        self.decision_counts: dict[str, int] = {}
 
     @property
     def agent(self) -> CodingAgent:
@@ -305,7 +308,25 @@ class HarnessRunner:
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
             self.agent.summarizer_usage[:] = [0, 0, 0, 0]
             self.agent.subagent_compactions.clear()
+            self.agent.pending_decisions.clear()
+            self.agent.subagent_decisions.clear()
             self.agent.late_tool_results.clear()
+
+            def _drain_decisions() -> list[PermissionDecision]:
+                drained: list[PermissionDecision] = []
+                while self.agent.pending_decisions:
+                    dec = self.agent.pending_decisions.pop(0)
+                    self.decision_counts[dec.outcome] = (
+                        self.decision_counts.get(dec.outcome, 0) + 1
+                    )
+                    drained.append(dec)
+                while self.agent.subagent_decisions:
+                    dec = self.agent.subagent_decisions.pop(0)
+                    self.decision_counts[dec.outcome] = (
+                        self.decision_counts.get(dec.outcome, 0) + 1
+                    )
+                    drained.append(dec)
+                return drained
 
             if self._last_request_model_spec != self.agent.model_spec:
                 self._last_request_input_tokens = 0
@@ -377,6 +398,9 @@ class HarnessRunner:
                 return processed
 
             self.agent._history_processor = _mid_turn_processor
+            decision_ctx_token = ACTIVE_DECISION_CONTEXT.set(
+                (self.agent.record_decision, self.agent.agent_name)
+            )
             try:
                 async with self.agent._agent.iter(
                     user_prompt,
@@ -391,6 +415,8 @@ class HarnessRunner:
                                 yield pending_compactions.pop(0)
                             while self.agent.subagent_compactions:
                                 yield self.agent.subagent_compactions.pop(0)
+                            for dec in _drain_decisions():
+                                yield dec
                             if Agent.is_call_tools_node(node):
                                 async with node.stream(run.ctx) as stream:
                                     async for event in stream:
@@ -440,6 +466,8 @@ class HarnessRunner:
                                                 or "",
                                             )
                                         elif isinstance(event, FunctionToolResultEvent):
+                                            for dec in _drain_decisions():
+                                                yield dec
                                             if isinstance(event.part, ToolReturnPart):
                                                 completed_returns[
                                                     event.part.tool_call_id
@@ -572,6 +600,8 @@ class HarnessRunner:
                     )
                     self._last_request_model_spec = self.agent.model_spec
 
+                for dec in _drain_decisions():
+                    yield dec
                 if run.result is not None:
                     self.agent.message_history = run.result.all_messages()
                     if self._last_request_input_tokens:
@@ -645,6 +675,7 @@ class HarnessRunner:
                     duration_ms=_elapsed_ms(),
                 )
             finally:
+                ACTIVE_DECISION_CONTEXT.reset(decision_ctx_token)
                 self.agent._history_processor = None
                 self.live_messages = None
 

@@ -153,12 +153,132 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_NON_SECRET_TOKEN_KEYS: frozenset[str] = frozenset(
+    {
+        "tokens",
+        "token_count",
+        "token_counter",
+        "max_tokens",
+        "max_context_tokens",
+        "compaction_target_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "context_tokens",
+        "decision_tokens",
+        "estimated_tokens",
+        "tokens_before",
+        "tokens_after",
+        "tokens_saved",
+    }
+)
+
+_SECRET_KEY_EXACT: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "secret",
+        "secrets",
+        "token",
+        "apikey",
+        "api_key",
+        "access_key",
+        "secret_key",
+        "private_key",
+        "client_secret",
+        "signing_secret",
+        "shared_secret",
+        "encryption_key",
+        "authorization",
+        "proxy_authorization",
+        "cookie",
+        "set_cookie",
+        "credential",
+        "credentials",
+        "x_api_key",
+        "x_auth_token",
+    }
+)
+
+_SECRET_KEY_SUFFIXES: tuple[str, ...] = (
+    "_password",
+    "_passwd",
+    "_passphrase",
+    "_secret",
+    "_token",
+    "_api_key",
+    "_apikey",
+    "_private_key",
+    "_secret_key",
+    "_access_key",
+    "_credential",
+    "_credentials",
+    "_cookie",
+)
+
+
+def _normalize_key_for_redaction(key: str) -> str:
+    # Split camelCase before lowercasing so e.g. apiKey -> api_key, clientSecret -> client_secret
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
+    return re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+
+
+def _is_secret_key(key: str) -> bool:
+    norm = _normalize_key_for_redaction(key)
+    if not norm or norm in _NON_SECRET_TOKEN_KEYS:
+        return False
+    if norm in _SECRET_KEY_EXACT:
+        return True
+    return norm.endswith(_SECRET_KEY_SUFFIXES)
+
+
 def redact_secrets(text: str) -> str:
     """Redact common API keys, Bearer tokens, and secret assignments from trace text."""
     out = text
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
     return out
+
+
+def redact_structure(value: Any) -> Any:
+    """Recursively redact secrets in dicts, lists, and JSON-encoded strings.
+
+    Hides non-empty string values under secret-like keys (``password``, ``token``,
+    ``api_key``, ``secret``, ``authorization``, ``cookie``, ``private_key``,
+    ``client_secret``, etc.) at any nesting depth while leaving numeric values
+    such as ``max_tokens: 4096`` untouched, and applies ``redact_secrets`` to all
+    remaining strings.
+    """
+    if isinstance(value, str):
+        stripped = value.strip()
+        if (stripped.startswith("{") and stripped.endswith("}")) or (
+            stripped.startswith("[") and stripped.endswith("]")
+        ):
+            try:
+                parsed = json.loads(value)
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                redacted_parsed = redact_structure(parsed)
+                if redacted_parsed != parsed:
+                    return json.dumps(redacted_parsed, ensure_ascii=False)
+                return value
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(v, str) and _is_secret_key(str(k)):
+                out[k] = "[REDACTED]" if v else v
+            else:
+                out[k] = redact_structure(v)
+        return out
+    if isinstance(value, list):
+        return [redact_structure(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_structure(item) for item in value)
+    return value
 
 
 def format_trace_summary(

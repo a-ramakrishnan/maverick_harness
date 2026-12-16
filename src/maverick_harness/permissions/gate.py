@@ -1,22 +1,63 @@
+"""Permission gate wrappers and audit decision recording (M3)."""
+
+from __future__ import annotations
+
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import wraps
-from typing import Any
+from typing import Any, Literal
 
+from pydantic_ai import RunContext
+
+from maverick_harness.context.compaction import redact_structure
+from maverick_harness.harness.events import (
+    PermissionDecider,
+    PermissionDecision,
+    PermissionOutcome,
+)
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.policy import Decision, PermissionPolicy
 
-Approver = Callable[..., bool | Awaitable[bool]]
+ApprovalString = Literal["allow_once", "allow_session", "deny"]
 
 
-def _approver_accepts_policy_result(approver: Approver) -> bool:
+@dataclass(frozen=True)
+class ApprovalReply:
+    """Rich approval outcome returned by built-in UI/ACP approvers when requested."""
+
+    decision: Literal["allow_once", "allow_session", "deny", "session_allow"]
+    decided_by: PermissionDecider = "user"
+    source_override: str | None = None
+    reason_override: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.decision != "deny"
+
+
+ApprovalResult = bool | ApprovalString | ApprovalReply
+Approver = Callable[..., ApprovalResult | Awaitable[ApprovalResult]]
+DecisionCallback = Callable[[PermissionDecision], None]
+
+# Active per-task decision sink & agent name set by HarnessRunner.run_turn so
+# shared toolsets (e.g. MCP servers across parent + delegated subagents) record
+# decisions onto the exact active agent's event stream without race conditions.
+ACTIVE_DECISION_CONTEXT: ContextVar[tuple[DecisionCallback, str] | None] = ContextVar(
+    "maverick_active_decision_context", default=None
+)
+
+
+def _approver_kwarg_support(approver: Approver) -> tuple[bool, bool]:
     try:
         params = inspect.signature(approver).parameters
     except (TypeError, ValueError):
-        return False
-    return "policy_result" in params or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        return False, False
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    return (
+        "policy_result" in params or has_var_kw,
+        "return_decision" in params or has_var_kw,
     )
 
 
@@ -25,10 +66,100 @@ def _call_approver(
     tool_name: str,
     kwargs: dict[str, Any],
     result: PolicyResult,
-) -> bool | Awaitable[bool]:
-    if _approver_accepts_policy_result(approver):
-        return approver(tool_name, kwargs, policy_result=result)
+) -> ApprovalResult | Awaitable[ApprovalResult]:
+    accepts_policy, accepts_return_decision = _approver_kwarg_support(approver)
+    call_kwargs: dict[str, Any] = {}
+    if accepts_policy:
+        call_kwargs["policy_result"] = result
+    if accepts_return_decision:
+        call_kwargs["return_decision"] = True
+    if call_kwargs:
+        return approver(tool_name, kwargs, **call_kwargs)
     return approver(tool_name, kwargs)
+
+
+def _normalize_approver_result(
+    raw: ApprovalResult,
+) -> tuple[bool, PermissionOutcome, PermissionDecider, str | None, str | None]:
+    if isinstance(raw, ApprovalReply):
+        if raw.decision == "session_allow":
+            return (
+                True,
+                "allowed_auto",
+                raw.decided_by,
+                raw.source_override or "session_allow_zed",
+                raw.reason_override,
+            )
+        if raw.decision == "allow_session":
+            return (
+                True,
+                "approved_session",
+                raw.decided_by,
+                raw.source_override,
+                raw.reason_override,
+            )
+        if raw.decision == "allow_once":
+            return (
+                True,
+                "approved_once",
+                raw.decided_by,
+                raw.source_override,
+                raw.reason_override,
+            )
+        return (
+            False,
+            "rejected",
+            raw.decided_by,
+            raw.source_override,
+            raw.reason_override,
+        )
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm == "allow_session":
+            return True, "approved_session", "user", None, None
+        if norm == "allow_once":
+            return True, "approved_once", "user", None, None
+        if norm == "deny":
+            return False, "rejected", "user", None, None
+    if bool(raw):
+        return True, "approved_once", "user", None, None
+    return False, "rejected", "user", None, None
+
+
+def _emit_decision(
+    *,
+    tool_name: str,
+    tool_call_id: str,
+    kwargs: dict[str, Any],
+    result: PolicyResult,
+    outcome: PermissionOutcome,
+    decided_by: PermissionDecider,
+    on_decision: DecisionCallback | None,
+    agent_name: str,
+    source_override: str | None = None,
+    reason_override: str | None = None,
+) -> None:
+    active_ctx = ACTIVE_DECISION_CONTEXT.get()
+    sink = on_decision or (active_ctx[0] if active_ctx is not None else None)
+    if sink is None:
+        return
+    resolved_agent = agent_name or (active_ctx[1] if active_ctx is not None else "")
+    redacted_args = redact_structure(dict(kwargs))
+    if not isinstance(redacted_args, dict):
+        redacted_args = {}
+    sink(
+        PermissionDecision(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            args=redacted_args,
+            risk_class=result.risk_class.value,
+            outcome=outcome,
+            source=source_override or result.source,
+            reason=reason_override if reason_override is not None else result.reason,
+            decided_by=decided_by,
+            agent_name=resolved_agent,
+        )
+    )
 
 
 def _check_permission_sync(
@@ -36,15 +167,39 @@ def _check_permission_sync(
     kwargs: dict[str, Any],
     policy: PermissionPolicy,
     approver: Approver | None,
+    *,
+    tool_call_id: str = "",
+    on_decision: DecisionCallback | None = None,
+    agent_name: str = "",
 ) -> str | None:
     """Return a denial message string if blocked, or None if execution is allowed."""
     result = policy.evaluate_detailed(tool_name, kwargs)
 
     if result.decision is Decision.DENY:
+        _emit_decision(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            kwargs=kwargs,
+            result=result,
+            outcome="denied_rule",
+            decided_by="policy",
+            on_decision=on_decision,
+            agent_name=agent_name,
+        )
         return f"Permission denied for '{tool_name}': {result.reason}"
 
     if result.decision is Decision.ASK:
         if approver is None:
+            _emit_decision(
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                kwargs=kwargs,
+                result=result,
+                outcome="denied_unattended",
+                decided_by="unattended",
+                on_decision=on_decision,
+                agent_name=agent_name,
+            )
             if result.once_only:
                 return (
                     f"Permission denied for '{tool_name}': {result.reason} "
@@ -54,17 +209,43 @@ def _check_permission_sync(
                 f"Permission denied for '{tool_name}': approval required "
                 "but running non-interactively without --auto-approve."
             )
-        approved = _call_approver(approver, tool_name, kwargs, result)
-        if inspect.isawaitable(approved):
+        raw_answer = _call_approver(approver, tool_name, kwargs, result)
+        if inspect.isawaitable(raw_answer):
             raise TypeError(
                 "Async approver cannot be used in a synchronous tool wrapper."
             )
-        if not approved:
+        allowed, outcome, decided_by, src_ov, reason_ov = _normalize_approver_result(
+            raw_answer
+        )
+        _emit_decision(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            kwargs=kwargs,
+            result=result,
+            outcome=outcome,
+            decided_by=decided_by,
+            on_decision=on_decision,
+            agent_name=agent_name,
+            source_override=src_ov,
+            reason_override=reason_ov,
+        )
+        if not allowed:
             return (
                 f"Permission denied: user rejected '{tool_name}'. "
                 "Ask the user how they would like to proceed or choose a safer approach."
             )
+        return None
 
+    _emit_decision(
+        tool_name=tool_name,
+        tool_call_id=tool_call_id,
+        kwargs=kwargs,
+        result=result,
+        outcome="allowed_auto",
+        decided_by="policy",
+        on_decision=on_decision,
+        agent_name=agent_name,
+    )
     return None
 
 
@@ -75,6 +256,9 @@ async def _check_permission_async(
     approver: Approver | None,
     *,
     precomputed: PolicyResult | None = None,
+    tool_call_id: str = "",
+    on_decision: DecisionCallback | None = None,
+    agent_name: str = "",
 ) -> str | None:
     """Async version of _check_permission supporting both sync and async approvers."""
     result = (
@@ -84,10 +268,30 @@ async def _check_permission_async(
     )
 
     if result.decision is Decision.DENY:
+        _emit_decision(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            kwargs=kwargs,
+            result=result,
+            outcome="denied_rule",
+            decided_by="policy",
+            on_decision=on_decision,
+            agent_name=agent_name,
+        )
         return f"Permission denied for '{tool_name}': {result.reason}"
 
     if result.decision is Decision.ASK:
         if approver is None:
+            _emit_decision(
+                tool_name=tool_name,
+                tool_call_id=tool_call_id,
+                kwargs=kwargs,
+                result=result,
+                outcome="denied_unattended",
+                decided_by="unattended",
+                on_decision=on_decision,
+                agent_name=agent_name,
+            )
             if result.once_only:
                 return (
                     f"Permission denied for '{tool_name}': {result.reason} "
@@ -97,16 +301,58 @@ async def _check_permission_async(
                 f"Permission denied for '{tool_name}': approval required "
                 "but running non-interactively without --auto-approve."
             )
-        approved = _call_approver(approver, tool_name, kwargs, result)
-        if inspect.isawaitable(approved):
-            approved = await approved
-        if not approved:
+        raw_answer = _call_approver(approver, tool_name, kwargs, result)
+        if inspect.isawaitable(raw_answer):
+            raw_answer = await raw_answer
+        allowed, outcome, decided_by, src_ov, reason_ov = _normalize_approver_result(
+            raw_answer
+        )
+        _emit_decision(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            kwargs=kwargs,
+            result=result,
+            outcome=outcome,
+            decided_by=decided_by,
+            on_decision=on_decision,
+            agent_name=agent_name,
+            source_override=src_ov,
+            reason_override=reason_ov,
+        )
+        if not allowed:
             return (
                 f"Permission denied: user rejected '{tool_name}'. "
                 "Ask the user how they would like to proceed or choose a safer approach."
             )
+        return None
 
+    _emit_decision(
+        tool_name=tool_name,
+        tool_call_id=tool_call_id,
+        kwargs=kwargs,
+        result=result,
+        outcome="allowed_auto",
+        decided_by="policy",
+        on_decision=on_decision,
+        agent_name=agent_name,
+    )
     return None
+
+
+def _attach_ctx_signature(
+    wrapper: Callable[..., Any], tool_fn: Callable[..., Any]
+) -> None:
+    sig = inspect.signature(tool_fn)
+    ctx_param = inspect.Parameter(
+        "ctx",
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        annotation=RunContext[Any],
+    )
+    wrapper.__signature__ = sig.replace(  # type: ignore[attr-defined]
+        parameters=[ctx_param, *sig.parameters.values()]
+    )
+    orig_ann = dict(getattr(tool_fn, "__annotations__", {}))
+    wrapper.__annotations__ = {"ctx": RunContext[Any], **orig_ann}
 
 
 def wrap_tool_with_permission(
@@ -114,17 +360,63 @@ def wrap_tool_with_permission(
     policy: PermissionPolicy,
     approver: Approver | None = None,
     on_late_result: Callable[[str, dict[str, Any], Any], None] | None = None,
+    *,
+    on_decision: DecisionCallback | None = None,
+    agent_name: str = "",
+    takes_ctx: bool = False,
 ) -> Callable[..., Any]:
     """Wrap a sync or async tool function so every call passes through PermissionPolicy first."""
     is_async_tool = inspect.iscoroutinefunction(tool_fn)
     is_async_approver = approver is not None and inspect.iscoroutinefunction(approver)
 
     if is_async_tool or is_async_approver:
+        if takes_ctx:
+
+            @wraps(tool_fn)
+            async def gated_async_ctx_tool(
+                ctx: RunContext[Any], *args: Any, **kwargs: Any
+            ) -> Any:
+                call_id = str(getattr(ctx, "tool_call_id", "") or "")
+                denied = await _check_permission_async(
+                    tool_fn.__name__,
+                    kwargs,
+                    policy,
+                    approver,
+                    tool_call_id=call_id,
+                    on_decision=on_decision,
+                    agent_name=agent_name,
+                )
+                if denied is not None:
+                    return denied
+                if is_async_tool:
+                    return await tool_fn(*args, **kwargs)
+                fut = asyncio.ensure_future(asyncio.to_thread(tool_fn, *args, **kwargs))
+                try:
+                    return await asyncio.shield(fut)
+                except asyncio.CancelledError:
+                    if tool_fn.__name__ in {"write_file", "edit_file"}:
+                        try:
+                            result = (
+                                await fut
+                            )  # the thread is already writing; let it land
+                        except Exception as e:  # noqa: BLE001
+                            result = f"Error: {e}"
+                        if on_late_result is not None:
+                            on_late_result(tool_fn.__name__, dict(kwargs), result)
+                    raise
+
+            _attach_ctx_signature(gated_async_ctx_tool, tool_fn)
+            return gated_async_ctx_tool
 
         @wraps(tool_fn)
         async def gated_async_tool(*args: Any, **kwargs: Any) -> Any:
             denied = await _check_permission_async(
-                tool_fn.__name__, kwargs, policy, approver
+                tool_fn.__name__,
+                kwargs,
+                policy,
+                approver,
+                on_decision=on_decision,
+                agent_name=agent_name,
             )
             if denied is not None:
                 return denied
@@ -145,10 +437,36 @@ def wrap_tool_with_permission(
 
         return gated_async_tool
 
+    if takes_ctx:
+
+        @wraps(tool_fn)
+        def gated_ctx_tool(ctx: RunContext[Any], *args: Any, **kwargs: Any) -> Any:
+            call_id = str(getattr(ctx, "tool_call_id", "") or "")
+            denied = _check_permission_sync(
+                tool_name=tool_fn.__name__,
+                kwargs=kwargs,
+                policy=policy,
+                approver=approver,
+                tool_call_id=call_id,
+                on_decision=on_decision,
+                agent_name=agent_name,
+            )
+            if denied is not None:
+                return denied
+            return tool_fn(*args, **kwargs)
+
+        _attach_ctx_signature(gated_ctx_tool, tool_fn)
+        return gated_ctx_tool
+
     @wraps(tool_fn)
     def gated_tool(*args: Any, **kwargs: Any) -> Any:
         denied = _check_permission_sync(
-            tool_name=tool_fn.__name__, kwargs=kwargs, policy=policy, approver=approver
+            tool_name=tool_fn.__name__,
+            kwargs=kwargs,
+            policy=policy,
+            approver=approver,
+            on_decision=on_decision,
+            agent_name=agent_name,
         )
         if denied is not None:
             return denied

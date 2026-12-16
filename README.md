@@ -407,6 +407,19 @@ Interactive terminal sessions are saved automatically to `~/.maverick/tui_sessio
   - **`full_access` is never restored automatically** (it comes back as `supervised` unless you pass `--auto-approve` / `--permission-mode full_access` again), session "allow always" lists are always cleared, and hard floors remain active.
   - Resuming with a different model automatically cleans provider-specific history parts (such as `ThinkingPart`) using the same sanitizer as `/model`.
 
+### 9. Approval Audit Log & Secret Redaction
+
+Every tool call permission decision — across the terminal, Web UI, Zed, headless runs, evals, delegated subagents, and MCP servers — is recorded as a `PermissionDecision` event in the normal event stream (and therefore automatically written to trace files unless `--no-trace` is passed, shown in the Web UI timeline with an Audit filter, and summarized under **Decisions** in `/status`).
+
+- **Fields on `PermissionDecision`:** `tool_name`, `tool_call_id` (matching the corresponding `ToolCallStarted`), redacted `args`, `risk_class`, `outcome` (`allowed_auto`, `approved_once`, `approved_session`, `rejected`, `denied_rule`, or `denied_unattended`), `source` (`read`, `allowed_tools`, `session_allow_zed`, `mode`, `hard_floor`, `hard_deny`, or `evaluator:<name>`), `reason`, `decided_by` (`policy`, `user_terminal`, `user_web`, `user_zed`, `user`, or `unattended`), and `agent_name`.
+- **Querying decisions in a trace file with `jq`:**
+  ```bash
+  jq -c 'select(.event_type == "PermissionDecision") | {tool: .tool_name, call: .tool_call_id, risk: .risk_class, outcome, who: .decided_by, source, agent: .agent_name, reason}' ~/.maverick/traces/<trace>.jsonl
+  ```
+- **Secret redaction (`redact_structure`):**
+  - Traces (`~/.maverick/traces/*.jsonl`), Web UI stored events (`sessions.db`), and `PermissionDecision` records recursively redact string values under secret-like keys (`password`, `token`, `api_key`, `secret`, `authorization`, `cookie`, `private_key`, `client_secret`, etc.) at any nesting depth — including inside JSON-encoded argument strings — while leaving numeric fields such as `max_tokens: 4096` and `input_tokens` untouched. Pattern matching for `sk-…`, `ghp_…`, `AKIA…`, and `Bearer …` tokens also runs on all strings.
+  - **Note on session resume:** Saved conversation histories used for session resume (`conversation_json` in `tui_sessions.db`, `sessions.db`, and `acp_sessions.db`, stored `0600`) are **not** redacted, because altering saved model history would change what the model sees when you resume.
+
 ---
 
 ## Troubleshooting

@@ -1,4 +1,10 @@
-import type { ApprovalDecision, FailureKind, HarnessEvent } from "@/api/client";
+import type {
+  ApprovalDecision,
+  FailureKind,
+  HarnessEvent,
+  PermissionDecider,
+  PermissionOutcome,
+} from "@/api/client";
 import { argString } from "./format";
 import { classifyFailure } from "./trace";
 
@@ -71,6 +77,19 @@ export type TimelineItem =
       output_tokens?: number;
       cache_read_tokens?: number;
       duration_ms?: number;
+    }
+  | {
+      kind: "decision";
+      id: string;
+      ts: string;
+      tool_name: string;
+      tool_call_id?: string;
+      risk_class?: string;
+      outcome: PermissionOutcome;
+      source: string;
+      reason: string;
+      decided_by: PermissionDecider;
+      agent_name?: string;
     }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
@@ -226,6 +245,21 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
             ...(ev.dropped && ev.dropped.length > 0 ? { dropped: ev.dropped } : {}),
           });
         }
+        break;
+      case "PermissionDecision":
+        items.push({
+          kind: "decision",
+          id,
+          ts: ev.ts,
+          tool_name: ev.tool_name,
+          ...(ev.tool_call_id ? { tool_call_id: ev.tool_call_id } : {}),
+          ...(ev.risk_class ? { risk_class: ev.risk_class } : {}),
+          outcome: ev.outcome,
+          source: ev.source,
+          reason: ev.reason,
+          decided_by: ev.decided_by,
+          ...(ev.agent_name ? { agent_name: ev.agent_name } : {}),
+        });
         break;
       case "ModelSwitched":
         model = ev.model_spec;

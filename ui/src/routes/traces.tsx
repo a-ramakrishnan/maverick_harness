@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils";
 const TITLE = "Traces · Mel Harness";
 const DESCRIPTION = "Inspect saved JSONL traces: failures, tool usage, compactions and tokens.";
 
-const FILTERS = ["all", "tools", "errors", "compactions"] as const;
+const FILTERS = ["all", "tools", "decisions", "errors", "compactions"] as const;
 type Filter = (typeof FILTERS)[number];
 
 export const Route = createFileRoute("/traces")({
@@ -58,6 +58,7 @@ const isError = (ev: HarnessEvent) =>
 const MATCHES: Record<Filter, (ev: HarnessEvent) => boolean> = {
   all: () => true,
   tools: (ev) => ev.event_type === "ToolCallStarted" || ev.event_type === "ToolCallFinished",
+  decisions: (ev) => ev.event_type === "PermissionDecision",
   errors: isError,
   compactions: (ev) => ev.event_type === "ContextCompacted",
 };
@@ -68,6 +69,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   ToolCallStarted: "info",
   ToolCallFinished: "success",
   ApprovalRequired: "warning",
+  PermissionDecision: "info",
   ContextCompacted: "compact",
   AssistantReply: "pinned",
   TurnStopped: "warning",
@@ -87,6 +89,10 @@ function summarize(ev: HarnessEvent): string {
       return `${ev.tool_name}  ${ev.output_preview.split("\n")[0] ?? ""}`;
     case "ApprovalRequired":
       return `${ev.tool_name}  ${ev.reason}`;
+    case "PermissionDecision": {
+      const agentTag = ev.agent_name && ev.agent_name !== "build" ? `[${ev.agent_name}] ` : "";
+      return `${agentTag}${ev.tool_name} (${ev.risk_class}) → ${ev.outcome} by ${ev.decided_by} · ${ev.source}${ev.reason ? `: ${ev.reason}` : ""}`;
+    }
     case "ContextCompacted": {
       const who = ev.agent_name ? `[${ev.agent_name}] ` : "";
       const stages =

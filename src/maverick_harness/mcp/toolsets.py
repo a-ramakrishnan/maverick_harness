@@ -266,7 +266,7 @@ def build_raw_mcp_toolset(
         name: str,
         tool_args: dict[str, Any],
     ) -> str:
-        del ctx
+        call_id = str(getattr(ctx, "tool_call_id", "") or "")
         prefixed_name = f"{entry.name}_{name}"
         policy = policy_getter()
         approver = approver_getter()
@@ -296,7 +296,7 @@ def build_raw_mcp_toolset(
             )
 
         denied = await _check_permission_async(
-            prefixed_name, tool_args, policy, approver
+            prefixed_name, tool_args, policy, approver, tool_call_id=call_id
         )
         if denied is not None:
             return denied

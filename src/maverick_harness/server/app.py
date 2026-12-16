@@ -38,6 +38,7 @@ from maverick_harness.context.compaction import (
     HistorySummarizer,
     context_window_for_model,
     estimate_tokens,
+    redact_structure,
 )
 from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
 from maverick_harness.context.skills import discover_skills
@@ -67,6 +68,7 @@ from maverick_harness.mcp.config import (
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES, extract_toolset_schemas
 from maverick_harness.permissions.evaluators import PolicyResult
+from maverick_harness.permissions.gate import ApprovalReply
 from maverick_harness.permissions.policy import PermissionMode, build_policy
 from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 from maverick_harness.permissions.summary import describe_policy
@@ -397,7 +399,9 @@ class _ManagedSession:
     checkpoints: list[int] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     next_seq: int = 1
-    pending_approvals: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
+    pending_approvals: dict[str, asyncio.Future[ApprovalReply]] = field(
+        default_factory=dict
+    )
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
     active_turn_task: asyncio.Task[bool] | None = None
@@ -599,7 +603,7 @@ def create_app(
                 _stop_event["dropped_queue"] = _dropped_queue
             store.append_event(
                 _crashed.session_id,
-                _stop_event,
+                redact_structure(_stop_event),
                 max_events=MAX_SESSION_EVENTS,
             )
             _crashed.status = "idle"
@@ -686,9 +690,15 @@ def create_app(
             )
         )
 
-    def _record_and_persist_event(sess: _ManagedSession, event: dict[str, Any]) -> None:
-        sess.record_event(event)
-        store.append_event(sess.session_id, event, max_events=MAX_SESSION_EVENTS)
+    def _record_and_persist_event(
+        sess: _ManagedSession, event: dict[str, Any]
+    ) -> dict[str, Any]:
+        redacted = redact_structure(event)
+        if not isinstance(redacted, dict):
+            redacted = dict(event)
+        sess.record_event(redacted)
+        store.append_event(sess.session_id, redacted, max_events=MAX_SESSION_EVENTS)
+        return redacted
 
     async def _record_checkpoint(sess: _ManagedSession, turn: int) -> None:
         try:
@@ -779,13 +789,15 @@ def create_app(
             args: dict[str, Any],
             *,
             policy_result: PolicyResult | None = None,
-        ) -> bool:
+            return_decision: bool = False,
+        ) -> bool | ApprovalReply:
             if not session_ref:
-                return False
+                denied_reply = ApprovalReply(decision="deny", decided_by="user_web")
+                return denied_reply if return_decision else False
             sess = session_ref[0]
             call_id = f"appr_{uuid.uuid4().hex[:10]}"
             loop = asyncio.get_running_loop()
-            fut: asyncio.Future[bool] = loop.create_future()
+            fut: asyncio.Future[ApprovalReply] = loop.create_future()
             sess.pending_approvals[call_id] = fut
             sess.status = "awaiting_approval"
             policy = sess.runner.agent.policy
@@ -807,7 +819,7 @@ def create_app(
                 "once_only": eval_res.once_only,
                 "policy_source": eval_res.source,
             }
-            _record_and_persist_event(sess, record)
+            redacted_record = _record_and_persist_event(sess, record)
             _persist_session(
                 sess,
                 conversation_override=(
@@ -815,9 +827,10 @@ def create_app(
                 ),
             )
             if sess.event_queue is not None:
-                await sess.event_queue.put(record)
+                await sess.event_queue.put(redacted_record)
             try:
-                return await fut
+                reply = await fut
+                return reply if return_decision else bool(reply)
             finally:
                 sess.pending_approvals.pop(call_id, None)
                 if not fut.done() or fut.cancelled():
@@ -827,9 +840,9 @@ def create_app(
                         "call_id": call_id,
                         "decision": "deny",
                     }
-                    _record_and_persist_event(sess, resolved_rec)
+                    redacted_resolved = _record_and_persist_event(sess, resolved_rec)
                     if sess.event_queue is not None:
-                        sess.event_queue.put_nowait(resolved_rec)
+                        sess.event_queue.put_nowait(redacted_resolved)
                 if sess.status == "awaiting_approval":
                     sess.status = "running"
 
@@ -1437,7 +1450,11 @@ def create_app(
         sessions[new_session_id] = sess
         _persist_session(sess)
         for ev in ui_events:
-            store.append_event(new_session_id, ev, max_events=MAX_SESSION_EVENTS)
+            store.append_event(
+                new_session_id,
+                redact_structure(ev),
+                max_events=MAX_SESSION_EVENTS,
+            )
         await _record_checkpoint(sess, stored.turns)
         return sess.to_info(stripped_parts=stripped)
 
@@ -1671,7 +1688,9 @@ def create_app(
             sessions.pop(session_id, None)
             for fut in sess.pending_approvals.values():
                 if not fut.done():
-                    fut.set_result(False)
+                    fut.set_result(
+                        ApprovalReply(decision="deny", decided_by="user_web")
+                    )
             if sess.mcp_session is not None:
                 await sess.mcp_session.aclose()
             sess.runner.agent.close()
@@ -2178,7 +2197,13 @@ def create_app(
                     policy.mode = "full_access"
                 _persist_session(sess)
         allowed = req.decision in {"allow", "allow_session"}
-        fut.set_result(allowed)
+        if effective_decision == "allow_session":
+            reply = ApprovalReply(decision="allow_session", decided_by="user_web")
+        elif allowed:
+            reply = ApprovalReply(decision="allow_once", decided_by="user_web")
+        else:
+            reply = ApprovalReply(decision="deny", decided_by="user_web")
+        fut.set_result(reply)
         _record_and_persist_event(
             sess,
             {
@@ -2351,7 +2376,7 @@ def create_app(
                     if isinstance(event, (AssistantReply, RunError)):
                         record["context_tokens"] = sess.current_context_tokens()
                         record["context_window"] = sess.current_context_window()
-                    _record_and_persist_event(sess, record)
+                    redacted_record = _record_and_persist_event(sess, record)
                     if isinstance(event, ToolCallFinished):
                         snapshot = list(
                             sess.runner.live_messages
@@ -2362,7 +2387,7 @@ def create_app(
                             await asyncio.to_thread(
                                 _persist_session, sess, conversation_override=snapshot
                             )
-                    await queue.put(record)
+                    await queue.put(redacted_record)
             finally:
                 if sess.turns == turns_before and ran_tool:
                     sess.turns += 1
