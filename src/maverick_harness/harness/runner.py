@@ -58,6 +58,7 @@ from maverick_harness.harness.events import (
     ToolCallStarted,
     TurnStarted,
 )
+from maverick_harness.tools.web import parse_web_fetch_trace_summary
 
 MAX_IDENTICAL_TOOL_CALLS = 3
 
@@ -444,11 +445,27 @@ class HarnessRunner:
                                                     event.part.tool_call_id
                                                 ] = event.part
                                             content = str(event.part.content)
-                                            preview = (
-                                                content[:200] + "..."
-                                                if len(content) > 200
-                                                else content
-                                            )
+                                            web_meta: dict[str, Any] | None = None
+                                            if event.part.tool_name == "web_fetch":
+                                                parsed_web = (
+                                                    parse_web_fetch_trace_summary(
+                                                        content
+                                                    )
+                                                )
+                                                if parsed_web is not None:
+                                                    preview, web_meta = parsed_web
+                                                else:
+                                                    preview = (
+                                                        content[:200] + "..."
+                                                        if len(content) > 200
+                                                        else content
+                                                    )
+                                            else:
+                                                preview = (
+                                                    content[:200] + "..."
+                                                    if len(content) > 200
+                                                    else content
+                                                )
                                             in_t, out_t, cache_t, reqs = (
                                                 self._total_usage(run_usage)
                                             )
@@ -479,6 +496,7 @@ class HarnessRunner:
                                                 output_tokens=out_t,
                                                 cache_read_tokens=cache_t,
                                                 requests=reqs,
+                                                metadata=web_meta,
                                             )
                             elif (
                                 self.stream_text

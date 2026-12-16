@@ -22,7 +22,11 @@ from maverick_harness.harness.events import (
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.permissions.gate import Approver
-from maverick_harness.permissions.policy import PermissionPolicy, build_policy
+from maverick_harness.permissions.policy import (
+    PermissionMode,
+    PermissionPolicy,
+    build_policy,
+)
 from maverick_harness.sandbox.base import SandboxBackend
 
 MAX_DELEGATE_OUTPUT_CHARS = 6_000
@@ -96,14 +100,29 @@ def make_delegate_tool(
             parent_policy() if callable(parent_policy) else parent_policy
         )
         if resolved_parent_policy is not None:
-            sub_policy = PermissionPolicy(
-                auto_approve=not spec.read_only and allow_mutating_subagents,
-                container_mode=container_mode,
-                workspace_root=effective_root,
-                risk_registry=resolved_parent_policy.risk_registry.clone(),
-                evaluators=list(resolved_parent_policy.evaluators),
-                warnings=list(resolved_parent_policy.warnings),
-            )
+            if spec.read_only:
+                sub_mode: PermissionMode = (
+                    "full_access"
+                    if resolved_parent_policy.mode == "full_access"
+                    else "supervised"
+                )
+                sub_policy = PermissionPolicy(
+                    mode=sub_mode,
+                    container_mode=container_mode,
+                    workspace_root=effective_root,
+                    risk_registry=resolved_parent_policy.risk_registry.clone(),
+                    evaluators=list(resolved_parent_policy.evaluators),
+                    warnings=list(resolved_parent_policy.warnings),
+                )
+            else:
+                sub_policy = PermissionPolicy(
+                    auto_approve=allow_mutating_subagents,
+                    container_mode=container_mode,
+                    workspace_root=effective_root,
+                    risk_registry=resolved_parent_policy.risk_registry.clone(),
+                    evaluators=list(resolved_parent_policy.evaluators),
+                    warnings=list(resolved_parent_policy.warnings),
+                )
         else:
             sub_policy = build_policy(
                 auto_approve=not spec.read_only and allow_mutating_subagents,

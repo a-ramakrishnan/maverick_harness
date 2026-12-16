@@ -34,6 +34,7 @@ class ToolCallFinished(BaseModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     requests: int = 0
+    metadata: dict[str, Any] | None = None
 
 
 class AssistantTextDelta(BaseModel):

@@ -30,19 +30,7 @@ from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 
 logger = logging.getLogger(__name__)
 
-BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "read_file",
-        "write_file",
-        "edit_file",
-        "glob_files",
-        "grep_search",
-        "run_bash",
-        "load_skill",
-        "recall_output",
-        "delegate_task",
-    }
-)
+BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(BUILTIN_TOOL_RISK.keys())
 
 MAX_RECOMMENDED_MCP_TOOLS: int = 128
 

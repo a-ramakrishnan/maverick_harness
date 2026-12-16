@@ -305,6 +305,7 @@ export type HarnessEvent =
       tool_name: string;
       output_preview: string;
       full_output?: string | null;
+      metadata?: Record<string, unknown> | null;
       input_tokens: number;
       output_tokens: number;
       cache_read_tokens: number;

@@ -30,6 +30,8 @@ BUILTIN_TOOL_RISK: Mapping[str, RiskClass] = MappingProxyType(
         "edit_file": RiskClass.WRITE_LOCAL,
         "run_bash": RiskClass.EXEC,
         "delegate_task": RiskClass.EXEC,
+        "web_fetch": RiskClass.EGRESS,
+        "web_search": RiskClass.EGRESS,
     }
 )
 
