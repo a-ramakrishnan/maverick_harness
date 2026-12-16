@@ -28,13 +28,15 @@ ApprovalString = Literal["allow_once", "allow_session", "deny"]
 class ApprovalReply:
     """Rich approval outcome returned by built-in UI/ACP approvers when requested."""
 
-    decision: Literal["allow_once", "allow_session", "deny", "session_allow"]
+    decision: Literal[
+        "allow_once", "allow_session", "deny", "session_allow", "unattended"
+    ]
     decided_by: PermissionDecider = "user"
     source_override: str | None = None
     reason_override: str | None = None
 
     def __bool__(self) -> bool:
-        return self.decision != "deny"
+        return self.decision not in {"deny", "unattended"}
 
 
 ApprovalResult = bool | ApprovalString | ApprovalReply
@@ -103,6 +105,14 @@ def _normalize_approver_result(
                 True,
                 "approved_once",
                 raw.decided_by,
+                raw.source_override,
+                raw.reason_override,
+            )
+        if raw.decision == "unattended":
+            return (
+                False,
+                "denied_unattended",
+                "unattended",
                 raw.source_override,
                 raw.reason_override,
             )
@@ -230,6 +240,16 @@ def _check_permission_sync(
             reason_override=reason_ov,
         )
         if not allowed:
+            if outcome == "denied_unattended":
+                if result.once_only:
+                    return (
+                        f"Permission denied for '{tool_name}': {result.reason} "
+                        "(unattended runs cannot approve once-only policy prompts)."
+                    )
+                return (
+                    f"Permission denied for '{tool_name}': approval required "
+                    "but running non-interactively without --auto-approve."
+                )
             return (
                 f"Permission denied: user rejected '{tool_name}'. "
                 "Ask the user how they would like to proceed or choose a safer approach."
@@ -320,6 +340,16 @@ async def _check_permission_async(
             reason_override=reason_ov,
         )
         if not allowed:
+            if outcome == "denied_unattended":
+                if result.once_only:
+                    return (
+                        f"Permission denied for '{tool_name}': {result.reason} "
+                        "(unattended runs cannot approve once-only policy prompts)."
+                    )
+                return (
+                    f"Permission denied for '{tool_name}': approval required "
+                    "but running non-interactively without --auto-approve."
+                )
             return (
                 f"Permission denied: user rejected '{tool_name}'. "
                 "Ask the user how they would like to proceed or choose a safer approach."

@@ -43,7 +43,12 @@ from maverick_harness.context.compaction import (
 from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
 from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.replay import analyze_trace, load_trace
-from maverick_harness.evals.runner import EvalRunner, load_eval_suite
+from maverick_harness.evals.runner import (
+    EvalKindFilter,
+    EvalRunner,
+    filter_cases_by_kind,
+    load_eval_suite,
+)
 from maverick_harness.evals.workspace import EvalIsolation
 from maverick_harness.harness.events import (
     AssistantReply,
@@ -326,6 +331,7 @@ class EvalRunRequest(BaseModel):
     isolation: EvalIsolation = "copy"
     keep_workspaces: bool = False
     include_user_policy: bool = False
+    kind: EvalKindFilter = "all"
 
     def resolved_eval_file(self) -> str:
         return self.eval_file or self.suite or "tasks/maverick_evals.json"
@@ -2511,7 +2517,7 @@ def create_app(
                 status_code=400,
                 detail=f"Eval file not found in workspace: {target_name}",
             )
-        cases = load_eval_suite(eval_path)
+        cases = filter_cases_by_kind(load_eval_suite(eval_path), req.kind)
         if not allow_api_auto_approve and any(c.verify_command for c in cases):
             raise HTTPException(
                 status_code=403,

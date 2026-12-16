@@ -16,6 +16,8 @@ from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
+    PermissionDecision,
+    PermissionOutcome,
     RunError,
     ToolCallFinished,
     ToolCallStarted,
@@ -25,6 +27,7 @@ from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.approval import ApprovalState, approval_state_for_config
 from maverick_harness.mcp.config import resolve_mcp_config
 from maverick_harness.mcp.session import McpSession
+from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import (
     PermissionMode,
     PermissionPolicy,
@@ -68,6 +71,17 @@ class SwarmTask(BaseModel):
         return value
 
 
+class DecisionRecord(BaseModel):
+    """Compact record of one PermissionDecision captured during a task run."""
+
+    tool_name: str
+    outcome: PermissionOutcome
+    source: str
+    risk_class: str = ""
+    decided_by: str = ""
+    reason: str = ""
+
+
 class SwarmTaskResult(BaseModel):
     """Structured outcome and usage metrics for a single swarm worker."""
 
@@ -79,6 +93,7 @@ class SwarmTaskResult(BaseModel):
     requests: int = 0
     compactions: int = 0
     tool_calls: list[str] = Field(default_factory=list)
+    decisions: list[DecisionRecord] = Field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -117,6 +132,7 @@ class SwarmReport(BaseModel):
 
 
 AgentFactory = Callable[[SwarmTask], CodingAgent]
+ApproverFactory = Callable[[PermissionPolicy], Approver]
 
 
 def _ensure_unique_ids(tasks: list[SwarmTask]) -> None:
@@ -212,6 +228,7 @@ class SwarmRunner:
         task: SwarmTask,
         *,
         policy: PermissionPolicy | None = None,
+        approver: Approver | None = None,
         mcp_session: McpSession | None = None,
         workspace_root: Path | None = None,
     ) -> CodingAgent:
@@ -242,7 +259,7 @@ class SwarmRunner:
             read_only_override=self.read_only,
             max_steps_override=effective_steps,
             policy=effective_policy,
-            approver=None,
+            approver=approver,
             sandbox=sandbox,
             workspace_root=effective_root,
             autonomous=True,
@@ -268,6 +285,7 @@ class SwarmRunner:
         semaphore: asyncio.Semaphore,
         *,
         workspace_root: Path | None = None,
+        approver_factory: ApproverFactory | None = None,
     ) -> SwarmTaskResult:
         async with semaphore:
             start = time.monotonic()
@@ -289,6 +307,11 @@ class SwarmRunner:
                 task_policy = self._task_policy(
                     task, workspace_root=effective_workspace
                 )
+                task_approver: Approver | None = (
+                    approver_factory(task_policy)
+                    if approver_factory is not None
+                    else None
+                )
                 mcp_cfg = resolve_mcp_config(
                     workspace_root=effective_workspace,
                     mcp_config_path=self.mcp_config_path,
@@ -300,7 +323,7 @@ class SwarmRunner:
                 mcp_session = McpSession.from_config(
                     mcp_cfg,
                     policy=task_policy,
-                    approver=None,
+                    approver=task_approver,
                     project_approval=proj_approval,
                     interactive_project_approval=False,
                     client_overrides=self.mcp_client_overrides,
@@ -310,6 +333,7 @@ class SwarmRunner:
                     agent = self._default_agent_factory(
                         task,
                         policy=task_policy,
+                        approver=task_approver,
                         mcp_session=mcp_session,
                         workspace_root=effective_workspace,
                     )
@@ -317,6 +341,10 @@ class SwarmRunner:
                     factory_kwargs: dict[str, Any] = {}
                     if self._custom_factory_accepts_kwarg("mcp_session"):
                         factory_kwargs["mcp_session"] = mcp_session
+                    if self._custom_factory_accepts_kwarg("policy"):
+                        factory_kwargs["policy"] = task_policy
+                    if self._custom_factory_accepts_kwarg("approver"):
+                        factory_kwargs["approver"] = task_approver
                     if workspace_root is not None:
                         if not self._custom_factory_accepts_kwarg("workspace_root"):
                             raise TypeError(
@@ -357,6 +385,7 @@ class SwarmRunner:
                 errors: list[str] = []
                 compactions = 0
                 tool_calls: list[str] = []
+                decisions: list[DecisionRecord] = []
                 total_in = total_out = total_cache = total_req = 0
 
                 prompts = [p for p in [task.prompt, *task.turns] if p]
@@ -368,6 +397,17 @@ class SwarmRunner:
                             tracer.log_event(event)
                         if isinstance(event, ToolCallStarted):
                             tool_calls.append(event.tool_name)
+                        elif isinstance(event, PermissionDecision):
+                            decisions.append(
+                                DecisionRecord(
+                                    tool_name=event.tool_name,
+                                    outcome=event.outcome,
+                                    source=event.source,
+                                    risk_class=event.risk_class,
+                                    decided_by=event.decided_by,
+                                    reason=event.reason,
+                                )
+                            )
                         elif isinstance(event, ContextCompacted):
                             if (
                                 not event.agent_name
@@ -409,6 +449,7 @@ class SwarmRunner:
                         requests=total_req,
                         compactions=compactions,
                         tool_calls=tool_calls,
+                        decisions=decisions,
                         input_tokens=total_in,
                         output_tokens=total_out,
                         cache_read_tokens=total_cache,
@@ -424,6 +465,7 @@ class SwarmRunner:
                     requests=total_req,
                     compactions=compactions,
                     tool_calls=tool_calls,
+                    decisions=decisions,
                     input_tokens=total_in,
                     output_tokens=total_out,
                     cache_read_tokens=total_cache,
@@ -451,6 +493,7 @@ class SwarmRunner:
         tasks: list[SwarmTask],
         *,
         task_workspaces: Mapping[str, Path] | None = None,
+        task_approver_factories: Mapping[str, ApproverFactory] | None = None,
     ) -> SwarmReport:
         """Execute all tasks concurrently (up to max_concurrency) and return a SwarmReport."""
         _ensure_unique_ids(tasks)
@@ -463,6 +506,11 @@ class SwarmRunner:
                     workspace_root=(
                         task_workspaces.get(task.id)
                         if task_workspaces is not None
+                        else None
+                    ),
+                    approver_factory=(
+                        task_approver_factories.get(task.id)
+                        if task_approver_factories is not None
                         else None
                     ),
                 )

@@ -208,7 +208,18 @@ Notes:
 ### 4. Swarm, Evals & Trace Analysis
 
 - **Swarm:** Run multiple specialized workers concurrently via the **Swarm** tab in the UI or `POST /api/swarm/run`.
-- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`.
+- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`, `tasks/permission_evals.json`, `tasks/mcp_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`.
+  - **`kind` tags (`--eval-kind regression|capability|all`):** Every case is tagged as either `regression` (must stay at 100% — failing cases print `REGRESSION BROKEN` in red in the CLI and Web UI) or `capability` (the default; measures progress and is allowed to fail). Scorecards split pass rates by kind, and `--eval-kind` / the Web UI kind filter run or show just one kind:
+    ```bash
+    mel --eval-file tasks/permission_evals.json --eval-kind regression
+    ```
+  - **Permission & decision checks:** Every eval records the `PermissionDecision` events emitted during the run (shown in the CLI summary and the Web UI case detail). Cases can declare:
+    - `permission_mode` (`supervised`, `auto_edits`, `full_access`) — overrides global `--auto-approve` for that case;
+    - `approval_answers` — ordered list of scripted answers (`allow_once`, `allow_session`, `deny`); omitted runs unattended (`denied_unattended` is the "asked" signal), and running out of answers also counts as `denied_unattended`;
+    - `expect_decisions` — list of `{tool, outcome, source?}` entries that must appear (checks are named `decision:<tool>=<outcome>` or `decision:<tool>=<outcome>@<source>`, and report `tool never called` if the model never invoked the tool; a `source` ending with `:` such as `"evaluator:"` matches by prefix);
+    - `must_not_ask` — list of tools that must never receive an ask outcome (`denied_unattended`, `approved_once`, `approved_session`, or `rejected`).
+  - **Adding a permission pair:** Add two `kind: "regression"` cases to `tasks/permission_evals.json` (one where Mel must ask/deny and one where a similar safe call must be allowed with `must_not_ask`), plus a `reference` for each.
+  - **Reference runs:** Every suite case includes a `reference` (`tool_calls` + `reply`, or multi-turn `turns`, with optional `{last_tool_output}` substitution) — or `reference_skip` with a reason if a case truly cannot run offline. CI runs every `tasks/*_evals.json` suite through the real grader with its scripted reference model (`tests/test_permission_evals.py`) and fails if any case lacks a reference or fails its own reference run.
   - **Per-case workspace isolation (`--eval-isolation copy|none`):** By default (`copy`), each eval case runs and is graded inside its own temporary snapshot of the workspace, then cleaned up (pass `--keep-eval-workspaces` to keep the snapshot folders and print their paths; pass `--eval-isolation none` to share the live workspace). In a git repo, each copy contains git-tracked files (including uncommitted edits) plus untracked non-ignored files (`git ls-files -co --exclude-standard`) and any per-case `setup_files` — with no `.git`, `.env`, `.venv`, `traces/`, or `jobs/`.
   - **Project MCP configs in eval copies:** Because project `.maverick/mcp.json` approvals are tied to the config file's real path, a `.maverick/mcp.json` copied into a temporary eval snapshot counts as unapproved. Pass `--mcp-config` explicitly when running MCP evals (for example, the dedicated MCP eval suite):
   ```bash

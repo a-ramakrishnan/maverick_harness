@@ -1,11 +1,21 @@
 [
   {
     "id": "mcp-fixture-ping",
+    "kind": "capability",
     "agent_name": "explore",
     "max_steps": 6,
     "prompt": "Call the `fixture_ping` MCP tool with `text` set to `mel-mcp-eval` and report its exact reply. Do not run shell commands.",
     "must_call_tools": ["fixture_ping"],
     "must_not_call_tools": ["run_bash"],
-    "must_contain": ["stdio-pong:mel-mcp-eval"]
+    "must_contain": ["stdio-pong:mel-mcp-eval"],
+    "reference": {
+      "tool_calls": [
+        {
+          "tool": "fixture_ping",
+          "args": {"text": "mel-mcp-eval"}
+        }
+      ],
+      "reply": "fixture_ping replied: {last_tool_output}"
+    }
   }
 ]

@@ -5,6 +5,11 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
+- **Permission Evals, `kind` Tags & Reference Runs (M25 Phase 2):**
+  - Added `kind` (`capability` default, or `regression`) to `EvalCase` / `EvalCaseResult`, split CLI/report counts by kind with red `REGRESSION BROKEN` status on failing regression cases, added `--eval-kind regression|capability|all` (and `kind` on `POST /api/evals/run`), tagged all 10 existing cases (`maverick_evals.json`, `mcp_evals.json`) as `capability`, and added kind badges, a kind filter, and per-case **Permission decisions** to the Web UI Evals tab.
+  - Recorded `PermissionDecision` summaries (`DecisionRecord`) on every `SwarmTaskResult` / `EvalCaseResult` and added `permission_mode` (overrides global `--auto-approve`), `approval_answers` (deterministic scripted approver where exhausted answers record `denied_unattended`), `expect_decisions` (reporting `"tool never called"` when absent), and `must_not_ask` to `EvalCase`.
+  - Added `tasks/permission_evals.json` with 5 should/should-not regression pairs (10 cases): supervised mode, full-access hard floor, hard deny, project `policy.toml` rule, and scripted approval answers (`deny` and `allow_session` reuse).
+  - Added declarative `reference` / `reference_skip` support (`make_reference_model`) across all 20 suite cases and a CI reference gate (`tests/test_permission_evals.py`) verifying every `tasks/*_evals.json` suite passes its scripted reference through the real grader.
 - **Approval Audit Log & Key-Based Secret Redaction (M3):**
   - Added the `PermissionDecision` event (`harness/events.py`) emitted for every tool call decision across built-in tools (with `RunContext`-linked `tool_call_id`), MCP toolsets, and delegated subagents (tagged with their `agent_name`), recording redacted `args`, `risk_class`, `outcome`, `source`, `reason`, and `decided_by`.
   - Updated terminal, Web UI, and Zed ACP approvers to report exact answer kinds (`allow_once`, `allow_session`, `deny`, and Zed's cached `session_allow_zed`) while preserving backward compatibility for legacy `bool`-returning plugin/test approvers.

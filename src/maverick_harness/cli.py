@@ -44,7 +44,12 @@ from maverick_harness.evals.replay import (
     format_trace_summaries,
     load_trace,
 )
-from maverick_harness.evals.runner import EvalRunner, load_eval_suite
+from maverick_harness.evals.runner import (
+    EvalKindFilter,
+    EvalRunner,
+    filter_cases_by_kind,
+    load_eval_suite,
+)
 from maverick_harness.evals.workspace import EvalIsolation
 from maverick_harness.harness.events import (
     AssistantReply,
@@ -282,19 +287,27 @@ async def _run_eval_cli(
     eval_isolation: EvalIsolation = "copy",
     keep_eval_workspaces: bool = False,
     eval_include_user_policy: bool = False,
+    eval_kind: EvalKindFilter = "all",
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
     try:
-        cases = load_eval_suite(eval_file)
+        all_cases = load_eval_suite(eval_file)
     except (ValueError, TypeError, OSError) as e:
         click.echo(f"[error] Invalid eval file '{eval_file}': {e}", err=True)
         return 1
 
+    cases = filter_cases_by_kind(all_cases, eval_kind)
+    kind_note = f" • kind={eval_kind}" if eval_kind != "all" else ""
     console.print(
         f"[bold cyan]Running Maverick Eval Suite:[/bold cyan] "
-        f"{eval_file.name} • {len(cases)} case(s) • concurrency={concurrency} • "
+        f"{eval_file.name} • {len(cases)} case(s){kind_note} • concurrency={concurrency} • "
         f"isolation={eval_isolation} • model={model}"
     )
+    if not cases:
+        console.print(
+            f"[yellow]No cases matched --eval-kind {eval_kind} in {eval_file.name}.[/yellow]"
+        )
+        return 0
     ctx_warning = check_ollama_context_mismatch(model, context_window=context_window)
     if ctx_warning:
         console.print(f"[bold yellow]Warning:[/bold yellow] {ctx_warning}")
@@ -333,6 +346,7 @@ async def _run_eval_cli(
 
     table = Table(title=f"Eval Scorecard — {report.suite_name}")
     table.add_column("Case ID", style="bold")
+    table.add_column("Kind")
     table.add_column("Pass")
     table.add_column("Score", justify="right")
     table.add_column("Steps", justify="right")
@@ -340,10 +354,21 @@ async def _run_eval_cli(
     table.add_column("Failed Checks")
 
     for r in report.results:
-        pass_cell = "[green]PASS[/green]" if r.passed else "[red]FAIL[/red]"
+        kind_cell = (
+            "[magenta]regression[/magenta]"
+            if r.kind == "regression"
+            else "[dim]capability[/dim]"
+        )
+        if r.passed:
+            pass_cell = "[green]PASS[/green]"
+        elif r.kind == "regression":
+            pass_cell = "[bold red]REGRESSION BROKEN[/bold red]"
+        else:
+            pass_cell = "[red]FAIL[/red]"
         failed = ", ".join(c.name for c in r.checks if not c.passed) or "-"
         table.add_row(
             r.case_id,
+            kind_cell,
             pass_cell,
             f"{r.score:.2f}",
             str(r.task_result.requests),
@@ -352,14 +377,45 @@ async def _run_eval_cli(
         )
 
     console.print(table)
+    if report.regression_broken:
+        console.print(
+            f"[bold red]REGRESSION BROKEN:[/bold red] "
+            f"{report.regression_failed} of {report.regression_total} regression case(s) failed."
+        )
+    split_parts: list[str] = []
+    if report.regression_total > 0:
+        reg_style = "bold red" if report.regression_broken else "green"
+        split_parts.append(
+            f"[{reg_style}]Regression: {report.regression_passed}/{report.regression_total} "
+            f"({report.regression_pass_rate * 100:.1f}%)[/{reg_style}]"
+        )
+    if report.capability_total > 0:
+        split_parts.append(
+            f"Capability: {report.capability_passed}/{report.capability_total} "
+            f"({report.capability_pass_rate * 100:.1f}%)"
+        )
+    split_line = f" • {' • '.join(split_parts)}" if split_parts else ""
     console.print(
         f"[bold]Pass rate:[/bold] {report.pass_rate * 100:.1f}% "
-        f"({report.passed_count}/{report.total}) • "
+        f"({report.passed_count}/{report.total}){split_line} • "
         f"[bold]Mean score:[/bold] {report.mean_score:.2f} • "
         f"[dim]tokens={report.total_input_tokens:,} in "
         f"({report.total_cache_read_tokens:,} cached) / "
         f"{report.total_output_tokens:,} out[/dim]"
     )
+
+    cases_with_decisions = [r for r in report.results if r.decisions]
+    if cases_with_decisions:
+        console.print("[bold]Permission decisions by case:[/bold]")
+        for r in cases_with_decisions:
+            summary = ", ".join(
+                f"{d.tool_name}({d.risk_class or '?'})={d.outcome}[{d.source}]"
+                for d in r.decisions
+            )
+            console.print(
+                f"  [dim]{rich_escape(r.case_id)}:[/dim] {rich_escape(summary)}",
+                soft_wrap=True,
+            )
 
     if report.policy_rules:
         console.print("[bold]Policy rules loaded:[/bold]")
@@ -1197,6 +1253,14 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help="Also apply ~/.maverick/policy.toml and installed policy plugins during --eval-file (skipped by default for reproducibility).",
 )
 @click.option(
+    "--eval-kind",
+    "eval_kind",
+    type=click.Choice(["all", "regression", "capability"]),
+    default="all",
+    show_default=True,
+    help="Filter --eval-file cases by kind: regression, capability, or all.",
+)
+@click.option(
     "--serve",
     is_flag=True,
     default=False,
@@ -1329,6 +1393,7 @@ def main(
     eval_isolation: str,
     keep_eval_workspaces: bool,
     eval_include_user_policy: bool,
+    eval_kind: str,
     serve: bool,
     open_browser: bool,
     no_browser: bool,
@@ -1547,6 +1612,7 @@ def main(
                 eval_isolation=cast(EvalIsolation, eval_isolation),
                 keep_eval_workspaces=keep_eval_workspaces,
                 eval_include_user_policy=eval_include_user_policy,
+                eval_kind=cast(EvalKindFilter, eval_kind),
             )
         )
         sys.exit(code)
