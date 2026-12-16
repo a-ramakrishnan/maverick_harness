@@ -84,6 +84,7 @@ from maverick_harness.permissions.policy import PermissionMode, build_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.tools.web import detect_web_search_backend
 from maverick_harness.tui.app import make_terminal_approver, run_tui
 
 
@@ -828,6 +829,20 @@ def _run_doctor(
             "Not built (optional; run `cd ui && npm install && npm run build:static`)",
         )
 
+    web_search_info = detect_web_search_backend()
+    if web_search_info.available:
+        table.add_row(
+            "Web",
+            "[green]OK[/green]",
+            f"web_fetch ready (SSRF-guarded); web_search via {web_search_info.detail}",
+        )
+    else:
+        table.add_row(
+            "Web",
+            "[yellow]WARN[/yellow]",
+            f"web_fetch ready (SSRF-guarded); web_search unavailable ({web_search_info.detail})",
+        )
+
     if not mcp_enabled:
         table.add_row("MCP servers", "[dim]Disabled[/dim]", "Disabled via --no-mcp")
     else:
@@ -906,18 +921,20 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
             f"  [1] Use local Ollama (detected: ollama:{ollama_models[0]})\n"
             "  [2] Configure OpenAI API key\n"
             "  [3] Configure OpenRouter API key\n"
-            "  [4] Configure Anthropic API key"
+            "  [4] Configure Anthropic API key\n"
+            "  [5] Configure Tavily API key (optional web search)"
         )
-        choice = console.input("[bold]Choose provider [1/2/3/4]: [/bold]").strip()
+        choice = console.input("[bold]Choose provider [1/2/3/4/5]: [/bold]").strip()
     else:
         console.print(
             "  [1] Configure OpenAI API key\n"
             "  [2] Configure OpenRouter API key\n"
             "  [3] Configure Anthropic API key\n"
-            "  [4] Use local Ollama (configure OLLAMA_BASE_URL)"
+            "  [4] Use local Ollama (configure OLLAMA_BASE_URL)\n"
+            "  [5] Configure Tavily API key (optional web search)"
         )
-        raw_choice = console.input("[bold]Choose provider [1/2/3/4]: [/bold]").strip()
-        choice = {"1": "2", "2": "3", "3": "4", "4": "1"}.get(raw_choice, "")
+        raw_choice = console.input("[bold]Choose provider [1/2/3/4/5]: [/bold]").strip()
+        choice = {"1": "2", "2": "3", "3": "4", "4": "1", "5": "5"}.get(raw_choice, "")
 
     entries: list[tuple[str, str, str]] = []  # (key, raw_value, display_value)
     if choice in {"", "1"}:
@@ -941,6 +958,12 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
             click.echo("[error] No ANTHROPIC_API_KEY entered.", err=True)
             return 1
         entries.append(("ANTHROPIC_API_KEY", key, mask_secret(key)))
+    elif choice == "5":
+        key = click.prompt("TAVILY_API_KEY", hide_input=True).strip()
+        if not key:
+            click.echo("[error] No TAVILY_API_KEY entered.", err=True)
+            return 1
+        entries.append(("TAVILY_API_KEY", key, mask_secret(key)))
     else:
         click.echo("[error] Invalid selection.", err=True)
         return 1

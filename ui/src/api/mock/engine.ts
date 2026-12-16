@@ -86,6 +86,8 @@ const MOCK_BUILTIN_RISK: Record<string, RiskClass> = {
   edit_file: "write_local",
   run_bash: "exec",
   delegate_task: "exec",
+  web_fetch: "egress",
+  web_search: "egress",
 };
 
 const pendingCallMeta = new Map<string, { tool_name: string; once_only: boolean }>();
@@ -417,7 +419,11 @@ export async function submitApproval(
       if (s.permission_mode === "supervised") {
         s.permission_mode = "auto_edits";
       }
-    } else if (tool && !(tool in MOCK_BUILTIN_RISK)) {
+    } else if (
+      tool === "web_fetch" ||
+      tool === "web_search" ||
+      (tool && !(tool in MOCK_BUILTIN_RISK))
+    ) {
       s.allowed.add(tool);
     } else {
       s.permission_mode = "full_access";

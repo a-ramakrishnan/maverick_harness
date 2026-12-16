@@ -15,6 +15,7 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Literal, cast
+from urllib.parse import urlparse
 
 from maverick_harness.permissions.risk import RiskClass
 
@@ -26,12 +27,22 @@ MAX_POLICY_COMMAND_SEARCH_CHARS = 32_000
 
 _ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"rules"})
 _ALLOWED_RULE_KEYS: frozenset[str] = frozenset(
-    {"name", "tools", "risk", "paths", "command_regex", "modes", "decision", "reason"}
+    {
+        "name",
+        "tools",
+        "risk",
+        "paths",
+        "url_hosts",
+        "command_regex",
+        "modes",
+        "decision",
+        "reason",
+    }
 )
 _VALID_MODES: frozenset[str] = frozenset({"supervised", "auto_edits", "full_access"})
 _VALID_RISKS: frozenset[str] = frozenset(r.value for r in RiskClass)
 _MATCHER_KEYS: frozenset[str] = frozenset(
-    {"tools", "risk", "paths", "command_regex", "modes"}
+    {"tools", "risk", "paths", "url_hosts", "command_regex", "modes"}
 )
 
 
@@ -347,8 +358,60 @@ class _CompiledRule:
     tools: tuple[str, ...] = ()
     risks: frozenset[RiskClass] = frozenset()
     paths: tuple[str, ...] = ()
+    url_hosts: tuple[str, ...] = ()
     command_regex: re.Pattern[str] | None = None
     modes: frozenset[str] = frozenset()
+
+
+def _normalize_host_label_to_idna(label: str) -> str:
+    """Convert a non-wildcard DNS label to lowercase ASCII punycode (IDNA)."""
+    if not label or any(ch in label for ch in "*?[]"):
+        return label.lower()
+    if label.isascii():
+        return label.lower()
+    try:
+        return label.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return label.lower()
+
+
+def _normalize_host_pattern(pattern: str) -> str:
+    cleaned = pattern.strip().lower().rstrip(".")
+    if not cleaned:
+        return ""
+    if not any(ch in cleaned for ch in "*?[]"):
+        if cleaned.isascii():
+            return cleaned
+        try:
+            return cleaned.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return cleaned
+    return ".".join(_normalize_host_label_to_idna(part) for part in cleaned.split("."))
+
+
+def _extract_url_host(raw_url: str) -> str | None:
+    try:
+        parsed = urlparse(raw_url.strip())
+    except ValueError:
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    cleaned = host.strip().lower().rstrip(".")
+    if not cleaned:
+        return None
+    if cleaned.isascii():
+        return cleaned
+    try:
+        return cleaned.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return cleaned
+
+
+def _host_matches(host: str, pattern: str) -> bool:
+    if not host or not pattern:
+        return False
+    return host == pattern or fnmatch.fnmatchcase(host, pattern)
 
 
 def _normalize_glob_path(path_str: str) -> str:
@@ -438,6 +501,13 @@ def _rule_match_reason(rule: _CompiledRule, ctx: PolicyContext) -> str | None:
         rels = _candidate_rel_paths(raw_path, ctx.workspace_root)
         if not any(_glob_matches_path(rel, pat) for rel in rels for pat in rule.paths):
             return None
+    if rule.url_hosts:
+        raw_url = ctx.args.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return None
+        host = _extract_url_host(raw_url)
+        if not host or not any(_host_matches(host, pat) for pat in rule.url_hosts):
+            return None
     if rule.command_regex is not None:
         if ctx.tool_name != "run_bash":
             return None
@@ -498,7 +568,7 @@ def _compile_rule(raw: Any, index: int) -> _CompiledRule:
     if not any(k in raw for k in _MATCHER_KEYS):
         raise ValueError(
             f"Rule {rule_label}: must specify at least one matcher "
-            "(tools, risk, paths, command_regex, or modes)."
+            "(tools, risk, paths, url_hosts, command_regex, or modes)."
         )
 
     tools: tuple[str, ...] = ()
@@ -518,6 +588,16 @@ def _compile_rule(raw: Any, index: int) -> _CompiledRule:
     paths: tuple[str, ...] = ()
     if "paths" in raw:
         paths = _validate_str_list(raw["paths"], "paths", rule_label)
+
+    url_hosts: tuple[str, ...] = ()
+    if "url_hosts" in raw:
+        raw_hosts = _validate_str_list(raw["url_hosts"], "url_hosts", rule_label)
+        normalized_hosts = tuple(_normalize_host_pattern(h) for h in raw_hosts)
+        if any(not h for h in normalized_hosts):
+            raise ValueError(
+                f"Rule {rule_label}: 'url_hosts' entries must be non-empty host patterns."
+            )
+        url_hosts = normalized_hosts
 
     modes: frozenset[str] = frozenset()
     if "modes" in raw:
@@ -558,6 +638,7 @@ def _compile_rule(raw: Any, index: int) -> _CompiledRule:
         tools=tools,
         risks=risks,
         paths=paths,
+        url_hosts=url_hosts,
         command_regex=command_regex,
         modes=modes,
     )

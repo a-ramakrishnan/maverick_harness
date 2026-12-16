@@ -91,7 +91,10 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
             f"[dim]Risk:[/dim] {rich_escape(eval_res.risk_class.value)} · "
             f"[dim]why:[/dim] {rich_escape(why_label)}\n"
         )
-        details = "\n".join(f"  {k}: {str(v)[:160]}" for k, v in args.items())
+        details = "\n".join(
+            f"  {k}: {str(v)[:300] if k in {'url', 'query'} else str(v)[:160]}"
+            for k, v in args.items()
+        )
         reason_line = (
             f"[bold red]{rich_escape(eval_res.reason)}[/bold red]\n"
             if is_once_only
@@ -116,7 +119,10 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
                     "[dim]Once-only policy prompt: approved once only (session mode and always-allow list unchanged).[/dim]"
                 )
                 return True
-            if tool_name not in BUILTIN_TOOL_NAMES:
+            if (
+                tool_name in {"web_fetch", "web_search"}
+                or tool_name not in BUILTIN_TOOL_NAMES
+            ):
                 policy.allowed_tools.add(tool_name)
                 console.print(
                     f"[dim]Always allowing '{tool_name}' for the rest of this session.[/dim]"

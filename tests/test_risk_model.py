@@ -144,7 +144,7 @@ def test_completeness_guard_all_builtin_tools_classified(
     assert frozenset(BUILTIN_TOOL_RISK.keys()) == BUILTIN_TOOL_NAMES
 
     for name in discovered_ro:
-        assert BUILTIN_TOOL_RISK[name] is RiskClass.READ
+        assert BUILTIN_TOOL_RISK[name] in {RiskClass.READ, RiskClass.EGRESS}
 
 
 def test_legacy_tool_name_sets_match_exact_members() -> None:

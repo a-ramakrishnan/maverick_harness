@@ -8,6 +8,12 @@ from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.files import make_file_tools
 from maverick_harness.tools.recall import make_recall_tool
 from maverick_harness.tools.shell import make_bash_tool
+from maverick_harness.tools.web import (
+    DownloadFn,
+    SearchFn,
+    make_web_fetch_tool,
+    make_web_search_tool,
+)
 
 
 def get_tools(
@@ -17,6 +23,8 @@ def get_tools(
     container_mode: bool = False,
     store: OutputStore | None = None,
     workspace_root: Path | None = None,
+    web_download_fn: DownloadFn | None = None,
+    web_search_fn: SearchFn | None = None,
 ) -> list[Callable]:
     """Return the tool functions to expose to an agent."""
     effective_root: Path | None = (
@@ -31,7 +39,11 @@ def get_tools(
     read_only_tools: list[Callable] = [
         *ro_file_tools,
         make_load_skill_tool(effective_root),
+        make_web_fetch_tool(store=store, download_fn=web_download_fn),
     ]
+    search_tool = make_web_search_tool(search_fn=web_search_fn)
+    if search_tool is not None:
+        read_only_tools.append(search_tool)
     if store is not None:
         read_only_tools.append(make_recall_tool(store))
 

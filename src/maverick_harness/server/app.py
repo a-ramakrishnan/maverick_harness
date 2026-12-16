@@ -1897,7 +1897,9 @@ def create_app(
                 if tool in {"write_file", "edit_file"}:
                     if policy.mode == "supervised":
                         policy.mode = "auto_edits"
-                elif tool and tool not in BUILTIN_TOOL_NAMES:
+                elif tool in {"web_fetch", "web_search"} or (
+                    tool and tool not in BUILTIN_TOOL_NAMES
+                ):
                     policy.allowed_tools.add(tool)
                 else:
                     policy.mode = "full_access"

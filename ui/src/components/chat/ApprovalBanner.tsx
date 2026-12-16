@@ -15,6 +15,8 @@ const BUILTIN_TOOL_NAMES = new Set([
   "edit_file",
   "run_bash",
   "delegate_task",
+  "web_fetch",
+  "web_search",
 ]);
 
 function riskTone(risk?: RiskClass): "info" | "warning" | "danger" | "neutral" {
@@ -66,13 +68,22 @@ export function ApprovalBanner({
 }) {
   const isOnceOnly = Boolean(approval.once_only || approval.hard_floor);
   const isEditTool = approval.tool_name === "write_file" || approval.tool_name === "edit_file";
-  const isMcpTool = !BUILTIN_TOOL_NAMES.has(approval.tool_name);
+  const isPerToolAllow =
+    approval.tool_name === "web_fetch" ||
+    approval.tool_name === "web_search" ||
+    !BUILTIN_TOOL_NAMES.has(approval.tool_name);
   const allowSessionLabel = isEditTool
     ? "Allow edits for this session"
-    : isMcpTool
+    : isPerToolAllow
       ? `Allow ${approval.tool_name} for this session`
       : "Allow everything for this session";
   const whyLabel = formatWhyLabel(approval.policy_source, permissionMode);
+  const webTarget =
+    approval.tool_name === "web_fetch" && typeof approval.args["url"] === "string"
+      ? { label: "URL", value: approval.args["url"] }
+      : approval.tool_name === "web_search" && typeof approval.args["query"] === "string"
+        ? { label: "Query", value: approval.args["query"] }
+        : null;
 
   return (
     <section
@@ -95,6 +106,12 @@ export function ApprovalBanner({
         )}
         {whyLabel && <span className="text-[11px] text-muted-foreground">why: {whyLabel}</span>}
       </div>
+      {webTarget && (
+        <div className="mt-2 flex items-baseline gap-1.5 rounded-md border border-border bg-background/80 px-3 py-1.5 text-xs">
+          <span className="shrink-0 font-medium text-muted-foreground">{webTarget.label}:</span>
+          <span className="min-w-0 break-all font-mono text-foreground">{webTarget.value}</span>
+        </div>
+      )}
       <pre className="mt-2 max-h-32 overflow-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11.5px] leading-relaxed">
         {JSON.stringify(approval.args, null, 2)}
       </pre>

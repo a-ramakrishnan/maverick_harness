@@ -225,6 +225,10 @@ def _tool_title(tool_name: str, args: dict[str, Any]) -> str:
         return f"run_bash: {cmd[:60]}"
     if tool_name in {"glob_files", "grep_search"} and args.get("pattern"):
         return f"{tool_name} {args['pattern']}"
+    if tool_name == "web_fetch" and args.get("url"):
+        return f"web_fetch {str(args['url'])[:120]}"
+    if tool_name == "web_search" and args.get("query"):
+        return f'web_search "{str(args["query"])[:80]}"'
     return tool_name
 
 
