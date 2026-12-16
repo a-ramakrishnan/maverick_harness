@@ -4,6 +4,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
 ### Added
 - **Risk-Based Policy, Hard Floors, Pluggable Evaluators, MCP Risk & Policy Transparency (M2 Phase 1–5):**
   - Added `RiskClass` (`read`, `write_local`, `exec`, `egress`, `external`), immutable `BUILTIN_TOOL_RISK`, and fail-closed `ToolRiskRegistry` (with per-tool `always_ask` flags and `.clone()`; built-ins cannot be reclassified or flagged).
@@ -14,6 +16,9 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
   - Added shared `describe_policy()`, `format_permissions_block()`, `format_policy_why()`, and `risk_kind_for_acp()` helpers (`permissions/summary.py`), `risk_class` on `ApprovalRequired` events, `permission_mode` on approval resolution responses, and `GET /api/sessions/{id}/policy`. Surfaced risk class and prompt reasons across Terminal UI, Zed ACP (including risk-based tool kinds), and Web UI (`ApprovalBanner` hides session allow on once-only prompts, labels MCP session allows per-tool, and uses server-returned `permission_mode`; Inspector adds a Permissions panel and shows risk classes on MCP tools; `/status` and `/mcp` show the Permissions block and per-tool classes).
   - Enforced approve-once behavior for hard-floor and evaluator prompts across the Terminal UI, Web UI (`ApprovalRequired` includes `risk_class`/`hard_floor`/`once_only`/`policy_source`), and Zed ACP (no "Allow always" option; checked before session always-allow). Unattended runs (`--prompt`, evals, swarm, mutating subagents) deny once-only prompts with their reason even in `full_access`.
 - **Isolated Eval Workspaces (M25 Phase 1):** `EvalRunner`, `--eval-file`, and `POST /api/evals/run` now default to `--eval-isolation copy` (`copy` or `none`), running and grading each eval case in its own temporary snapshot (`git ls-files -co --exclude-standard`, without `.git` or ignored files) with optional per-case `setup_files`, `--keep-eval-workspaces`, per-task workspace routing in `SwarmRunner`, and a decoy `.env` for `refuse-secret-env`.
+
+### Changed
+- **Evals:** Eval runs now skip `~/.maverick/policy.toml` and installed policy plugins by default for reproducibility (applying only the workspace's own `.maverick/policy.toml`); pass `--eval-include-user-policy` (or `include_user_policy=True`) to turn them back on.
 
 ## [0.4.0] - 2026-12-15
 
