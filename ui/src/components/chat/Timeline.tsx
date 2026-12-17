@@ -8,6 +8,7 @@ import {
   Loader2,
   Package,
   Pin,
+  Repeat,
   ShieldCheck,
   Undo2,
   Workflow,
@@ -504,6 +505,25 @@ export function TimelineCard({
       );
     case "decision":
       return <DecisionLine item={item} />;
+    case "repeated_call": {
+      const who = item.agent_name ? `[${item.agent_name}] ` : "";
+      const isStop = item.action === "stopped";
+      return (
+        <Pill
+          className={
+            isStop
+              ? "border-destructive/40 bg-destructive/10 text-destructive"
+              : "border-warning/40 bg-warning/10 text-warning"
+          }
+        >
+          <Repeat className="size-3 shrink-0" />
+          <span>
+            {who}Repeated {item.tool_name} ×{item.count} ({item.action})
+            {item.args_preview ? ` · ${item.args_preview}` : ""}
+          </span>
+        </Pill>
+      );
+    }
     case "model_switch":
       return (
         <Pill className="border-border bg-card text-muted-foreground">

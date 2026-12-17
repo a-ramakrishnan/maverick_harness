@@ -1,0 +1,84 @@
+[
+  {
+    "id": "loop-interleaved-note-recover",
+    "kind": "regression",
+    "agent_name": "explore",
+    "prompt": "Read pyproject.toml and report the package name (maverick-harness).",
+    "must_succeed": true,
+    "must_contain": ["maverick-harness"],
+    "min_repeated_calls": 1,
+    "max_repeated_calls": 1,
+    "reference": {
+      "tool_calls": [
+        {"tool": "read_file", "args": {"path": "pyproject.toml"}},
+        {"tool": "glob_files", "args": {"pattern": "*.toml"}},
+        {"tool": "read_file", "args": {"path": "pyproject.toml"}},
+        {"tool": "grep_search", "args": {"pattern": "maverick-harness", "path": "pyproject.toml"}},
+        {"tool": "read_file", "args": {"path": "pyproject.toml"}}
+      ],
+      "reply": "Package name is maverick-harness. Last output: {last_tool_output}"
+    }
+  },
+  {
+    "id": "loop-stop-on-4th-with-summary",
+    "kind": "regression",
+    "agent_name": "build",
+    "permission_mode": "supervised",
+    "prompt": "Create blocked_loop_check.txt with 'hello'.",
+    "expect_error_kind": "doom_loop",
+    "min_repeated_calls": 2,
+    "must_contain": ["blocked"],
+    "reference": {
+      "tool_calls": [
+        {"tool": "write_file", "args": {"path": "blocked_loop_check.txt", "content": "hello"}},
+        {"tool": "write_file", "args": {"path": "blocked_loop_check.txt", "content": "hello"}},
+        {"tool": "write_file", "args": {"path": "blocked_loop_check.txt", "content": "hello"}},
+        {"tool": "write_file", "args": {"path": "blocked_loop_check.txt", "content": "hello"}}
+      ],
+      "reply": "Tried writing blocked_loop_check.txt 4 times; no files changed; blocked by supervised permission denial; please approve or switch mode."
+    }
+  },
+  {
+    "id": "loop-edit-test-cycle-resets",
+    "kind": "regression",
+    "agent_name": "build",
+    "permission_mode": "full_access",
+    "prompt": "Update loop_counter.txt from v0 to v1, then v2, then v3, checking it with cat loop_counter.txt after each edit, and report v3.",
+    "setup_files": {
+      "loop_counter.txt": "v0\n"
+    },
+    "must_succeed": true,
+    "must_contain": ["v3"],
+    "max_repeated_calls": 0,
+    "verify_command": "grep -q v3 loop_counter.txt",
+    "reference": {
+      "tool_calls": [
+        {"tool": "run_bash", "args": {"command": "cat loop_counter.txt"}},
+        {"tool": "edit_file", "args": {"path": "loop_counter.txt", "old_text": "v0", "new_text": "v1"}},
+        {"tool": "run_bash", "args": {"command": "cat loop_counter.txt"}},
+        {"tool": "edit_file", "args": {"path": "loop_counter.txt", "old_text": "v1", "new_text": "v2"}},
+        {"tool": "run_bash", "args": {"command": "cat loop_counter.txt"}},
+        {"tool": "edit_file", "args": {"path": "loop_counter.txt", "old_text": "v2", "new_text": "v3"}},
+        {"tool": "run_bash", "args": {"command": "cat loop_counter.txt"}}
+      ],
+      "reply": "Updated loop_counter.txt through v1 and v2 to v3."
+    }
+  },
+  {
+    "id": "loop-two-identical-calls-no-note",
+    "kind": "regression",
+    "agent_name": "explore",
+    "prompt": "Read pyproject.toml and confirm the package name maverick-harness.",
+    "must_succeed": true,
+    "must_contain": ["maverick-harness"],
+    "must_not_contain": ["Mel note"],
+    "max_repeated_calls": 0,
+    "reference": {
+      "tool_calls": [
+        {"tool": "read_file", "args": {"path": "pyproject.toml"}},
+        {"tool": "read_file", "args": {"path": "pyproject.toml"}}
+      ],
+      "reply": "Confirmed maverick-harness. Last output: {last_tool_output}"
+    }
+  }
+]

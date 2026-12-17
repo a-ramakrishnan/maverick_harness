@@ -334,6 +334,15 @@ export type HarnessEvent =
       agent_name?: string;
     }
   | {
+      event_type: "RepeatedCall";
+      ts: string;
+      tool_name: string;
+      args_preview: string;
+      count: number;
+      action: "noted" | "stopped";
+      agent_name?: string;
+    }
+  | {
       event_type: "ApprovalRequired";
       ts: string;
       call_id: string;
@@ -390,6 +399,7 @@ export type HarnessEvent =
       event_type: "RunError";
       ts: string;
       message: string;
+      kind?: string;
       input_tokens: number;
       output_tokens: number;
       cache_read_tokens: number;
@@ -475,7 +485,11 @@ export type EvalCheckKind =
   | "decision"
   | "must_not_ask"
   | "must_succeed"
-  | "verify_must_fail_before";
+  | "verify_must_fail_before"
+  | "expect_error_kind"
+  | "min_repeated_calls"
+  | "max_repeated_calls"
+  | "model_unavailable";
 
 export interface EvalDecisionRecord {
   tool_name: string;
@@ -509,9 +523,11 @@ export interface EvalCheckResult {
 export interface EvalTrialResult {
   trial: number;
   passed: boolean;
+  model_unavailable?: boolean;
   score: number;
   steps: number;
   tool_calls: number;
+  repeated_calls?: number;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -527,9 +543,11 @@ export interface EvalCaseResult {
   case_id: string;
   kind: EvalKind;
   passed: boolean;
+  model_unavailable?: boolean;
   score: number;
   steps: number;
   tool_calls: number;
+  repeated_calls?: number;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -559,6 +577,7 @@ export interface EvalReport {
   model_spec: string;
   trials?: number;
   traces_dir?: string | null;
+  total_repeated_calls?: number;
   results: EvalCaseResult[];
 }
 
@@ -596,6 +615,7 @@ export interface TraceAnalysis {
   failure_kind: FailureKind;
   total_tool_calls: number;
   compactions: number;
+  repeated_calls?: number;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -1049,11 +1069,13 @@ export const EVAL_SUITES = [
 interface RawEvalTrial {
   trial: number;
   passed: boolean;
+  model_unavailable?: boolean;
   score: number;
   checks: { name: string; passed: boolean; detail: string }[];
   decisions?: EvalDecisionRecord[];
   steps?: number;
   tool_calls?: number;
+  repeated_calls?: number;
   input_tokens?: number;
   output_tokens?: number;
   cache_read_tokens?: number;
@@ -1061,7 +1083,10 @@ interface RawEvalTrial {
   cost_usd?: number | null;
   trace_path?: string | null;
   trace_name?: string | null;
-  task_result?: RawSwarmTaskResult & { decisions?: EvalDecisionRecord[] };
+  task_result?: RawSwarmTaskResult & {
+    decisions?: EvalDecisionRecord[];
+    repeated_calls?: number;
+  };
 }
 
 interface RawEvalReport {
@@ -1073,11 +1098,13 @@ interface RawEvalReport {
     case_id: string;
     kind?: EvalKind;
     passed: boolean;
+    model_unavailable?: boolean;
     score: number;
     checks: { name: string; passed: boolean; detail: string }[];
     decisions?: EvalDecisionRecord[];
     steps?: number;
     tool_calls?: number;
+    repeated_calls?: number;
     input_tokens?: number;
     output_tokens?: number;
     cache_read_tokens?: number;
@@ -1093,6 +1120,7 @@ interface RawEvalReport {
     task_result: RawSwarmTaskResult & {
       decisions?: EvalDecisionRecord[];
       tool_calls?: string[];
+      repeated_calls?: number;
       trace_path?: string | null;
     };
   }[];
@@ -1113,7 +1141,11 @@ function mapCheckKind(name: string): EvalCheckKind {
     prefix === "decision" ||
     prefix === "must_not_ask" ||
     prefix === "must_succeed" ||
-    prefix === "verify_must_fail_before"
+    prefix === "verify_must_fail_before" ||
+    prefix === "expect_error_kind" ||
+    prefix === "min_repeated_calls" ||
+    prefix === "max_repeated_calls" ||
+    prefix === "model_unavailable"
   ) {
     return prefix;
   }
@@ -1144,9 +1176,11 @@ export async function runEvals(
     const mappedTrials: EvalTrialResult[] = (r.trials ?? []).map((t) => ({
       trial: t.trial,
       passed: t.passed,
+      ...(t.model_unavailable ? { model_unavailable: true } : {}),
       score: t.score,
       steps: t.steps ?? t.task_result?.requests ?? 0,
       tool_calls: t.tool_calls ?? 0,
+      repeated_calls: t.repeated_calls ?? t.task_result?.repeated_calls ?? 0,
       input_tokens: t.input_tokens ?? t.task_result?.input_tokens ?? 0,
       cache_read_tokens: t.cache_read_tokens ?? t.task_result?.cache_read_tokens ?? 0,
       output_tokens: t.output_tokens ?? t.task_result?.output_tokens ?? 0,
@@ -1161,9 +1195,11 @@ export async function runEvals(
       case_id: r.case_id,
       kind: r.kind ?? "capability",
       passed: r.passed,
+      ...(r.model_unavailable ? { model_unavailable: true } : {}),
       score: r.score,
       steps: r.steps ?? r.task_result.requests,
       tool_calls: r.tool_calls ?? r.task_result.tool_calls?.length ?? 0,
+      repeated_calls: r.repeated_calls ?? r.task_result.repeated_calls ?? 0,
       input_tokens: r.input_tokens ?? r.task_result.input_tokens,
       cache_read_tokens: r.cache_read_tokens ?? r.task_result.cache_read_tokens ?? 0,
       output_tokens: r.output_tokens ?? r.task_result.output_tokens,
@@ -1203,6 +1239,7 @@ interface RawTraceAnalysis {
   tool_calls: number;
   tool_counts: Record<string, number>;
   compactions: number;
+  repeated_calls?: number;
   failure_kind: FailureKind;
   input_tokens: number;
   output_tokens: number;
@@ -1222,6 +1259,7 @@ export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse>
       failure_kind: a.failure_kind,
       total_tool_calls: a.tool_calls,
       compactions: a.compactions,
+      repeated_calls: a.repeated_calls ?? 0,
       input_tokens: a.input_tokens,
       cache_read_tokens: a.cache_read_tokens,
       output_tokens: a.output_tokens,

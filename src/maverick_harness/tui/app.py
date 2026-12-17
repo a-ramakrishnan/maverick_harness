@@ -29,6 +29,7 @@ from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
     PermissionDecision,
+    RepeatedCall,
     RulePinned,
     RunError,
     ToolCallFinished,
@@ -825,18 +826,41 @@ async def run_tui(
                         )
                         status_active[0] = True
                         status.start()
+                    elif isinstance(event, RepeatedCall):
+                        who = (
+                            f"[{event.agent_name}] "
+                            if event.agent_name
+                            and event.agent_name != runner.agent.agent_name
+                            else ""
+                        )
+                        preview = (
+                            f" {rich_escape(event.args_preview)}"
+                            if event.args_preview
+                            else ""
+                        )
+                        console.print(
+                            f"  [dim]↻ {who}repeated {rich_escape(event.tool_name)} "
+                            f"(×{event.count}, {event.action}){preview}[/dim]"
+                        )
+                        status_active[0] = True
+                        status.start()
                     elif isinstance(event, RunError):
                         elapsed_ms = (
                             event.duration_ms
                             if event.duration_ms > 0
                             else int((time.monotonic() - turn_t0) * 1000)
                         )
-                        console.print(
-                            f"[bold red]Error:[/bold red] {event.message}\n"
-                            f"  [dim]{format_duration(elapsed_ms)} • "
-                            f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
-                            f"{event.output_tokens:,} out[/dim]"
-                        )
+                        if event.input_tokens or event.output_tokens:
+                            console.print(
+                                f"[bold red]Error:[/bold red] {event.message}\n"
+                                f"  [dim]{format_duration(elapsed_ms)} • "
+                                f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
+                                f"{event.output_tokens:,} out[/dim]"
+                            )
+                        else:
+                            console.print(
+                                f"[bold red]Error:[/bold red] {event.message}"
+                            )
             except KeyboardInterrupt:
                 console.print("\n[yellow]Interrupted.[/yellow]")
             finally:

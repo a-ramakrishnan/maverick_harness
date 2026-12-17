@@ -105,6 +105,16 @@ class PermissionDecision(BaseModel):
     agent_name: str = ""
 
 
+class RepeatedCall(BaseModel):
+    """Emitted when Mel detects a repeated identical tool call (M4)."""
+
+    tool_name: str
+    args_preview: str = ""
+    count: int
+    action: Literal["noted", "stopped"]
+    agent_name: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -121,6 +131,7 @@ HarnessEvent = (
     | ToolCallStarted
     | ToolCallFinished
     | PermissionDecision
+    | RepeatedCall
     | AssistantTextDelta
     | AssistantReply
     | ContextCompacted

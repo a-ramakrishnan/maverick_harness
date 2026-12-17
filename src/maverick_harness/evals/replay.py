@@ -36,13 +36,33 @@ _UNREACHABLE_ERROR_MARKERS: tuple[str, ...] = (
     "temporary failure in name resolution",
     "not allowed for http",
     "not allowed by policy",
+    "requires more system memory",
+    "not enough memory",
+    "out of memory",
+    "unable to load",
+    "failed to load model",
+    "error loading model",
+    "llama runner process has terminated",
+    "model not found",
 )
 
 
 def is_model_unreachable_error(message: str) -> bool:
-    """Return True when a RunError indicates the model endpoint was never reached."""
+    """Return True when a RunError indicates the model could not be reached or loaded."""
     lower = message.lower()
     if any(marker in lower for marker in _UNREACHABLE_ERROR_MARKERS):
+        return True
+    if "model requires" in lower and "available" in lower:
+        return True
+    if (
+        "requires" in lower
+        and ("gib" in lower or "mib" in lower)
+        and "available" in lower
+    ):
+        return True
+    if "model '" in lower and "' not found" in lower:
+        return True
+    if 'model "' in lower and '" not found' in lower:
         return True
     return "port " in lower and "not allowed" in lower
 
@@ -71,6 +91,7 @@ class TraceAnalysis(BaseModel):
     tool_counts: dict[str, int] = Field(default_factory=dict)
     compactions: int = 0
     subagent_compactions: int = 0
+    repeated_calls: int = 0
     compaction_stages: dict[str, int] = Field(default_factory=dict)
     compaction_summaries: list[str] = Field(default_factory=list)
     requests_between_compactions: list[int] = Field(default_factory=list)
@@ -96,6 +117,24 @@ def load_trace(path: Path) -> list[dict[str, Any]]:
     ]
 
 
+def _map_run_error_kind(kind: str) -> str | None:
+    """Map RunError.kind (M4+) to TraceAnalysis.failure_kind, or None to fall back to text."""
+    k = kind.strip().lower()
+    if not k:
+        return None
+    mapping = {
+        "doom_loop": "doom_loop",
+        "max_steps": "max_steps_exceeded",
+        "max_steps_exceeded": "max_steps_exceeded",
+        "refusal": "policy_refusal",
+        "policy_refusal": "policy_refusal",
+        "max_tokens": "max_tokens",
+        "model_unreachable": "model_unreachable",
+        "runtime_error": "runtime_error",
+    }
+    return mapping.get(k)
+
+
 def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     """Summarize prompt, tool usage, compactions, tokens, and failure kind for a trace."""
     prompt = ""
@@ -103,8 +142,10 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     tool_counts: Counter[str] = Counter()
     compaction_stages: Counter[str] = Counter()
     errors: list[str] = []
+    error_kinds: list[str] = []
     compactions = 0
     subagent_compactions = 0
+    repeated_calls = 0
     compaction_request_points: list[int] = []
     compaction_summaries: list[str] = []
     estimate_ratios: list[float] = []
@@ -125,6 +166,8 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
                 agent_name = str(ev.get("agent_name", ""))
         elif et == "ToolCallStarted":
             tool_counts[str(ev.get("tool_name", "unknown"))] += 1
+        elif et == "RepeatedCall":
+            repeated_calls += 1
         elif et == "ContextCompacted":
             ev_agent = str(ev.get("agent_name", "") or "")
             is_subagent = bool(ev_agent and agent_name and ev_agent != agent_name)
@@ -151,6 +194,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
             turn_reqs = max(turn_reqs, int(ev.get("requests", 0) or 0))
             if et == "RunError":
                 errors.append(str(ev.get("message", "")))
+                error_kinds.append(str(ev.get("kind", "") or ""))
             elif et == "AssistantReply":
                 final_reply = str(ev.get("text", ""))
 
@@ -166,7 +210,8 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     cache_read_ratio = round(total_cache / total_in, 4) if total_in > 0 else 0.0
 
     if errors:
-        raw_kind = classify_error_message(errors[-1])
+        mapped = _map_run_error_kind(error_kinds[-1]) if error_kinds else None
+        raw_kind = mapped if mapped is not None else classify_error_message(errors[-1])
         if raw_kind == "model_unreachable" and sum(tool_counts.values()) > 0:
             failure_kind = "runtime_error"
         else:
@@ -184,6 +229,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         tool_counts=dict(tool_counts),
         compactions=compactions,
         subagent_compactions=subagent_compactions,
+        repeated_calls=repeated_calls,
         compaction_stages=dict(compaction_stages),
         compaction_summaries=compaction_summaries,
         requests_between_compactions=requests_between_compactions,

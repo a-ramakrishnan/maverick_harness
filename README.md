@@ -220,7 +220,7 @@ Notes:
     - `must_not_ask` — list of tools that must never receive an ask outcome (`denied_unattended`, `approved_once`, `approved_session`, or `rejected`).
   - **Adding a permission pair:** Add two `kind: "regression"` cases to `tasks/permission_evals.json` (one where Mel must ask/deny and one where a similar safe call must be allowed with `must_not_ask`), plus a `reference` for each.
   - **Per-case metrics, trials (`--eval-trials N`), and `pass@k` / `pass^k`:**
-    - Every eval result records `steps`, `tool_calls`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `duration_seconds`, and `cost_usd` (estimated from Mel's built-in cloud price table; shown as `–` for local Ollama/LM Studio or unknown models), plus suite totals for time, tools, tokens, and cost in both the CLI scorecard and the Web UI **Evals** tab.
+    - Every eval result records `steps`, `tool_calls`, `repeated_calls`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `duration_seconds`, and `cost_usd` (estimated from Mel's built-in cloud price table; shown as `–` for local Ollama/LM Studio or unknown models), plus suite totals for time, tools, repeats, tokens, and cost in both the CLI scorecard and the Web UI **Evals** tab (including a **Repeats** column).
     - Pass `--eval-trials N` (or `trials` in `POST /api/evals/run` and the Web UI; default `1`, maximum `20`) to run each case `N` times — each trial gets its own fresh workspace copy in `copy` isolation mode:
       - **`pass@k`**: at least one of the `k` runs passed (capability upper bound);
       - **`pass^k`**: all `k` runs passed (consistency / reliability — a case counts as passing only when `pass^k` holds, and a `regression` case is marked `REGRESSION BROKEN` if any trial fails).
@@ -245,6 +245,11 @@ Notes:
   ```bash
   mel --eval-file tasks/mcp_evals.json --mcp-config tasks/mcp_eval_servers.json
   ```
+- **Smarter Loop Detection:** Within a turn (and independently per delegated subagent), Mel counts identical `(tool, args)` calls even when other calls occur in between:
+  - **Workspace-change safeguard:** Counts for other calls reset after any successful workspace modification (`write_file`, `edit_file`, or a `run_bash` command that changes workspace files), so normal edit → test → edit → test cycles are never flagged; failed writes/edits/commands never reset counts.
+  - **3rd identical call:** Mel appends a one-time note to that tool result (`[Mel note: you've made this exact call 3 times ...]`) without mutating earlier messages (preserving prompt caching) and emits a `RepeatedCall` event.
+  - **4th identical call:** Mel stops the loop, makes one final request with `tool_choice="none"` (keeping tool definitions intact for providers like Anthropic while blocking calls) asking for a short summary (what was tried, what's done, what's blocking, what it needs from you), keeps that summary in the conversation, and ends the turn with `RunError(kind="doom_loop")`. Delegated subagents return their summary marked as stopped by a doom loop.
+  - `RepeatedCall` events are displayed in the terminal UI, Web UI timeline, Zed ACP, and secret-redacted JSONL traces. Offline regression fixture suite: `tests/fixtures/loop_evals.json`.
 - **Traces:** Redacted JSONL traces are saved to `~/.maverick/traces/` by default (mode `0600`; disable with `--no-trace`). Inspect the latest run with `maverick-harness replay --last` (or add `--show-summaries` / `--diff-summaries`).
 
 ### 5. MCP servers

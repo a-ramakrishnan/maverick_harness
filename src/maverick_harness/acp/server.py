@@ -41,6 +41,7 @@ from maverick_harness.harness.events import (
     AssistantReply,
     AssistantTextDelta,
     ContextCompacted,
+    RepeatedCall,
     RulePinned,
     RunError,
     ToolCallFinished,
@@ -307,12 +308,12 @@ def _stop_reason_for_error(message: str, kind: str = "") -> s.StopReason | None:
     """Map known non-fatal stop reasons, or return None for runtime/API errors (JSON-RPC error)."""
     if kind == "refusal":
         return "refusal"
-    if kind == "max_steps":
+    if kind in {"max_steps", "doom_loop"}:
         return "max_turn_requests"
     if kind == "max_tokens":
         return "max_tokens"
     lower = message.lower()
-    if "max step limit" in lower:
+    if "max step limit" in lower or "doom-loop" in lower or "doom loop" in lower:
         return "max_turn_requests"
     if "context cannot be reduced" in lower or "max_tokens" in lower:
         return "max_tokens"
@@ -1202,6 +1203,7 @@ class MelAcpAgent:
                 ):
                     sess.tracer.log_event(event)
                 if isinstance(event, ToolCallStarted):
+                    streamed = False
                     call_counter += 1
                     call_id = (
                         event.tool_call_id or f"{sess.session_id}-tc-{call_counter}"
@@ -1294,6 +1296,20 @@ class MelAcpAgent:
                             description="; ".join(event.rules),
                         ),
                     )
+                elif isinstance(event, RepeatedCall):
+                    who = f"[{event.agent_name}] " if event.agent_name else ""
+                    preview = f" {event.args_preview}" if event.args_preview else ""
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning",
+                            title="Repeated tool call",
+                            description=(
+                                f"{who}{event.tool_name} repeated ×{event.count} "
+                                f"({event.action}){preview}"
+                            ),
+                        ),
+                    )
                 elif isinstance(event, AssistantTextDelta):
                     if event.text:
                         streamed = True
@@ -1312,12 +1328,13 @@ class MelAcpAgent:
                                 content=s.TextContentBlock(type="text", text=event.text)
                             ),
                         )
-                    usage = s.Usage(
-                        total_tokens=event.input_tokens + event.output_tokens,
-                        input_tokens=event.input_tokens,
-                        output_tokens=event.output_tokens,
-                        cached_read_tokens=event.cache_read_tokens,
-                    )
+                    if event.input_tokens or event.output_tokens or usage is None:
+                        usage = s.Usage(
+                            total_tokens=event.input_tokens + event.output_tokens,
+                            input_tokens=event.input_tokens,
+                            output_tokens=event.output_tokens,
+                            cached_read_tokens=event.cache_read_tokens,
+                        )
                     stop_reason = "end_turn"
                 elif isinstance(event, RunError):
                     await self._send_update(
@@ -1328,12 +1345,13 @@ class MelAcpAgent:
                             description=event.message,
                         ),
                     )
-                    usage = s.Usage(
-                        total_tokens=event.input_tokens + event.output_tokens,
-                        input_tokens=event.input_tokens,
-                        output_tokens=event.output_tokens,
-                        cached_read_tokens=event.cache_read_tokens,
-                    )
+                    if event.input_tokens or event.output_tokens or usage is None:
+                        usage = s.Usage(
+                            total_tokens=event.input_tokens + event.output_tokens,
+                            input_tokens=event.input_tokens,
+                            output_tokens=event.output_tokens,
+                            cached_read_tokens=event.cache_read_tokens,
+                        )
                     mapped_reason = _stop_reason_for_error(event.message, event.kind)
                     if mapped_reason is None:
                         raise acp.RequestError.internal_error(

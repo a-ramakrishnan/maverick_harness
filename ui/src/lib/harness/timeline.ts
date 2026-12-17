@@ -91,6 +91,16 @@ export type TimelineItem =
       decided_by: PermissionDecider;
       agent_name?: string;
     }
+  | {
+      kind: "repeated_call";
+      id: string;
+      ts: string;
+      tool_name: string;
+      args_preview: string;
+      count: number;
+      action: "noted" | "stopped";
+      agent_name?: string;
+    }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
   | {
@@ -225,7 +235,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           kind: "error",
           id,
           ts: ev.ts,
-          failure: classifyFailure(ev.message),
+          failure: classifyFailure(ev.message, ev.kind),
           message: ev.message,
           ...(ev.input_tokens > 0 ? { input_tokens: ev.input_tokens } : {}),
           ...(ev.output_tokens > 0 ? { output_tokens: ev.output_tokens } : {}),
@@ -258,6 +268,18 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           source: ev.source,
           reason: ev.reason,
           decided_by: ev.decided_by,
+          ...(ev.agent_name ? { agent_name: ev.agent_name } : {}),
+        });
+        break;
+      case "RepeatedCall":
+        items.push({
+          kind: "repeated_call",
+          id,
+          ts: ev.ts,
+          tool_name: ev.tool_name,
+          args_preview: ev.args_preview,
+          count: ev.count,
+          action: ev.action,
           ...(ev.agent_name ? { agent_name: ev.agent_name } : {}),
         });
         break;
