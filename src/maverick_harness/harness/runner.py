@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -44,6 +45,8 @@ from maverick_harness.context.compaction import (
     extract_pins_from_text,
     format_trace_summary,
     maybe_compact_with_report,
+    redact_secrets,
+    redact_structure,
     shorten_tool_outputs,
 )
 from maverick_harness.context.transcript import TextItem
@@ -53,16 +56,43 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     HarnessEvent,
     PermissionDecision,
+    RepeatedCall,
     RulePinned,
     RunError,
     ToolCallFinished,
     ToolCallStarted,
     TurnStarted,
 )
+from maverick_harness.harness.loop_tracker import (
+    RepeatDecision,
+    RepeatTracker,
+    is_tool_error_result,
+    workspace_snapshot,
+)
 from maverick_harness.permissions.gate import ACTIVE_DECISION_CONTEXT
 from maverick_harness.tools.web import parse_web_fetch_trace_summary
 
-MAX_IDENTICAL_TOOL_CALLS = 3
+_DOOM_LOOP_SUMMARY_PROMPT = (
+    "You were stopped because you repeated the same tool call with identical "
+    "arguments too many times. Tools are now disabled. In about 5 short lines, "
+    "summarize: (1) what you tried, (2) what is already done, (3) what is "
+    "blocking you, and (4) what you need from the user to proceed."
+)
+_ARGS_PREVIEW_MAX_CHARS = 160
+
+
+def _format_args_preview(args_json: str, args_dict: dict[str, Any] | None) -> str:
+    if args_dict is not None:
+        safe = redact_structure(args_dict)
+        try:
+            text = json.dumps(safe, sort_keys=True, ensure_ascii=False)
+        except TypeError:
+            text = redact_secrets(str(safe))
+    else:
+        text = redact_secrets(args_json)
+    if len(text) > _ARGS_PREVIEW_MAX_CHARS:
+        return text[: _ARGS_PREVIEW_MAX_CHARS - 3] + "..."
+    return text
 
 
 def _can_stream(model: Any) -> bool:
@@ -152,6 +182,22 @@ class _ContextLimitExceeded(Exception):
             f"Context cannot be reduced below the limit "
             f"({tokens_after:,} > {hard_limit:,} tokens). "
             "Try /reset or switching to a larger-context model."
+        )
+
+
+class _DoomLoopDetected(Exception):
+    """Internal signal raised by the history processor when repeat threshold hits stop."""
+
+    def __init__(
+        self,
+        decision: RepeatDecision,
+        messages: list[ModelMessage],
+    ) -> None:
+        self.decision = decision
+        self.messages = list(messages)
+        super().__init__(
+            f"Doom-loop detected: '{decision.tool_name}' was called "
+            f"{decision.count} times with identical arguments."
         )
 
 
@@ -303,13 +349,17 @@ class HarnessRunner:
             limits = UsageLimits(request_limit=self.agent.max_steps)
             run_usage = RunUsage()
             prev_cumulative_input = 0
-            recent_calls: list[tuple[str, str]] = []
+            repeat_tracker = RepeatTracker()
             pending_compactions: list[ContextCompacted] = []
+            pending_repeated_calls: list[RepeatedCall] = []
+            bash_pre_snapshots: dict[str, str | None] = {}
+            bash_workspace_changed: dict[str, bool | None] = {}
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
             self.agent.summarizer_usage[:] = [0, 0, 0, 0]
             self.agent.subagent_compactions.clear()
             self.agent.pending_decisions.clear()
             self.agent.subagent_decisions.clear()
+            self.agent.subagent_repeated_calls.clear()
             self.agent.late_tool_results.clear()
 
             def _drain_decisions() -> list[PermissionDecision]:
@@ -326,6 +376,14 @@ class HarnessRunner:
                         self.decision_counts.get(dec.outcome, 0) + 1
                     )
                     drained.append(dec)
+                return drained
+
+            def _drain_repeated_calls() -> list[RepeatedCall]:
+                drained: list[RepeatedCall] = []
+                while pending_repeated_calls:
+                    drained.append(pending_repeated_calls.pop(0))
+                while self.agent.subagent_repeated_calls:
+                    drained.append(self.agent.subagent_repeated_calls.pop(0))
                 return drained
 
             if self._last_request_model_spec != self.agent.model_spec:
@@ -377,22 +435,153 @@ class HarnessRunner:
             pre_turn_history = list(self.agent.message_history)
             pre_turn_len = len(pre_turn_history)
             completed_returns: dict[str, ToolReturnPart] = {}
+            processed_call_ids: set[str] = set()
+            for msg in pre_turn_history:
+                if isinstance(msg, ModelRequest):
+                    for part in msg.parts:
+                        if isinstance(part, ToolReturnPart) and part.tool_call_id:
+                            processed_call_ids.add(part.tool_call_id)
+                elif isinstance(msg, ModelResponse):
+                    for part in msg.parts:
+                        if isinstance(part, ToolCallPart) and part.tool_call_id:
+                            processed_call_ids.add(part.tool_call_id)
+
+            def _check_repeats_in_messages(
+                messages: list[ModelMessage],
+            ) -> list[ModelMessage]:
+                call_lookup: dict[str, tuple[str, str, dict[str, Any] | None]] = {}
+                for msg in messages:
+                    if isinstance(msg, ModelResponse):
+                        for part in msg.parts:
+                            if isinstance(part, ToolCallPart) and part.tool_call_id:
+                                try:
+                                    args_dict: dict[str, Any] | None = (
+                                        part.args_as_dict()
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    args_dict = None
+                                call_lookup[part.tool_call_id] = (
+                                    part.tool_name,
+                                    part.args_as_json_str(),
+                                    args_dict,
+                                )
+
+                updated_messages = list(messages)
+                for msg_idx, msg in enumerate(updated_messages):
+                    if not isinstance(msg, ModelRequest):
+                        continue
+                    new_parts = list(msg.parts)
+                    msg_modified = False
+                    for part_idx, part in enumerate(new_parts):
+                        if not isinstance(part, ToolReturnPart):
+                            continue
+                        call_id = part.tool_call_id or f"idx:{msg_idx}:{part_idx}"
+                        if call_id in processed_call_ids:
+                            continue
+                        processed_call_ids.add(call_id)
+
+                        call_info = call_lookup.get(part.tool_call_id)
+                        if call_info is not None:
+                            tool_name, args_json, args_dict = call_info
+                        else:
+                            tool_name = part.tool_name
+                            args_json = "{}"
+                            args_dict = None
+
+                        decision = repeat_tracker.record_call(tool_name, args_json)
+                        if decision.action == "note":
+                            pending_repeated_calls.append(
+                                RepeatedCall(
+                                    tool_name=tool_name,
+                                    args_preview=_format_args_preview(
+                                        args_json, args_dict
+                                    ),
+                                    count=decision.count,
+                                    action="noted",
+                                    agent_name=self.agent.agent_name,
+                                )
+                            )
+                            new_content = (
+                                part.content + decision.note
+                                if isinstance(part.content, str)
+                                else f"{part.content}{decision.note}"
+                            )
+                            new_parts[part_idx] = ToolReturnPart(
+                                tool_name=part.tool_name,
+                                content=new_content,
+                                tool_call_id=part.tool_call_id,
+                                timestamp=part.timestamp,
+                                metadata=part.metadata,
+                                outcome=part.outcome,
+                            )
+                            msg_modified = True
+                        elif decision.action == "stop":
+                            if msg_modified:
+                                updated_messages[msg_idx] = ModelRequest(
+                                    parts=new_parts,
+                                    instructions=msg.instructions,
+                                    timestamp=msg.timestamp,
+                                    run_id=msg.run_id,
+                                    metadata=msg.metadata,
+                                )
+                            pending_repeated_calls.append(
+                                RepeatedCall(
+                                    tool_name=tool_name,
+                                    args_preview=_format_args_preview(
+                                        args_json, args_dict
+                                    ),
+                                    count=decision.count,
+                                    action="stopped",
+                                    agent_name=self.agent.agent_name,
+                                )
+                            )
+                            raise _DoomLoopDetected(decision, updated_messages)
+
+                        content_str = str(part.content)
+                        succeeded = not is_tool_error_result(content_str)
+                        ws_changed = (
+                            bash_workspace_changed.pop(part.tool_call_id, None)
+                            if tool_name == "run_bash"
+                            else None
+                        )
+                        cmd = (
+                            args_dict.get("command")
+                            if isinstance(args_dict, dict) and tool_name == "run_bash"
+                            else None
+                        )
+                        repeat_tracker.record_tool_result(
+                            tool_name,
+                            succeeded=succeeded,
+                            workspace_changed=ws_changed,
+                            command=str(cmd) if cmd is not None else None,
+                            args=args_json,
+                        )
+                    if msg_modified:
+                        updated_messages[msg_idx] = ModelRequest(
+                            parts=new_parts,
+                            instructions=msg.instructions,
+                            timestamp=msg.timestamp,
+                            run_id=msg.run_id,
+                            metadata=msg.metadata,
+                        )
+                return updated_messages
 
             def _mid_turn_processor(
                 messages: list[ModelMessage],
             ) -> list[ModelMessage]:
                 nonlocal prev_cumulative_input
-                self.live_messages = list(messages)
+                checked = _check_repeats_in_messages(messages)
+                self.live_messages = list(checked)
                 cur_cumulative = run_usage.input_tokens or 0
                 if cur_cumulative > prev_cumulative_input:
                     self._last_request_input_tokens = (
                         cur_cumulative - prev_cumulative_input
                     )
                     self._last_request_model_spec = self.agent.model_spec
-                    self._last_request_message_count = len(messages)
+                    self._last_request_message_count = len(checked)
                     prev_cumulative_input = cur_cumulative
 
-                processed, ev = self._compact_history(messages)
+                processed, ev = self._compact_history(checked)
                 if ev is not None:
                     pending_compactions.append(ev)
                 return processed
@@ -417,6 +606,8 @@ class HarnessRunner:
                                 yield self.agent.subagent_compactions.pop(0)
                             for dec in _drain_decisions():
                                 yield dec
+                            for rep in _drain_repeated_calls():
+                                yield rep
                             if Agent.is_call_tools_node(node):
                                 async with node.stream(run.ctx) as stream:
                                     async for event in stream:
@@ -425,49 +616,48 @@ class HarnessRunner:
                                                 event.part.tool_name,
                                                 event.part.args_as_json_str(),
                                             )
-                                            recent_calls.append(sig)
-                                            if (
-                                                len(recent_calls)
-                                                >= MAX_IDENTICAL_TOOL_CALLS
-                                                and len(
-                                                    set(
-                                                        recent_calls[
-                                                            -MAX_IDENTICAL_TOOL_CALLS:
-                                                        ]
+                                            call_id = (
+                                                getattr(event.part, "tool_call_id", "")
+                                                or ""
+                                            )
+                                            if sig[0] == "run_bash" and call_id:
+                                                bash_pre_snapshots[call_id] = (
+                                                    workspace_snapshot(
+                                                        self.agent.workspace_root
                                                     )
                                                 )
-                                                == 1
-                                            ):
-                                                in_t, out_t, cache_t, reqs = (
-                                                    self._total_usage(run_usage)
-                                                )
-                                                yield RunError(
-                                                    message=(
-                                                        f"Doom-loop detected: '{sig[0]}' was called "
-                                                        f"{MAX_IDENTICAL_TOOL_CALLS} times in a row with "
-                                                        "identical arguments."
-                                                    ),
-                                                    input_tokens=in_t,
-                                                    output_tokens=out_t,
-                                                    cache_read_tokens=cache_t,
-                                                    requests=reqs,
-                                                )
-                                                return
-
                                             self.live_messages = list(
                                                 run.all_messages()
                                             )
                                             yield ToolCallStarted(
                                                 tool_name=sig[0],
                                                 args=sig[1],
-                                                tool_call_id=getattr(
-                                                    event.part, "tool_call_id", ""
-                                                )
-                                                or "",
+                                                tool_call_id=call_id,
                                             )
                                         elif isinstance(event, FunctionToolResultEvent):
                                             for dec in _drain_decisions():
                                                 yield dec
+                                            for rep in _drain_repeated_calls():
+                                                yield rep
+                                            call_id = (
+                                                getattr(event.part, "tool_call_id", "")
+                                                or ""
+                                            )
+                                            if (
+                                                event.part.tool_name == "run_bash"
+                                                and call_id
+                                            ):
+                                                before_snap = bash_pre_snapshots.pop(
+                                                    call_id, None
+                                                )
+                                                if before_snap is not None:
+                                                    after_snap = workspace_snapshot(
+                                                        self.agent.workspace_root
+                                                    )
+                                                    if after_snap is not None:
+                                                        bash_workspace_changed[
+                                                            call_id
+                                                        ] = after_snap != before_snap
                                             if isinstance(event.part, ToolReturnPart):
                                                 completed_returns[
                                                     event.part.tool_call_id
@@ -509,10 +699,7 @@ class HarnessRunner:
                                                     == "delegate_task"
                                                     else None
                                                 ),
-                                                tool_call_id=getattr(
-                                                    event.part, "tool_call_id", ""
-                                                )
-                                                or "",
+                                                tool_call_id=call_id,
                                                 is_error=content.startswith(
                                                     (
                                                         "Error:",
@@ -549,6 +736,9 @@ class HarnessRunner:
                                             first_in_request = False
                                             emitted_text = True
                                             yield AssistantTextDelta(text=text)
+                    except UsageLimitExceeded:
+                        _check_repeats_in_messages(list(run.all_messages()))
+                        raise
                     except asyncio.CancelledError:
                         self.agent.sandbox.cancel_running()
                         partial = run.all_messages()
@@ -602,6 +792,8 @@ class HarnessRunner:
 
                 for dec in _drain_decisions():
                     yield dec
+                for rep in _drain_repeated_calls():
+                    yield rep
                 if run.result is not None:
                     self.agent.message_history = run.result.all_messages()
                     if self._last_request_input_tokens:
@@ -619,11 +811,80 @@ class HarnessRunner:
                         duration_ms=_elapsed_ms(),
                     )
 
+            except _DoomLoopDetected as dl:
+                while pending_compactions:
+                    yield pending_compactions.pop(0)
+                while self.agent.subagent_compactions:
+                    yield self.agent.subagent_compactions.pop(0)
+                for dec in _drain_decisions():
+                    yield dec
+                for rep in _drain_repeated_calls():
+                    yield rep
+
+                clean_messages = repair_dangling_tool_calls(
+                    dl.messages,
+                    completed_returns=completed_returns,
+                )
+                summary_text = ""
+                summary_usage = RunUsage()
+                try:
+                    summary_agent = Agent(
+                        model=self.agent.model,
+                        instructions=self.agent._instructions,
+                    )
+                    summary_res = await summary_agent.run(
+                        _DOOM_LOOP_SUMMARY_PROMPT,
+                        message_history=clean_messages,
+                        usage_limits=UsageLimits(request_limit=1),
+                        usage=summary_usage,
+                    )
+                    summary_text = str(summary_res.output or "").strip()
+                except Exception:  # noqa: BLE001
+                    summary_text = ""
+
+                run_usage.incr(summary_usage)
+                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+
+                if summary_text:
+                    self.agent.message_history = [
+                        *clean_messages,
+                        ModelResponse(parts=[TextPart(content=summary_text)]),
+                    ]
+                    yield AssistantReply(
+                        text=summary_text,
+                        model_spec=self.agent.model_spec,
+                        input_tokens=in_t,
+                        output_tokens=out_t,
+                        cache_read_tokens=cache_t,
+                        requests=reqs,
+                        duration_ms=_elapsed_ms(),
+                    )
+                    yield RunError(
+                        message=str(dl),
+                        kind="doom_loop",
+                        duration_ms=_elapsed_ms(),
+                    )
+                else:
+                    self.agent.message_history = clean_messages
+                    yield RunError(
+                        message=str(dl),
+                        kind="doom_loop",
+                        input_tokens=in_t,
+                        output_tokens=out_t,
+                        cache_read_tokens=cache_t,
+                        requests=reqs,
+                        duration_ms=_elapsed_ms(),
+                    )
+
             except _ContextLimitExceeded as e:
                 while pending_compactions:
                     yield pending_compactions.pop(0)
                 while self.agent.subagent_compactions:
                     yield self.agent.subagent_compactions.pop(0)
+                for dec in _drain_decisions():
+                    yield dec
+                for rep in _drain_repeated_calls():
+                    yield rep
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                 yield RunError(
                     message=str(e),
@@ -635,6 +896,10 @@ class HarnessRunner:
                     duration_ms=_elapsed_ms(),
                 )
             except UsageLimitExceeded:
+                for dec in _drain_decisions():
+                    yield dec
+                for rep in _drain_repeated_calls():
+                    yield rep
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                 yield RunError(
                     message=f"Reached max step limit ({self.agent.max_steps}).",

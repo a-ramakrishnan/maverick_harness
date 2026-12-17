@@ -432,4 +432,5 @@ def test_subagent_doom_loop_stops_early_and_returns_error_string(
     delegate = make_delegate_tool()
     result = asyncio.run(delegate("explore", "Read loop.txt"))
     assert "Doom-loop detected" in result
-    assert sub_calls == 3
+    # 4 identical tool calls (note on 3rd, stop on 4th) + 1 tools-disabled summary request
+    assert sub_calls == 5

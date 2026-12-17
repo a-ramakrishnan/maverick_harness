@@ -141,7 +141,7 @@ export function EvalsView() {
       if (!next.delete(id)) next.add(id);
       return next;
     });
-  const colSpanTotal = showTrials ? 11 : 10;
+  const colSpanTotal = showTrials ? 12 : 11;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -299,6 +299,7 @@ export function EvalsView() {
                   <TableHead className="text-right">Score</TableHead>
                   <TableHead className="text-right">Steps</TableHead>
                   <TableHead className="text-right">Tools</TableHead>
+                  <TableHead className="text-right">Repeats</TableHead>
                   <TableHead className="text-right">Tokens</TableHead>
                   <TableHead className="text-right">Time</TableHead>
                   <TableHead className="text-right">Cost</TableHead>
@@ -368,6 +369,9 @@ export function EvalsView() {
                           {r.tool_calls ?? 0}
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
+                          {r.repeated_calls ?? 0}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
                           {formatTokens(r.input_tokens + r.output_tokens)}
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
@@ -418,6 +422,7 @@ export function EvalsView() {
                                       </span>
                                       <span className="text-muted-foreground tabular-nums">
                                         {t.steps} steps · {t.tool_calls} tools ·{" "}
+                                        {t.repeated_calls ?? 0} repeats ·{" "}
                                         {formatEvalDuration(t.duration_seconds)} ·{" "}
                                         {formatEvalCost(t.cost_usd)}
                                       </span>

@@ -205,12 +205,12 @@ def make_reference_model(reference: EvalReference) -> FunctionModel:
     call_idx = 0
     seq = 0
 
-    def _handler(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    def _handler(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal turn_idx, call_idx, seq
         if turn_idx >= len(turns):
             return ModelResponse(parts=[TextPart(content="")])
         current = turns[turn_idx]
-        if call_idx < len(current.tool_calls):
+        if info.function_tools and call_idx < len(current.tool_calls):
             tc = current.tool_calls[call_idx]
             call_idx += 1
             seq += 1
@@ -285,6 +285,9 @@ class EvalCase(BaseModel):
     trace_summaries: bool = False
     min_compactions: int = 0
     must_succeed: bool = False
+    expect_error_kind: str | None = None
+    min_repeated_calls: int | None = None
+    max_repeated_calls: int | None = None
     must_call_tools: list[str] = Field(default_factory=list)
     must_not_call_tools: list[str] = Field(default_factory=list)
     expect_decisions: list[ExpectedDecision] = Field(default_factory=list)
@@ -353,6 +356,7 @@ class EvalTrialResult(BaseModel):
     decisions: list[DecisionRecord] = Field(default_factory=list)
     steps: int = 0
     tool_calls: int = 0
+    repeated_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -376,6 +380,7 @@ class EvalCaseResult(BaseModel):
     decisions: list[DecisionRecord] = Field(default_factory=list)
     steps: int = 0
     tool_calls: int = 0
+    repeated_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -399,6 +404,8 @@ class EvalCaseResult(BaseModel):
                 self.steps = self.task_result.requests
             if self.tool_calls == 0 and self.task_result.tool_calls:
                 self.tool_calls = len(self.task_result.tool_calls)
+            if self.repeated_calls == 0 and self.task_result.repeated_calls:
+                self.repeated_calls = self.task_result.repeated_calls
             if self.input_tokens == 0 and self.task_result.input_tokens:
                 self.input_tokens = self.task_result.input_tokens
             if self.output_tokens == 0 and self.task_result.output_tokens:
@@ -548,6 +555,10 @@ class EvalReport(BaseModel):
         return sum(r.tool_calls for r in self.results)
 
     @property
+    def total_repeated_calls(self) -> int:
+        return sum(r.repeated_calls for r in self.results)
+
+    @property
     def total_input_tokens(self) -> int:
         return sum(r.input_tokens for r in self.results)
 
@@ -627,13 +638,59 @@ def grade_case(
     checks: list[CheckResult] = list(pre_checks or [])
     output_lower = result.output.lower()
 
-    checks.append(
-        CheckResult(
-            name="worker_ok",
-            passed=result.status == "ok",
-            detail="" if result.status == "ok" else result.error,
+    if case.expect_error_kind is not None:
+        ok = result.status == "error" and result.error_kind == case.expect_error_kind
+        checks.append(
+            CheckResult(
+                name=f"expect_error_kind:{case.expect_error_kind}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else (
+                        f"Expected error kind '{case.expect_error_kind}', "
+                        f"got status='{result.status}' kind='{result.error_kind}' "
+                        f"error={result.error!r}"
+                    )
+                ),
+            )
         )
-    )
+    else:
+        checks.append(
+            CheckResult(
+                name="worker_ok",
+                passed=result.status == "ok",
+                detail="" if result.status == "ok" else result.error,
+            )
+        )
+
+    if case.min_repeated_calls is not None:
+        ok = result.repeated_calls >= case.min_repeated_calls
+        checks.append(
+            CheckResult(
+                name=f"min_repeated_calls:{case.min_repeated_calls}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else f"Expected at least {case.min_repeated_calls} repeated call(s), got {result.repeated_calls}"
+                ),
+            )
+        )
+
+    if case.max_repeated_calls is not None:
+        ok = result.repeated_calls <= case.max_repeated_calls
+        checks.append(
+            CheckResult(
+                name=f"max_repeated_calls:{case.max_repeated_calls}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else f"Expected at most {case.max_repeated_calls} repeated call(s), got {result.repeated_calls}"
+                ),
+            )
+        )
 
     if case.must_succeed:
         succeeded = result.status == "ok" and not result.error.strip()
@@ -849,6 +906,7 @@ def grade_case(
         decisions=list(result.decisions),
         steps=result.requests,
         tool_calls=len(result.tool_calls),
+        repeated_calls=result.repeated_calls,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         cache_read_tokens=result.cache_read_tokens,
@@ -869,6 +927,7 @@ def grade_case(
         decisions=list(result.decisions),
         steps=trial_res.steps,
         tool_calls=trial_res.tool_calls,
+        repeated_calls=trial_res.repeated_calls,
         input_tokens=trial_res.input_tokens,
         output_tokens=trial_res.output_tokens,
         cache_read_tokens=trial_res.cache_read_tokens,
@@ -917,6 +976,7 @@ def _aggregate_trials(
         decisions=list(representative.decisions),
         steps=sum(t.steps for t in ordered),
         tool_calls=sum(t.tool_calls for t in ordered),
+        repeated_calls=sum(t.repeated_calls for t in ordered),
         input_tokens=sum(t.input_tokens for t in ordered),
         output_tokens=sum(t.output_tokens for t in ordered),
         cache_read_tokens=sum(t.cache_read_tokens for t in ordered),

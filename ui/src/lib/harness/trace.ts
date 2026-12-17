@@ -11,9 +11,12 @@ import { argString } from "./format";
 
 const EVENT_TYPES = [
   "TurnStarted",
+  "RulePinned",
   "ToolCallStarted",
   "ToolCallFinished",
   "ApprovalRequired",
+  "PermissionDecision",
+  "RepeatedCall",
   "ContextCompacted",
   "AssistantReply",
   "RunError",
@@ -40,7 +43,14 @@ export function parseJsonl(text: string): HarnessEvent[] {
   return events;
 }
 
-export function classifyFailure(message: string): Exclude<FailureKind, "ok"> {
+export function classifyFailure(message: string, kind?: string): Exclude<FailureKind, "ok"> {
+  if (kind) {
+    const k = kind.toLowerCase();
+    if (k === "doom_loop") return "doom_loop";
+    if (k === "max_steps" || k === "max_steps_exceeded") return "max_steps_exceeded";
+    if (k === "refusal" || k === "policy_refusal") return "policy_refusal";
+    if (k === "model_unreachable") return "model_unreachable";
+  }
   const m = message.toLowerCase();
   if (m.includes("doom_loop") || m.includes("doom loop") || m.includes("doom-loop")) {
     return "doom_loop";
@@ -67,6 +77,7 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     failure_kind: "ok",
     total_tool_calls: 0,
     compactions: 0,
+    repeated_calls: 0,
     input_tokens: 0,
     cache_read_tokens: 0,
     output_tokens: 0,
@@ -95,6 +106,8 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
       counts.set(ev.tool_name, (counts.get(ev.tool_name) ?? 0) + 1);
     } else if (ev.event_type === "ContextCompacted") {
       analysis.compactions += 1;
+    } else if (ev.event_type === "RepeatedCall") {
+      analysis.repeated_calls = (analysis.repeated_calls ?? 0) + 1;
     } else if (ev.event_type === "ToolCallFinished") {
       pendingTurn = {
         input_tokens: ev.input_tokens,
@@ -105,7 +118,7 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
       commitTurn(ev);
       // A later successful reply does not undo a failure: the run still failed once.
       if (ev.event_type === "RunError") {
-        const kind = classifyFailure(ev.message);
+        const kind = classifyFailure(ev.message, ev.kind);
         analysis.failure_kind =
           kind === "model_unreachable" && analysis.total_tool_calls > 0 ? "runtime_error" : kind;
       }

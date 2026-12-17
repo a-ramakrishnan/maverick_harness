@@ -379,6 +379,7 @@ async def _run_eval_cli(
     table.add_column("Score", justify="right")
     table.add_column("Steps", justify="right")
     table.add_column("Tools", justify="right")
+    table.add_column("Repeats", justify="right")
     table.add_column("Tokens (in/out)", justify="right")
     table.add_column("Time", justify="right")
     table.add_column("Cost", justify="right")
@@ -405,6 +406,7 @@ async def _run_eval_cli(
                 f"{r.score:.2f}",
                 str(r.steps),
                 str(r.tool_calls),
+                str(r.repeated_calls),
                 f"{r.input_tokens:,}/{r.output_tokens:,}",
                 format_duration_seconds(r.duration_seconds),
                 format_cost_usd(r.cost_usd),
@@ -467,7 +469,7 @@ async def _run_eval_cli(
         f"[bold]Mean score:[/bold] {report.mean_score:.2f} • "
         f"[bold]Time:[/bold] {format_duration_seconds(report.total_duration_seconds)} • "
         f"[bold]Cost:[/bold] {format_cost_usd(report.total_cost_usd)} • "
-        f"[dim]tools={report.total_tool_calls} • tokens={report.total_input_tokens:,} in "
+        f"[dim]tools={report.total_tool_calls} • repeats={report.total_repeated_calls} • tokens={report.total_input_tokens:,} in "
         f"({report.total_cache_read_tokens:,} cached) / "
         f"{report.total_output_tokens:,} out[/dim]"
     )

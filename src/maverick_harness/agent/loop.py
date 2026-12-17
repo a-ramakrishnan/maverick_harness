@@ -99,6 +99,7 @@ class CodingAgent:
         self.subagent_compactions: list[Any] = []
         self.pending_decisions: list[Any] = []
         self.subagent_decisions: list[Any] = []
+        self.subagent_repeated_calls: list[Any] = []
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
         self.output_store = OutputStore()
         self.sandbox: SandboxBackend = sandbox or LocalSandbox(

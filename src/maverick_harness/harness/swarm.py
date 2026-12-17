@@ -18,6 +18,7 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     PermissionDecision,
     PermissionOutcome,
+    RepeatedCall,
     RunError,
     ToolCallFinished,
     ToolCallStarted,
@@ -90,8 +91,10 @@ class SwarmTaskResult(BaseModel):
     status: Literal["ok", "error"]
     output: str = ""
     error: str = ""
+    error_kind: str = ""
     requests: int = 0
     compactions: int = 0
+    repeated_calls: int = 0
     tool_calls: list[str] = Field(default_factory=list)
     decisions: list[DecisionRecord] = Field(default_factory=list)
     input_tokens: int = 0
@@ -388,7 +391,9 @@ class SwarmRunner:
 
                 reply: AssistantReply | None = None
                 errors: list[str] = []
+                error_kind = ""
                 compactions = 0
+                repeated_calls = 0
                 tool_calls: list[str] = []
                 decisions: list[DecisionRecord] = []
                 total_in = total_out = total_cache = total_req = 0
@@ -402,6 +407,8 @@ class SwarmRunner:
                             tracer.log_event(event)
                         if isinstance(event, ToolCallStarted):
                             tool_calls.append(event.tool_name)
+                        elif isinstance(event, RepeatedCall):
+                            repeated_calls += 1
                         elif isinstance(event, PermissionDecision):
                             decisions.append(
                                 DecisionRecord(
@@ -432,6 +439,8 @@ class SwarmRunner:
                             turn_req = max(turn_req, event.requests)
                         elif isinstance(event, RunError):
                             errors.append(event.message)
+                            if event.kind:
+                                error_kind = event.kind
                             turn_in = max(turn_in, event.input_tokens)
                             turn_out = max(turn_out, event.output_tokens)
                             turn_cache = max(turn_cache, event.cache_read_tokens)
@@ -450,9 +459,12 @@ class SwarmRunner:
                         task_id=task.id,
                         agent_name=task.agent_name,
                         status="error",
+                        output=reply.text if reply is not None else "",
                         error="; ".join(errors) or "No reply produced.",
+                        error_kind=error_kind,
                         requests=total_req,
                         compactions=compactions,
+                        repeated_calls=repeated_calls,
                         tool_calls=tool_calls,
                         decisions=decisions,
                         input_tokens=total_in,
@@ -469,6 +481,7 @@ class SwarmRunner:
                     output=reply.text,
                     requests=total_req,
                     compactions=compactions,
+                    repeated_calls=repeated_calls,
                     tool_calls=tool_calls,
                     decisions=decisions,
                     input_tokens=total_in,

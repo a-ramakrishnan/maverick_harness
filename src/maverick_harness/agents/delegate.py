@@ -17,6 +17,7 @@ from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
     PermissionDecision,
+    RepeatedCall,
     RunError,
     ToolCallFinished,
 )
@@ -54,6 +55,7 @@ def make_delegate_tool(
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
     on_decision: Callable[[PermissionDecision], None] | None = None,
+    on_repeated_call: Callable[[RepeatedCall], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
     """Create an async `delegate_task(agent_name, task)` tool bound to a catalog & runtime config."""
 
@@ -163,6 +165,7 @@ def make_delegate_tool(
         in_tok = out_tok = cache_tok = reqs = 0
         reply_text: str | None = None
         error_msg: str | None = None
+        error_kind: str = ""
         try:
             async for event in sub_runner.run_turn(task):
                 if isinstance(event, ContextCompacted):
@@ -171,6 +174,9 @@ def make_delegate_tool(
                 elif isinstance(event, PermissionDecision):
                     if on_decision is not None:
                         on_decision(event)
+                elif isinstance(event, RepeatedCall):
+                    if on_repeated_call is not None:
+                        on_repeated_call(event)
                 elif isinstance(event, ToolCallFinished):
                     in_tok = max(in_tok, event.input_tokens)
                     out_tok = max(out_tok, event.output_tokens)
@@ -188,6 +194,7 @@ def make_delegate_tool(
                     cache_tok = max(cache_tok, event.cache_read_tokens)
                     reqs = max(reqs, event.requests)
                     error_msg = event.message
+                    error_kind = event.kind
         except Exception as e:  # noqa: BLE001
             return f"Error: subagent '{agent_name}' failed: {e}"
         finally:
@@ -197,6 +204,18 @@ def make_delegate_tool(
             subagent.output_store.clear()
             if sandbox is None:
                 subagent.close()
+
+        if error_kind == "doom_loop":
+            header = f"[Subagent '{agent_name}' stopped by doom loop: {error_msg}]"
+            if reply_text:
+                combined = f"{header}\n\n{reply_text}"
+                if len(combined) > MAX_DELEGATE_OUTPUT_CHARS:
+                    return (
+                        combined[:MAX_DELEGATE_OUTPUT_CHARS]
+                        + "\n... [subagent output truncated]"
+                    )
+                return combined
+            return f"Error: subagent '{agent_name}' failed: {error_msg}"
 
         if error_msg is not None and reply_text is None:
             return f"Error: subagent '{agent_name}' failed: {error_msg}"
@@ -258,6 +277,7 @@ def build_agent_from_spec(
     sub_usage = [0, 0, 0, 0]
     sub_compactions: list[ContextCompacted] = []
     sub_decisions: list[PermissionDecision] = []
+    sub_repeated_calls: list[RepeatedCall] = []
     parent_ref: list[CodingAgent] = []
 
     def _record_sub_usage(in_tok: int, out_tok: int, cache_tok: int, reqs: int) -> None:
@@ -271,6 +291,9 @@ def build_agent_from_spec(
 
     def _record_sub_decision(ev: PermissionDecision) -> None:
         sub_decisions.append(ev)
+
+    def _record_sub_repeated_call(ev: RepeatedCall) -> None:
+        sub_repeated_calls.append(ev)
 
     def _current_parent_model() -> str:
         return parent_ref[0].model_spec if parent_ref else effective_model
@@ -329,6 +352,7 @@ def build_agent_from_spec(
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
                 on_decision=_record_sub_decision,
+                on_repeated_call=_record_sub_repeated_call,
             )
         )
 
@@ -355,4 +379,5 @@ def build_agent_from_spec(
     agent.subagent_usage = sub_usage
     agent.subagent_compactions = sub_compactions
     agent.subagent_decisions = sub_decisions
+    agent.subagent_repeated_calls = sub_repeated_calls
     return agent
