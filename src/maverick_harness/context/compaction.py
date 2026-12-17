@@ -231,13 +231,22 @@ _CODE_COLON_BODY_KEYWORDS: frozenset[str] = frozenset(
 )
 
 
+_LINE_PREFIX_LOOKBACK_CHARS = 512
+
+
 def _line_prefix_before(text: str, start: int) -> tuple[str, bool]:
-    """Return `(prefix, at_line_start)` for up to 64 chars before `start` on the same line."""
-    lo = max(0, start - 64)
+    """Return `(prefix, at_line_start)` when a line start lies within 512 chars of `start`.
+
+    If no newline appears within 512 characters (and `start > 512`), returns `("", False)`
+    so callers treat very long unbroken lines as non-code and stay linear-time.
+    """
+    lo = max(0, start - _LINE_PREFIX_LOOKBACK_CHARS)
     nl = text.rfind("\n", lo, start)
     if nl != -1:
         return text[nl + 1 : start], True
-    return text[lo:start], lo == 0
+    if lo == 0:
+        return text[:start], True
+    return "", False
 
 
 def _first_word(s: str) -> str:
@@ -248,19 +257,24 @@ def _first_word(s: str) -> str:
     return stripped[:i]
 
 
-def _last_word(s: str) -> str:
-    trimmed = s.rstrip(" \t(")
-    i = len(trimmed)
-    while i > 0 and (trimmed[i - 1].isalnum() or trimmed[i - 1] == "_"):
-        i -= 1
-    return trimmed[i:]
+def _last_word_before(text: str, start: int) -> str:
+    """Return the identifier word immediately preceding `start` on the same line."""
+    end = start
+    while end > 0 and text[end - 1] in " \t(":
+        end -= 1
+    begin = end
+    while begin > 0 and (text[begin - 1].isalnum() or text[begin - 1] == "_"):
+        begin -= 1
+    return text[begin:end]
 
 
 def _preceded_by_code_clause_keyword(text: str, start: int) -> bool:
     """Return True when the token right before ``start`` introduces a code clause (e.g. `if token:`)."""
-    prefix, at_line_start = _line_prefix_before(text, start)
-    last = _last_word(prefix)
+    last = _last_word_before(text, start)
     if not last or last not in _CODE_CLAUSE_PREFIX_KEYWORDS:
+        return False
+    prefix, at_line_start = _line_prefix_before(text, start)
+    if not at_line_start:
         return False
     if last == "lambda":
         return True
@@ -268,20 +282,20 @@ def _preceded_by_code_clause_keyword(text: str, start: int) -> bool:
     # followed by not/and/or) as code when the statement itself starts at the
     # beginning of the line (or right after `;`). Mid-line `x if token: abc` is NOT a clause.
     stmt = prefix.rsplit(";", 1)[-1]
-    stmt_starts_fresh = (";" in prefix) or at_line_start
-    return stmt_starts_fresh and _first_word(stmt) in _LINE_START_CLAUSE_KEYWORDS
+    return _first_word(stmt) in _LINE_START_CLAUSE_KEYWORDS
 
 
 def _line_has_code_clause_context(text: str, start: int) -> bool:
     """Return True when the current line already has clause context (`if ...` or an earlier `:`)."""
     prefix, at_line_start = _line_prefix_before(text, start)
+    if not at_line_start:
+        return False
     stmt = prefix.rsplit(";", 1)[-1]
     if ":" in stmt.rsplit("{", 1)[-1]:
         return True
-    stmt_starts_fresh = (";" in prefix) or at_line_start
-    if stmt_starts_fresh and _first_word(stmt) in _LINE_START_CLAUSE_KEYWORDS:
+    if _first_word(stmt) in _LINE_START_CLAUSE_KEYWORDS:
         return True
-    return _last_word(prefix) == "lambda"
+    return _last_word_before(text, start) == "lambda"
 
 
 def _is_code_like_bare_value(
