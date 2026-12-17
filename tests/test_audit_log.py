@@ -320,6 +320,26 @@ def test_f32_rare_colon_redaction_cases() -> None:
     )
 
 
+def test_f37_long_indent_and_long_condition_clauses_preserved() -> None:
+    indented = (" " * 70) + "if token: return token"
+    assert redact_secrets(indented) == indented
+
+    long_cond = (
+        "if "
+        + " and ".join(f"check_condition_{i}" for i in range(8))
+        + " and token: return token"
+    )
+    assert len(long_cond) > 120
+    assert redact_secrets(long_cond) == long_cond
+
+    # Beyond the 512-char lookback with no line break, treat as non-code (fail-safe redact)
+    over_limit = "if " + ("x" * 520) + " and token: return token"
+    assert (
+        redact_secrets(over_limit)
+        == "if " + ("x" * 520) + " and token: [REDACTED] token"
+    )
+
+
 def test_redact_secrets_fast_on_long_unbroken_text() -> None:
     letters = "abcdefghij" * 20_000
     hex_text = "0123456789abcdef" * 12_500
@@ -330,11 +350,11 @@ def test_redact_secrets_fast_on_long_unbroken_text() -> None:
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.5
 
-    # Many secret-key matches on one 1 MB line stay linear-time (bounded lookback)
+    # Many secret-key matches on one 1 MB line stay under 1.0s (bounded 512-char lookback)
     many_matches = "secret: x " * 100_000
     t1 = time.perf_counter()
     redacted_many = redact_secrets(many_matches)
-    assert time.perf_counter() - t1 < 2.0
+    assert time.perf_counter() - t1 < 1.0
     assert redacted_many == "secret: [REDACTED] " * 100_000
 
     # Scheme-bounded URL credential regex still handles multi-char schemes
