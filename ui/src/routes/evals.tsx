@@ -115,15 +115,17 @@ export function EvalsView() {
     .map((r) => r.cost_usd)
     .filter((c): c is number => typeof c === "number");
   const totalCost = knownCosts.length > 0 ? knownCosts.reduce((a, b) => a + b, 0) : null;
-  const passAtKCount = visibleResults.filter((r) => r.pass_at_k ?? r.passed).length;
+  const evaluatedVisible = visibleResults.filter((r) => !r.model_unavailable);
+  const unavailableCount = visibleResults.filter((r) => r.model_unavailable).length;
+  const passAtKCount = evaluatedVisible.filter((r) => r.pass_at_k ?? r.passed).length;
   const passAtKRate =
-    visibleResults.length > 0 ? Math.round((passAtKCount / visibleResults.length) * 100) : 0;
-  const regCases = results.filter((r) => r.kind === "regression");
+    evaluatedVisible.length > 0 ? Math.round((passAtKCount / evaluatedVisible.length) * 100) : 0;
+  const regCases = results.filter((r) => r.kind === "regression" && !r.model_unavailable);
   const regFailed = regCases.filter((r) => !r.passed);
-  const capCases = results.filter((r) => r.kind === "capability");
+  const capCases = results.filter((r) => r.kind === "capability" && !r.model_unavailable);
   const splitHintParts: string[] = [];
   if (showTrials) {
-    splitHintParts.push(`pass@k ${passAtKRate}% (${passAtKCount}/${visibleResults.length})`);
+    splitHintParts.push(`pass@k ${passAtKRate}% (${passAtKCount}/${evaluatedVisible.length})`);
   }
   if (regCases.length > 0) {
     splitHintParts.push(`Reg ${regCases.length - regFailed.length}/${regCases.length}`);
@@ -131,10 +133,13 @@ export function EvalsView() {
   if (capCases.length > 0) {
     splitHintParts.push(`Cap ${capCases.filter((r) => r.passed).length}/${capCases.length}`);
   }
+  if (unavailableCount > 0) {
+    splitHintParts.push(`Unavailable ${unavailableCount}`);
+  }
   const splitHint =
     splitHintParts.length > 0
       ? splitHintParts.join(" · ")
-      : `${visibleResults.filter((r) => r.passed).length} of ${visibleResults.length} cases`;
+      : `${evaluatedVisible.filter((r) => r.passed).length} of ${evaluatedVisible.length} cases`;
   const toggle = (id: string) =>
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -323,7 +328,7 @@ export function EvalsView() {
                 )}
                 {visibleResults.map((r) => {
                   const open = expanded.has(r.case_id);
-                  const regBroken = r.kind === "regression" && !r.passed;
+                  const regBroken = r.kind === "regression" && !r.passed && !r.model_unavailable;
                   const caseTraceName = r.trace_name ?? r.trials?.[0]?.trace_name ?? null;
                   return (
                     <Fragment key={r.case_id}>
@@ -352,8 +357,16 @@ export function EvalsView() {
                           <Tag tone={r.kind === "regression" ? "info" : "neutral"}>{r.kind}</Tag>
                         </TableCell>
                         <TableCell>
-                          <Tag tone={r.passed ? "success" : "danger"}>
-                            {r.passed ? "PASS" : regBroken ? "REGRESSION BROKEN" : "FAIL"}
+                          <Tag
+                            tone={r.model_unavailable ? "warning" : r.passed ? "success" : "danger"}
+                          >
+                            {r.model_unavailable
+                              ? "MODEL UNAVAILABLE"
+                              : r.passed
+                                ? "PASS"
+                                : regBroken
+                                  ? "REGRESSION BROKEN"
+                                  : "FAIL"}
                           </Tag>
                         </TableCell>
                         {showTrials && (
@@ -414,8 +427,20 @@ export function EvalsView() {
                                       className="flex flex-wrap items-center gap-2 font-mono text-[11px]"
                                     >
                                       <span className="text-muted-foreground">#{t.trial}</span>
-                                      <Tag tone={t.passed ? "success" : "danger"}>
-                                        {t.passed ? "PASS" : "FAIL"}
+                                      <Tag
+                                        tone={
+                                          t.model_unavailable
+                                            ? "warning"
+                                            : t.passed
+                                              ? "success"
+                                              : "danger"
+                                        }
+                                      >
+                                        {t.model_unavailable
+                                          ? "MODEL UNAVAILABLE"
+                                          : t.passed
+                                            ? "PASS"
+                                            : "FAIL"}
                                       </Tag>
                                       <span className="tabular-nums">
                                         score {t.score.toFixed(2)}

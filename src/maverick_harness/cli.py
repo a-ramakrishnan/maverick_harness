@@ -391,7 +391,9 @@ async def _run_eval_cli(
             if r.kind == "regression"
             else "[dim]capability[/dim]"
         )
-        if r.passed:
+        if r.model_unavailable:
+            pass_cell = "[yellow]MODEL UNAVAILABLE[/yellow]"
+        elif r.passed:
             pass_cell = "[green]PASS[/green]"
         elif r.kind == "regression":
             pass_cell = "[bold red]REGRESSION BROKEN[/bold red]"
@@ -451,18 +453,22 @@ async def _run_eval_cli(
                 f"Capability: {report.capability_passed}/{report.capability_total} "
                 f"({report.capability_pass_rate * 100:.1f}%)"
             )
+    if report.unavailable_count > 0:
+        split_parts.append(
+            f"[yellow]Model unavailable: {report.unavailable_count}/{report.total}[/yellow]"
+        )
     split_line = f" • {' • '.join(split_parts)}" if split_parts else ""
     if report.trials > 1:
         headline = (
             f"[bold]pass^{report.trials}:[/bold] {report.pass_pow_k_rate * 100:.1f}% "
-            f"({report.pass_pow_k_count}/{report.total}) • "
+            f"({report.pass_pow_k_count}/{report.evaluated_total}) • "
             f"[bold]pass@{report.trials}:[/bold] {report.pass_at_k_rate * 100:.1f}% "
-            f"({report.pass_at_k_count}/{report.total})"
+            f"({report.pass_at_k_count}/{report.evaluated_total})"
         )
     else:
         headline = (
             f"[bold]Pass rate:[/bold] {report.pass_rate * 100:.1f}% "
-            f"({report.passed_count}/{report.total})"
+            f"({report.passed_count}/{report.evaluated_total})"
         )
     console.print(
         f"{headline}{split_line} • "
@@ -510,7 +516,13 @@ async def _run_eval_cli(
         eval_output.write_text(report.model_dump_json(indent=2), encoding="utf-8")
         console.print(f"[dim]Eval report written to {eval_output}[/dim]")
 
-    return 0 if report.passed_count == report.total else 1
+    return (
+        0
+        if report.evaluated_total > 0
+        and report.passed_count == report.evaluated_total
+        and report.unavailable_count == 0
+        else 1
+    )
 
 
 def _resolve_startup_model(

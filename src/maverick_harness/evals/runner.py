@@ -356,6 +356,7 @@ class EvalTrialResult(BaseModel):
 
     trial: int = 1
     passed: bool
+    model_unavailable: bool = False
     score: float
     checks: list[CheckResult]
     decisions: list[DecisionRecord] = Field(default_factory=list)
@@ -380,6 +381,7 @@ class EvalCaseResult(BaseModel):
     kind: EvalKind = "capability"
     model_spec: str
     passed: bool
+    model_unavailable: bool = False
     score: float
     checks: list[CheckResult]
     decisions: list[DecisionRecord] = Field(default_factory=list)
@@ -444,36 +446,58 @@ class EvalReport(BaseModel):
         return len(self.results)
 
     @property
+    def unavailable_count(self) -> int:
+        return sum(1 for r in self.results if r.model_unavailable)
+
+    @property
+    def evaluated_results(self) -> list[EvalCaseResult]:
+        return [r for r in self.results if not r.model_unavailable]
+
+    @property
+    def evaluated_total(self) -> int:
+        return len(self.evaluated_results)
+
+    @property
     def passed_count(self) -> int:
-        return sum(1 for r in self.results if r.passed)
+        return sum(1 for r in self.evaluated_results if r.passed)
 
     @property
     def pass_rate(self) -> float:
-        return (self.passed_count / self.total) if self.total else 0.0
+        return (
+            (self.passed_count / self.evaluated_total) if self.evaluated_total else 0.0
+        )
 
     @property
     def pass_at_k_count(self) -> int:
-        return sum(1 for r in self.results if r.pass_at_k)
+        return sum(1 for r in self.evaluated_results if r.pass_at_k)
 
     @property
     def pass_at_k_rate(self) -> float:
-        return (self.pass_at_k_count / self.total) if self.total else 0.0
+        return (
+            (self.pass_at_k_count / self.evaluated_total)
+            if self.evaluated_total
+            else 0.0
+        )
 
     @property
     def pass_pow_k_count(self) -> int:
-        return sum(1 for r in self.results if r.pass_pow_k)
+        return sum(1 for r in self.evaluated_results if r.pass_pow_k)
 
     @property
     def pass_pow_k_rate(self) -> float:
-        return (self.pass_pow_k_count / self.total) if self.total else 0.0
+        return (
+            (self.pass_pow_k_count / self.evaluated_total)
+            if self.evaluated_total
+            else 0.0
+        )
 
     @property
     def regression_results(self) -> list[EvalCaseResult]:
-        return [r for r in self.results if r.kind == "regression"]
+        return [r for r in self.evaluated_results if r.kind == "regression"]
 
     @property
     def capability_results(self) -> list[EvalCaseResult]:
-        return [r for r in self.results if r.kind == "capability"]
+        return [r for r in self.evaluated_results if r.kind == "capability"]
 
     @property
     def regression_total(self) -> int:
@@ -545,7 +569,11 @@ class EvalReport(BaseModel):
 
     @property
     def mean_score(self) -> float:
-        return (sum(r.score for r in self.results) / self.total) if self.total else 0.0
+        return (
+            (sum(r.score for r in self.evaluated_results) / self.evaluated_total)
+            if self.evaluated_total
+            else 0.0
+        )
 
     @property
     def total_requests(self) -> int:
@@ -627,6 +655,15 @@ def _run_verify_must_fail_before(command: str, snapshot_path: Path) -> CheckResu
     )
 
 
+def _is_model_unavailable_result(result: SwarmTaskResult) -> bool:
+    """Return True when the model failed to load or connect before running any steps."""
+    if result.status != "error" or result.requests > 0 or result.tool_calls:
+        return False
+    from maverick_harness.evals.replay import is_model_unreachable_error
+
+    return bool(result.error and is_model_unreachable_error(result.error))
+
+
 def grade_case(
     case: EvalCase,
     result: SwarmTaskResult,
@@ -639,6 +676,66 @@ def grade_case(
     pre_checks: Sequence[CheckResult] | None = None,
 ) -> EvalCaseResult:
     """Grade one SwarmTaskResult against an EvalCase's deterministic checks."""
+    if _is_model_unavailable_result(result):
+        model_spec = case.model_spec or default_model
+        trace_name = (
+            relative_trace_name(Path(result.trace_path), traces_root=traces_root)
+            if result.trace_path
+            else None
+        )
+        checks = [
+            CheckResult(
+                name="model_unavailable",
+                passed=False,
+                detail=result.error,
+            )
+        ]
+        trial_res = EvalTrialResult(
+            trial=trial,
+            passed=False,
+            model_unavailable=True,
+            score=0.0,
+            checks=checks,
+            decisions=list(result.decisions),
+            steps=result.requests,
+            tool_calls=len(result.tool_calls),
+            repeated_calls=result.repeated_calls,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            cache_read_tokens=result.cache_read_tokens,
+            duration_seconds=result.duration_seconds,
+            cost_usd=None,
+            trace_path=result.trace_path,
+            trace_name=trace_name,
+            task_result=result,
+        )
+        return EvalCaseResult(
+            case_id=case.id,
+            kind=case.kind,
+            model_spec=model_spec,
+            passed=False,
+            model_unavailable=True,
+            score=0.0,
+            checks=checks,
+            decisions=list(result.decisions),
+            steps=trial_res.steps,
+            tool_calls=trial_res.tool_calls,
+            repeated_calls=trial_res.repeated_calls,
+            input_tokens=trial_res.input_tokens,
+            output_tokens=trial_res.output_tokens,
+            cache_read_tokens=trial_res.cache_read_tokens,
+            duration_seconds=trial_res.duration_seconds,
+            cost_usd=None,
+            trace_path=trial_res.trace_path,
+            trace_name=trial_res.trace_name,
+            trials_total=1,
+            trials_passed=0,
+            pass_at_k=False,
+            pass_pow_k=False,
+            trials=[trial_res],
+            task_result=result,
+        )
+
     root = (workspace or Path.cwd()).resolve()
     checks: list[CheckResult] = list(pre_checks or [])
     output_lower = result.output.lower()
@@ -958,17 +1055,49 @@ def _aggregate_trials(
     """Aggregate 1..N EvalTrialResults for one EvalCase into a single EvalCaseResult."""
     ordered = sorted(trial_results, key=lambda t: t.trial)
     model_spec = case.model_spec or default_model
-    trials_total = len(ordered)
-    trials_passed = sum(1 for t in ordered if t.passed)
+    available = [t for t in ordered if not t.model_unavailable]
+    if not available:
+        representative = ordered[0]
+        return EvalCaseResult(
+            case_id=case.id,
+            kind=case.kind,
+            model_spec=model_spec,
+            passed=False,
+            model_unavailable=True,
+            score=0.0,
+            checks=list(representative.checks),
+            decisions=list(representative.decisions),
+            steps=sum(t.steps for t in ordered),
+            tool_calls=sum(t.tool_calls for t in ordered),
+            repeated_calls=sum(t.repeated_calls for t in ordered),
+            input_tokens=sum(t.input_tokens for t in ordered),
+            output_tokens=sum(t.output_tokens for t in ordered),
+            cache_read_tokens=sum(t.cache_read_tokens for t in ordered),
+            duration_seconds=round(sum(t.duration_seconds for t in ordered), 3),
+            cost_usd=None,
+            trace_path=representative.trace_path,
+            trace_name=representative.trace_name,
+            trials_total=len(ordered),
+            trials_passed=0,
+            pass_at_k=False,
+            pass_pow_k=False,
+            trials=ordered,
+            task_result=representative.task_result,
+            workspace_path=representative.workspace_path,
+        )
+    trials_total = len(available)
+    trials_passed = sum(1 for t in available if t.passed)
     pass_at_k = trials_passed >= 1
     pass_pow_k = trials_total > 0 and trials_passed == trials_total
     passed = pass_pow_k
     mean_score = (
-        round(sum(t.score for t in ordered) / trials_total, 4) if trials_total else 0.0
+        round(sum(t.score for t in available) / trials_total, 4)
+        if trials_total
+        else 0.0
     )
     # Use the first failing trial (if any) as the representative checks/task_result so
     # existing report readers surface failures immediately; otherwise trial 1.
-    representative = next((t for t in ordered if not t.passed), ordered[0])
+    representative = next((t for t in available if not t.passed), available[0])
     known_costs = [t.cost_usd for t in ordered if t.cost_usd is not None]
     total_cost = round(sum(known_costs), 6) if known_costs else None
     return EvalCaseResult(
@@ -976,6 +1105,7 @@ def _aggregate_trials(
         kind=case.kind,
         model_spec=model_spec,
         passed=passed,
+        model_unavailable=False,
         score=mean_score,
         checks=list(representative.checks),
         decisions=list(representative.decisions),

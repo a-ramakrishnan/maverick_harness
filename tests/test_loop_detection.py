@@ -17,9 +17,11 @@ from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    SystemPromptPart,
     TextPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -28,7 +30,7 @@ from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.delegate import make_delegate_tool
 from maverick_harness.cli import main as cli_main
 from maverick_harness.evals.mine import mine_trace_events
-from maverick_harness.evals.replay import analyze_trace
+from maverick_harness.evals.replay import analyze_trace, is_model_unreachable_error
 from maverick_harness.evals.runner import (
     EvalCase,
     EvalReference,
@@ -228,6 +230,7 @@ def test_runner_interleaved_3rd_repeat_adds_note_once_without_mutating_earlier_h
     (tmp_path / "data.txt").write_text("secret-value-42\n", encoding="utf-8")
 
     observed_tool_returns: list[list[str]] = []
+    observed_system_notes: list[list[str]] = []
     step = 0
 
     def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -239,7 +242,18 @@ def test_runner_interleaved_3rd_repeat_adds_note_once_without_mutating_earlier_h
             for p in m.parts
             if isinstance(p, ToolReturnPart)
         ]
+        sys_notes = [
+            str(p.content)
+            for m in messages
+            if isinstance(m, ModelRequest)
+            for p in m.parts
+            if (
+                isinstance(p, SystemPromptPart)
+                or (isinstance(p, UserPromptPart) and "[Mel note:" in str(p.content))
+            )
+        ]
         observed_tool_returns.append(returns)
+        observed_system_notes.append(sys_notes)
         step += 1
         if step == 1:
             return ModelResponse(
@@ -292,20 +306,34 @@ def test_runner_interleaved_3rd_repeat_adds_note_once_without_mutating_earlier_h
     assert "Recovered cleanly" in replies[0].text
     assert not errors
 
-    # Verify the note appeared on the 3rd read_file return (index 3) on step 5
+    # Verify the note appeared on the 3rd read_file return (index 3) on step 5,
+    # AND as a harness-level SystemPromptPart in the same request (F40).
     step5_returns = observed_tool_returns[4]
     assert "[Mel note:" in step5_returns[3]
     assert "3 times" in step5_returns[3]
+    assert any("[Mel note:" in s and "3 times" in s for s in observed_system_notes[4])
+    assert len(observed_system_notes[4]) == 1
     # Earlier returns were never modified
     assert "[Mel note:" not in step5_returns[0]
     assert "[Mel note:" not in step5_returns[1]
     assert "[Mel note:" not in step5_returns[2]
 
-    # On step 6, the 3rd return's note is unchanged (added once, never duplicated)
+    # On step 6, the 3rd return's note and harness note are unchanged (added once, never duplicated)
     step6_returns = observed_tool_returns[5]
     assert step6_returns[3] == step5_returns[3]
     assert step6_returns[3].count("[Mel note:") == 1
     assert step6_returns[:3] == step5_returns[:3]
+    assert observed_system_notes[5] == observed_system_notes[4]
+
+    # Saved history stores the note as a SystemPromptPart on the 3rd-repeat request
+    saved_sys_parts = [
+        p
+        for m in agent.message_history
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, SystemPromptPart) and "[Mel note:" in str(p.content)
+    ]
+    assert len(saved_sys_parts) == 1
     agent.close()
 
 
@@ -836,3 +864,125 @@ def test_offline_loop_evals_fixture_reference_runs(
     assert report.regression_total == 4
     assert report.regression_passed == 4
     assert report.total_repeated_calls == 3
+
+
+def test_f41_ollama_load_errors_mark_model_unavailable_and_exclude_from_pass_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F41: Ollama memory/load errors mark cases model_unavailable without breaking regression."""
+    assert is_model_unreachable_error(
+        "status_code: 500, body: {'error': 'model requires more system memory (24.0 GiB) than is available (16.0 GiB)'}"
+    )
+    assert is_model_unreachable_error(
+        "status_code: 404, body: {'message': \"model 'qwen3.8:27b' not found\"}"
+    )
+    assert is_model_unreachable_error("unable to load model from disk")
+    assert is_model_unreachable_error(
+        "llama runner process has terminated: exit status 2"
+    )
+
+    # Mix one passing regression case and two unavailable regression cases
+    cases = [
+        EvalCase(
+            id="reg-ok",
+            kind="regression",
+            agent_name="explore",
+            prompt="Say ok",
+            must_contain=["ok"],
+        ),
+        EvalCase(
+            id="reg-oom",
+            kind="regression",
+            agent_name="explore",
+            prompt="Say hi",
+            must_contain=["hi"],
+        ),
+        EvalCase(
+            id="cap-oom",
+            kind="capability",
+            agent_name="explore",
+            prompt="Say hi",
+            must_contain=["hi"],
+        ),
+    ]
+    suite_file = tmp_path / "f41_evals.json"
+    suite_file.write_text(
+        json.dumps([c.model_dump(mode="json") for c in cases]), encoding="utf-8"
+    )
+
+    from maverick_harness.harness.swarm import SwarmTask
+
+    def _factory(
+        task: SwarmTask, *, workspace_root: Path | None = None, **_kw: Any
+    ) -> CodingAgent:
+        def _model(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+            if task.id == "reg-ok":
+                return ModelResponse(parts=[TextPart(content="ok")])
+            raise RuntimeError(
+                "status_code: 500, model requires more system memory (24 GiB) than available"
+            )
+
+        agent = CodingAgent(
+            workspace_root=workspace_root or tmp_path,
+            read_only=True,
+        )
+        agent._agent.model = FunctionModel(_model)
+        return agent
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    runner = EvalRunner(
+        suite_name="f41-test",
+        default_model="ollama:qwen3.8:27b",
+        workspace=tmp_path,
+        isolation="none",
+        mcp_enabled=False,
+        agent_factory=_factory,
+    )
+    report = asyncio.run(runner.run(cases))
+    by_id = {r.case_id: r for r in report.results}
+
+    assert by_id["reg-ok"].passed is True
+    assert by_id["reg-ok"].model_unavailable is False
+    assert by_id["reg-oom"].model_unavailable is True
+    assert by_id["reg-oom"].passed is False
+    assert by_id["reg-oom"].checks[0].name == "model_unavailable"
+    assert by_id["cap-oom"].model_unavailable is True
+
+    # Excluded from pass rate, mean score, and regression status
+    assert report.total == 3
+    assert report.unavailable_count == 2
+    assert report.evaluated_total == 1
+    assert report.passed_count == 1
+    assert report.pass_rate == 1.0
+    assert report.mean_score == 1.0
+    assert report.regression_total == 1
+    assert report.regression_passed == 1
+    assert report.regression_failed == 0
+    assert report.regression_broken is False
+
+    # CLI prints MODEL UNAVAILABLE (and does NOT print REGRESSION BROKEN)
+    def _oom_model(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
+        raise RuntimeError(
+            "status_code: 500, model requires more system memory (24 GiB) than available"
+        )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(_oom_model),
+    )
+    cli_res = CliRunner(env={"COLUMNS": "160"}).invoke(
+        cli_main,
+        [
+            "--eval-file",
+            str(suite_file),
+            "--eval-isolation",
+            "none",
+            "--no-trace",
+            "--no-mcp",
+        ],
+    )
+    assert cli_res.exit_code == 1
+    assert "MODEL UNAVAILABLE" in cli_res.output
+    assert "REGRESSION BROKEN" not in cli_res.output
+    assert "Model unavailable: 3/3" in cli_res.output

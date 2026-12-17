@@ -488,7 +488,8 @@ export type EvalCheckKind =
   | "verify_must_fail_before"
   | "expect_error_kind"
   | "min_repeated_calls"
-  | "max_repeated_calls";
+  | "max_repeated_calls"
+  | "model_unavailable";
 
 export interface EvalDecisionRecord {
   tool_name: string;
@@ -522,6 +523,7 @@ export interface EvalCheckResult {
 export interface EvalTrialResult {
   trial: number;
   passed: boolean;
+  model_unavailable?: boolean;
   score: number;
   steps: number;
   tool_calls: number;
@@ -541,6 +543,7 @@ export interface EvalCaseResult {
   case_id: string;
   kind: EvalKind;
   passed: boolean;
+  model_unavailable?: boolean;
   score: number;
   steps: number;
   tool_calls: number;
@@ -1066,6 +1069,7 @@ export const EVAL_SUITES = [
 interface RawEvalTrial {
   trial: number;
   passed: boolean;
+  model_unavailable?: boolean;
   score: number;
   checks: { name: string; passed: boolean; detail: string }[];
   decisions?: EvalDecisionRecord[];
@@ -1094,6 +1098,7 @@ interface RawEvalReport {
     case_id: string;
     kind?: EvalKind;
     passed: boolean;
+    model_unavailable?: boolean;
     score: number;
     checks: { name: string; passed: boolean; detail: string }[];
     decisions?: EvalDecisionRecord[];
@@ -1139,7 +1144,8 @@ function mapCheckKind(name: string): EvalCheckKind {
     prefix === "verify_must_fail_before" ||
     prefix === "expect_error_kind" ||
     prefix === "min_repeated_calls" ||
-    prefix === "max_repeated_calls"
+    prefix === "max_repeated_calls" ||
+    prefix === "model_unavailable"
   ) {
     return prefix;
   }
@@ -1170,6 +1176,7 @@ export async function runEvals(
     const mappedTrials: EvalTrialResult[] = (r.trials ?? []).map((t) => ({
       trial: t.trial,
       passed: t.passed,
+      ...(t.model_unavailable ? { model_unavailable: true } : {}),
       score: t.score,
       steps: t.steps ?? t.task_result?.requests ?? 0,
       tool_calls: t.tool_calls ?? 0,
@@ -1188,6 +1195,7 @@ export async function runEvals(
       case_id: r.case_id,
       kind: r.kind ?? "capability",
       passed: r.passed,
+      ...(r.model_unavailable ? { model_unavailable: true } : {}),
       score: r.score,
       steps: r.steps ?? r.task_result.requests,
       tool_calls: r.tool_calls ?? r.task_result.tool_calls?.length ?? 0,

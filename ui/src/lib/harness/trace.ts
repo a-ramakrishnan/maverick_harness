@@ -254,12 +254,13 @@ export interface EvalKpis {
 }
 
 export function evalKpis(results: readonly EvalCaseResult[]): EvalKpis {
-  const n = results.length;
+  const evaluated = results.filter((r) => !r.model_unavailable);
+  const n = evaluated.length;
   const input = results.reduce((sum, r) => sum + r.input_tokens, 0);
   const cached = results.reduce((sum, r) => sum + r.cache_read_tokens, 0);
   return {
-    passRate: n ? Math.round((results.filter((r) => r.passed).length / n) * 100) : 0,
-    meanScore: n ? results.reduce((sum, r) => sum + r.score, 0) / n : 0,
+    passRate: n ? Math.round((evaluated.filter((r) => r.passed).length / n) * 100) : 0,
+    meanScore: n ? evaluated.reduce((sum, r) => sum + r.score, 0) / n : 0,
     totalSteps: results.reduce((sum, r) => sum + r.steps, 0),
     cacheHit: input > 0 ? Math.round((cached / input) * 100) : 0,
   };

@@ -37,6 +37,36 @@ const { LOOP_EVAL_REPORT } = vi.hoisted(() => ({
         checks: [{ kind: "worker_ok", passed: true, detail: "worker_ok" }],
         decisions: [],
       },
+      {
+        case_id: "loop-oom-unavailable",
+        kind: "regression",
+        passed: false,
+        model_unavailable: true,
+        score: 0.0,
+        steps: 0,
+        tool_calls: 0,
+        repeated_calls: 0,
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        duration_seconds: 0.1,
+        cost_usd: null,
+        trace_path: null,
+        trace_name: null,
+        trials_total: 1,
+        trials_passed: 0,
+        pass_at_k: false,
+        pass_pow_k: false,
+        trials: [],
+        checks: [
+          {
+            kind: "model_unavailable",
+            passed: false,
+            detail: "model requires more system memory",
+          },
+        ],
+        decisions: [],
+      },
     ],
   } satisfies EvalReport,
 }));
@@ -131,7 +161,7 @@ describe("M4 loop detection UI rendering", () => {
     expect(analysis.failure_kind).toBe("doom_loop");
   });
 
-  it("renders the Repeats column in the Evals scorecard table", () => {
+  it("renders the Repeats column and excludes model_unavailable cases from regression broken", () => {
     const qc = new QueryClient();
     render(
       <QueryClientProvider client={qc}>
@@ -141,5 +171,8 @@ describe("M4 loop detection UI rendering", () => {
 
     expect(screen.getByRole("columnheader", { name: "Repeats" })).toBeInTheDocument();
     expect(screen.getByText("loop-interleaved-note-recover")).toBeInTheDocument();
+    expect(screen.getByText("MODEL UNAVAILABLE")).toBeInTheDocument();
+    expect(screen.queryByText(/Regression broken/i)).not.toBeInTheDocument();
+    expect(screen.getByText("100%")).toBeInTheDocument();
   });
 });

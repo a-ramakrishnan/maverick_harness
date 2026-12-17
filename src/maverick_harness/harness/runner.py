@@ -20,6 +20,7 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartStartEvent,
     RetryPromptPart,
+    SystemPromptPart,
     TextPart,
     TextPartDelta,
     ToolCallPart,
@@ -471,6 +472,7 @@ class HarnessRunner:
                     if not isinstance(msg, ModelRequest):
                         continue
                     new_parts = list(msg.parts)
+                    extra_system_parts: list[SystemPromptPart] = []
                     msg_modified = False
                     for part_idx, part in enumerate(new_parts):
                         if not isinstance(part, ToolReturnPart):
@@ -514,11 +516,16 @@ class HarnessRunner:
                                 metadata=part.metadata,
                                 outcome=part.outcome,
                             )
+                            # Also send the note as a harness/system-level part in the
+                            # same request so models don't dismiss it as tool output (F40).
+                            extra_system_parts.append(
+                                SystemPromptPart(content=decision.note.strip())
+                            )
                             msg_modified = True
                         elif decision.action == "stop":
                             if msg_modified:
                                 updated_messages[msg_idx] = ModelRequest(
-                                    parts=new_parts,
+                                    parts=[*new_parts, *extra_system_parts],
                                     instructions=msg.instructions,
                                     timestamp=msg.timestamp,
                                     run_id=msg.run_id,
@@ -558,7 +565,7 @@ class HarnessRunner:
                         )
                     if msg_modified:
                         updated_messages[msg_idx] = ModelRequest(
-                            parts=new_parts,
+                            parts=[*new_parts, *extra_system_parts],
                             instructions=msg.instructions,
                             timestamp=msg.timestamp,
                             run_id=msg.run_id,

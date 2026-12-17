@@ -36,13 +36,25 @@ _UNREACHABLE_ERROR_MARKERS: tuple[str, ...] = (
     "temporary failure in name resolution",
     "not allowed for http",
     "not allowed by policy",
+    "requires more system memory",
+    "not enough memory",
+    "out of memory",
+    "unable to load",
+    "failed to load model",
+    "error loading model",
+    "llama runner process has terminated",
+    "model not found",
 )
 
 
 def is_model_unreachable_error(message: str) -> bool:
-    """Return True when a RunError indicates the model endpoint was never reached."""
+    """Return True when a RunError indicates the model could not be reached or loaded."""
     lower = message.lower()
     if any(marker in lower for marker in _UNREACHABLE_ERROR_MARKERS):
+        return True
+    if "model '" in lower and "' not found" in lower:
+        return True
+    if 'model "' in lower and '" not found' in lower:
         return True
     return "port " in lower and "not allowed" in lower
 
