@@ -173,7 +173,7 @@ _ENV_ASSIGN_RE = re.compile(
 )
 
 _COLON_ASSIGN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1([ \t]{0,8}:[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|(\[(?:[^\[\]"\n]|"[^"\n]*")*\])|([^\s'"`,;&|<>()]+))"""
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1([ \t]{0,8}:[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|(\[(?:[^\[\]"\n]|"[^"\n]*")*\])|([^\s'"`,;&|<>(){}]+))"""
 )
 
 # Type names and language literals that appear after `:` / `=` in ordinary source code (F30).
@@ -218,6 +218,10 @@ _CODE_TYPE_OR_LITERAL_VALUES: frozenset[str] = frozenset(
 )
 
 
+_LINE_START_CLAUSE_KEYWORDS: frozenset[str] = frozenset(
+    {"if", "elif", "while", "assert", "case"}
+)
+
 _CODE_CLAUSE_PREFIX_KEYWORDS: frozenset[str] = frozenset(
     {"if", "elif", "while", "lambda", "not", "and", "or", "assert", "case"}
 )
@@ -227,17 +231,57 @@ _CODE_COLON_BODY_KEYWORDS: frozenset[str] = frozenset(
 )
 
 
-def _preceded_by_code_clause_keyword(text: str, start: int) -> bool:
-    """Return True when the word right before ``start`` on the same line starts a code clause."""
+def _line_prefix_before(text: str, start: int) -> tuple[str, bool]:
+    """Return `(prefix, at_line_start)` for up to 64 chars before `start` on the same line."""
     lo = max(0, start - 64)
     nl = text.rfind("\n", lo, start)
-    before = text[max(nl + 1, lo) : start].rstrip(" \t(")
-    if not before:
-        return False
-    i = len(before)
-    while i > 0 and (before[i - 1].isalnum() or before[i - 1] == "_"):
+    if nl != -1:
+        return text[nl + 1 : start], True
+    return text[lo:start], lo == 0
+
+
+def _first_word(s: str) -> str:
+    stripped = s.lstrip(" \t")
+    i = 0
+    while i < len(stripped) and (stripped[i].isalnum() or stripped[i] == "_"):
+        i += 1
+    return stripped[:i]
+
+
+def _last_word(s: str) -> str:
+    trimmed = s.rstrip(" \t(")
+    i = len(trimmed)
+    while i > 0 and (trimmed[i - 1].isalnum() or trimmed[i - 1] == "_"):
         i -= 1
-    return before[i:] in _CODE_CLAUSE_PREFIX_KEYWORDS
+    return trimmed[i:]
+
+
+def _preceded_by_code_clause_keyword(text: str, start: int) -> bool:
+    """Return True when the token right before ``start`` introduces a code clause (e.g. `if token:`)."""
+    prefix, at_line_start = _line_prefix_before(text, start)
+    last = _last_word(prefix)
+    if not last or last not in _CODE_CLAUSE_PREFIX_KEYWORDS:
+        return False
+    if last == "lambda":
+        return True
+    # Only treat statement-clause keywords (if/elif/while/assert/case, optionally
+    # followed by not/and/or) as code when the statement itself starts at the
+    # beginning of the line (or right after `;`). Mid-line `x if token: abc` is NOT a clause.
+    stmt = prefix.rsplit(";", 1)[-1]
+    stmt_starts_fresh = (";" in prefix) or at_line_start
+    return stmt_starts_fresh and _first_word(stmt) in _LINE_START_CLAUSE_KEYWORDS
+
+
+def _line_has_code_clause_context(text: str, start: int) -> bool:
+    """Return True when the current line already has clause context (`if ...` or an earlier `:`)."""
+    prefix, at_line_start = _line_prefix_before(text, start)
+    stmt = prefix.rsplit(";", 1)[-1]
+    if ":" in stmt.rsplit("{", 1)[-1]:
+        return True
+    stmt_starts_fresh = (";" in prefix) or at_line_start
+    if stmt_starts_fresh and _first_word(stmt) in _LINE_START_CLAUSE_KEYWORDS:
+        return True
+    return _last_word(prefix) == "lambda"
 
 
 def _is_code_like_bare_value(
@@ -445,7 +489,11 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
     if bare_val is not None:
         if bare_val.startswith("[REDACTED]"):
             return m.group(0)
-        if not quote and bare_val in _CODE_COLON_BODY_KEYWORDS:
+        if (
+            not quote
+            and bare_val in _CODE_COLON_BODY_KEYWORDS
+            and _line_has_code_clause_context(m.string, m.start())
+        ):
             return m.group(0)
         next_char = m.string[m.end() : m.end() + 1]
         if _is_code_like_bare_value(bare_val, next_char, allow_dotted=False):
