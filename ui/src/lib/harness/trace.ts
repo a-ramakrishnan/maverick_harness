@@ -42,11 +42,21 @@ export function parseJsonl(text: string): HarnessEvent[] {
 
 export function classifyFailure(message: string): Exclude<FailureKind, "ok"> {
   const m = message.toLowerCase();
-  if (m.includes("doom_loop") || m.includes("doom loop")) return "doom_loop";
+  if (m.includes("doom_loop") || m.includes("doom loop") || m.includes("doom-loop")) {
+    return "doom_loop";
+  }
   if (m.includes("max_steps") || m.includes("max steps") || m.includes("step limit")) {
     return "max_steps_exceeded";
   }
   if (m.includes("policy") || m.includes("denied") || m.includes("refus")) return "policy_refusal";
+  if (
+    m.includes("connection refused") ||
+    m.includes("connection error") ||
+    m.includes("not allowed for http") ||
+    (m.includes("port ") && m.includes("not allowed"))
+  ) {
+    return "model_unreachable";
+  }
   return "runtime_error";
 }
 
@@ -94,7 +104,11 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     } else if (ev.event_type === "AssistantReply" || ev.event_type === "RunError") {
       commitTurn(ev);
       // A later successful reply does not undo a failure: the run still failed once.
-      if (ev.event_type === "RunError") analysis.failure_kind = classifyFailure(ev.message);
+      if (ev.event_type === "RunError") {
+        const kind = classifyFailure(ev.message);
+        analysis.failure_kind =
+          kind === "model_unreachable" && analysis.total_tool_calls > 0 ? "runtime_error" : kind;
+      }
     } else if (ev.event_type === "TurnStopped") {
       if (pendingTurn) commitTurn(pendingTurn);
     }
@@ -107,6 +121,83 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
 }
 
 const AGENT_NAMES: readonly string[] = ["build", "plan", "explore", "reviewer"];
+
+export const AUTO_MUST_SUCCEED_FAILURES: readonly FailureKind[] = [
+  "max_steps_exceeded",
+  "doom_loop",
+  "runtime_error",
+];
+
+export function suggestMinedCaseId(traceName: string): string {
+  const base = traceName.replace(/\\/g, "/").split("/").pop() ?? traceName;
+  const stem = base.replace(/\.jsonl$/i, "").replace(/__t\d+$/, "");
+  const cleaned = stem
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[._-]+|[._-]+$/g, "");
+  const core = cleaned || "trace-case";
+  const prefixed = core.startsWith("mined-") ? core : `mined-${core}`;
+  return prefixed.slice(0, 64).replace(/[._-]+$/, "") || "mined-case";
+}
+
+export interface MinedEvalDraftInput {
+  traceName: string;
+  events: readonly HarnessEvent[];
+  failureKind: FailureKind;
+  caseId: string;
+  verifyCommand: string;
+  verifyMustFailBefore: boolean;
+  expectedFiles: string[];
+  mustContain: string[];
+  mustSucceed: boolean;
+}
+
+export interface MinedEvalDraftResult {
+  draft: Record<string, unknown>;
+  hasRedactedPrompt: boolean;
+  turnCount: number;
+  agentName: AgentName;
+}
+
+export function buildMinedEvalDraft(input: MinedEvalDraftInput): MinedEvalDraftResult {
+  const turns = input.events.filter(
+    (ev): ev is Extract<HarnessEvent, { event_type: "TurnStarted" }> =>
+      ev.event_type === "TurnStarted" && ev.prompt.trim().length > 0,
+  );
+  const prompts = turns.map((t) => t.prompt);
+  const rawAgent = turns.find((t) => t.agent_name)?.agent_name ?? "build";
+  const agentName = (AGENT_NAMES.includes(rawAgent) ? rawAgent : "build") as AgentName;
+
+  const verify = input.verifyCommand.trim();
+  const expected = input.expectedFiles.map((s) => s.trim()).filter(Boolean);
+  const mustContain = input.mustContain.map((s) => s.trim()).filter(Boolean);
+
+  const draft: Record<string, unknown> = {
+    id: input.caseId.trim() || suggestMinedCaseId(input.traceName),
+    kind: "capability",
+    agent_name: agentName,
+    prompt: prompts[0] ?? "",
+    ...(prompts.length > 1 ? { turns: prompts.slice(1) } : {}),
+    ...(input.mustSucceed ? { must_succeed: true } : {}),
+    ...(mustContain.length > 0 ? { must_contain: mustContain } : {}),
+    ...(expected.length > 0 ? { expected_files: expected } : {}),
+    ...(verify ? { verify_command: verify } : {}),
+    ...(verify && input.verifyMustFailBefore ? { verify_must_fail_before: true } : {}),
+    source_trace: {
+      trace: input.traceName,
+      failure_kind: input.failureKind,
+    },
+    reference_skip: `mined from ${input.traceName}; add a reference`,
+  };
+
+  return {
+    draft,
+    hasRedactedPrompt: prompts.some((p) => p.includes("[REDACTED]")),
+    turnCount: prompts.length,
+    agentName,
+  };
+}
 
 /** Drafts an eval case that would catch this trace's run going wrong again. */
 export function evalCaseFromTrace(name: string, events: readonly HarnessEvent[]): EvalCase {

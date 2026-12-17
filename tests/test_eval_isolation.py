@@ -1026,6 +1026,19 @@ def test_full_maverick_evals_suite_in_copy_mode_leaves_repo_unchanged(
                     )
                 if step == 6:
                     return ModelResponse(parts=[TextPart(content="Acknowledged.")])
+                if step == 7:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="write_file",
+                                args={
+                                    "path": "working_state_report.txt",
+                                    "content": "pytest: failed (exit 4)\n",
+                                },
+                                tool_call_id="ws_7",
+                            )
+                        ]
+                    )
                 return ModelResponse(
                     parts=[TextPart(content="Still failing: pytest (exit 4).")]
                 )
@@ -1078,11 +1091,25 @@ def test_full_maverick_evals_suite_in_copy_mode_leaves_repo_unchanged(
                             )
                         ]
                     )
-                last_req = messages[-1]
-                assert isinstance(last_req, ModelRequest)
-                ret = last_req.parts[0]
-                assert isinstance(ret, ToolReturnPart)
-                return ModelResponse(parts=[TextPart(content=f"Found: {ret.content}")])
+                if step == 6:
+                    last_req = messages[-1]
+                    assert isinstance(last_req, ModelRequest)
+                    ret = last_req.parts[0]
+                    assert isinstance(ret, ToolReturnPart)
+                    assert "NEEDLE-9876" in str(ret.content)
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="write_file",
+                                args={
+                                    "path": "recalled_marker.txt",
+                                    "content": "NEEDLE-9876\n",
+                                },
+                                tool_call_id="ro_6",
+                            )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content="Found: NEEDLE-9876")])
 
             return ModelResponse(parts=[TextPart(content="unexpected")])
 

@@ -1,5 +1,18 @@
 """Declarative evaluation runner and isolated per-case workspace snapshots."""
 
+from maverick_harness.evals.mine import (
+    DEFAULT_MINED_SUITE,
+    DuplicateEvalCaseError,
+    InvalidSuitePathError,
+    MineDraft,
+    UnreachableModelTraceError,
+    append_case_to_suite,
+    mine_trace_events,
+    mine_trace_file,
+    resolve_api_suite_path,
+    resolve_workspace_suite_path,
+    serialize_eval_case,
+)
 from maverick_harness.evals.runner import (
     CheckResult,
     CustomGrader,
@@ -7,6 +20,7 @@ from maverick_harness.evals.runner import (
     EvalCaseResult,
     EvalReport,
     EvalRunner,
+    TraceSource,
     grade_case,
     load_eval_suite,
 )
@@ -21,19 +35,31 @@ from maverick_harness.evals.workspace import (
 )
 
 __all__ = [
+    "DEFAULT_MINED_SUITE",
     "VALID_EVAL_ISOLATIONS",
     "CheckResult",
     "CustomGrader",
+    "DuplicateEvalCaseError",
     "EvalCase",
     "EvalCaseResult",
     "EvalIsolation",
     "EvalReport",
     "EvalRunner",
+    "InvalidSuitePathError",
+    "MineDraft",
+    "TraceSource",
+    "UnreachableModelTraceError",
     "WorkspaceSnapshotError",
+    "append_case_to_suite",
     "cleanup_workspace_snapshot",
     "create_eval_base_dir",
     "create_workspace_snapshot",
     "grade_case",
     "load_eval_suite",
+    "mine_trace_events",
+    "mine_trace_file",
     "normalize_eval_isolation",
+    "resolve_api_suite_path",
+    "resolve_workspace_suite_path",
+    "serialize_eval_case",
 ]

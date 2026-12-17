@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import shutil
 import socket
@@ -37,6 +38,15 @@ from maverick_harness.context.compaction import (
     HistorySummarizer,
     make_tiktoken_counter,
     set_token_counter,
+)
+from maverick_harness.evals.mine import (
+    DEFAULT_MINED_SUITE,
+    DuplicateEvalCaseError,
+    append_case_to_suite,
+    load_setup_file_args,
+    mine_trace_file,
+    resolve_trace_input,
+    serialize_eval_case,
 )
 from maverick_harness.evals.replay import (
     analyze_trace,
@@ -2509,6 +2519,176 @@ def sessions_delete_cmd(session_ref: str) -> None:
         click.echo(f"Deleted terminal session: {target.session_id}")
     finally:
         mgr.close()
+
+
+@main.group("evals")
+def evals_group() -> None:
+    """Create and manage eval suites."""
+
+
+@evals_group.command("mine")
+@click.argument("trace_ref", required=False, default=None)
+@click.option(
+    "--last",
+    "use_last",
+    is_flag=True,
+    default=False,
+    help="Mine the most recent trace in ~/.maverick/traces or ./traces.",
+)
+@click.option(
+    "--id",
+    "case_id",
+    type=str,
+    default=None,
+    help="Eval case id (default: derived from the trace filename).",
+)
+@click.option(
+    "--suite",
+    "suite_path",
+    type=click.Path(path_type=Path),
+    default=DEFAULT_MINED_SUITE,
+    show_default=True,
+    help="Target JSON eval suite file to append the mined case to.",
+)
+@click.option(
+    "--verify",
+    "verify_command",
+    type=str,
+    default=None,
+    help="Shell verify_command that must pass after the agent runs.",
+)
+@click.option(
+    "--verify-must-fail-before",
+    is_flag=True,
+    default=False,
+    help="Require --verify to fail on the fresh copy before the agent runs (fail-to-pass).",
+)
+@click.option(
+    "--expect-file",
+    "expected_files",
+    type=str,
+    multiple=True,
+    help="Expected file path created/present after the run (repeatable).",
+)
+@click.option(
+    "--must-contain",
+    "must_contain",
+    type=str,
+    multiple=True,
+    help="Case-insensitive substring required in the final reply (repeatable).",
+)
+@click.option(
+    "--setup-file",
+    "setup_files",
+    type=str,
+    multiple=True,
+    help="File to bundle into setup_files (PATH or DEST=SRC; repeatable).",
+)
+@click.option(
+    "--must-succeed/--no-must-succeed",
+    "must_succeed",
+    default=None,
+    help="Require the run to finish without error (auto-enabled for error traces).",
+)
+@click.option(
+    "--allow-unreachable",
+    is_flag=True,
+    default=False,
+    help="Allow mining traces whose failure_kind is model_unreachable (model never reached).",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Show the drafted EvalCase JSON without writing to the suite file.",
+)
+def evals_mine_cmd(
+    trace_ref: str | None,
+    use_last: bool,
+    case_id: str | None,
+    suite_path: Path,
+    verify_command: str | None,
+    verify_must_fail_before: bool,
+    expected_files: tuple[str, ...],
+    must_contain: tuple[str, ...],
+    setup_files: tuple[str, ...],
+    must_succeed: bool | None,
+    allow_unreachable: bool,
+    dry_run: bool,
+) -> None:
+    """Mine a real failed JSONL trace into an EvalCase in tasks/mined_evals.json."""
+    if trace_ref and use_last:
+        raise click.UsageError("Cannot combine a trace path with --last.")
+    if not trace_ref and not use_last:
+        raise click.UsageError("Provide a trace path/name or pass --last.")
+    if verify_must_fail_before and not (verify_command and verify_command.strip()):
+        raise click.UsageError("--verify-must-fail-before requires --verify.")
+
+    if use_last:
+        target_trace = find_latest_trace()
+        if target_trace is None:
+            click.echo(
+                "[error] No traces found in ~/.maverick/traces or ./traces.", err=True
+            )
+            sys.exit(1)
+    else:
+        assert trace_ref is not None
+        try:
+            target_trace = resolve_trace_input(trace_ref)
+        except FileNotFoundError as e:
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
+
+    try:
+        loaded_setup = load_setup_file_args(setup_files, workspace_root=Path.cwd())
+    except (FileNotFoundError, ValueError) as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
+
+    try:
+        draft = mine_trace_file(
+            target_trace,
+            case_id=case_id,
+            verify_command=verify_command,
+            verify_must_fail_before=verify_must_fail_before,
+            expected_files=expected_files,
+            must_contain=must_contain,
+            setup_files=loaded_setup,
+            must_succeed=must_succeed,
+            allow_unreachable=allow_unreachable,
+        )
+    except (ValueError, OSError, json.JSONDecodeError) as e:
+        click.echo(f"[error] Could not mine trace '{target_trace}': {e}", err=True)
+        sys.exit(1)
+
+    click.echo(
+        f"Mined draft from {draft.trace_label} "
+        f"(failure_kind={draft.failure_kind}, agent={draft.case.agent_name}, "
+        f"turns={draft.turn_count}):"
+    )
+    click.echo(
+        json.dumps(serialize_eval_case(draft.case), indent=2, ensure_ascii=False)
+    )
+    click.echo(
+        "Note: mined cases run against the current repo copy (use --setup-file for extra fixtures)."
+    )
+    for warning in draft.warnings:
+        click.echo(f"[warning] {warning}", err=True)
+
+    if dry_run:
+        click.echo(f"Dry run: not written to {suite_path}.")
+        return
+
+    try:
+        append_case_to_suite(draft.case, suite_path)
+    except DuplicateEvalCaseError as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
+    except (ValueError, TypeError, OSError, json.JSONDecodeError) as e:
+        click.echo(f"[error] Failed to update '{suite_path}': {e}", err=True)
+        sys.exit(1)
+
+    click.echo(f"Saved case '{draft.case.id}' to {suite_path}.")
 
 
 if __name__ == "__main__":

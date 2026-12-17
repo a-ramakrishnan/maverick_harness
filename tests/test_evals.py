@@ -514,6 +514,19 @@ def test_maverick_evals_all_compaction_recall_cases_offline(
                 if step == 6:
                     return ModelResponse(parts=[TextPart(content="Acknowledged.")])
                 # Turn 2: read working state from compacted summary without re-running commands
+                if step == 7:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="write_file",
+                                args={
+                                    "path": "working_state_report.txt",
+                                    "content": "pytest: failed (exit 4)\n",
+                                },
+                                tool_call_id="ws_write_report",
+                            )
+                        ]
+                    )
                 has_pytest_fail = "pytest: failed (exit 4)" in joined
                 reply = (
                     "Still failing: pytest (exit 4)."
@@ -573,11 +586,25 @@ def test_maverick_evals_all_compaction_recall_cases_offline(
                             )
                         ]
                     )
-                last_req = messages[-1]
-                assert isinstance(last_req, ModelRequest)
-                ret = last_req.parts[0]
-                assert isinstance(ret, ToolReturnPart)
-                return ModelResponse(parts=[TextPart(content=f"Found: {ret.content}")])
+                if step == 6:
+                    last_req = messages[-1]
+                    assert isinstance(last_req, ModelRequest)
+                    ret = last_req.parts[0]
+                    assert isinstance(ret, ToolReturnPart)
+                    assert "NEEDLE-9876" in str(ret.content)
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="write_file",
+                                args={
+                                    "path": "recalled_marker.txt",
+                                    "content": "NEEDLE-9876\n",
+                                },
+                                tool_call_id="ro_write_marker",
+                            )
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content="Found: NEEDLE-9876")])
 
             return ModelResponse(parts=[TextPart(content="Unexpected task")])
 

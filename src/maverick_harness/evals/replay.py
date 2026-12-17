@@ -20,6 +20,33 @@ from maverick_harness.sandbox.local import LocalSandbox
 MUTATING_TOOLS: frozenset[str] = frozenset({"run_bash", "write_file", "edit_file"})
 
 
+_UNREACHABLE_ERROR_MARKERS: tuple[str, ...] = (
+    "connection refused",
+    "connection error",
+    "connecterror",
+    "connection reset",
+    "apiconnectionerror",
+    "connecttimeout",
+    "timed out connecting",
+    "failed to establish a new connection",
+    "network is unreachable",
+    "cannot connect to host",
+    "nodename nor servname",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "not allowed for http",
+    "not allowed by policy",
+)
+
+
+def is_model_unreachable_error(message: str) -> bool:
+    """Return True when a RunError indicates the model endpoint was never reached."""
+    lower = message.lower()
+    if any(marker in lower for marker in _UNREACHABLE_ERROR_MARKERS):
+        return True
+    return "port " in lower and "not allowed" in lower
+
+
 def classify_error_message(message: str) -> str:
     """Single source of truth for classifying RunError messages across replay & Harbor."""
     lower = message.lower()
@@ -29,6 +56,8 @@ def classify_error_message(message: str) -> str:
         return "max_steps_exceeded"
     if "doom-loop" in lower:
         return "doom_loop"
+    if is_model_unreachable_error(message):
+        return "model_unreachable"
     return "runtime_error"
 
 
@@ -137,7 +166,11 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     cache_read_ratio = round(total_cache / total_in, 4) if total_in > 0 else 0.0
 
     if errors:
-        failure_kind = classify_error_message(errors[-1])
+        raw_kind = classify_error_message(errors[-1])
+        if raw_kind == "model_unreachable" and sum(tool_counts.values()) > 0:
+            failure_kind = "runtime_error"
+        else:
+            failure_kind = raw_kind
     elif not final_reply:
         failure_kind = "no_reply"
     else:

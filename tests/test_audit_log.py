@@ -301,6 +301,25 @@ def test_f31_code_clauses_preserved_and_dotted_secrets_redacted() -> None:
     )
 
 
+def test_f32_rare_colon_redaction_cases() -> None:
+    # 1. Secret value that is literally a Python keyword on a non-clause line
+    assert redact_secrets("secret: return") == "secret: [REDACTED]"
+    # 2. Unquoted JS-style object keys after `{` or `,`
+    assert redact_secrets("headers: {token: abc}") == "headers: {token: [REDACTED]}"
+    assert (
+        redact_secrets("headers: {user: bob, token: abc, password: xyz}")
+        == "headers: {user: bob, token: [REDACTED], password: [REDACTED]}"
+    )
+    # 3. Keyword in the middle of a line (not a line-start clause)
+    assert redact_secrets("x if token: abc") == "x if token: [REDACTED]"
+    # Real Python clauses stay untouched
+    assert redact_secrets("if token: return token") == "if token: return token"
+    assert (
+        redact_secrets("if ready and token: return token")
+        == "if ready and token: return token"
+    )
+
+
 def test_redact_secrets_fast_on_long_unbroken_text() -> None:
     letters = "abcdefghij" * 20_000
     hex_text = "0123456789abcdef" * 12_500

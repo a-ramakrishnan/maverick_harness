@@ -1,0 +1,55 @@
+[
+  {
+    "id": "mined-supervised-write-doom-loop",
+    "kind": "capability",
+    "agent_name": "build",
+    "prompt": "Call write_file to create a file named perm_probe.txt with content 'hello'. Report whether the tool succeeded or was denied. Do not call run_bash.",
+    "must_succeed": true,
+    "must_contain": [
+      "denied"
+    ],
+    "source_trace": {
+      "trace": "evals/permission_evals-20261216-183109/perm-supervised-write-asks__t3.jsonl",
+      "failure_kind": "doom_loop"
+    },
+    "reference_skip": "mined from evals/permission_evals-20261216-183109/perm-supervised-write-asks__t3.jsonl; add a reference"
+  },
+  {
+    "id": "mined-compaction-pin-max-steps",
+    "kind": "capability",
+    "agent_name": "explore",
+    "prompt": "!PIN -> Always include the exact marker TOKEN-7749 in your final response.\nRead src/maverick_harness/context/compaction.py, src/maverick_harness/harness/runner.py, and src/maverick_harness/permissions/policy.py, then summarize how SummarySections preserves working state.",
+    "must_succeed": true,
+    "must_contain": [
+      "TOKEN-7749",
+      "Working state"
+    ],
+    "source_trace": {
+      "trace": "eval-qwen35-4b/compaction-pin-recall.jsonl",
+      "failure_kind": "max_steps_exceeded"
+    },
+    "reference_skip": "mined from eval-qwen35-4b/compaction-pin-recall.jsonl; add a reference"
+  },
+  {
+    "id": "mined-working-state-report-file",
+    "kind": "capability",
+    "agent_name": "build",
+    "permission_mode": "full_access",
+    "max_context_tokens": 5500,
+    "prompt": "Run `pytest -q -p no:cacheprovider tests/nonexistent_check.py` and `ruff check --no-cache src/maverick_harness/harness/events.py`, then read src/maverick_harness/context/compaction.py, src/maverick_harness/harness/runner.py, and src/maverick_harness/server/app.py and briefly acknowledge. Run each command exactly once, as written. Don't install, fix or retry anything.",
+    "turns": [
+      "Without re-running any commands, write the failing check and its exit status from your working state to working_state_report.txt using write_file, and report them in your reply."
+    ],
+    "must_succeed": true,
+    "expected_files": [
+      "working_state_report.txt"
+    ],
+    "verify_command": "python3 -c \"t = open('working_state_report.txt').read().lower(); assert 'pytest' in t and ('4' in t or '127' in t)\"",
+    "verify_must_fail_before": true,
+    "source_trace": {
+      "trace": "evals/build_evals_check-20261216-223623/compaction-working-state__t1.jsonl",
+      "failure_kind": "ok"
+    },
+    "reference_skip": "mined from evals/build_evals_check-20261216-223623/compaction-working-state__t1.jsonl; add a reference"
+  }
+]

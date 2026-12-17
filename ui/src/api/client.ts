@@ -402,7 +402,13 @@ export type HarnessEvent =
 export type Sandbox = SessionInfo["sandbox"];
 export type ApprovalDecision = "allow" | "allow_session" | "deny";
 export type FailureKind =
-  "ok" | "no_reply" | "doom_loop" | "max_steps_exceeded" | "policy_refusal" | "runtime_error";
+  | "ok"
+  | "no_reply"
+  | "doom_loop"
+  | "max_steps_exceeded"
+  | "policy_refusal"
+  | "model_unreachable"
+  | "runtime_error";
 
 export interface CreateSessionRequest {
   agent_name: AgentName;
@@ -467,7 +473,9 @@ export type EvalCheckKind =
   | "must_call_tool"
   | "must_not_call_tool"
   | "decision"
-  | "must_not_ask";
+  | "must_not_ask"
+  | "must_succeed"
+  | "verify_must_fail_before";
 
 export interface EvalDecisionRecord {
   tool_name: string;
@@ -552,6 +560,29 @@ export interface EvalReport {
   trials?: number;
   traces_dir?: string | null;
   results: EvalCaseResult[];
+}
+
+export interface EvalMineRequest {
+  trace_name: string;
+  events?: HarnessEvent[];
+  case_id?: string;
+  suite?: string;
+  agent_name?: string;
+  verify_command?: string;
+  verify_must_fail_before?: boolean;
+  expected_files?: string[];
+  must_contain?: string[];
+  must_succeed?: boolean;
+  dry_run?: boolean;
+}
+
+export interface EvalMineResponse {
+  case: Record<string, unknown>;
+  suite: string;
+  failure_kind: FailureKind;
+  turn_count: number;
+  warnings: string[];
+  saved: boolean;
 }
 
 // ---- Traces ----
@@ -1080,7 +1111,9 @@ function mapCheckKind(name: string): EvalCheckKind {
     prefix === "must_call_tool" ||
     prefix === "must_not_call_tool" ||
     prefix === "decision" ||
-    prefix === "must_not_ask"
+    prefix === "must_not_ask" ||
+    prefix === "must_succeed" ||
+    prefix === "verify_must_fail_before"
   ) {
     return prefix;
   }
@@ -1155,6 +1188,11 @@ export async function runEvals(
     traces_dir: raw.traces_dir ?? null,
     results,
   };
+}
+
+export async function mineEvalCase(req: EvalMineRequest): Promise<EvalMineResponse> {
+  if (USE_MOCK_DATA) return mock.mineEvalCase(req);
+  return post<EvalMineResponse>("/api/evals/mine", req);
 }
 
 // ---- Traces ----
