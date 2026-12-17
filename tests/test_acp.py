@@ -961,7 +961,16 @@ def test_acp_reports_available_models_and_commands_and_handles_slash_commands(
     cmd_updates = [u for u in updates if isinstance(u, s.AvailableCommandsUpdate)]
     assert len(cmd_updates) == 1
     cmd_names = [c.name for c in cmd_updates[0].available_commands]
-    assert cmd_names == ["compact", "clear", "status", "mcp", "model", "agent"]
+    assert cmd_names == [
+        "compact",
+        "clear",
+        "status",
+        "mcp",
+        "model",
+        "agent",
+        "verify",
+        "todos",
+    ]
     for c in cmd_updates[0].available_commands:
         assert c.description == tui_desc[c.name]
 

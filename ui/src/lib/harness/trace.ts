@@ -5,6 +5,9 @@ import type {
   EvalCheckSpec,
   FailureKind,
   HarnessEvent,
+  TodoItem,
+  TodoStatus,
+  TodoTimelineEntry,
   TraceAnalysis,
 } from "@/api/client";
 import { argString } from "./format";
@@ -19,6 +22,7 @@ const EVENT_TYPES = [
   "RepeatedCall",
   "VerifyStarted",
   "VerifyFinished",
+  "TodoUpdated",
   "ContextCompacted",
   "AssistantReply",
   "RunError",
@@ -84,6 +88,14 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     verify_fixes: 0,
     verify_status: "",
     verify_command: "",
+    todos_created: 0,
+    todos_completed: 0,
+    todos_open_at_end: 0,
+    todo_dropped: 0,
+    todo_rewrites: 0,
+    completed_but_verify_failed: false,
+    final_todos: [],
+    todo_timeline: [],
     input_tokens: 0,
     cache_read_tokens: 0,
     output_tokens: 0,
@@ -105,6 +117,11 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     pendingTurn = null;
   };
   let turnVerifyFailed = false;
+  const todoEntries = new Map<string, TodoTimelineEntry>();
+  const todoOrder: string[] = [];
+  const everCompleted = new Set<string>();
+  let prevModelTodos: Map<string, TodoStatus> | null = null;
+  let lastTodoVerifyStatus = "";
   for (const ev of events) {
     if (ev.event_type === "TurnStarted") {
       if (pendingTurn) commitTurn(pendingTurn);
@@ -116,6 +133,58 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
       analysis.compactions += 1;
     } else if (ev.event_type === "RepeatedCall") {
       analysis.repeated_calls = (analysis.repeated_calls ?? 0) + 1;
+    } else if (ev.event_type === "TodoUpdated") {
+      const curMap = new Map<string, TodoStatus>();
+      for (const it of ev.items) curMap.set(it.text, it.status);
+      if (ev.verify_status) lastTodoVerifyStatus = ev.verify_status;
+      if (ev.source === "model") {
+        if (prevModelTodos !== null) {
+          for (const [oldText, oldStatus] of prevModelTodos) {
+            if (!curMap.has(oldText) && oldStatus !== "completed") {
+              analysis.todo_dropped = (analysis.todo_dropped ?? 0) + 1;
+              const ent = todoEntries.get(oldText);
+              if (ent) ent.dropped = true;
+            }
+          }
+          if (prevModelTodos.size > 0) {
+            const sameKeys =
+              prevModelTodos.size === curMap.size &&
+              [...prevModelTodos.keys()].every((k) => curMap.has(k));
+            if (!sameKeys) {
+              analysis.todo_rewrites = (analysis.todo_rewrites ?? 0) + 1;
+            }
+          }
+        }
+        prevModelTodos = curMap;
+      } else {
+        prevModelTodos = curMap;
+      }
+      for (const it of ev.items) {
+        let entry = todoEntries.get(it.text);
+        if (!entry) {
+          entry = {
+            text: it.text,
+            status: it.status,
+            created_step: ev.step,
+            started_step: it.status === "in_progress" ? ev.step : null,
+            completed_step: it.status === "completed" ? ev.step : null,
+            dropped: false,
+          };
+          todoEntries.set(it.text, entry);
+          todoOrder.push(it.text);
+        } else {
+          entry.status = it.status;
+          entry.dropped = false;
+          if (it.status === "in_progress" && entry.started_step == null) {
+            entry.started_step = ev.step;
+          }
+          if (it.status === "completed" && entry.completed_step == null) {
+            entry.completed_step = ev.step;
+          }
+        }
+        if (it.status === "completed") everCompleted.add(it.text);
+      }
+      analysis.final_todos = ev.items.map((i): TodoItem => ({ text: i.text, status: i.status }));
     } else if (ev.event_type === "VerifyStarted") {
       if (ev.command) analysis.verify_command = ev.command;
     } else if (ev.event_type === "VerifyFinished") {
@@ -157,6 +226,17 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     }
   }
   if (pendingTurn) commitTurn(pendingTurn);
+  const finalTodos = analysis.final_todos ?? [];
+  const openAtEnd = finalTodos.filter((i) => i.status !== "completed").length;
+  const effVerify = (analysis.verify_status || lastTodoVerifyStatus).toLowerCase();
+  analysis.todos_created = todoOrder.length;
+  analysis.todos_completed = everCompleted.size;
+  analysis.todos_open_at_end = openAtEnd;
+  analysis.completed_but_verify_failed =
+    finalTodos.length > 0 &&
+    openAtEnd === 0 &&
+    (effVerify === "failed" || effVerify === "verify_failed" || effVerify === "timeout");
+  analysis.todo_timeline = todoOrder.map((k) => todoEntries.get(k)!);
   analysis.tool_frequency = [...counts]
     .map(([tool_name, count]) => ({ tool_name, count }))
     .sort((a, b) => b.count - a.count);

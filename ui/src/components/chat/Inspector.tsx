@@ -1,7 +1,10 @@
 import {
   Check,
+  Circle,
   FileDiff,
   FolderGit2,
+  ListTodo,
+  Loader2,
   Minus,
   Pin,
   Plug,
@@ -19,6 +22,7 @@ import {
   type RiskClass,
   type Sandbox,
   type SessionPolicySummary,
+  type TodoItem,
 } from "@/api/client";
 import { ChangesPanel } from "@/components/chat/ChangesPanel";
 import { BarList } from "@/components/common/BarList";
@@ -59,6 +63,8 @@ export function Inspector({
   sessionId,
   refreshKey,
   pins,
+  todos = [],
+  onClearTodos,
   usage,
   mcpServers = [],
   projectMcpApproval = null,
@@ -71,6 +77,8 @@ export function Inspector({
   sessionId: string;
   refreshKey: number;
   pins: string[];
+  todos?: TodoItem[] | undefined;
+  onClearTodos?: (() => void) | undefined;
   usage: Usage;
   mcpServers?: McpServerStatus[] | undefined;
   projectMcpApproval?: ProjectMcpApprovalSummary | null | undefined;
@@ -162,6 +170,64 @@ export function Inspector({
                   </li>
                 ))}
               </ul>
+            )}
+          </Panel>
+
+          <Panel title="Todo List" count={todos.length}>
+            {todos.length === 0 ? (
+              <p className="text-xs text-muted-foreground">
+                No active todos. Multi-step runs populate this list automatically via{" "}
+                <span className="font-mono">todo_write</span>.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                <ul className="space-y-1.5" aria-label="Session todo list">
+                  {todos.map((item, idx) => (
+                    <li
+                      key={`${idx}-${item.text}`}
+                      className="flex items-start gap-2 rounded-md border border-border/70 bg-card/70 px-2.5 py-1.5 text-xs"
+                    >
+                      {item.status === "completed" ? (
+                        <Check
+                          className="mt-0.5 size-3.5 shrink-0 text-success"
+                          aria-label="completed"
+                        />
+                      ) : item.status === "in_progress" ? (
+                        <Loader2
+                          className="mt-0.5 size-3.5 shrink-0 text-info"
+                          aria-label="in progress"
+                        />
+                      ) : (
+                        <Circle
+                          className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
+                          aria-label="pending"
+                        />
+                      )}
+                      <span
+                        className={cn(
+                          "min-w-0 flex-1 break-words leading-relaxed",
+                          item.status === "completed" && "text-muted-foreground line-through",
+                        )}
+                      >
+                        {item.text}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                {onClearTodos && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    disabled={busy}
+                    onClick={onClearTodos}
+                    className="h-7 w-full gap-1.5 text-xs"
+                  >
+                    <ListTodo className="size-3.5" />
+                    Clear todos
+                  </Button>
+                )}
+              </div>
             )}
           </Panel>
 

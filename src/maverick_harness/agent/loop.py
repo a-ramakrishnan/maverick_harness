@@ -66,6 +66,7 @@ class CodingAgent:
         compaction_target_tokens: int | None = None,
         summarizer: HistorySummarizer | None = None,
         trace_summaries: bool = False,
+        include_todo: bool = True,
     ) -> None:
         provider_name, model_name = parse_model_spec(model_spec)
         self.agent_name = (
@@ -137,6 +138,7 @@ class CodingAgent:
                 container_mode=self.policy.container_mode,
                 store=self.output_store,
                 workspace_root=self.workspace_root,
+                include_todo=include_todo,
             )
         )
         if extra_tools:

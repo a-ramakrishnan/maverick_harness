@@ -4,16 +4,26 @@ import json
 import os
 import re
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.transcript import (
+    OpaqueItem,
     TextItem,
     ToolCallItem,
     ToolResultItem,
     TranscriptMessage,
+)
+from maverick_harness.tools.todo import (
+    TODO_CARRYOVER_HEADER,
+    TODO_CLEARED_NOTE,
+    TODO_SECTION_HEADER,
+    TodoItem,
+    parse_todo_summary_lines,
+    render_todo_summary_lines,
+    validate_todo_items,
 )
 
 CHARS_PER_TOKEN = 4
@@ -56,6 +66,7 @@ OMITTED_ASST_RE = re.compile(
 )
 OMITTED_OTHER_RE = re.compile(r"^\.\.\. \[(\d+) earlier steps omitted\] \.\.\.$")
 
+SECTION_TODO = TODO_SECTION_HEADER
 SECTION_GOAL = "## Original goal"
 SECTION_CURRENT = "## Current task"
 SECTION_EARLIER = "## Earlier user requests"
@@ -63,7 +74,14 @@ SECTION_STATE = "## Working state"
 SECTION_HISTORY = "## History summary"
 
 READ_ONLY_TOOLS = frozenset(
-    {"read_file", "glob_files", "grep_search", "load_skill", "recall_output"}
+    {
+        "read_file",
+        "glob_files",
+        "grep_search",
+        "load_skill",
+        "recall_output",
+        "todo_write",
+    }
 )
 FILE_MUTATION_TOOLS = frozenset({"write_file", "edit_file"})
 CHECK_TOOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -120,6 +138,7 @@ class SummarySections:
     """Structured representation of the compacted summary block (format-agnostic)."""
 
     pinned_rules: list[str] = field(default_factory=list)
+    todos: list[TodoItem] = field(default_factory=list)
     original_goal: str = ""
     current_task: str = ""
     earlier_requests: list[str] = field(default_factory=list)
@@ -863,6 +882,60 @@ def _is_summary_block(text: str) -> bool:
     return SUMMARY_MARKER in text or bool(LEGACY_COMPACT_RE.search(text))
 
 
+def extract_todos_from_transcript(
+    messages: Sequence[TranscriptMessage],
+) -> list[TodoItem]:
+    """Reconstruct the active session todo list from message history.
+
+    Walks the transcript in order:
+    - A compaction summary's ``## Todo list`` section seeds the current list.
+    - Mel's user-clear note resets the list to empty.
+    - Each successful ``todo_write`` call replaces the list; failed calls are ignored.
+    """
+    current: list[TodoItem] = []
+    calls_by_id: dict[str, Any] = {}
+    for msg in messages:
+        for part in msg.parts:
+            if isinstance(part, TextItem) and msg.role == "request":
+                text = str(part.content)
+                if _is_summary_block(text):
+                    parsed_summary = parse_summary_block(text)
+                    if parsed_summary is not None:
+                        current = list(parsed_summary.todos)
+                if TODO_CARRYOVER_HEADER in text:
+                    _, _, after = text.partition(TODO_CARRYOVER_HEADER)
+                    current = parse_todo_summary_lines(after)
+                if TODO_CLEARED_NOTE in text:
+                    current = []
+            elif isinstance(part, OpaqueItem) and msg.role == "request":
+                raw_content = getattr(part.raw, "content", "")
+                if isinstance(raw_content, str):
+                    if TODO_CARRYOVER_HEADER in raw_content:
+                        _, _, after = raw_content.partition(TODO_CARRYOVER_HEADER)
+                        current = parse_todo_summary_lines(after)
+                    if TODO_CLEARED_NOTE in raw_content:
+                        current = []
+            elif isinstance(part, ToolCallItem) and part.tool_name == "todo_write":
+                calls_by_id[part.tool_call_id] = part.args
+            elif isinstance(part, ToolResultItem) and part.tool_name == "todo_write":
+                out_str = str(part.content).strip()
+                lower = out_str.lower()
+                if lower.startswith(("error:", "[denied]", "traceback")):
+                    continue
+                raw_args = calls_by_id.get(part.tool_call_id)
+                if isinstance(raw_args, str):
+                    try:
+                        raw_args = json.loads(raw_args)
+                    except (ValueError, TypeError):
+                        raw_args = None
+                if isinstance(raw_args, dict) and "items" in raw_args:
+                    try:
+                        current = validate_todo_items(raw_args["items"])
+                    except (ValueError, TypeError):
+                        continue
+    return current
+
+
 def parse_summary_block(text: str) -> SummarySections | None:
     """Parse a structured (or legacy unlabelled) summary block into SummarySections."""
     if not _is_summary_block(text):
@@ -877,11 +950,13 @@ def parse_summary_block(text: str) -> SummarySections | None:
         body = body[len(SUMMARY_MARKER) :].strip()
 
     # New labelled format
-    if SUMMARY_MARKER in text and (SECTION_GOAL in body or SECTION_HISTORY in body):
+    if SUMMARY_MARKER in text and (
+        SECTION_TODO in body or SECTION_GOAL in body or SECTION_HISTORY in body
+    ):
         header_re = re.compile(
-            rf"^({re.escape(SECTION_GOAL)}|{re.escape(SECTION_CURRENT)}|"
-            rf"{re.escape(SECTION_EARLIER)}|{re.escape(SECTION_STATE)}|"
-            rf"{re.escape(SECTION_HISTORY)})$",
+            rf"^({re.escape(SECTION_TODO)}|{re.escape(SECTION_GOAL)}|"
+            rf"{re.escape(SECTION_CURRENT)}|{re.escape(SECTION_EARLIER)}|"
+            rf"{re.escape(SECTION_STATE)}|{re.escape(SECTION_HISTORY)})$",
             re.MULTILINE,
         )
         matches = list(header_re.finditer(body))
@@ -890,7 +965,9 @@ def parse_summary_block(text: str) -> SummarySections | None:
             start = m.end()
             end = matches[i + 1].start() if i + 1 < len(matches) else len(body)
             content = body[start:end].strip()
-            if label == SECTION_GOAL:
+            if label == SECTION_TODO:
+                sections.todos = parse_todo_summary_lines(content)
+            elif label == SECTION_GOAL:
                 sections.original_goal = content
             elif label == SECTION_CURRENT:
                 sections.current_task = content
@@ -1079,6 +1156,10 @@ def render_summary_block(sections: SummarySections) -> str:
         parts.append(f"{PINNED_HEADER}\n{pinned_lines}")
 
     parts.append(SUMMARY_MARKER)
+
+    if sections.todos:
+        todo_lines = "\n".join(render_todo_summary_lines(sections.todos))
+        parts.append(f"{SECTION_TODO}\n{todo_lines}")
 
     if sections.original_goal:
         parts.append(f"{SECTION_GOAL}\n{sections.original_goal}")
@@ -1328,6 +1409,7 @@ def compact_messages(
     keep_recent: int = DEFAULT_KEEP_RECENT,
     git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
     summarizer: HistorySummarizer | None = None,
+    todos_override: list[TodoItem] | None = None,
 ) -> list[TranscriptMessage]:
     """Compact older turns into a structured summary block while preserving rules, goals, and recent pairs."""
     if not messages:
@@ -1358,6 +1440,7 @@ def compact_messages(
     if prev_summary is not None:
         sections = SummarySections(
             pinned_rules=list(prev_summary.pinned_rules),
+            todos=list(prev_summary.todos),
             original_goal=prev_summary.original_goal,
             current_task=prev_summary.current_task,
             earlier_requests=list(prev_summary.earlier_requests),
@@ -1371,8 +1454,13 @@ def compact_messages(
     else:
         sections = SummarySections(original_goal=first_text)
 
-    # 2. Refresh pinned rules from user prompts across the entire conversation
+    # 2. Refresh pinned rules & active todo list across the entire conversation
     sections.pinned_rules = extract_pinned_instructions(messages)
+    sections.todos = (
+        list(todos_override)
+        if todos_override is not None
+        else extract_todos_from_transcript(messages)
+    )
 
     # 3. Incorporate user prompts from the newly compacted middle slice (Item 2)
     middle_prompts = _extract_user_prompts(middle)

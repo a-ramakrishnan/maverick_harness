@@ -574,6 +574,40 @@ export async function verifySession(
   return { events, session: baseInfo };
 }
 
+export async function clearSessionTodos(
+  id: string,
+): Promise<{ event: HarnessEvent; session: SessionInfo }> {
+  const ts = new Date().toISOString();
+  const baseInfo: SessionInfo = {
+    ...(SEED_SESSION_INFOS.find((s) => s.session_id === id) ?? {
+      session_id: id,
+      title: "Session",
+      agent_name: session(id).agent_name as SessionInfo["agent_name"],
+      model_spec: session(id).model_spec,
+      sandbox: "local" as const,
+      permission_mode: session(id).permission_mode,
+      auto_approve: session(id).auto_approve,
+      status: "idle" as const,
+      turns: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      requests: 0,
+    }),
+    todos: [],
+  };
+  const event: HarnessEvent = {
+    event_type: "TodoUpdated",
+    ts,
+    items: [],
+    source: "user",
+    step: 0,
+    tool_calls: 0,
+    verify_status: "",
+  };
+  return { event, session: baseInfo };
+}
+
 export async function resetSession(id: string): Promise<void> {
   const s = session(id);
   s.messages = 0;

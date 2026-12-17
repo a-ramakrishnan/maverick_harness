@@ -44,6 +44,7 @@ from maverick_harness.harness.events import (
     RepeatedCall,
     RulePinned,
     RunError,
+    TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
     VerifyFinished,
@@ -92,6 +93,7 @@ from maverick_harness.store.tui_sessions import (
     restore_history_onto_agent,
 )
 from maverick_harness.tools.files import _is_secret_path, validate_workspace_root
+from maverick_harness.tools.todo import format_todo_list
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +114,8 @@ ACP_COMMAND_NAMES: tuple[str, ...] = (
     "mcp",
     "model",
     "agent",
+    "verify",
+    "todos",
 )
 _COMMAND_INPUT_HINTS: dict[str, str] = {
     "model": "<provider:model>",
@@ -897,6 +901,7 @@ class MelAcpAgent:
         else:
             history = deserialize_messages(stored.conversation_json)
             sess.runner.agent.message_history = history
+        sess.runner.sync_todos_from_history()
         sess.title = stored.title
         sess.turns = stored.turns
         if stored.created_at:
@@ -907,6 +912,8 @@ class MelAcpAgent:
             await self._persist_session(sess)
 
         await self._replay_history(session_id, history)
+        if sess.runner.todos:
+            await self._send_plan_update(sess)
 
         self._schedule_post_open_updates(sess)
         return s.LoadSessionResponse(
@@ -1194,6 +1201,21 @@ class MelAcpAgent:
         if self._conn is not None:
             await self._conn.session_update(session_id=session_id, update=update)
 
+    async def _send_plan_update(self, sess: _AcpSession) -> None:
+        """Push the current todo list to Zed's built-in plan view via AgentPlanUpdate."""
+        entries = [
+            s.PlanEntry(
+                content=item.text,
+                priority="medium",
+                status=item.status,
+            )
+            for item in sess.runner.todos
+        ]
+        await self._send_update(
+            sess.session_id,
+            s.AgentPlanUpdate(entries=entries),
+        )
+
     async def _run_prompt_turn(
         self, sess: _AcpSession, prompt_text: str
     ) -> s.PromptResponse:
@@ -1318,6 +1340,8 @@ class MelAcpAgent:
                             ),
                         ),
                     )
+                elif isinstance(event, TodoUpdated):
+                    await self._send_plan_update(sess)
                 elif isinstance(event, VerifyStarted):
                     await self._send_update(
                         sess.session_id,
@@ -1429,7 +1453,20 @@ class MelAcpAgent:
             sess.runner.reset()
             sess.title = ""
             sess.turns = 0
+            await self._send_plan_update(sess)
             reply = "Conversation history cleared."
+        elif cmd == "/todos":
+            sub = arg.strip().lower()
+            if sub == "clear":
+                clear_ev = sess.runner.clear_todos()
+                if sess.tracer is not None:
+                    sess.tracer.log_event(clear_ev)
+                await self._send_plan_update(sess)
+                reply = "Todo list cleared."
+            elif not sub:
+                reply = format_todo_list(sess.runner.todos)
+            else:
+                reply = "Usage: /todos [clear]"
         elif cmd == "/status":
             transcript = from_pydantic_messages(sess.runner.agent.message_history)
             ov = sess.runner.agent.measured_overhead_tokens()

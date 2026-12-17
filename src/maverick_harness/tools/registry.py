@@ -8,6 +8,7 @@ from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.files import make_file_tools
 from maverick_harness.tools.recall import make_recall_tool
 from maverick_harness.tools.shell import make_bash_tool
+from maverick_harness.tools.todo import make_todo_write_tool
 from maverick_harness.tools.web import (
     DownloadFn,
     SearchFn,
@@ -25,6 +26,7 @@ def get_tools(
     workspace_root: Path | None = None,
     web_download_fn: DownloadFn | None = None,
     web_search_fn: SearchFn | None = None,
+    include_todo: bool = True,
 ) -> list[Callable]:
     """Return the tool functions to expose to an agent."""
     effective_root: Path | None = (
@@ -46,6 +48,8 @@ def get_tools(
         read_only_tools.append(search_tool)
     if store is not None:
         read_only_tools.append(make_recall_tool(store))
+    if include_todo:
+        read_only_tools.append(make_todo_write_tool())
 
     if read_only:
         return read_only_tools

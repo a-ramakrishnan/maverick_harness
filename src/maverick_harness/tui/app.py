@@ -32,6 +32,7 @@ from maverick_harness.harness.events import (
     RepeatedCall,
     RulePinned,
     RunError,
+    TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
     TurnStarted,
@@ -68,6 +69,7 @@ from maverick_harness.store.tui_sessions import (
     safe_restore_mode,
     snapshot_agent_session,
 )
+from maverick_harness.tools.todo import format_todo_list
 
 
 def format_duration(ms: int) -> str:
@@ -520,6 +522,7 @@ async def run_tui(
                     )
 
                 stripped = restore_history_onto_agent(runner.agent, target)
+                runner.sync_todos_from_history()
                 active_session_id = target.session_id
                 active_created_at = target.created_at or datetime.now(UTC).isoformat()
                 active_title = target.title
@@ -726,6 +729,25 @@ async def run_tui(
                 _save_current_session()
                 console.print(f"[cyan]Switched permission mode to '{new_mode}'.[/cyan]")
                 continue
+            if user_input == "/todos" or user_input.startswith("/todos "):
+                tparts = user_input.split(maxsplit=1)
+                targ = tparts[1].strip().lower() if len(tparts) > 1 else ""
+                if targ == "clear":
+                    clear_ev = runner.clear_todos()
+                    if tracer:
+                        tracer.log_event(clear_ev)
+                    console.print("[yellow]Todo list cleared.[/yellow]")
+                elif not targ:
+                    console.print(
+                        Panel.fit(
+                            rich_escape(format_todo_list(runner.todos)),
+                            title="[bold cyan]Todo List[/bold cyan]",
+                            border_style="cyan",
+                        )
+                    )
+                else:
+                    console.print("[yellow]Usage: /todos [clear][/yellow]")
+                continue
             if user_input == "/verify" or user_input.startswith("/verify "):
                 vparts = user_input.split(maxsplit=1)
                 varg = vparts[1].strip().lower() if len(vparts) > 1 else "status"
@@ -925,6 +947,16 @@ async def run_tui(
                         console.print(
                             f"  [dim]↻ {who}repeated {rich_escape(event.tool_name)} "
                             f"(×{event.count}, {event.action}){preview}[/dim]"
+                        )
+                        status_active[0] = True
+                        status.start()
+                    elif isinstance(event, TodoUpdated):
+                        console.print(
+                            Panel.fit(
+                                rich_escape(format_todo_list(event.items)),
+                                title="[bold cyan]Todo List[/bold cyan]",
+                                border_style="cyan",
+                            )
                         )
                         status_active[0] = True
                         status.start()

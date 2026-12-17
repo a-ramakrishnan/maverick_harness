@@ -484,6 +484,29 @@ When an editable agent (`build`) finishes a turn in which files actually changed
   - Set `"verify": "<cmd>"` on an `EvalCase` or pass `--eval-verify "<cmd>"` to test Mel's verify-and-fix loop during evals (guarded behind `--allow-api-auto-approve` on `POST /api/evals/run`).
   - Scorecards and the Web UI **Evals** tab report a **Verify** column (`passed`, `passed (+1 fix)`, `verify_failed`) alongside `verify_runs` and `verify_fixes`, and `mel evals mine` preserves a trace's verify command automatically.
 
+### 11. Todo List (Survives Compaction & Resume)
+
+For multi-step work, all main agents (`build`, `plan`, `explore`, `reviewer`, including `--read-only`) have a built-in `todo_write(items)` tool that maintains a short, structured task list visible across every UI. Subagents spawned via `delegate_task` do not receive `todo_write`.
+
+- **Tool contract & limits:**
+  - Each call to `todo_write(items)` replaces the whole list. Each item has `text` and `status` (`pending`, `in_progress`, or `completed`).
+  - Hard limits: at most **30 items**, **200 characters** per item, and at most **1 `in_progress`** item at a time. Invalid calls return a clear tool error without mutating the current list. Passing an empty list `[]` clears it.
+  - Classified as `RiskClass.READ`: `todo_write` touches no files and never triggers approval prompts.
+- **Compaction & resume with no schema changes:**
+  - The active todo list is stored purely in conversation history (the last successful `todo_write` call or the compacted summary) — no database migration is required, so resuming in the Terminal UI (`--continue` / `--resume`), Web UI, or Zed restores it automatically.
+  - During context compaction, Mel renders a `## Todo list` section immediately after pinned `!PIN` rules and never trims it, even under tight context budgets or repeated compactions.
+  - Mel does **not** inject automatic reminder prompts between turns, keeping the prompt prefix byte-identical for prompt caching.
+  - Switching agents in the same session (for example `plan` → `build`) carries the active todo list over to the new agent.
+- **UI & slash commands:**
+  - **Terminal UI:** prints the list whenever it changes, with `/todos` to view and `/todos clear` to clear.
+  - **Web UI:** displays a read-only **Todo List** panel in the Inspector (right below Pinned Rules) with a **Clear todos** button (`POST /api/sessions/{id}/todos/clear`) and `/todos [clear]` in chat.
+  - **Zed (`mel acp`):** streams `AgentPlanUpdate` entries to Zed's native plan panel on live updates, session resume, `/clear`, and `/todos clear`.
+  - Clearing the list sends a one-time note to the model on the next request so it knows the user cleared it.
+- **Traces & evals:**
+  - Every `TodoUpdated` event records the full item list, `step`, `tool_calls`, `source` (`model` or `user`), and current M5 `verify_status` in JSONL traces.
+  - `analyze_trace`, eval scorecards (**Todos** column), and the Web UI **Traces** page (**Todo Timeline**) compute `todos_created`, `todos_completed`, `todos_open_at_end`, `todo_dropped`, `todo_rewrites`, `completed_but_verify_failed`, and per-item `created_step` / `started_step` / `completed_step` / `dropped` timelines.
+  - Set `"expect_todos_done": true` on an `EvalCase` to fail a run if any todo remains open at the end or if all todos were marked completed while verify failed. `mel evals mine` turns this check on automatically when mining a trace with unfinished todos.
+
 ---
 
 ## Troubleshooting
