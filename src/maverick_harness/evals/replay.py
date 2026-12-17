@@ -92,6 +92,10 @@ class TraceAnalysis(BaseModel):
     compactions: int = 0
     subagent_compactions: int = 0
     repeated_calls: int = 0
+    verify_runs: int = 0
+    verify_fixes: int = 0
+    verify_status: str = ""
+    verify_command: str = ""
     compaction_stages: dict[str, int] = Field(default_factory=dict)
     compaction_summaries: list[str] = Field(default_factory=list)
     requests_between_compactions: list[int] = Field(default_factory=list)
@@ -146,6 +150,11 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     compactions = 0
     subagent_compactions = 0
     repeated_calls = 0
+    verify_runs = 0
+    verify_fixes = 0
+    verify_status = ""
+    verify_command = ""
+    turn_verify_failed = False
     compaction_request_points: list[int] = []
     compaction_summaries: list[str] = []
     estimate_ratios: list[float] = []
@@ -161,6 +170,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
             total_cache += turn_cache
             total_reqs += turn_reqs
             turn_in = turn_out = turn_cache = turn_reqs = 0
+            turn_verify_failed = False
             if not prompt:
                 prompt = str(ev.get("prompt", ""))
                 agent_name = str(ev.get("agent_name", ""))
@@ -168,6 +178,24 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
             tool_counts[str(ev.get("tool_name", "unknown"))] += 1
         elif et == "RepeatedCall":
             repeated_calls += 1
+        elif et == "VerifyStarted":
+            cmd_val = ev.get("command")
+            if isinstance(cmd_val, str) and cmd_val.strip():
+                verify_command = cmd_val.strip()
+        elif et == "VerifyFinished":
+            cmd_val = ev.get("command")
+            if isinstance(cmd_val, str) and cmd_val.strip():
+                verify_command = cmd_val.strip()
+            st = str(ev.get("status", "") or "")
+            if st in {"passed", "failed", "timeout", "error"}:
+                verify_runs += 1
+            if st == "failed":
+                turn_verify_failed = True
+            elif st == "passed" and turn_verify_failed:
+                verify_fixes += 1
+                turn_verify_failed = False
+            if st:
+                verify_status = st
         elif et == "ContextCompacted":
             ev_agent = str(ev.get("agent_name", "") or "")
             is_subagent = bool(ev_agent and agent_name and ev_agent != agent_name)
@@ -197,6 +225,9 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
                 error_kinds.append(str(ev.get("kind", "") or ""))
             elif et == "AssistantReply":
                 final_reply = str(ev.get("text", ""))
+                vs = ev.get("verify_status")
+                if isinstance(vs, str) and vs:
+                    verify_status = vs
 
     total_in += turn_in
     total_out += turn_out
@@ -230,6 +261,10 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         compactions=compactions,
         subagent_compactions=subagent_compactions,
         repeated_calls=repeated_calls,
+        verify_runs=verify_runs,
+        verify_fixes=verify_fixes,
+        verify_status=verify_status,
+        verify_command=verify_command,
         compaction_stages=dict(compaction_stages),
         compaction_summaries=compaction_summaries,
         requests_between_compactions=requests_between_compactions,

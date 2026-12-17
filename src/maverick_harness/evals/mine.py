@@ -238,6 +238,7 @@ def mine_trace_events(
     case_id: str | None = None,
     agent_name: str | None = None,
     kind: EvalKind = "capability",
+    verify: str | None = None,
     verify_command: str | None = None,
     verify_must_fail_before: bool = False,
     expected_files: Sequence[str] | None = None,
@@ -262,6 +263,11 @@ def mine_trace_events(
 
     resolved_id = (case_id or "").strip() or suggest_case_id(trace_label)
     resolved_agent = (agent_name or "").strip() or detected_agent or "build"
+    resolved_turn_verify = (
+        verify.strip()
+        if verify and verify.strip()
+        else (analysis.verify_command or None)
+    )
     resolved_verify = (
         verify_command.strip() if verify_command and verify_command.strip() else None
     )
@@ -281,6 +287,7 @@ def mine_trace_events(
         prompt=turn_prompts[0],
         turns=turn_prompts[1:],
         must_succeed=resolved_must_succeed,
+        verify=resolved_turn_verify,
         verify_command=resolved_verify,
         verify_must_fail_before=bool(verify_must_fail_before),
         expected_files=clean_expected,
@@ -318,6 +325,7 @@ def mine_trace_file(
     case_id: str | None = None,
     agent_name: str | None = None,
     kind: EvalKind = "capability",
+    verify: str | None = None,
     verify_command: str | None = None,
     verify_must_fail_before: bool = False,
     expected_files: Sequence[str] | None = None,
@@ -341,6 +349,7 @@ def mine_trace_file(
         case_id=case_id,
         agent_name=agent_name,
         kind=kind,
+        verify=verify,
         verify_command=verify_command,
         verify_must_fail_before=verify_must_fail_before,
         expected_files=expected_files,
@@ -383,6 +392,9 @@ def serialize_eval_case(case: EvalCase) -> dict[str, Any]:
         "must_not_contain",
         "regex_match",
         "expected_files",
+        "verify",
+        "expect_verify_status",
+        "min_verify_fixes",
         "verify_command",
         "verify_must_fail_before",
         "setup_files",

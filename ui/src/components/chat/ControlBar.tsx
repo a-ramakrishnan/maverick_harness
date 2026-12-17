@@ -1,4 +1,4 @@
-import { Eraser, Folder, GitBranch, Package, PanelRight, Undo2 } from "lucide-react";
+import { CheckCircle2, Eraser, Folder, GitBranch, Package, PanelRight, Undo2 } from "lucide-react";
 
 import type { AgentName, PermissionMode, SessionInfo } from "@/api/client";
 import { ModelSelect, MonoSelect } from "@/components/common/MonoSelect";
@@ -116,6 +116,19 @@ export function ControlBar({
           onChange={(v) => void store.setSessionPermissionMode(id, v as PermissionMode)}
           className="col-span-2 w-full sm:w-36"
         />
+        <Button
+          variant="outline"
+          size="sm"
+          type="button"
+          className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+          aria-label="Verify"
+          title={session.verify_status || "Run project verify command now"}
+          disabled={session.status === "running" || session.status === "awaiting_approval"}
+          onClick={() => void store.verifyNow(id)}
+        >
+          <CheckCircle2 className="size-3.5" />
+          Verify
+        </Button>
         <Button
           variant="ghost"
           size="sm"

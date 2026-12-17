@@ -301,6 +301,9 @@ class EvalCase(BaseModel):
     must_not_contain: list[str] = Field(default_factory=list)
     regex_match: list[str] = Field(default_factory=list)
     expected_files: list[str] = Field(default_factory=list)
+    verify: str | None = None
+    expect_verify_status: str | None = None
+    min_verify_fixes: int | None = None
     verify_command: str | None = None
     verify_must_fail_before: bool = False
     setup_files: dict[str, str] = Field(default_factory=dict)
@@ -363,6 +366,9 @@ class EvalTrialResult(BaseModel):
     steps: int = 0
     tool_calls: int = 0
     repeated_calls: int = 0
+    verify_runs: int = 0
+    verify_fixes: int = 0
+    verify_status: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -388,6 +394,9 @@ class EvalCaseResult(BaseModel):
     steps: int = 0
     tool_calls: int = 0
     repeated_calls: int = 0
+    verify_runs: int = 0
+    verify_fixes: int = 0
+    verify_status: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -413,6 +422,12 @@ class EvalCaseResult(BaseModel):
                 self.tool_calls = len(self.task_result.tool_calls)
             if self.repeated_calls == 0 and self.task_result.repeated_calls:
                 self.repeated_calls = self.task_result.repeated_calls
+            if self.verify_runs == 0 and self.task_result.verify_runs:
+                self.verify_runs = self.task_result.verify_runs
+            if self.verify_fixes == 0 and self.task_result.verify_fixes:
+                self.verify_fixes = self.task_result.verify_fixes
+            if not self.verify_status and self.task_result.verify_status:
+                self.verify_status = self.task_result.verify_status
             if self.input_tokens == 0 and self.task_result.input_tokens:
                 self.input_tokens = self.task_result.input_tokens
             if self.output_tokens == 0 and self.task_result.output_tokens:
@@ -590,6 +605,14 @@ class EvalReport(BaseModel):
     @property
     def total_repeated_calls(self) -> int:
         return sum(r.repeated_calls for r in self.results)
+
+    @property
+    def total_verify_runs(self) -> int:
+        return sum(r.verify_runs for r in self.results)
+
+    @property
+    def total_verify_fixes(self) -> int:
+        return sum(r.verify_fixes for r in self.results)
 
     @property
     def total_input_tokens(self) -> int:
@@ -980,6 +1003,34 @@ def grade_case(
             )
         )
 
+    if case.expect_verify_status is not None:
+        ok = result.verify_status == case.expect_verify_status
+        checks.append(
+            CheckResult(
+                name=f"verify_status:{case.expect_verify_status}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else f"Expected verify_status='{case.expect_verify_status}', got '{result.verify_status}'"
+                ),
+            )
+        )
+
+    if case.min_verify_fixes is not None:
+        ok = result.verify_fixes >= case.min_verify_fixes
+        checks.append(
+            CheckResult(
+                name=f"min_verify_fixes:{case.min_verify_fixes}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else f"Expected at least {case.min_verify_fixes} verify fix(es), got {result.verify_fixes}"
+                ),
+            )
+        )
+
     if custom_grader is not None:
         checks.extend(custom_grader(case, result))
 
@@ -1009,6 +1060,9 @@ def grade_case(
         steps=result.requests,
         tool_calls=len(result.tool_calls),
         repeated_calls=result.repeated_calls,
+        verify_runs=result.verify_runs,
+        verify_fixes=result.verify_fixes,
+        verify_status=result.verify_status,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         cache_read_tokens=result.cache_read_tokens,
@@ -1030,6 +1084,9 @@ def grade_case(
         steps=trial_res.steps,
         tool_calls=trial_res.tool_calls,
         repeated_calls=trial_res.repeated_calls,
+        verify_runs=trial_res.verify_runs,
+        verify_fixes=trial_res.verify_fixes,
+        verify_status=trial_res.verify_status,
         input_tokens=trial_res.input_tokens,
         output_tokens=trial_res.output_tokens,
         cache_read_tokens=trial_res.cache_read_tokens,
@@ -1112,6 +1169,9 @@ def _aggregate_trials(
         steps=sum(t.steps for t in ordered),
         tool_calls=sum(t.tool_calls for t in ordered),
         repeated_calls=sum(t.repeated_calls for t in ordered),
+        verify_runs=sum(t.verify_runs for t in ordered),
+        verify_fixes=sum(t.verify_fixes for t in ordered),
+        verify_status=representative.verify_status,
         input_tokens=sum(t.input_tokens for t in ordered),
         output_tokens=sum(t.output_tokens for t in ordered),
         cache_read_tokens=sum(t.cache_read_tokens for t in ordered),
@@ -1176,6 +1236,7 @@ class EvalRunner:
         keep_workspaces: bool = False,
         include_user_policy: bool = False,
         trials: int = DEFAULT_EVAL_TRIALS,
+        verify_command: str | None = None,
     ) -> None:
         self.suite_name = suite_name
         self.default_model = default_model
@@ -1212,6 +1273,7 @@ class EvalRunner:
             mcp_client_overrides=mcp_client_overrides,
             load_user_policy=include_user_policy,
             load_policy_plugins=include_user_policy,
+            verify_command=verify_command,
         )
 
     @staticmethod
@@ -1228,6 +1290,7 @@ class EvalRunner:
             max_context_tokens=case.max_context_tokens,
             compaction_target_tokens=case.compaction_target_tokens,
             trace_summaries=case.trace_summaries,
+            verify=case.verify,
         )
 
     @staticmethod

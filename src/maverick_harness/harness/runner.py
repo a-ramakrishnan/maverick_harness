@@ -3,6 +3,7 @@ import hashlib
 import json
 import time
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from pydantic_ai import (
@@ -25,6 +26,7 @@ from pydantic_ai.messages import (
     TextPartDelta,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.usage import RunUsage
 
@@ -63,12 +65,21 @@ from maverick_harness.harness.events import (
     ToolCallFinished,
     ToolCallStarted,
     TurnStarted,
+    VerifyFinished,
+    VerifyStarted,
 )
 from maverick_harness.harness.loop_tracker import (
+    MUTATING_FILE_TOOLS,
     RepeatDecision,
     RepeatTracker,
     is_tool_error_result,
     workspace_snapshot,
+)
+from maverick_harness.harness.verify import (
+    VerifyConfigError,
+    format_verify_failure_note,
+    resolve_verify_config,
+    run_verify_command,
 )
 from maverick_harness.permissions.gate import ACTIVE_DECISION_CONTEXT
 from maverick_harness.tools.web import parse_web_fetch_trace_summary
@@ -212,10 +223,26 @@ class HarnessRunner:
         context_window: int | None = None,
         compaction_target_tokens: int | None = None,
         stream_text: bool = False,
+        *,
+        verify_enabled: bool = True,
+        verify_command: str | None = None,
+        verify_timeout_seconds: int | None = None,
+        verify_max_fix_attempts: int | None = None,
+        verify_approvals_path: Path | None = None,
+        verify_source: str = "flag",
+        is_subagent: bool = False,
     ) -> None:
         self._agent = agent
         self._lock = asyncio.Lock()
         self.stream_text = stream_text
+        self.verify_enabled = verify_enabled
+        self.verify_command = verify_command
+        self.verify_timeout_seconds = verify_timeout_seconds
+        self.verify_max_fix_attempts = verify_max_fix_attempts
+        self.verify_approvals_path = verify_approvals_path
+        self._verify_source = "eval" if verify_source == "eval" else "flag"
+        self.is_subagent = is_subagent
+        self.last_verify_status: str = ""
         if context_window is not None:
             self._agent.context_window = context_window
         if max_context_tokens is not None:
@@ -436,6 +463,13 @@ class HarnessRunner:
             pre_turn_history = list(self.agent.message_history)
             pre_turn_len = len(pre_turn_history)
             completed_returns: dict[str, ToolReturnPart] = {}
+            self.last_verify_status = ""
+            turn_start_snapshot = (
+                workspace_snapshot(self.agent.workspace_root)
+                if (not self.is_subagent and not self.agent.read_only)
+                else None
+            )
+            mutated_in_turn = False
             processed_call_ids: set[str] = set()
             for msg in pre_turn_history:
                 if isinstance(msg, ModelRequest):
@@ -450,6 +484,7 @@ class HarnessRunner:
             def _check_repeats_in_messages(
                 messages: list[ModelMessage],
             ) -> list[ModelMessage]:
+                nonlocal mutated_in_turn
                 call_lookup: dict[str, tuple[str, str, dict[str, Any] | None]] = {}
                 for msg in messages:
                     if isinstance(msg, ModelResponse):
@@ -556,6 +591,11 @@ class HarnessRunner:
                             if isinstance(args_dict, dict) and tool_name == "run_bash"
                             else None
                         )
+                        if succeeded and (
+                            tool_name in MUTATING_FILE_TOOLS
+                            or (tool_name == "run_bash" and ws_changed is True)
+                        ):
+                            mutated_in_turn = True
                         repeat_tracker.record_tool_result(
                             tool_name,
                             succeeded=succeeded,
@@ -598,224 +638,387 @@ class HarnessRunner:
                 (self.agent.record_decision, self.agent.agent_name)
             )
             try:
-                async with self.agent._agent.iter(
-                    user_prompt,
-                    message_history=self.agent.message_history,
-                    usage_limits=limits,
-                    usage=run_usage,
-                ) as run:
-                    emitted_text = False
-                    try:
-                        async for node in run:
-                            while pending_compactions:
-                                yield pending_compactions.pop(0)
-                            while self.agent.subagent_compactions:
-                                yield self.agent.subagent_compactions.pop(0)
-                            for dec in _drain_decisions():
-                                yield dec
-                            for rep in _drain_repeated_calls():
-                                yield rep
-                            if Agent.is_call_tools_node(node):
-                                async with node.stream(run.ctx) as stream:
-                                    async for event in stream:
-                                        if isinstance(event, FunctionToolCallEvent):
-                                            sig = (
-                                                event.part.tool_name,
-                                                event.part.args_as_json_str(),
-                                            )
-                                            call_id = (
-                                                getattr(event.part, "tool_call_id", "")
-                                                or ""
-                                            )
-                                            if sig[0] == "run_bash" and call_id:
-                                                bash_pre_snapshots[call_id] = (
-                                                    workspace_snapshot(
-                                                        self.agent.workspace_root
-                                                    )
+                next_prompt: str | None = user_prompt
+                next_history: list[ModelMessage] = list(self.agent.message_history)
+                emitted_text = False
+                verify_attempt = 0
+                final_reply_text: str | None = None
+                final_verify_status = ""
+
+                while True:
+                    self.agent._history_processor = _mid_turn_processor
+                    async with self.agent._agent.iter(
+                        next_prompt,
+                        message_history=next_history,
+                        usage_limits=limits,
+                        usage=run_usage,
+                    ) as run:
+                        try:
+                            async for node in run:
+                                while pending_compactions:
+                                    yield pending_compactions.pop(0)
+                                while self.agent.subagent_compactions:
+                                    yield self.agent.subagent_compactions.pop(0)
+                                for dec in _drain_decisions():
+                                    yield dec
+                                for rep in _drain_repeated_calls():
+                                    yield rep
+                                if Agent.is_call_tools_node(node):
+                                    async with node.stream(run.ctx) as stream:
+                                        async for event in stream:
+                                            if isinstance(event, FunctionToolCallEvent):
+                                                sig = (
+                                                    event.part.tool_name,
+                                                    event.part.args_as_json_str(),
                                                 )
-                                            self.live_messages = list(
-                                                run.all_messages()
-                                            )
-                                            yield ToolCallStarted(
-                                                tool_name=sig[0],
-                                                args=sig[1],
-                                                tool_call_id=call_id,
-                                            )
-                                        elif isinstance(event, FunctionToolResultEvent):
-                                            for dec in _drain_decisions():
-                                                yield dec
-                                            for rep in _drain_repeated_calls():
-                                                yield rep
-                                            call_id = (
-                                                getattr(event.part, "tool_call_id", "")
-                                                or ""
-                                            )
-                                            if (
-                                                event.part.tool_name == "run_bash"
-                                                and call_id
+                                                call_id = (
+                                                    getattr(
+                                                        event.part, "tool_call_id", ""
+                                                    )
+                                                    or ""
+                                                )
+                                                if sig[0] == "run_bash" and call_id:
+                                                    bash_pre_snapshots[call_id] = (
+                                                        workspace_snapshot(
+                                                            self.agent.workspace_root
+                                                        )
+                                                    )
+                                                self.live_messages = list(
+                                                    run.all_messages()
+                                                )
+                                                yield ToolCallStarted(
+                                                    tool_name=sig[0],
+                                                    args=sig[1],
+                                                    tool_call_id=call_id,
+                                                )
+                                            elif isinstance(
+                                                event, FunctionToolResultEvent
                                             ):
-                                                before_snap = bash_pre_snapshots.pop(
-                                                    call_id, None
-                                                )
-                                                if before_snap is not None:
-                                                    after_snap = workspace_snapshot(
-                                                        self.agent.workspace_root
+                                                for dec in _drain_decisions():
+                                                    yield dec
+                                                for rep in _drain_repeated_calls():
+                                                    yield rep
+                                                call_id = (
+                                                    getattr(
+                                                        event.part, "tool_call_id", ""
                                                     )
-                                                    if after_snap is not None:
-                                                        bash_workspace_changed[
-                                                            call_id
-                                                        ] = after_snap != before_snap
-                                            if isinstance(event.part, ToolReturnPart):
-                                                completed_returns[
-                                                    event.part.tool_call_id
-                                                ] = event.part
-                                            content = str(event.part.content)
-                                            web_meta: dict[str, Any] | None = None
-                                            if event.part.tool_name == "web_fetch":
-                                                parsed_web = (
-                                                    parse_web_fetch_trace_summary(
+                                                    or ""
+                                                )
+                                                if (
+                                                    event.part.tool_name == "run_bash"
+                                                    and call_id
+                                                ):
+                                                    before_snap = (
+                                                        bash_pre_snapshots.pop(
+                                                            call_id, None
+                                                        )
+                                                    )
+                                                    if before_snap is not None:
+                                                        after_snap = workspace_snapshot(
+                                                            self.agent.workspace_root
+                                                        )
+                                                        if after_snap is not None:
+                                                            bash_workspace_changed[
+                                                                call_id
+                                                            ] = (
+                                                                after_snap
+                                                                != before_snap
+                                                            )
+                                                if isinstance(
+                                                    event.part, ToolReturnPart
+                                                ):
+                                                    completed_returns[
+                                                        event.part.tool_call_id
+                                                    ] = event.part
+                                                content = str(event.part.content)
+                                                if (
+                                                    event.part.tool_name
+                                                    in MUTATING_FILE_TOOLS
+                                                    and not is_tool_error_result(
                                                         content
                                                     )
-                                                )
-                                                if parsed_web is not None:
-                                                    preview, web_meta = parsed_web
+                                                ):
+                                                    mutated_in_turn = True
+                                                web_meta: dict[str, Any] | None = None
+                                                if event.part.tool_name == "web_fetch":
+                                                    parsed_web = (
+                                                        parse_web_fetch_trace_summary(
+                                                            content
+                                                        )
+                                                    )
+                                                    if parsed_web is not None:
+                                                        preview, web_meta = parsed_web
+                                                    else:
+                                                        preview = (
+                                                            content[:200] + "..."
+                                                            if len(content) > 200
+                                                            else content
+                                                        )
                                                 else:
                                                     preview = (
                                                         content[:200] + "..."
                                                         if len(content) > 200
                                                         else content
                                                     )
-                                            else:
-                                                preview = (
-                                                    content[:200] + "..."
-                                                    if len(content) > 200
-                                                    else content
+                                                in_t, out_t, cache_t, reqs = (
+                                                    self._total_usage(run_usage)
                                                 )
-                                            in_t, out_t, cache_t, reqs = (
-                                                self._total_usage(run_usage)
+                                                self.live_messages = list(
+                                                    run.all_messages()
+                                                )
+                                                yield ToolCallFinished(
+                                                    tool_name=event.part.tool_name,
+                                                    output_preview=preview,
+                                                    full_output=(
+                                                        content
+                                                        if event.part.tool_name
+                                                        == "delegate_task"
+                                                        else None
+                                                    ),
+                                                    tool_call_id=call_id,
+                                                    is_error=content.startswith(
+                                                        (
+                                                            "Error:",
+                                                            "Permission denied",
+                                                            "Denied:",
+                                                        )
+                                                    ),
+                                                    input_tokens=in_t,
+                                                    output_tokens=out_t,
+                                                    cache_read_tokens=cache_t,
+                                                    requests=reqs,
+                                                    metadata=web_meta,
+                                                )
+                                elif (
+                                    self.stream_text
+                                    and Agent.is_model_request_node(node)
+                                    and _can_stream(self.agent.model)
+                                ):
+                                    async with node.stream(run.ctx) as request_stream:
+                                        first_in_request = True
+                                        async for ev in request_stream:
+                                            text = ""
+                                            if isinstance(
+                                                ev, PartStartEvent
+                                            ) and isinstance(ev.part, TextPart):
+                                                text = ev.part.content
+                                            elif isinstance(
+                                                ev, PartDeltaEvent
+                                            ) and isinstance(ev.delta, TextPartDelta):
+                                                text = ev.delta.content_delta
+                                            if text:
+                                                if first_in_request and emitted_text:
+                                                    text = "\n\n" + text
+                                                first_in_request = False
+                                                emitted_text = True
+                                                yield AssistantTextDelta(text=text)
+                        except UsageLimitExceeded:
+                            _check_repeats_in_messages(list(run.all_messages()))
+                            raise
+                        except asyncio.CancelledError:
+                            self.agent.sandbox.cancel_running()
+                            partial = run.all_messages()
+                            late = self.agent.late_tool_results
+                            for m in partial[pre_turn_len:]:
+                                if not isinstance(m, ModelResponse):
+                                    continue
+                                for p in m.parts:
+                                    if (
+                                        not isinstance(p, ToolCallPart)
+                                        or p.tool_call_id in completed_returns
+                                    ):
+                                        continue
+                                    for i, (name, kw, res) in enumerate(late):
+                                        if (
+                                            name == p.tool_name
+                                            and kw == p.args_as_dict()
+                                        ):
+                                            completed_returns[p.tool_call_id] = (
+                                                ToolReturnPart(
+                                                    tool_name=name,
+                                                    content=(
+                                                        f"{res}\n"
+                                                        "(The turn was stopped, but this call had already finished.)"
+                                                    ),
+                                                    tool_call_id=p.tool_call_id,
+                                                )
                                             )
-                                            self.live_messages = list(
-                                                run.all_messages()
-                                            )
-                                            yield ToolCallFinished(
-                                                tool_name=event.part.tool_name,
-                                                output_preview=preview,
-                                                full_output=(
-                                                    content
-                                                    if event.part.tool_name
-                                                    == "delegate_task"
-                                                    else None
-                                                ),
-                                                tool_call_id=call_id,
-                                                is_error=content.startswith(
-                                                    (
-                                                        "Error:",
-                                                        "Permission denied",
-                                                        "Denied:",
-                                                    )
-                                                ),
-                                                input_tokens=in_t,
-                                                output_tokens=out_t,
-                                                cache_read_tokens=cache_t,
-                                                requests=reqs,
-                                                metadata=web_meta,
-                                            )
-                            elif (
-                                self.stream_text
-                                and Agent.is_model_request_node(node)
-                                and _can_stream(self.agent.model)
+                                            del late[i]
+                                            break
+                            late.clear()
+                            if any(
+                                isinstance(m, ModelResponse)
+                                for m in partial[pre_turn_len:]
                             ):
-                                async with node.stream(run.ctx) as request_stream:
-                                    first_in_request = True
-                                    async for ev in request_stream:
-                                        text = ""
-                                        if isinstance(
-                                            ev, PartStartEvent
-                                        ) and isinstance(ev.part, TextPart):
-                                            text = ev.part.content
-                                        elif isinstance(
-                                            ev, PartDeltaEvent
-                                        ) and isinstance(ev.delta, TextPartDelta):
-                                            text = ev.delta.content_delta
-                                        if text:
-                                            if first_in_request and emitted_text:
-                                                text = "\n\n" + text
-                                            first_in_request = False
-                                            emitted_text = True
-                                            yield AssistantTextDelta(text=text)
-                    except UsageLimitExceeded:
-                        _check_repeats_in_messages(list(run.all_messages()))
-                        raise
+                                self.agent.message_history = repair_dangling_tool_calls(
+                                    partial,
+                                    completed_returns=completed_returns,
+                                )
+                            else:
+                                self.agent.message_history = pre_turn_history
+                            raise
+
+                    while pending_compactions:
+                        yield pending_compactions.pop(0)
+                    while self.agent.subagent_compactions:
+                        yield self.agent.subagent_compactions.pop(0)
+
+                    cur_cumulative = run_usage.input_tokens or 0
+                    if cur_cumulative > prev_cumulative_input:
+                        self._last_request_input_tokens = (
+                            cur_cumulative - prev_cumulative_input
+                        )
+                        self._last_request_model_spec = self.agent.model_spec
+
+                    for dec in _drain_decisions():
+                        yield dec
+                    for rep in _drain_repeated_calls():
+                        yield rep
+
+                    if run.result is None:
+                        break
+
+                    turn_messages = list(run.result.all_messages())
+                    self.agent.message_history = turn_messages
+                    if self._last_request_input_tokens:
+                        self._last_request_message_count = len(turn_messages)
+                    final_reply_text = str(run.result.output)
+
+                    # M5: verify-before-finishing hook (editable non-subagent turns only).
+                    if (
+                        self.is_subagent
+                        or self.agent.read_only
+                        or not self.verify_enabled
+                    ):
+                        break
+
+                    try:
+                        resolved_verify = resolve_verify_config(
+                            self.agent.workspace_root,
+                            explicit_command=self.verify_command,
+                            timeout_seconds=self.verify_timeout_seconds,
+                            max_fix_attempts=self.verify_max_fix_attempts,
+                            store_path=self.verify_approvals_path,
+                            source=(
+                                "eval" if self._verify_source == "eval" else "flag"
+                            ),
+                        )
+                    except VerifyConfigError as ve:
+                        final_verify_status = "verify_failed"
+                        self.last_verify_status = "failed"
+                        yield VerifyFinished(
+                            command=self.verify_command or "",
+                            status="failed",
+                            exit_code=None,
+                            duration_ms=0,
+                            output_preview=f"Invalid verify config: {ve}",
+                            attempt=verify_attempt + 1,
+                        )
+                        break
+
+                    if resolved_verify.config is None:
+                        break
+
+                    cfg = resolved_verify.config
+                    if verify_attempt == 0:
+                        after_turn_snap = workspace_snapshot(self.agent.workspace_root)
+                        if (
+                            turn_start_snapshot is not None
+                            and after_turn_snap is not None
+                        ):
+                            files_changed = after_turn_snap != turn_start_snapshot
+                        else:
+                            files_changed = mutated_in_turn
+                        if not files_changed:
+                            final_verify_status = "skipped_no_changes"
+                            self.last_verify_status = "skipped_no_changes"
+                            break
+
+                    if not resolved_verify.is_approved:
+                        final_verify_status = "not_approved"
+                        self.last_verify_status = "not_approved"
+                        yield VerifyFinished(
+                            command=cfg.command,
+                            status="not_approved",
+                            exit_code=None,
+                            duration_ms=0,
+                            output_preview=(
+                                "Project .maverick/verify.toml is not approved "
+                                f"(state: {resolved_verify.approval_state or 'unknown'}). "
+                                "Run `mel verify approve` to enable."
+                            ),
+                            attempt=0,
+                        )
+                        break
+
+                    verify_attempt += 1
+                    yield VerifyStarted(command=cfg.command, attempt=verify_attempt)
+                    try:
+                        vres = await asyncio.to_thread(
+                            run_verify_command, cfg, self.agent.sandbox
+                        )
                     except asyncio.CancelledError:
                         self.agent.sandbox.cancel_running()
-                        partial = run.all_messages()
-                        late = self.agent.late_tool_results
-                        for m in partial[pre_turn_len:]:
-                            if not isinstance(m, ModelResponse):
-                                continue
-                            for p in m.parts:
-                                if (
-                                    not isinstance(p, ToolCallPart)
-                                    or p.tool_call_id in completed_returns
-                                ):
-                                    continue
-                                for i, (name, kw, res) in enumerate(late):
-                                    if name == p.tool_name and kw == p.args_as_dict():
-                                        completed_returns[p.tool_call_id] = (
-                                            ToolReturnPart(
-                                                tool_name=name,
-                                                content=(
-                                                    f"{res}\n"
-                                                    "(The turn was stopped, but this call had already finished.)"
-                                                ),
-                                                tool_call_id=p.tool_call_id,
-                                            )
-                                        )
-                                        del late[i]
-                                        break
-                        late.clear()
-                        if any(
-                            isinstance(m, ModelResponse) for m in partial[pre_turn_len:]
-                        ):
-                            self.agent.message_history = repair_dangling_tool_calls(
-                                partial,
-                                completed_returns=completed_returns,
-                            )
-                        else:
-                            self.agent.message_history = pre_turn_history
+                        self.agent.message_history = turn_messages
                         raise
 
-                while pending_compactions:
-                    yield pending_compactions.pop(0)
-                while self.agent.subagent_compactions:
-                    yield self.agent.subagent_compactions.pop(0)
-
-                cur_cumulative = run_usage.input_tokens or 0
-                if cur_cumulative > prev_cumulative_input:
-                    self._last_request_input_tokens = (
-                        cur_cumulative - prev_cumulative_input
+                    yield VerifyFinished(
+                        command=vres.command,
+                        status=vres.status,
+                        exit_code=vres.exit_code,
+                        duration_ms=vres.duration_ms,
+                        output_preview=vres.output_preview,
+                        attempt=verify_attempt,
                     )
-                    self._last_request_model_spec = self.agent.model_spec
 
-                for dec in _drain_decisions():
-                    yield dec
-                for rep in _drain_repeated_calls():
-                    yield rep
-                if run.result is not None:
-                    self.agent.message_history = run.result.all_messages()
-                    if self._last_request_input_tokens:
-                        self._last_request_message_count = len(
-                            self.agent.message_history
+                    if vres.status == "passed":
+                        final_verify_status = "passed"
+                        self.last_verify_status = "passed"
+                        break
+
+                    if vres.status == "timeout":
+                        final_verify_status = "timeout"
+                        self.last_verify_status = "timeout"
+                        break
+
+                    # Failed verify: retry up to cfg.max_fix_attempts times in the same turn.
+                    if verify_attempt <= cfg.max_fix_attempts:
+                        note_text = format_verify_failure_note(
+                            command=vres.command,
+                            exit_code=vres.exit_code,
+                            output=vres.output,
+                            attempt=verify_attempt,
+                            max_attempts=cfg.max_fix_attempts,
                         )
+                        fix_req = ModelRequest(
+                            parts=[
+                                SystemPromptPart(content=note_text),
+                                UserPromptPart(
+                                    content="Fix the verify failure reported by Mel above."
+                                ),
+                            ]
+                        )
+                        next_history = [*turn_messages, fix_req]
+                        self.agent.message_history = next_history
+                        next_prompt = None
+                        continue
+
+                    # Fix attempts exhausted: keep the reply with verify_failed status (no RunError).
+                    final_verify_status = "verify_failed"
+                    self.last_verify_status = "verify_failed"
+                    break
+
+                if final_reply_text is not None:
                     in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
                     yield AssistantReply(
-                        text=str(run.result.output),
+                        text=final_reply_text,
                         model_spec=self.agent.model_spec,
                         input_tokens=in_t,
                         output_tokens=out_t,
                         cache_read_tokens=cache_t,
                         requests=reqs,
                         duration_ms=_elapsed_ms(),
+                        verify_status=final_verify_status,
                     )
 
             except _DoomLoopDetected as dl:
@@ -960,6 +1163,80 @@ class HarnessRunner:
                 ACTIVE_DECISION_CONTEXT.reset(decision_ctx_token)
                 self.agent._history_processor = None
                 self.live_messages = None
+
+    async def run_verify_now(self) -> AsyncIterator[HarnessEvent]:
+        """Run the configured verify command immediately (for `/verify now` & Web UI button)."""
+        async with self._lock:
+            try:
+                resolved = resolve_verify_config(
+                    self.agent.workspace_root,
+                    explicit_command=self.verify_command,
+                    timeout_seconds=self.verify_timeout_seconds,
+                    max_fix_attempts=self.verify_max_fix_attempts,
+                    store_path=self.verify_approvals_path,
+                    source=("eval" if self._verify_source == "eval" else "flag"),
+                )
+            except VerifyConfigError as ve:
+                self.last_verify_status = "failed"
+                yield VerifyFinished(
+                    command=self.verify_command or "",
+                    status="failed",
+                    exit_code=None,
+                    duration_ms=0,
+                    output_preview=f"Invalid verify config: {ve}",
+                    attempt=1,
+                )
+                return
+
+            if resolved.config is None:
+                yield VerifyFinished(
+                    command="",
+                    status="skipped_no_changes",
+                    exit_code=None,
+                    duration_ms=0,
+                    output_preview=(
+                        "No verify command configured. Add .maverick/verify.toml "
+                        "(or run `mel verify init`) or pass --verify."
+                    ),
+                    attempt=0,
+                )
+                return
+
+            cfg = resolved.config
+            if not resolved.is_approved:
+                self.last_verify_status = "not_approved"
+                yield VerifyFinished(
+                    command=cfg.command,
+                    status="not_approved",
+                    exit_code=None,
+                    duration_ms=0,
+                    output_preview=(
+                        "Project .maverick/verify.toml is not approved "
+                        f"(state: {resolved.approval_state or 'unknown'}). "
+                        "Run `mel verify approve` to enable."
+                    ),
+                    attempt=0,
+                )
+                return
+
+            yield VerifyStarted(command=cfg.command, attempt=1)
+            try:
+                vres = await asyncio.to_thread(
+                    run_verify_command, cfg, self.agent.sandbox
+                )
+            except asyncio.CancelledError:
+                self.agent.sandbox.cancel_running()
+                raise
+
+            self.last_verify_status = vres.status
+            yield VerifyFinished(
+                command=vres.command,
+                status=vres.status,
+                exit_code=vres.exit_code,
+                duration_ms=vres.duration_ms,
+                output_preview=vres.output_preview,
+                attempt=1,
+            )
 
     def compact_now(self) -> tuple[int, int]:
         """Manually shorten oversized tool outputs and compact history. Returns (before, after)."""

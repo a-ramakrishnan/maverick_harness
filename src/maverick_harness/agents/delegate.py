@@ -161,7 +161,7 @@ def make_delegate_tool(
                 trace_summaries() if callable(trace_summaries) else trace_summaries
             ),
         )
-        sub_runner = HarnessRunner(subagent)
+        sub_runner = HarnessRunner(subagent, is_subagent=True)
         in_tok = out_tok = cache_tok = reqs = 0
         reply_text: str | None = None
         error_msg: str | None = None

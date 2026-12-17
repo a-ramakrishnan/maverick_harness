@@ -456,6 +456,34 @@ Every tool call permission decision — across the terminal, Web UI, Zed, headle
   - Traces (`~/.maverick/traces/*.jsonl`), Web UI stored events (`sessions.db`), and `PermissionDecision` records recursively redact string values under secret-like keys (`password`, `token`, `api_key`, `secret`, `authorization`, `cookie`, `private_key`, `client_secret`, etc.) at any nesting depth — including inside JSON-encoded argument strings — while leaving numeric fields such as `max_tokens: 4096` and `input_tokens` untouched. Pattern matching for `sk-…`, `ghp_…`, `AKIA…`, and `Bearer …` tokens also runs on all strings.
   - **Note on session resume:** Saved conversation histories used for session resume (`conversation_json` in `tui_sessions.db`, `sessions.db`, and `acp_sessions.db`, stored `0600`) are **not** redacted, because altering saved model history would change what the model sees when you resume.
 
+### 10. Verify Before Finishing
+
+When an editable agent (`build`) finishes a turn in which files actually changed, Mel can automatically run your project's verify command (tests, lint, or build) before handing control back. If verify fails, Mel sends the trimmed, secret-redacted output (start and end only) back to the model as a harness-level note and lets it fix the issue in the same turn (up to 2 automatic fix attempts by default, sharing the turn's `max_steps`). If verify still fails after the fix attempts, the reply stands with a `verify_failed` warning badge rather than failing the turn with a `RunError`.
+
+- **Project configuration (`.maverick/verify.toml`):** Mel never guesses a verify command at runtime. Use `mel verify init` to create `.maverick/verify.toml` with a suggested command for your stack (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.mod`, or `Makefile`), then approve its fingerprint:
+  ```toml
+  command = "uv run pytest -q"
+  timeout_seconds = 300
+  max_fix_attempts = 2
+  ```
+  ```bash
+  mel verify init          # suggest and write .maverick/verify.toml
+  mel verify show          # show configured command, timeout, fingerprint, and approval status
+  mel verify approve       # approve this project's .maverick/verify.toml fingerprint
+  mel verify               # run the approved verify command now (exits 0 on pass, 1 on fail)
+  mel verify revoke        # revoke stored approval for this workspace
+  ```
+- **Trust & safety:**
+  - Project `.maverick/verify.toml` files require explicit fingerprint approval stored in `~/.maverick/verify_approvals.json` (mode `0600`). Editing `.maverick/verify.toml` invalidates the fingerprint until you approve it again, and editing `.maverick/**` itself remains a hard floor.
+  - Passing `--verify "<cmd>"` on the CLI (`mel --verify "pytest -q"`, `--prompt`, `--serve`, or `mel acp`) overrides `.maverick/verify.toml` and is trusted directly.
+  - Verify runs inside the agent's active sandbox (Docker when `--sandbox docker` is used), only on turns where files changed, never on read-only agents (`plan`, `explore`, `reviewer`), and never inside delegated subagents (the parent turn's verify covers their edits). Cancelling a turn kills the running verify command immediately.
+- **Session controls & status:**
+  - Use `/verify on`, `/verify off`, `/verify now`, or `/verify status` in the Terminal UI, Web UI chat, or Zed (`mel acp`), or click the **Verify** button in the Web UI control bar.
+  - `mel doctor` and `/status` display the current verify config and approval state, and `VerifyStarted`/`VerifyFinished` events are recorded in JSONL traces.
+- **Evals & mining:**
+  - Set `"verify": "<cmd>"` on an `EvalCase` or pass `--eval-verify "<cmd>"` to test Mel's verify-and-fix loop during evals (guarded behind `--allow-api-auto-approve` on `POST /api/evals/run`).
+  - Scorecards and the Web UI **Evals** tab report a **Verify** column (`passed`, `passed (+1 fix)`, `verify_failed`) alongside `verify_runs` and `verify_fixes`, and `mel evals mine` preserves a trace's verify command automatically.
+
 ---
 
 ## Troubleshooting

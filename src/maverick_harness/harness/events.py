@@ -71,6 +71,7 @@ class AssistantReply(BaseModel):
     cache_read_tokens: int = 0
     requests: int = 0
     duration_ms: int = 0
+    verify_status: str = ""
 
 
 class ContextCompacted(BaseModel):
@@ -115,6 +116,33 @@ class RepeatedCall(BaseModel):
     agent_name: str = ""
 
 
+VerifyEventStatus = Literal[
+    "passed",
+    "failed",
+    "skipped_no_changes",
+    "not_approved",
+    "timeout",
+]
+
+
+class VerifyStarted(BaseModel):
+    """Emitted when Mel starts running the project verify command (M5)."""
+
+    command: str
+    attempt: int = 1
+
+
+class VerifyFinished(BaseModel):
+    """Emitted when Mel finishes running (or skipping) the verify command (M5)."""
+
+    command: str
+    status: VerifyEventStatus
+    exit_code: int | None = None
+    duration_ms: int = 0
+    output_preview: str = ""
+    attempt: int = 1
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -132,6 +160,8 @@ HarnessEvent = (
     | ToolCallFinished
     | PermissionDecision
     | RepeatedCall
+    | VerifyStarted
+    | VerifyFinished
     | AssistantTextDelta
     | AssistantReply
     | ContextCompacted

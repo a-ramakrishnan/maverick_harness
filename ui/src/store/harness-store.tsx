@@ -497,6 +497,26 @@ export class HarnessStore {
     }
   }
 
+  async verifyNow(id: string) {
+    if (this.isBusy(id)) {
+      toast.error("Cannot run verify while a turn is running.");
+      return;
+    }
+    this.updateInfo(id, (info) => ({ ...info, status: "running" }));
+    try {
+      const res = await api.verifySession(id);
+      this.set((s) => ({
+        ...s,
+        sessions: s.sessions.map((i) => (i.session_id === id ? res.session : i)),
+        events: { ...s.events, [id]: [...(s.events[id] ?? []), ...res.events] },
+      }));
+    } catch (error) {
+      this.updateInfo(id, (info) => ({ ...info, status: "idle" }));
+      const msg = error instanceof Error ? error.message : "Verify failed";
+      toast.error(msg);
+    }
+  }
+
   async resolveProjectMcpApproval(
     id: string,
     decision: "approve" | "decline",

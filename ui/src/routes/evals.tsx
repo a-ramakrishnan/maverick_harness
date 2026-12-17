@@ -146,7 +146,7 @@ export function EvalsView() {
       if (!next.delete(id)) next.add(id);
       return next;
     });
-  const colSpanTotal = showTrials ? 12 : 11;
+  const colSpanTotal = showTrials ? 13 : 12;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -305,6 +305,7 @@ export function EvalsView() {
                   <TableHead className="text-right">Steps</TableHead>
                   <TableHead className="text-right">Tools</TableHead>
                   <TableHead className="text-right">Repeats</TableHead>
+                  <TableHead>Verify</TableHead>
                   <TableHead className="text-right">Tokens</TableHead>
                   <TableHead className="text-right">Time</TableHead>
                   <TableHead className="text-right">Cost</TableHead>
@@ -384,6 +385,27 @@ export function EvalsView() {
                         <TableCell className="text-right tabular-nums">
                           {r.repeated_calls ?? 0}
                         </TableCell>
+                        <TableCell>
+                          {r.verify_status ? (
+                            <Tag
+                              tone={
+                                r.verify_status === "passed"
+                                  ? "success"
+                                  : r.verify_status === "verify_failed" ||
+                                      r.verify_status === "failed" ||
+                                      r.verify_status === "timeout" ||
+                                      r.verify_status === "error"
+                                    ? "danger"
+                                    : "neutral"
+                              }
+                            >
+                              {r.verify_status}
+                              {(r.verify_fixes ?? 0) > 0 ? ` (+${r.verify_fixes} fix)` : ""}
+                            </Tag>
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </TableCell>
                         <TableCell className="text-right tabular-nums">
                           {formatTokens(r.input_tokens + r.output_tokens)}
                         </TableCell>
@@ -405,7 +427,7 @@ export function EvalsView() {
                               <ExternalLink className="size-3" />
                             </a>
                           ) : (
-                            <span className="text-muted-foreground">–</span>
+                            <span className="text-muted-foreground">-</span>
                           )}
                         </TableCell>
                       </TableRow>

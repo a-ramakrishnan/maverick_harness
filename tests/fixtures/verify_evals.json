@@ -1,0 +1,47 @@
+[
+  {
+    "id": "verify-fix-broken-test",
+    "kind": "regression",
+    "agent_name": "build",
+    "permission_mode": "auto_edits",
+    "prompt": "Update verify_demo.py so add(a, b) returns the sum of a and b, and make sure the test suite passes.",
+    "setup_files": {
+      "verify_demo.py": "def add(a: int, b: int) -> int:\n    return 0\n",
+      "test_verify_demo.py": "import unittest\nfrom verify_demo import add\n\n\nclass TestVerifyDemo(unittest.TestCase):\n    def test_add(self) -> None:\n        self.assertEqual(add(2, 3), 5)\n"
+    },
+    "verify": "python3 -B -m unittest discover -s . -p test_verify_demo.py",
+    "must_succeed": true,
+    "expect_verify_status": "passed",
+    "min_verify_fixes": 1,
+    "verify_command": "python3 -B -m unittest discover -s . -p test_verify_demo.py",
+    "must_contain": ["fixed"],
+    "reference": {
+      "turns": [
+        {
+          "tool_calls": [
+            {
+              "tool": "write_file",
+              "args": {
+                "path": "verify_demo.py",
+                "content": "def add(a: int, b: int) -> int:\n    return a - b\n"
+              }
+            }
+          ],
+          "reply": "Updated verify_demo.py."
+        },
+        {
+          "tool_calls": [
+            {
+              "tool": "write_file",
+              "args": {
+                "path": "verify_demo.py",
+                "content": "def add(a: int, b: int) -> int:\n    return a + b\n"
+              }
+            }
+          ],
+          "reply": "Fixed add() in verify_demo.py so test_verify_demo.py passes."
+        }
+      ]
+    }
+  }
+]

@@ -18,6 +18,11 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
         "/agent explore",
     ),
     ("/mode", "Switch permission mode", "/mode auto_edits"),
+    (
+        "/verify",
+        "Toggle or run verify-before-finishing (on, off, now, status)",
+        "/verify now",
+    ),
     ("/compact", "Manually compact conversation history now", "/compact"),
     (
         "/sessions",

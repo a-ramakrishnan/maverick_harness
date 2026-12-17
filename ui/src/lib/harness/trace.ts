@@ -17,6 +17,8 @@ const EVENT_TYPES = [
   "ApprovalRequired",
   "PermissionDecision",
   "RepeatedCall",
+  "VerifyStarted",
+  "VerifyFinished",
   "ContextCompacted",
   "AssistantReply",
   "RunError",
@@ -78,6 +80,10 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     total_tool_calls: 0,
     compactions: 0,
     repeated_calls: 0,
+    verify_runs: 0,
+    verify_fixes: 0,
+    verify_status: "",
+    verify_command: "",
     input_tokens: 0,
     cache_read_tokens: 0,
     output_tokens: 0,
@@ -98,9 +104,11 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     analysis.output_tokens += t.output_tokens;
     pendingTurn = null;
   };
+  let turnVerifyFailed = false;
   for (const ev of events) {
     if (ev.event_type === "TurnStarted") {
       if (pendingTurn) commitTurn(pendingTurn);
+      turnVerifyFailed = false;
     } else if (ev.event_type === "ToolCallStarted") {
       analysis.total_tool_calls += 1;
       counts.set(ev.tool_name, (counts.get(ev.tool_name) ?? 0) + 1);
@@ -108,6 +116,25 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
       analysis.compactions += 1;
     } else if (ev.event_type === "RepeatedCall") {
       analysis.repeated_calls = (analysis.repeated_calls ?? 0) + 1;
+    } else if (ev.event_type === "VerifyStarted") {
+      if (ev.command) analysis.verify_command = ev.command;
+    } else if (ev.event_type === "VerifyFinished") {
+      if (ev.command) analysis.verify_command = ev.command;
+      if (
+        ev.status === "passed" ||
+        ev.status === "failed" ||
+        ev.status === "timeout" ||
+        ev.status === "error"
+      ) {
+        analysis.verify_runs = (analysis.verify_runs ?? 0) + 1;
+      }
+      if (ev.status === "failed") {
+        turnVerifyFailed = true;
+      } else if (ev.status === "passed" && turnVerifyFailed) {
+        analysis.verify_fixes = (analysis.verify_fixes ?? 0) + 1;
+        turnVerifyFailed = false;
+      }
+      analysis.verify_status = ev.status;
     } else if (ev.event_type === "ToolCallFinished") {
       pendingTurn = {
         input_tokens: ev.input_tokens,
@@ -116,6 +143,9 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
       };
     } else if (ev.event_type === "AssistantReply" || ev.event_type === "RunError") {
       commitTurn(ev);
+      if (ev.event_type === "AssistantReply" && ev.verify_status) {
+        analysis.verify_status = ev.verify_status;
+      }
       // A later successful reply does not undo a failure: the run still failed once.
       if (ev.event_type === "RunError") {
         const kind = classifyFailure(ev.message, ev.kind);

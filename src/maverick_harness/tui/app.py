@@ -35,9 +35,12 @@ from maverick_harness.harness.events import (
     ToolCallFinished,
     ToolCallStarted,
     TurnStarted,
+    VerifyFinished,
+    VerifyStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
+from maverick_harness.harness.verify import format_verify_status_line
 from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES
 from maverick_harness.permissions.evaluators import PolicyResult
@@ -354,6 +357,10 @@ async def run_tui(
                     f"\n[dim]Decisions:[/dim] "
                     f"{rich_escape(format_decision_counts(runner.decision_counts))}"
                 )
+                verify_line = (
+                    f"\n[dim]Verify:[/dim] "
+                    f"{rich_escape(format_verify_status_line(runner.agent.workspace_root, explicit_command=runner.verify_command, enabled=runner.verify_enabled, store_path=runner.verify_approvals_path))}"
+                )
                 console.print(
                     Panel.fit(
                         f"[dim]Session:[/dim] {active_session_id}   "
@@ -369,6 +376,7 @@ async def run_tui(
                         f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
                         f"[dim]Trace:[/dim] {trace_text}\n"
                         f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
+                        f"{verify_line}"
                         f"{mcp_block}"
                         f"{policy_block}"
                         f"{decisions_line}",
@@ -718,6 +726,72 @@ async def run_tui(
                 _save_current_session()
                 console.print(f"[cyan]Switched permission mode to '{new_mode}'.[/cyan]")
                 continue
+            if user_input == "/verify" or user_input.startswith("/verify "):
+                vparts = user_input.split(maxsplit=1)
+                varg = vparts[1].strip().lower() if len(vparts) > 1 else "status"
+                if varg == "on":
+                    runner.verify_enabled = True
+                    console.print(
+                        "[cyan]Verify-before-finishing enabled for this session.[/cyan]"
+                    )
+                elif varg == "off":
+                    runner.verify_enabled = False
+                    console.print(
+                        "[yellow]Verify-before-finishing disabled for this session.[/yellow]"
+                    )
+                elif varg == "now":
+                    try:
+                        async for vev in runner.run_verify_now():
+                            if tracer:
+                                tracer.log_event(vev)
+                            if isinstance(vev, VerifyStarted):
+                                console.print(
+                                    f"  [cyan]🔍 Verifying (attempt {vev.attempt}):[/cyan] "
+                                    f"[dim]{rich_escape(vev.command)}[/dim]"
+                                )
+                            elif isinstance(vev, VerifyFinished):
+                                if vev.status == "passed":
+                                    console.print(
+                                        f"  [green]✓ Verify passed[/green] "
+                                        f"[dim]({format_duration(vev.duration_ms)})[/dim]"
+                                    )
+                                elif vev.status == "timeout":
+                                    console.print(
+                                        f"  [yellow]⏱ Verify timed out[/yellow] "
+                                        f"[dim]({format_duration(vev.duration_ms)})[/dim]"
+                                    )
+                                elif vev.status in {
+                                    "not_approved",
+                                    "skipped_no_changes",
+                                }:
+                                    console.print(
+                                        f"  [yellow]⚠ Verify ({vev.status}):[/yellow] "
+                                        f"[dim]{rich_escape(vev.output_preview)}[/dim]"
+                                    )
+                                else:
+                                    console.print(
+                                        f"  [red]✗ Verify failed[/red] "
+                                        f"[dim](exit {vev.exit_code}, {format_duration(vev.duration_ms)})[/dim]"
+                                    )
+                                if vev.output_preview and vev.status in {
+                                    "failed",
+                                    "timeout",
+                                }:
+                                    console.print(
+                                        f"[dim]{rich_escape(vev.output_preview)}[/dim]"
+                                    )
+                    except KeyboardInterrupt:
+                        console.print("\n[yellow]Verify cancelled.[/yellow]")
+                elif varg == "status":
+                    line = format_verify_status_line(
+                        runner.agent.workspace_root,
+                        explicit_command=runner.verify_command,
+                        enabled=runner.verify_enabled,
+                    )
+                    console.print(f"[cyan]Verify:[/cyan] {rich_escape(line)}")
+                else:
+                    console.print("[yellow]Usage: /verify [on|off|now|status][/yellow]")
+                continue
 
             if not active_title:
                 active_title = redact_session_title(user_input)
@@ -778,11 +852,21 @@ async def run_tui(
                             cost_str = ""
                         else:
                             cost_str = " • cost unknown"
+                        verify_note = (
+                            f" • [yellow]verify: {event.verify_status}[/yellow]"
+                            if event.verify_status
+                            in {"verify_failed", "timeout", "not_approved"}
+                            else (
+                                " • [green]verify: passed[/green]"
+                                if event.verify_status == "passed"
+                                else ""
+                            )
+                        )
                         subtitle = (
                             f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
                             f"steps: {event.requests} • "
                             f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
-                            f"{event.output_tokens:,} out{cost_str}[/dim]"
+                            f"{event.output_tokens:,} out{cost_str}[/dim]{verify_note}"
                         )
                         console.print(
                             Panel(
@@ -842,6 +926,43 @@ async def run_tui(
                             f"  [dim]↻ {who}repeated {rich_escape(event.tool_name)} "
                             f"(×{event.count}, {event.action}){preview}[/dim]"
                         )
+                        status_active[0] = True
+                        status.start()
+                    elif isinstance(event, VerifyStarted):
+                        console.print(
+                            f"  [cyan]🔍 Verifying (attempt {event.attempt}):[/cyan] "
+                            f"[dim]{rich_escape(event.command)}[/dim]"
+                        )
+                        status_active[0] = True
+                        status.start()
+                    elif isinstance(event, VerifyFinished):
+                        if event.status == "passed":
+                            console.print(
+                                f"  [green]✓ Verify passed[/green] "
+                                f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
+                            )
+                        elif event.status == "timeout":
+                            console.print(
+                                f"  [yellow]⏱ Verify timed out[/yellow] "
+                                f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
+                            )
+                        elif event.status == "not_approved":
+                            console.print(
+                                f"  [yellow]⚠ Verify not approved:[/yellow] "
+                                f"[dim]{rich_escape(event.output_preview)}[/dim]"
+                            )
+                        else:
+                            first_line = (
+                                event.output_preview.splitlines()[0]
+                                if event.output_preview
+                                else ""
+                            )
+                            console.print(
+                                f"  [red]✗ Verify failed[/red] "
+                                f"[dim](attempt {event.attempt}, exit {event.exit_code}, "
+                                f"{format_duration(event.duration_ms)}): "
+                                f"{rich_escape(first_line[:100])}[/dim]"
+                            )
                         status_active[0] = True
                         status.start()
                     elif isinstance(event, RunError):

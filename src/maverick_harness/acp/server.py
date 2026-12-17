@@ -46,9 +46,12 @@ from maverick_harness.harness.events import (
     RunError,
     ToolCallFinished,
     ToolCallStarted,
+    VerifyFinished,
+    VerifyStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger, resolve_session_tracer
+from maverick_harness.harness.verify import format_verify_status_line
 from maverick_harness.mcp.approval import (
     ApprovalFingerprintMismatchError,
     ApprovalState,
@@ -364,6 +367,7 @@ class MelAcpAgent:
         mcp_client_overrides: Mapping[str, Any] | None = None,
         traces_dir: Path | None = None,
         trace_sessions: bool = True,
+        verify_command: str | None = None,
     ) -> None:
         self._default_model = default_model
         self._agent_name = agent_name
@@ -379,6 +383,7 @@ class MelAcpAgent:
         self._mcp_client_overrides = dict(mcp_client_overrides or {})
         self._traces_root = traces_dir.resolve() if traces_dir is not None else None
         self._trace_sessions = trace_sessions
+        self._verify_command = verify_command
         self._mcp_warnings_shown: set[str] = set()
         self._store = SessionStore(
             db_path=acp_db_path or default_acp_sessions_db_path(),
@@ -707,7 +712,10 @@ class MelAcpAgent:
             raise acp.RequestError.internal_error({"message": str(e)}) from e
 
         runner = HarnessRunner(
-            agent, context_window=self._context_window, stream_text=True
+            agent,
+            context_window=self._context_window,
+            stream_text=True,
+            verify_command=self._verify_command,
         )
         tracer = resolve_session_tracer(
             "zed",
@@ -1310,6 +1318,38 @@ class MelAcpAgent:
                             ),
                         ),
                     )
+                elif isinstance(event, VerifyStarted):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="info",
+                            title=f"Running verify (attempt {event.attempt})",
+                            description=event.command,
+                        ),
+                    )
+                elif isinstance(event, VerifyFinished):
+                    if event.status == "passed":
+                        sev = "info"
+                        title = f"Verify passed (attempt {event.attempt})"
+                    elif event.status in {
+                        "timeout",
+                        "not_approved",
+                        "skipped_no_changes",
+                    }:
+                        sev = "warning"
+                        title = f"Verify {event.status}"
+                    else:
+                        sev = "warning"
+                        title = f"Verify failed (attempt {event.attempt}, exit {event.exit_code})"
+                    desc = event.output_preview or event.command
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity=sev,
+                            title=title,
+                            description=desc[:400],
+                        ),
+                    )
                 elif isinstance(event, AssistantTextDelta):
                     if event.text:
                         streamed = True
@@ -1334,6 +1374,15 @@ class MelAcpAgent:
                             input_tokens=event.input_tokens,
                             output_tokens=event.output_tokens,
                             cached_read_tokens=event.cache_read_tokens,
+                        )
+                    if event.verify_status in {"verify_failed", "timeout"}:
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="warning",
+                                title="Verify failed",
+                                description=f"Turn finished with status '{event.verify_status}'.",
+                            ),
                         )
                     stop_reason = "end_turn"
                 elif isinstance(event, RunError):
@@ -1403,6 +1452,49 @@ class MelAcpAgent:
             reply += (
                 f"\nDecisions: {format_decision_counts(sess.runner.decision_counts)}"
             )
+            verify_line = format_verify_status_line(
+                sess.workspace_root,
+                explicit_command=sess.runner.verify_command,
+                enabled=sess.runner.verify_enabled,
+            )
+            reply += f"\nVerify: {verify_line}"
+        elif cmd == "/verify":
+            sub = arg.strip().lower() or "status"
+            if sub == "on":
+                sess.runner.verify_enabled = True
+                reply = "Verify-before-finishing enabled for this session."
+            elif sub == "off":
+                sess.runner.verify_enabled = False
+                reply = "Verify-before-finishing disabled for this session."
+            elif sub == "now":
+                lines: list[str] = []
+                async for vev in sess.runner.run_verify_now():
+                    if sess.tracer is not None:
+                        sess.tracer.log_event(vev)
+                    if isinstance(vev, VerifyStarted):
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="info",
+                                title="Running verify",
+                                description=vev.command,
+                            ),
+                        )
+                    elif isinstance(vev, VerifyFinished):
+                        lines.append(
+                            f"Verify {vev.status} ({vev.duration_ms}ms, exit={vev.exit_code})"
+                        )
+                        if vev.output_preview:
+                            lines.append(vev.output_preview)
+                reply = "\n".join(lines) or "Verify finished."
+            elif sub == "status":
+                reply = "Verify: " + format_verify_status_line(
+                    sess.workspace_root,
+                    explicit_command=sess.runner.verify_command,
+                    enabled=sess.runner.verify_enabled,
+                )
+            else:
+                reply = "Usage: /verify [on|off|now|status]"
         elif cmd == "/mcp":
             mcp_statuses = sess.mcp_session.status() if sess.mcp_session else []
             mcp_lines = format_mcp_status(
@@ -1648,6 +1740,7 @@ class MelAcpAgent:
         if sess is None:
             return
         sess.cancelled = True
+        sess.runner.agent.sandbox.cancel_running()
         if sess.active_task is not None and not sess.active_task.done():
             sess.active_task.cancel()
 
@@ -1680,6 +1773,7 @@ async def run_acp_stdio(
     mcp_enabled: bool = True,
     traces_dir: Path | None = None,
     trace_sessions: bool = True,
+    verify_command: str | None = None,
 ) -> None:
     """Run MelAcpAgent over stdio with strict stdout isolation (all logs -> stderr)."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -1699,6 +1793,7 @@ async def run_acp_stdio(
         mcp_enabled=mcp_enabled,
         traces_dir=traces_dir,
         trace_sessions=trace_sessions,
+        verify_command=verify_command,
     )
     try:
         await acp.run_agent(
