@@ -35,7 +35,7 @@ from maverick_harness.permissions.policy import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_MAX_STORED_EVENTS = 500
 
 
@@ -86,6 +86,7 @@ class StoredSession:
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
     trace_summaries: bool = False
+    trace_path: str = ""
     turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -202,10 +203,22 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v4(conn: sqlite3.Connection) -> None:
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "trace_path" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN trace_path TEXT NOT NULL DEFAULT ''"
+        )
+
+
 _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
     (3, _migrate_v3),
+    (4, _migrate_v4),
 ]
 
 
@@ -375,6 +388,7 @@ class SessionStore:
             max_context_tokens=row["max_context_tokens"],
             compaction_target_tokens=row["compaction_target_tokens"],
             trace_summaries=bool(row["trace_summaries"]),
+            trace_path=str(row["trace_path"]),
             turns=int(row["turns"]),
             input_tokens=int(row["input_tokens"]),
             output_tokens=int(row["output_tokens"]),
@@ -400,11 +414,11 @@ class SessionStore:
                     workspace_root, worktree_path, worktree_repo_root, worktree_branch,
                     permission_mode, auto_approve, max_steps,
                     context_window, max_context_tokens, compaction_target_tokens,
-                    trace_summaries, turns, input_tokens, output_tokens,
+                    trace_summaries, trace_path, turns, input_tokens, output_tokens,
                     cache_read_tokens, requests, compactions, context_tokens,
                     status, conversation_json, created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     title = excluded.title,
@@ -422,6 +436,7 @@ class SessionStore:
                     max_context_tokens = excluded.max_context_tokens,
                     compaction_target_tokens = excluded.compaction_target_tokens,
                     trace_summaries = excluded.trace_summaries,
+                    trace_path = excluded.trace_path,
                     turns = excluded.turns,
                     input_tokens = excluded.input_tokens,
                     output_tokens = excluded.output_tokens,
@@ -450,6 +465,7 @@ class SessionStore:
                     record.max_context_tokens,
                     record.compaction_target_tokens,
                     int(record.trace_summaries),
+                    record.trace_path,
                     record.turns,
                     record.input_tokens,
                     record.output_tokens,

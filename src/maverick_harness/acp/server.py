@@ -47,6 +47,7 @@ from maverick_harness.harness.events import (
     ToolCallStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.harness.trace import TraceLogger, resolve_session_tracer
 from maverick_harness.mcp.approval import (
     ApprovalFingerprintMismatchError,
     ApprovalState,
@@ -326,6 +327,7 @@ class _AcpSession:
     workspace_root: Path
     runner: HarnessRunner
     mcp_session: McpSession | None = None
+    tracer: TraceLogger | None = None
     project_mcp_prompted: bool = False
     title: str = ""
     turns: int = 0
@@ -359,6 +361,8 @@ class MelAcpAgent:
         mcp_config_path: Path | None = None,
         mcp_enabled: bool = True,
         mcp_client_overrides: Mapping[str, Any] | None = None,
+        traces_dir: Path | None = None,
+        trace_sessions: bool = True,
     ) -> None:
         self._default_model = default_model
         self._agent_name = agent_name
@@ -372,6 +376,8 @@ class MelAcpAgent:
         self._mcp_config_path = mcp_config_path
         self._mcp_enabled = mcp_enabled
         self._mcp_client_overrides = dict(mcp_client_overrides or {})
+        self._traces_root = traces_dir.resolve() if traces_dir is not None else None
+        self._trace_sessions = trace_sessions
         self._mcp_warnings_shown: set[str] = set()
         self._store = SessionStore(
             db_path=acp_db_path or default_acp_sessions_db_path(),
@@ -647,6 +653,7 @@ class MelAcpAgent:
         *,
         agent_name: str | None = None,
         mcp_servers: list[Any] | None = None,
+        existing_trace_path: str = "",
     ) -> _AcpSession:
         session_ref: list[_AcpSession] = []
         sandbox = self._make_sandbox(workspace_root)
@@ -701,11 +708,20 @@ class MelAcpAgent:
         runner = HarnessRunner(
             agent, context_window=self._context_window, stream_text=True
         )
+        tracer = resolve_session_tracer(
+            "zed",
+            agent_name=agent.agent_name,
+            session_id=session_id,
+            traces_root=self._traces_root,
+            existing_trace_path=existing_trace_path,
+            enabled=self._trace_sessions,
+        )
         sess = _AcpSession(
             session_id=session_id,
             workspace_root=workspace_root,
             runner=runner,
             mcp_session=mcp_session,
+            tracer=tracer,
         )
         session_ref.append(sess)
         self._sessions[session_id] = sess
@@ -720,6 +736,7 @@ class MelAcpAgent:
             model_spec=sess.runner.agent.model_spec,
             sandbox_type=self._sandbox_type,
             workspace_root=str(sess.workspace_root),
+            trace_path=str(sess.tracer.path) if sess.tracer is not None else "",
             turns=sess.turns,
             created_at=sess.created_at,
         )
@@ -842,6 +859,7 @@ class MelAcpAgent:
             if stored.agent_name in BUILTIN_AGENTS
             else self._agent_name
         )
+        resume_trace_path = "" if from_terminal else stored.trace_path
         try:
             sess = await self._open_session(
                 session_id,
@@ -849,6 +867,7 @@ class MelAcpAgent:
                 target_model,
                 agent_name=target_agent,
                 mcp_servers=mcp_servers,
+                existing_trace_path=resume_trace_path,
             )
         except (ValueError, RuntimeError, acp.RequestError):
             if target_model != self._default_model:
@@ -858,6 +877,7 @@ class MelAcpAgent:
                     self._default_model,
                     agent_name=target_agent,
                     mcp_servers=mcp_servers,
+                    existing_trace_path=resume_trace_path,
                 )
             else:
                 raise
@@ -1177,6 +1197,10 @@ class MelAcpAgent:
 
         try:
             async for event in sess.runner.run_turn(prompt_text):
+                if sess.tracer is not None and not isinstance(
+                    event, AssistantTextDelta
+                ):
+                    sess.tracer.log_event(event)
                 if isinstance(event, ToolCallStarted):
                     call_counter += 1
                     call_id = (
@@ -1636,6 +1660,8 @@ async def run_acp_stdio(
     acp_db_path: Path | None = None,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
+    traces_dir: Path | None = None,
+    trace_sessions: bool = True,
 ) -> None:
     """Run MelAcpAgent over stdio with strict stdout isolation (all logs -> stderr)."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -1653,6 +1679,8 @@ async def run_acp_stdio(
         acp_db_path=acp_db_path,
         mcp_config_path=mcp_config_path,
         mcp_enabled=mcp_enabled,
+        traces_dir=traces_dir,
+        trace_sessions=trace_sessions,
     )
     try:
         await acp.run_agent(

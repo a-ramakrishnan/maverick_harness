@@ -1605,6 +1605,7 @@ def main(
                 default_trace_summaries=trace_summaries,
                 mcp_config_path=mcp_config,
                 mcp_enabled=not no_mcp,
+                trace_sessions=not no_trace,
             )
         except DatabaseLockedError as e:
             click.echo(f"[error] {e}", err=True)
@@ -2247,6 +2248,13 @@ def replay_cmd(
     default=False,
     help="Disable all MCP servers for this ACP session.",
 )
+@click.option(
+    "--no-trace",
+    "no_trace",
+    is_flag=True,
+    default=False,
+    help="Disable automatic JSONL trace logging for ACP sessions.",
+)
 def acp_cmd(
     agent_name: str,
     model: str | None,
@@ -2257,6 +2265,7 @@ def acp_cmd(
     ignored_auto_approve: bool,
     mcp_config: Path | None,
     no_mcp: bool,
+    no_trace: bool,
 ) -> None:
     """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
     import stat
@@ -2326,6 +2335,7 @@ def acp_cmd(
             startup_notice=notice,
             mcp_config_path=mcp_config,
             mcp_enabled=not no_mcp,
+            trace_sessions=not no_trace,
         )
     )
 
