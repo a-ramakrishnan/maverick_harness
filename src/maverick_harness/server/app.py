@@ -74,6 +74,7 @@ from maverick_harness.harness.trace import (
     default_eval_traces_dir,
     resolve_session_tracer,
 )
+from maverick_harness.harness.verify import format_verify_status_line
 from maverick_harness.mcp.approval import (
     APPROVAL_MISMATCH_DETAIL,
     ApprovalFingerprintMismatchError,
@@ -252,6 +253,7 @@ class UpdateSessionRequest(BaseModel):
     model_spec: str | None = None
     permission_mode: PermissionMode | None = None
     auto_approve: bool | None = None
+    verify_enabled: bool | None = None
 
 
 class TurnRequest(BaseModel):
@@ -365,6 +367,7 @@ class EvalRunRequest(BaseModel):
     kind: EvalKindFilter = "all"
     trials: int = Field(default=DEFAULT_EVAL_TRIALS, ge=1, le=MAX_EVAL_TRIALS)
     save_traces: bool = True
+    verify: str | None = None
 
     def resolved_eval_file(self) -> str:
         return self.eval_file or self.suite or "tasks/maverick_evals.json"
@@ -395,6 +398,8 @@ class SessionInfo(BaseModel):
     queued_prompts: list[dict[str, str]] = []
     mcp_servers: list[dict[str, Any]] = []
     project_mcp_approval: dict[str, Any] | None = None
+    verify_enabled: bool = True
+    verify_status: str = ""
 
 
 @dataclass
@@ -515,6 +520,13 @@ class _ManagedSession:
                 else []
             ),
             project_mcp_approval=project_approval_info,
+            verify_enabled=self.runner.verify_enabled,
+            verify_status=format_verify_status_line(
+                self.workspace_root,
+                explicit_command=self.runner.verify_command,
+                enabled=self.runner.verify_enabled,
+                store_path=self.runner.verify_approvals_path,
+            ),
         )
 
 
@@ -543,6 +555,8 @@ def create_app(
     mcp_enabled: bool = True,
     mcp_client_overrides: Mapping[str, Any] | None = None,
     trace_sessions: bool = True,
+    verify_command: str | None = None,
+    verify_approvals_path: Path | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     sessions: dict[str, _ManagedSession] = {}
@@ -1000,6 +1014,8 @@ def create_app(
                 max_context_tokens=stored.max_context_tokens,
                 context_window=stored.context_window,
                 compaction_target_tokens=stored.compaction_target_tokens,
+                verify_command=verify_command,
+                verify_approvals_path=verify_approvals_path,
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1299,6 +1315,8 @@ def create_app(
                 max_context_tokens=req.max_context_tokens,
                 context_window=effective_window,
                 compaction_target_tokens=effective_target,
+                verify_command=verify_command,
+                verify_approvals_path=verify_approvals_path,
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1502,6 +1520,8 @@ def create_app(
                 max_context_tokens=stored.max_context_tokens,
                 context_window=effective_window,
                 compaction_target_tokens=effective_target,
+                verify_command=verify_command,
+                verify_approvals_path=verify_approvals_path,
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1607,6 +1627,8 @@ def create_app(
             sess.runner.agent.policy.auto_approve = req.auto_approve
         if req.title is not None:
             sess.title = req.title.strip() or sess.title
+        if req.verify_enabled is not None:
+            sess.runner.verify_enabled = req.verify_enabled
         if (
             req.model_spec is not None
             and req.model_spec != sess.runner.agent.model_spec
@@ -2400,6 +2422,37 @@ def create_app(
         await _emit_queue_updated(sess)
         return {"status": "cancelled", "killed_command": killed, "queued": []}
 
+    @app.post("/api/sessions/{session_id}/verify")
+    async def verify_session_now(session_id: str) -> dict[str, Any]:
+        sess = await _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A turn is already running for session '{session_id}'.",
+            )
+        sess.active_turn = True
+        sess.status = "running"
+        emitted: list[dict[str, Any]] = []
+        try:
+            async for event in sess.runner.run_verify_now():
+                if sess.tracer is not None:
+                    sess.tracer.log_event(event)
+                record = {
+                    "ts": _utc_now(),
+                    "event_type": type(event).__name__,
+                    **event.model_dump(),
+                }
+                redacted = _record_and_persist_event(sess, record)
+                emitted.append(redacted)
+        finally:
+            sess.active_turn = False
+            sess.status = "idle"
+            _persist_session(sess)
+        return {
+            "events": emitted,
+            "session": sess.to_info().model_dump(),
+        }
+
     @app.post("/api/sessions/{session_id}/turns")
     async def stream_turn(session_id: str, req: TurnRequest) -> StreamingResponse:
         sess = await _get_session(session_id)
@@ -2408,8 +2461,14 @@ def create_app(
                 status_code=409,
                 detail=f"A turn is already running for session '{session_id}'.",
             )
-        if sess.turns == 0 and sess.title == "New session" and req.prompt.strip():
-            sess.title = req.prompt.strip().splitlines()[0][:80]
+        stripped_prompt = req.prompt.strip()
+        if (
+            sess.turns == 0
+            and sess.title == "New session"
+            and stripped_prompt
+            and not stripped_prompt.startswith("/verify")
+        ):
+            sess.title = stripped_prompt.splitlines()[0][:80]
 
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         sess.active_turn = True
@@ -2420,6 +2479,62 @@ def create_app(
             turn_had_error = False
             turns_before = sess.turns
             ran_tool = False
+            trimmed = prompt_text.strip()
+            if trimmed == "/verify" or trimmed.startswith("/verify "):
+                arg = trimmed[len("/verify") :].strip().lower()
+                try:
+                    if arg == "now":
+                        async for event in sess.runner.run_verify_now():
+                            if sess.tracer is not None:
+                                sess.tracer.log_event(event)
+                            record = {
+                                "ts": _utc_now(),
+                                "event_type": type(event).__name__,
+                                **event.model_dump(),
+                            }
+                            redacted_record = _record_and_persist_event(sess, record)
+                            await queue.put(redacted_record)
+                    else:
+                        if arg == "on":
+                            sess.runner.verify_enabled = True
+                            status_line = format_verify_status_line(
+                                sess.workspace_root,
+                                explicit_command=sess.runner.verify_command,
+                                enabled=True,
+                                store_path=sess.runner.verify_approvals_path,
+                            )
+                            reply_text = (
+                                f"Verify enabled for this session ({status_line})."
+                            )
+                        elif arg == "off":
+                            sess.runner.verify_enabled = False
+                            reply_text = "Verify disabled for this session."
+                        elif arg in {"", "status"}:
+                            status_line = format_verify_status_line(
+                                sess.workspace_root,
+                                explicit_command=sess.runner.verify_command,
+                                enabled=sess.runner.verify_enabled,
+                                store_path=sess.runner.verify_approvals_path,
+                            )
+                            reply_text = f"Verify: {status_line}"
+                        else:
+                            reply_text = "Usage: /verify [on|off|now|status]"
+                        reply_ev = AssistantReply(
+                            text=reply_text,
+                            model_spec=sess.runner.agent.model_spec,
+                        )
+                        record = {
+                            "ts": _utc_now(),
+                            "event_type": "AssistantReply",
+                            **reply_ev.model_dump(),
+                            "context_tokens": sess.current_context_tokens(),
+                            "context_window": sess.current_context_window(),
+                        }
+                        redacted_record = _record_and_persist_event(sess, record)
+                        await queue.put(redacted_record)
+                finally:
+                    _persist_session(sess)
+                return False
             try:
                 async for event in sess.runner.run_turn(prompt_text):
                     if sess.tracer is not None:
@@ -2597,6 +2712,13 @@ def create_app(
                 status_code=403,
                 detail="Eval suites with shell verify_command require --allow-api-auto-approve.",
             )
+        if not allow_api_auto_approve and (
+            (req.verify and req.verify.strip()) or any(c.verify for c in cases)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Eval suites with shell verify require --allow-api-auto-approve.",
+            )
         if (
             not allow_api_auto_approve
             and req.isolation == "none"
@@ -2632,6 +2754,7 @@ def create_app(
             keep_workspaces=req.keep_workspaces,
             include_user_policy=req.include_user_policy,
             trials=req.trials,
+            verify_command=req.verify,
         )
         report = await runner.run(cases)
         return report.model_dump()

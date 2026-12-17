@@ -2,6 +2,7 @@ import {
   AlertOctagon,
   Bot,
   Check,
+  CheckCircle2,
   ChevronRight,
   CircleSlash,
   Clock,
@@ -241,6 +242,21 @@ function AssistantCard({
       <div className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
         <Bot className="size-3.5 text-primary" />
         <span className="font-medium text-foreground">Mel</span>
+        {item.verify_status && (
+          <Tag
+            tone={
+              item.verify_status === "passed"
+                ? "success"
+                : item.verify_status === "verify_failed" || item.verify_status === "timeout"
+                  ? "danger"
+                  : item.verify_status === "not_approved"
+                    ? "warning"
+                    : "neutral"
+            }
+          >
+            verify: {item.verify_status.replaceAll("_", " ")}
+          </Tag>
+        )}
         <span className="ml-auto font-mono">{formatTime(item.ts)}</span>
       </div>
       <div className="py-3">
@@ -455,6 +471,91 @@ function DecisionLine({ item }: { item: Extract<TimelineItem, { kind: "decision"
   );
 }
 
+function VerifyCard({ item }: { item: Extract<TimelineItem, { kind: "verify" }> }) {
+  const tone: "success" | "info" | "warning" | "danger" | "neutral" =
+    item.status === "passed"
+      ? "success"
+      : item.status === "running"
+        ? "info"
+        : item.status === "not_approved"
+          ? "warning"
+          : item.status === "skipped_no_changes"
+            ? "neutral"
+            : "danger";
+  const label =
+    item.status === "running"
+      ? "running"
+      : item.status === "skipped_no_changes"
+        ? "skipped"
+        : item.status.replaceAll("_", " ");
+  const hasOutput = Boolean(item.output_preview && item.output_preview.trim().length > 0);
+  return (
+    <Collapsible
+      defaultOpen={item.status === "failed" || item.status === "timeout" || item.status === "error"}
+      className={
+        item.status === "failed" || item.status === "timeout" || item.status === "error"
+          ? "border-destructive/35"
+          : item.status === "passed"
+            ? "border-success/35"
+            : "border-border"
+      }
+      header={
+        <>
+          {item.status === "running" ? (
+            <Loader2
+              className="size-3.5 shrink-0 animate-spin text-info"
+              aria-label="Running verify"
+            />
+          ) : (
+            <CheckCircle2
+              className={cn(
+                "size-3.5 shrink-0",
+                item.status === "passed"
+                  ? "text-success"
+                  : item.status === "not_approved"
+                    ? "text-warning"
+                    : item.status === "skipped_no_changes"
+                      ? "text-muted-foreground"
+                      : "text-destructive",
+              )}
+            />
+          )}
+          <span className="shrink-0 font-mono text-[12px] font-medium">verify</span>
+          <Tag tone={tone}>{label}</Tag>
+          {item.attempt > 1 && <Tag>attempt {item.attempt}</Tag>}
+          {item.command && (
+            <span className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground">
+              {item.command}
+            </span>
+          )}
+          {item.duration_ms !== undefined && item.status !== "running" && (
+            <span className="ml-auto shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+              {formatDuration(item.duration_ms)}
+            </span>
+          )}
+        </>
+      }
+    >
+      {item.command && (
+        <Section label="Command">
+          <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11.5px]">
+            {item.command}
+          </pre>
+        </Section>
+      )}
+      <Section label="Output">
+        {hasOutput ? (
+          <ToolOutput output={item.output_preview} />
+        ) : (
+          <p className="font-mono text-[11.5px] text-muted-foreground">
+            {item.status === "running" ? "Running verify command…" : "(no output)"}
+          </p>
+        )}
+      </Section>
+    </Collapsible>
+  );
+}
+
 export function TimelineCard({
   item,
   checkpointTurn,
@@ -505,6 +606,8 @@ export function TimelineCard({
       );
     case "decision":
       return <DecisionLine item={item} />;
+    case "verify":
+      return <VerifyCard item={item} />;
     case "repeated_call": {
       const who = item.agent_name ? `[${item.agent_name}] ` : "";
       const isStop = item.action === "stopped";

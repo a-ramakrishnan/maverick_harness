@@ -70,6 +70,8 @@ export const Route = createFileRoute("/traces")({
 const isError = (ev: HarnessEvent) =>
   ev.event_type === "RunError" ||
   (ev.event_type === "RepeatedCall" && ev.action === "stopped") ||
+  (ev.event_type === "VerifyFinished" &&
+    (ev.status === "failed" || ev.status === "timeout" || ev.status === "error")) ||
   (ev.event_type === "ToolCallFinished" && isToolError(ev.full_output ?? ev.output_preview));
 
 const MATCHES: Record<Filter, (ev: HarnessEvent) => boolean> = {
@@ -88,6 +90,8 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   ApprovalRequired: "warning",
   PermissionDecision: "info",
   RepeatedCall: "warning",
+  VerifyStarted: "info",
+  VerifyFinished: "success",
   ContextCompacted: "compact",
   AssistantReply: "pinned",
   TurnStopped: "warning",
@@ -115,6 +119,10 @@ function summarize(ev: HarnessEvent): string {
       const agentTag = ev.agent_name ? `[${ev.agent_name}] ` : "";
       return `${agentTag}${ev.tool_name} ×${ev.count} (${ev.action})${ev.args_preview ? `  ${ev.args_preview}` : ""}`;
     }
+    case "VerifyStarted":
+      return `attempt ${ev.attempt}: ${ev.command}`;
+    case "VerifyFinished":
+      return `${ev.status} (attempt ${ev.attempt}, exit=${ev.exit_code ?? "n/a"}, ${ev.duration_ms}ms)  ${ev.command}`;
     case "ContextCompacted": {
       const who = ev.agent_name ? `[${ev.agent_name}] ` : "";
       const stages =

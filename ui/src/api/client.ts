@@ -191,6 +191,8 @@ export interface SessionInfo {
   queued_prompts?: QueuedPrompt[];
   mcp_servers?: McpServerStatus[];
   project_mcp_approval?: ProjectMcpApprovalSummary | null;
+  verify_enabled?: boolean;
+  verify_status?: string;
 }
 
 export interface CheckpointRecord {
@@ -343,6 +345,22 @@ export type HarnessEvent =
       agent_name?: string;
     }
   | {
+      event_type: "VerifyStarted";
+      ts: string;
+      command: string;
+      attempt: number;
+    }
+  | {
+      event_type: "VerifyFinished";
+      ts: string;
+      command: string;
+      status: "passed" | "failed" | "timeout" | "not_approved" | "skipped_no_changes" | "error";
+      exit_code?: number | null;
+      duration_ms: number;
+      output_preview: string;
+      attempt: number;
+    }
+  | {
       event_type: "ApprovalRequired";
       ts: string;
       call_id: string;
@@ -383,6 +401,7 @@ export type HarnessEvent =
       context_tokens?: number;
       context_window?: number;
       duration_ms?: number;
+      verify_status?: string;
     }
   | {
       event_type: "TurnStopped";
@@ -407,6 +426,7 @@ export type HarnessEvent =
       context_tokens?: number;
       context_window?: number;
       duration_ms?: number;
+      verify_status?: string;
     };
 
 export type Sandbox = SessionInfo["sandbox"];
@@ -435,6 +455,7 @@ export interface PatchSessionRequest {
   model_spec?: string;
   permission_mode?: PermissionMode;
   auto_approve?: boolean;
+  verify_enabled?: boolean;
 }
 
 // ---- Swarm ----
@@ -489,6 +510,8 @@ export type EvalCheckKind =
   | "expect_error_kind"
   | "min_repeated_calls"
   | "max_repeated_calls"
+  | "verify_status"
+  | "min_verify_fixes"
   | "model_unavailable";
 
 export interface EvalDecisionRecord {
@@ -528,6 +551,9 @@ export interface EvalTrialResult {
   steps: number;
   tool_calls: number;
   repeated_calls?: number;
+  verify_runs?: number;
+  verify_fixes?: number;
+  verify_status?: string;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -548,6 +574,9 @@ export interface EvalCaseResult {
   steps: number;
   tool_calls: number;
   repeated_calls?: number;
+  verify_runs?: number;
+  verify_fixes?: number;
+  verify_status?: string;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -616,6 +645,10 @@ export interface TraceAnalysis {
   total_tool_calls: number;
   compactions: number;
   repeated_calls?: number;
+  verify_runs?: number;
+  verify_fixes?: number;
+  verify_status?: string;
+  verify_command?: string;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -829,6 +862,11 @@ export const getSessionPolicy = (id: string): Promise<SessionPolicySummary> =>
 
 export const compactSession = (id: string): Promise<HarnessEvent> =>
   USE_MOCK_DATA ? mock.compactSession(id) : post(`/api/sessions/${id}/compact`);
+
+export const verifySession = (
+  id: string,
+): Promise<{ events: HarnessEvent[]; session: SessionInfo }> =>
+  USE_MOCK_DATA ? mock.verifySession(id) : post(`/api/sessions/${id}/verify`);
 
 export const resetSession = (id: string): Promise<void> =>
   USE_MOCK_DATA
@@ -1076,6 +1114,9 @@ interface RawEvalTrial {
   steps?: number;
   tool_calls?: number;
   repeated_calls?: number;
+  verify_runs?: number;
+  verify_fixes?: number;
+  verify_status?: string;
   input_tokens?: number;
   output_tokens?: number;
   cache_read_tokens?: number;
@@ -1086,6 +1127,9 @@ interface RawEvalTrial {
   task_result?: RawSwarmTaskResult & {
     decisions?: EvalDecisionRecord[];
     repeated_calls?: number;
+    verify_runs?: number;
+    verify_fixes?: number;
+    verify_status?: string;
   };
 }
 
@@ -1105,6 +1149,9 @@ interface RawEvalReport {
     steps?: number;
     tool_calls?: number;
     repeated_calls?: number;
+    verify_runs?: number;
+    verify_fixes?: number;
+    verify_status?: string;
     input_tokens?: number;
     output_tokens?: number;
     cache_read_tokens?: number;
@@ -1121,6 +1168,9 @@ interface RawEvalReport {
       decisions?: EvalDecisionRecord[];
       tool_calls?: string[];
       repeated_calls?: number;
+      verify_runs?: number;
+      verify_fixes?: number;
+      verify_status?: string;
       trace_path?: string | null;
     };
   }[];
@@ -1145,6 +1195,8 @@ function mapCheckKind(name: string): EvalCheckKind {
     prefix === "expect_error_kind" ||
     prefix === "min_repeated_calls" ||
     prefix === "max_repeated_calls" ||
+    prefix === "verify_status" ||
+    prefix === "min_verify_fixes" ||
     prefix === "model_unavailable"
   ) {
     return prefix;
@@ -1181,6 +1233,9 @@ export async function runEvals(
       steps: t.steps ?? t.task_result?.requests ?? 0,
       tool_calls: t.tool_calls ?? 0,
       repeated_calls: t.repeated_calls ?? t.task_result?.repeated_calls ?? 0,
+      verify_runs: t.verify_runs ?? t.task_result?.verify_runs ?? 0,
+      verify_fixes: t.verify_fixes ?? t.task_result?.verify_fixes ?? 0,
+      verify_status: t.verify_status ?? t.task_result?.verify_status ?? "",
       input_tokens: t.input_tokens ?? t.task_result?.input_tokens ?? 0,
       cache_read_tokens: t.cache_read_tokens ?? t.task_result?.cache_read_tokens ?? 0,
       output_tokens: t.output_tokens ?? t.task_result?.output_tokens ?? 0,
@@ -1200,6 +1255,9 @@ export async function runEvals(
       steps: r.steps ?? r.task_result.requests,
       tool_calls: r.tool_calls ?? r.task_result.tool_calls?.length ?? 0,
       repeated_calls: r.repeated_calls ?? r.task_result.repeated_calls ?? 0,
+      verify_runs: r.verify_runs ?? r.task_result.verify_runs ?? 0,
+      verify_fixes: r.verify_fixes ?? r.task_result.verify_fixes ?? 0,
+      verify_status: r.verify_status ?? r.task_result.verify_status ?? "",
       input_tokens: r.input_tokens ?? r.task_result.input_tokens,
       cache_read_tokens: r.cache_read_tokens ?? r.task_result.cache_read_tokens ?? 0,
       output_tokens: r.output_tokens ?? r.task_result.output_tokens,
@@ -1240,6 +1298,10 @@ interface RawTraceAnalysis {
   tool_counts: Record<string, number>;
   compactions: number;
   repeated_calls?: number;
+  verify_runs?: number;
+  verify_fixes?: number;
+  verify_status?: string;
+  verify_command?: string;
   failure_kind: FailureKind;
   input_tokens: number;
   output_tokens: number;
@@ -1260,6 +1322,10 @@ export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse>
       total_tool_calls: a.tool_calls,
       compactions: a.compactions,
       repeated_calls: a.repeated_calls ?? 0,
+      verify_runs: a.verify_runs ?? 0,
+      verify_fixes: a.verify_fixes ?? 0,
+      verify_status: a.verify_status ?? "",
+      verify_command: a.verify_command ?? "",
       input_tokens: a.input_tokens,
       cache_read_tokens: a.cache_read_tokens,
       output_tokens: a.output_tokens,

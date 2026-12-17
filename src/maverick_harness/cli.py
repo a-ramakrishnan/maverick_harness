@@ -70,6 +70,8 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     RunError,
     ToolCallStarted,
+    VerifyFinished,
+    VerifyStarted,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, load_swarm_tasks
@@ -78,6 +80,22 @@ from maverick_harness.harness.trace import (
     default_eval_traces_dir,
     default_trace_path,
     find_latest_trace,
+)
+from maverick_harness.harness.verify import (
+    DEFAULT_VERIFY_MAX_FIX_ATTEMPTS,
+    DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    VerifyConfigError,
+    VerifyFingerprintMismatchError,
+    build_flag_verify_config,
+    format_verify_status_line,
+    format_verify_toml,
+    load_verify_toml,
+    record_verify_approval,
+    resolve_verify_config,
+    revoke_verify_approval,
+    run_verify_command,
+    suggest_verify_command,
+    verify_config_path,
 )
 from maverick_harness.mcp.approval import (
     ApprovalFingerprintMismatchError,
@@ -140,6 +158,16 @@ async def _run_headless(
 
         if isinstance(event, ToolCallStarted):
             click.echo(f"[tool] {event.tool_name} {event.args}", err=True)
+        elif isinstance(event, VerifyStarted):
+            click.echo(
+                f"[verify] running (attempt {event.attempt}): {event.command}",
+                err=True,
+            )
+        elif isinstance(event, VerifyFinished):
+            click.echo(
+                f"[verify] {event.status} (exit={event.exit_code}, {event.duration_ms}ms)",
+                err=True,
+            )
         elif isinstance(event, ContextCompacted):
             if stats is not None:
                 stats["compactions"] = stats.get("compactions", 0) + 1
@@ -157,9 +185,12 @@ async def _run_headless(
                 )
                 stats["requests"] = stats.get("requests", 0) + event.requests
             click.echo(event.text)
+            verify_note = (
+                f" verify={event.verify_status}" if event.verify_status else ""
+            )
             click.echo(
                 f"[usage] steps={event.requests} "
-                f"in={event.input_tokens} out={event.output_tokens}",
+                f"in={event.input_tokens} out={event.output_tokens}{verify_note}",
                 err=True,
             )
         elif isinstance(event, RunError):
@@ -304,6 +335,7 @@ async def _run_eval_cli(
     eval_include_user_policy: bool = False,
     eval_kind: EvalKindFilter = "all",
     eval_trials: int = DEFAULT_EVAL_TRIALS,
+    eval_verify: str | None = None,
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
     if eval_trials > 1 and eval_isolation != "copy":
@@ -367,6 +399,7 @@ async def _run_eval_cli(
         keep_workspaces=keep_eval_workspaces,
         include_user_policy=eval_include_user_policy,
         trials=eval_trials,
+        verify_command=eval_verify,
     )
     report = await runner.run(cases)
 
@@ -380,6 +413,7 @@ async def _run_eval_cli(
     table.add_column("Steps", justify="right")
     table.add_column("Tools", justify="right")
     table.add_column("Repeats", justify="right")
+    table.add_column("Verify")
     table.add_column("Tokens (in/out)", justify="right")
     table.add_column("Time", justify="right")
     table.add_column("Cost", justify="right")
@@ -399,6 +433,16 @@ async def _run_eval_cli(
             pass_cell = "[bold red]REGRESSION BROKEN[/bold red]"
         else:
             pass_cell = "[red]FAIL[/red]"
+        if r.verify_status:
+            fix_suffix = f" (+{r.verify_fixes} fix)" if r.verify_fixes > 0 else ""
+            if r.verify_status == "passed":
+                verify_cell = f"[green]passed{fix_suffix}[/green]"
+            elif r.verify_status in {"verify_failed", "failed", "timeout", "error"}:
+                verify_cell = f"[red]{rich_escape(r.verify_status)}[/red]"
+            else:
+                verify_cell = f"[dim]{rich_escape(r.verify_status)}[/dim]"
+        else:
+            verify_cell = "-"
         failed = ", ".join(c.name for c in r.checks if not c.passed) or "-"
         row: list[str] = [r.case_id, kind_cell, pass_cell]
         if report.trials > 1:
@@ -409,6 +453,7 @@ async def _run_eval_cli(
                 str(r.steps),
                 str(r.tool_calls),
                 str(r.repeated_calls),
+                verify_cell,
                 f"{r.input_tokens:,}/{r.output_tokens:,}",
                 format_duration_seconds(r.duration_seconds),
                 format_cost_usd(r.cost_usd),
@@ -470,12 +515,17 @@ async def _run_eval_cli(
             f"[bold]Pass rate:[/bold] {report.pass_rate * 100:.1f}% "
             f"({report.passed_count}/{report.evaluated_total})"
         )
+    verify_summary = (
+        f" • verify_runs={report.total_verify_runs} (fixes={report.total_verify_fixes})"
+        if report.total_verify_runs > 0
+        else ""
+    )
     console.print(
         f"{headline}{split_line} • "
         f"[bold]Mean score:[/bold] {report.mean_score:.2f} • "
         f"[bold]Time:[/bold] {format_duration_seconds(report.total_duration_seconds)} • "
         f"[bold]Cost:[/bold] {format_cost_usd(report.total_cost_usd)} • "
-        f"[dim]tools={report.total_tool_calls} • repeats={report.total_repeated_calls} • tokens={report.total_input_tokens:,} in "
+        f"[dim]tools={report.total_tool_calls} • repeats={report.total_repeated_calls}{verify_summary} • tokens={report.total_input_tokens:,} in "
         f"({report.total_cache_read_tokens:,} cached) / "
         f"{report.total_output_tokens:,} out[/dim]"
     )
@@ -1078,6 +1128,34 @@ def _run_doctor(
             "\n".join(rich_escape(line) for line in policy_lines),
         )
 
+    try:
+        verify_res = resolve_verify_config(Path.cwd())
+    except VerifyConfigError as e:
+        table.add_row(
+            "Verify",
+            "[yellow]WARN[/yellow]",
+            rich_escape(str(e)),
+        )
+    else:
+        if verify_res.config is None:
+            table.add_row(
+                "Verify",
+                "[dim]None[/dim]",
+                "No .maverick/verify.toml (run `mel verify init` to create one)",
+            )
+        elif verify_res.is_approved:
+            table.add_row(
+                "Verify",
+                "[green]OK[/green]",
+                rich_escape(format_verify_status_line(Path.cwd())),
+            )
+        else:
+            table.add_row(
+                "Verify",
+                "[yellow]WARN[/yellow]",
+                rich_escape(format_verify_status_line(Path.cwd())),
+            )
+
     tui_db = default_tui_sessions_db_path()
     if tui_db.exists():
         try:
@@ -1354,6 +1432,20 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help=f"Run each eval case N times (1–{MAX_EVAL_TRIALS}) and report pass@k and pass^k.",
 )
 @click.option(
+    "--eval-verify",
+    "eval_verify",
+    type=str,
+    default=None,
+    help="Verify command to run after file-editing turns during --eval-file.",
+)
+@click.option(
+    "--verify",
+    "verify_command",
+    type=str,
+    default=None,
+    help="Verify command to run after file-editing turns (overrides .maverick/verify.toml; trusted without approval).",
+)
+@click.option(
     "--serve",
     is_flag=True,
     default=False,
@@ -1488,6 +1580,8 @@ def main(
     eval_include_user_policy: bool,
     eval_kind: str,
     eval_trials: int,
+    eval_verify: str | None,
+    verify_command: str | None,
     serve: bool,
     open_browser: bool,
     no_browser: bool,
@@ -1541,6 +1635,17 @@ def main(
             "--eval-trials > 1 requires --eval-isolation copy "
             "so each trial runs in a clean workspace."
         )
+
+    if verify_command is not None:
+        try:
+            build_flag_verify_config(verify_command)
+        except VerifyConfigError as e:
+            raise click.UsageError(f"Invalid --verify command: {e}") from None
+    if eval_verify is not None:
+        try:
+            build_flag_verify_config(eval_verify)
+        except VerifyConfigError as e:
+            raise click.UsageError(f"Invalid --eval-verify command: {e}") from None
 
     if continue_session and resume_session is not None:
         raise click.UsageError("Cannot combine --continue with --resume.")
@@ -1620,6 +1725,7 @@ def main(
                 mcp_config_path=mcp_config,
                 mcp_enabled=not no_mcp,
                 trace_sessions=not no_trace,
+                verify_command=verify_command,
             )
         except DatabaseLockedError as e:
             click.echo(f"[error] {e}", err=True)
@@ -1718,6 +1824,7 @@ def main(
                 eval_include_user_policy=eval_include_user_policy,
                 eval_kind=cast(EvalKindFilter, eval_kind),
                 eval_trials=eval_trials,
+                eval_verify=eval_verify or verify_command,
             )
         )
         sys.exit(code)
@@ -1985,7 +2092,7 @@ def main(
                 )
                 if resumed_session is not None:
                     restore_history_onto_agent(agent, resumed_session)
-                runner = HarnessRunner(agent)
+                runner = HarnessRunner(agent, verify_command=verify_command)
                 turn_stats: dict[str, int] = {}
                 try:
                     rc = await _run_headless(
@@ -2080,7 +2187,7 @@ def main(
             )
             if resumed_session is not None:
                 restore_history_onto_agent(agent, resumed_session)
-            runner = HarnessRunner(agent)
+            runner = HarnessRunner(agent, verify_command=verify_command)
             try:
                 await run_tui(
                     runner,
@@ -2269,6 +2376,13 @@ def replay_cmd(
     default=False,
     help="Disable automatic JSONL trace logging for ACP sessions.",
 )
+@click.option(
+    "--verify",
+    "verify_command",
+    type=str,
+    default=None,
+    help="Verify command to run after file-editing turns (overrides .maverick/verify.toml).",
+)
 def acp_cmd(
     agent_name: str,
     model: str | None,
@@ -2280,6 +2394,7 @@ def acp_cmd(
     mcp_config: Path | None,
     no_mcp: bool,
     no_trace: bool,
+    verify_command: str | None,
 ) -> None:
     """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
     import stat
@@ -2288,6 +2403,11 @@ def acp_cmd(
 
     if mcp_config is not None and no_mcp:
         raise click.UsageError("Cannot combine --mcp-config with --no-mcp.")
+    if verify_command is not None:
+        try:
+            build_flag_verify_config(verify_command)
+        except VerifyConfigError as e:
+            raise click.UsageError(f"Invalid --verify command: {e}") from None
 
     if ignored_yes or ignored_auto_approve:
         click.echo(
@@ -2350,6 +2470,7 @@ def acp_cmd(
             mcp_config_path=mcp_config,
             mcp_enabled=not no_mcp,
             trace_sessions=not no_trace,
+            verify_command=verify_command,
         )
     )
 
@@ -2713,6 +2834,333 @@ def evals_mine_cmd(
         sys.exit(1)
 
     click.echo(f"Saved case '{draft.case.id}' to {suite_path}.")
+
+
+@main.group("verify", invoke_without_command=True)
+@click.pass_context
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder (defaults to current working directory).",
+)
+@click.option(
+    "--command",
+    "-c",
+    "verify_command",
+    type=str,
+    default=None,
+    help="Explicit verify command to run instead of .maverick/verify.toml.",
+)
+@click.option(
+    "--timeout",
+    "timeout_seconds",
+    type=int,
+    default=None,
+    help="Override timeout in seconds (1–1800).",
+)
+@click.option(
+    "--sandbox",
+    "sandbox_type",
+    type=click.Choice(["local", "docker"]),
+    default="local",
+    show_default=True,
+    help="Sandbox backend to execute verify in ('local' or 'docker').",
+)
+@click.option(
+    "--docker-image",
+    default=DEFAULT_DOCKER_IMAGE,
+    show_default=True,
+    help="Docker image used when --sandbox=docker.",
+)
+@click.option(
+    "--approvals-file",
+    "approvals_file",
+    type=click.Path(path_type=Path),
+    default=None,
+    hidden=True,
+)
+def verify_group(
+    ctx: click.Context,
+    workspace: Path | None,
+    verify_command: str | None,
+    timeout_seconds: int | None,
+    sandbox_type: str,
+    docker_image: str,
+    approvals_file: Path | None,
+) -> None:
+    """Run or manage the project's verify command (.maverick/verify.toml)."""
+    if ctx.invoked_subcommand is not None:
+        return
+    ws = (workspace or Path.cwd()).resolve()
+    try:
+        res = resolve_verify_config(
+            ws,
+            explicit_command=verify_command,
+            timeout_seconds=timeout_seconds,
+            store_path=approvals_file,
+        )
+    except VerifyConfigError as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
+    if res.config is None:
+        click.echo(
+            "[error] No verify command configured. Run 'mel verify init' to create "
+            ".maverick/verify.toml or pass --command.",
+            err=True,
+        )
+        sys.exit(1)
+    if not res.is_approved:
+        click.echo(
+            f"[error] Project .maverick/verify.toml is not approved "
+            f"(state={res.approval_state}). Review it and run 'mel verify approve'.",
+            err=True,
+        )
+        sys.exit(1)
+    sandbox: SandboxBackend = (
+        DockerSandbox(workspace_root=ws, image=docker_image)
+        if sandbox_type == "docker"
+        else LocalSandbox(workspace_root=ws)
+    )
+    try:
+        outcome = run_verify_command(res.config, sandbox, workspace_root=ws)
+    finally:
+        sandbox.close()
+    if outcome.output:
+        click.echo(outcome.output)
+    click.echo(
+        f"[verify] {outcome.status} (exit={outcome.exit_code}, {outcome.duration_ms}ms)",
+        err=True,
+    )
+    sys.exit(0 if outcome.status == "passed" else 1)
+
+
+@verify_group.command("init")
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder (defaults to current working directory).",
+)
+@click.option(
+    "--command",
+    "-c",
+    "verify_command",
+    type=str,
+    default=None,
+    help="Verify command to write into .maverick/verify.toml (otherwise suggests one).",
+)
+@click.option(
+    "--timeout",
+    "timeout_seconds",
+    type=int,
+    default=DEFAULT_VERIFY_TIMEOUT_SECONDS,
+    show_default=True,
+    help="Timeout in seconds (1–1800).",
+)
+@click.option(
+    "--max-fix-attempts",
+    "max_fix_attempts",
+    type=int,
+    default=DEFAULT_VERIFY_MAX_FIX_ATTEMPTS,
+    show_default=True,
+    help="Maximum automatic fix attempts per turn.",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    default=False,
+    help="Overwrite an existing .maverick/verify.toml.",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Accept the suggested command without prompting.",
+)
+def verify_init_cmd(
+    workspace: Path | None,
+    verify_command: str | None,
+    timeout_seconds: int,
+    max_fix_attempts: int,
+    force: bool,
+    yes: bool,
+) -> None:
+    """Create .maverick/verify.toml with a suggested or chosen verify command."""
+    ws = (workspace or Path.cwd()).resolve()
+    target = verify_config_path(ws)
+    if target.exists() and not force:
+        click.echo(
+            f"[error] {target} already exists. Pass --force to overwrite.",
+            err=True,
+        )
+        sys.exit(1)
+
+    cmd = verify_command
+    if cmd is None:
+        suggested = suggest_verify_command(ws)
+        if suggested is not None:
+            click.echo(f"Suggested verify command: {suggested}")
+            if yes:
+                cmd = suggested
+            else:
+                entered = click.prompt("Verify command", default=suggested).strip()
+                cmd = entered
+        else:
+            if yes:
+                click.echo(
+                    "[error] Could not suggest a verify command for this folder; pass --command.",
+                    err=True,
+                )
+                sys.exit(1)
+            cmd = click.prompt("Verify command").strip()
+
+    try:
+        cfg = build_flag_verify_config(
+            cmd,
+            timeout_seconds=timeout_seconds,
+            max_fix_attempts=max_fix_attempts,
+        )
+    except VerifyConfigError as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        format_verify_toml(
+            cfg.command,
+            timeout_seconds=cfg.timeout_seconds,
+            max_fix_attempts=cfg.max_fix_attempts,
+        ),
+        encoding="utf-8",
+    )
+    click.echo(f"Wrote {target}")
+    click.echo(
+        "Review the file, then run 'mel verify approve' to enable automatic verify for this project."
+    )
+
+
+@verify_group.command("approve")
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder (defaults to current working directory).",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Approve without interactive confirmation.",
+)
+@click.option(
+    "--approvals-file",
+    "approvals_file",
+    type=click.Path(path_type=Path),
+    default=None,
+    hidden=True,
+)
+def verify_approve_cmd(
+    workspace: Path | None,
+    yes: bool,
+    approvals_file: Path | None,
+) -> None:
+    """Approve this project's .maverick/verify.toml fingerprint."""
+    ws = (workspace or Path.cwd()).resolve()
+    cfg_path = verify_config_path(ws)
+    if not cfg_path.is_file():
+        click.echo(f"[error] No {cfg_path} found.", err=True)
+        sys.exit(1)
+    try:
+        cfg = load_verify_toml(cfg_path)
+    except VerifyConfigError as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
+
+    click.echo(f"Project verify config: {cfg_path}")
+    click.echo(f"  command:          {cfg.command}")
+    click.echo(f"  timeout_seconds:  {cfg.timeout_seconds}")
+    click.echo(f"  max_fix_attempts: {cfg.max_fix_attempts}")
+    click.echo(f"  fingerprint:      {cfg.fingerprint[:16]}...")
+    if not yes and not click.confirm(
+        "Approve running this verify command for this project?", default=False
+    ):
+        click.echo("Aborted — verify config not approved.")
+        sys.exit(1)
+    try:
+        record_verify_approval(
+            cfg_path,
+            "approved",
+            expected_fingerprint=cfg.fingerprint,
+            store_path=approvals_file,
+        )
+    except VerifyFingerprintMismatchError as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
+    click.echo(f"Approved {cfg_path} (fingerprint {cfg.fingerprint[:16]}...).")
+
+
+@verify_group.command("revoke")
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder (defaults to current working directory).",
+)
+@click.option(
+    "--approvals-file",
+    "approvals_file",
+    type=click.Path(path_type=Path),
+    default=None,
+    hidden=True,
+)
+def verify_revoke_cmd(workspace: Path | None, approvals_file: Path | None) -> None:
+    """Revoke approval for this project's .maverick/verify.toml."""
+    ws = (workspace or Path.cwd()).resolve()
+    removed = revoke_verify_approval(verify_config_path(ws), store_path=approvals_file)
+    if removed:
+        click.echo(f"Revoked verify approval for {ws}.")
+    else:
+        click.echo(f"No stored verify approval found for {ws}.")
+
+
+@verify_group.command("show")
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder (defaults to current working directory).",
+)
+@click.option(
+    "--approvals-file",
+    "approvals_file",
+    type=click.Path(path_type=Path),
+    default=None,
+    hidden=True,
+)
+def verify_show_cmd(workspace: Path | None, approvals_file: Path | None) -> None:
+    """Show the project's .maverick/verify.toml settings and approval status."""
+    ws = (workspace or Path.cwd()).resolve()
+    cfg_path = verify_config_path(ws)
+    try:
+        res = resolve_verify_config(ws, store_path=approvals_file)
+    except VerifyConfigError as e:
+        click.echo(f"[error] {e}", err=True)
+        sys.exit(1)
+    if res.config is None:
+        click.echo(f"No {cfg_path} found.")
+        return
+    cfg = res.config
+    click.echo(f"Config:           {cfg_path}")
+    click.echo(f"Command:          {cfg.command}")
+    click.echo(f"Timeout:          {cfg.timeout_seconds}s")
+    click.echo(f"Max fix attempts: {cfg.max_fix_attempts}")
+    click.echo(f"Fingerprint:      {cfg.fingerprint[:16]}...")
+    click.echo(f"Approval:         {res.approval_state}")
+    if not res.is_approved:
+        click.echo("Run 'mel verify approve' to enable automatic verify.")
 
 
 if __name__ == "__main__":

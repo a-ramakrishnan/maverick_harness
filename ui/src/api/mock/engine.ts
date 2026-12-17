@@ -538,6 +538,42 @@ export async function compactSession(id: string): Promise<HarnessEvent> {
   return compacted(session(id));
 }
 
+export async function verifySession(
+  id: string,
+): Promise<{ events: HarnessEvent[]; session: SessionInfo }> {
+  await sleep(350);
+  const ts = new Date().toISOString();
+  const baseInfo = SEED_SESSION_INFOS.find((s) => s.session_id === id) ?? {
+    session_id: id,
+    title: "Session",
+    agent_name: session(id).agent_name as SessionInfo["agent_name"],
+    model_spec: session(id).model_spec,
+    sandbox: "local" as const,
+    permission_mode: session(id).permission_mode,
+    auto_approve: session(id).auto_approve,
+    status: "idle" as const,
+    turns: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    requests: 0,
+  };
+  const events: HarnessEvent[] = [
+    { event_type: "VerifyStarted", ts, command: "uv run pytest -q", attempt: 1 },
+    {
+      event_type: "VerifyFinished",
+      ts,
+      command: "uv run pytest -q",
+      status: "passed",
+      exit_code: 0,
+      duration_ms: 350,
+      output_preview: "12 passed in 0.35s",
+      attempt: 1,
+    },
+  ];
+  return { events, session: baseInfo };
+}
+
 export async function resetSession(id: string): Promise<void> {
   const s = session(id);
   s.messages = 0;

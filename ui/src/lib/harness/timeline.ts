@@ -66,6 +66,7 @@ export type TimelineItem =
       output_tokens: number;
       cache_read_tokens?: number;
       duration_ms?: number;
+      verify_status?: string;
     }
   | {
       kind: "error";
@@ -100,6 +101,24 @@ export type TimelineItem =
       count: number;
       action: "noted" | "stopped";
       agent_name?: string;
+    }
+  | {
+      kind: "verify";
+      id: string;
+      ts: string;
+      command: string;
+      attempt: number;
+      status:
+        | "running"
+        | "passed"
+        | "failed"
+        | "timeout"
+        | "not_approved"
+        | "skipped_no_changes"
+        | "error";
+      exit_code?: number | null;
+      duration_ms?: number;
+      output_preview: string;
     }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
@@ -144,6 +163,8 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
     for (const item of items) {
       if ((item.kind === "tool" || item.kind === "delegation") && item.status === "running") {
         item.status = "stopped";
+      } else if (item.kind === "verify" && item.status === "running") {
+        item.status = "error";
       }
     }
   };
@@ -224,6 +245,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           output_tokens: ev.output_tokens,
           ...(ev.cache_read_tokens > 0 ? { cache_read_tokens: ev.cache_read_tokens } : {}),
           ...(duration_ms !== undefined ? { duration_ms } : {}),
+          ...(ev.verify_status ? { verify_status: ev.verify_status } : {}),
         });
         turnStartMs = null;
         break;
@@ -241,6 +263,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           ...(ev.output_tokens > 0 ? { output_tokens: ev.output_tokens } : {}),
           ...(ev.cache_read_tokens > 0 ? { cache_read_tokens: ev.cache_read_tokens } : {}),
           ...(duration_ms !== undefined ? { duration_ms } : {}),
+          ...(ev.verify_status ? { verify_status: ev.verify_status } : {}),
         });
         turnStartMs = null;
         break;
@@ -283,6 +306,46 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           ...(ev.agent_name ? { agent_name: ev.agent_name } : {}),
         });
         break;
+      case "VerifyStarted":
+        items.push({
+          kind: "verify",
+          id,
+          ts: ev.ts,
+          command: ev.command,
+          attempt: ev.attempt,
+          status: "running",
+          output_preview: "",
+        });
+        break;
+      case "VerifyFinished": {
+        const openVerify = [...items]
+          .reverse()
+          .find(
+            (item): item is Extract<TimelineItem, { kind: "verify" }> =>
+              item.kind === "verify" && item.status === "running",
+          );
+        if (openVerify) {
+          openVerify.status = ev.status;
+          openVerify.exit_code = ev.exit_code ?? null;
+          openVerify.duration_ms = ev.duration_ms;
+          openVerify.output_preview = ev.output_preview;
+          if (ev.command) openVerify.command = ev.command;
+          if (ev.attempt) openVerify.attempt = ev.attempt;
+        } else {
+          items.push({
+            kind: "verify",
+            id,
+            ts: ev.ts,
+            command: ev.command,
+            attempt: ev.attempt,
+            status: ev.status,
+            exit_code: ev.exit_code ?? null,
+            duration_ms: ev.duration_ms,
+            output_preview: ev.output_preview,
+          });
+        }
+        break;
+      }
       case "ModelSwitched":
         model = ev.model_spec;
         items.push({ kind: "model_switch", id, ts: ev.ts, model_spec: ev.model_spec });

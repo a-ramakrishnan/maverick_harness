@@ -22,6 +22,7 @@ from maverick_harness.harness.events import (
     RunError,
     ToolCallFinished,
     ToolCallStarted,
+    VerifyFinished,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
@@ -56,6 +57,7 @@ class SwarmTask(BaseModel):
     trace_summaries: bool = False
     permission_mode: PermissionMode | None = None
     auto_approve: bool | None = None
+    verify: str | None = None
 
     @field_validator("id")
     @classmethod
@@ -95,6 +97,9 @@ class SwarmTaskResult(BaseModel):
     requests: int = 0
     compactions: int = 0
     repeated_calls: int = 0
+    verify_runs: int = 0
+    verify_fixes: int = 0
+    verify_status: str = ""
     tool_calls: list[str] = Field(default_factory=list)
     decisions: list[DecisionRecord] = Field(default_factory=list)
     input_tokens: int = 0
@@ -176,6 +181,7 @@ class SwarmRunner:
         mcp_client_overrides: Mapping[str, Any] | None = None,
         load_user_policy: bool = True,
         load_policy_plugins: bool = True,
+        verify_command: str | None = None,
     ) -> None:
         self.default_model = default_model
         self.max_concurrency = max(1, max_concurrency)
@@ -196,6 +202,7 @@ class SwarmRunner:
         self.mcp_client_overrides = dict(mcp_client_overrides or {})
         self.load_user_policy = load_user_policy
         self.load_policy_plugins = load_policy_plugins
+        self.verify_command = verify_command
         self._custom_agent_factory = agent_factory
         self._agent_factory = agent_factory or self._default_agent_factory
 
@@ -382,11 +389,17 @@ class SwarmRunner:
                     if task.compaction_target_tokens is not None
                     else self.compaction_target_override
                 )
+                effective_verify = (
+                    task.verify if task.verify is not None else self.verify_command
+                )
                 runner = HarnessRunner(
                     agent,
                     max_context_tokens=task.max_context_tokens,
                     context_window=effective_window,
                     compaction_target_tokens=effective_target,
+                    verify_enabled=effective_verify is not None,
+                    verify_command=effective_verify,
+                    verify_source="eval" if effective_verify is not None else "project",
                 )
 
                 reply: AssistantReply | None = None
@@ -394,6 +407,9 @@ class SwarmRunner:
                 error_kind = ""
                 compactions = 0
                 repeated_calls = 0
+                verify_runs = 0
+                verify_fixes = 0
+                verify_status = ""
                 tool_calls: list[str] = []
                 decisions: list[DecisionRecord] = []
                 total_in = total_out = total_cache = total_req = 0
@@ -402,6 +418,7 @@ class SwarmRunner:
                 for turn_prompt in prompts:
                     turn_in = turn_out = turn_cache = turn_req = 0
                     turn_errored = False
+                    turn_verify_failed = False
                     async for event in runner.run_turn(turn_prompt):
                         if tracer is not None:
                             tracer.log_event(event)
@@ -409,6 +426,15 @@ class SwarmRunner:
                             tool_calls.append(event.tool_name)
                         elif isinstance(event, RepeatedCall):
                             repeated_calls += 1
+                        elif isinstance(event, VerifyFinished):
+                            if event.status in {"passed", "failed", "timeout", "error"}:
+                                verify_runs += 1
+                            if event.status == "failed":
+                                turn_verify_failed = True
+                            elif event.status == "passed" and turn_verify_failed:
+                                verify_fixes += 1
+                                turn_verify_failed = False
+                            verify_status = event.status
                         elif isinstance(event, PermissionDecision):
                             decisions.append(
                                 DecisionRecord(
@@ -433,6 +459,8 @@ class SwarmRunner:
                             turn_req = max(turn_req, event.requests)
                         elif isinstance(event, AssistantReply):
                             reply = event
+                            if event.verify_status:
+                                verify_status = event.verify_status
                             turn_in = max(turn_in, event.input_tokens)
                             turn_out = max(turn_out, event.output_tokens)
                             turn_cache = max(turn_cache, event.cache_read_tokens)
@@ -465,6 +493,9 @@ class SwarmRunner:
                         requests=total_req,
                         compactions=compactions,
                         repeated_calls=repeated_calls,
+                        verify_runs=verify_runs,
+                        verify_fixes=verify_fixes,
+                        verify_status=verify_status,
                         tool_calls=tool_calls,
                         decisions=decisions,
                         input_tokens=total_in,
@@ -482,6 +513,9 @@ class SwarmRunner:
                     requests=total_req,
                     compactions=compactions,
                     repeated_calls=repeated_calls,
+                    verify_runs=verify_runs,
+                    verify_fixes=verify_fixes,
+                    verify_status=verify_status,
                     tool_calls=tool_calls,
                     decisions=decisions,
                     input_tokens=total_in,
