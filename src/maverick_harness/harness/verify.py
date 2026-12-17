@@ -571,12 +571,25 @@ def format_verify_failure_note(
 def run_verify_command(
     config: VerifyConfig,
     sandbox: SandboxBackend,
+    *,
+    workspace_root: Path | None = None,
 ) -> VerifyRunResult:
-    """Execute ``config.command`` in ``sandbox`` and return redacted, trimmed results."""
+    """Execute ``config.command`` in ``sandbox`` anchored at ``workspace_root``.
+
+    Passing the workspace root (instead of ``"."``) ensures persistent shells
+    used in ``--container-mode`` always ``cd`` back to the workspace root
+    before running verify, even if an earlier tool call changed directories.
+    """
     t0 = time.monotonic()
+    resolved_root = (
+        workspace_root.resolve()
+        if workspace_root is not None
+        else getattr(sandbox, "workspace_root", None)
+    )
+    workdir = str(resolved_root) if isinstance(resolved_root, Path) else "."
     res: CommandResult = sandbox.run(
         config.command,
-        workdir=".",
+        workdir=workdir,
         timeout_seconds=config.timeout_seconds,
     )
     duration_ms = max(0, round((time.monotonic() - t0) * 1000))

@@ -635,11 +635,46 @@ def test_verify_executes_inside_agents_sandbox(
     events = asyncio.run(_collect(runner.run_turn("Write d.txt")))
     agent.close()
 
-    assert recorded_calls == [("pytest -q", ".", 45)]
+    assert recorded_calls == [("pytest -q", str(tmp_path.resolve()), 45)]
     finished = [e for e in events if isinstance(e, VerifyFinished)]
     assert len(finished) == 1
     assert finished[0].status == "passed"
     assert "mock-docker-ok" in finished[0].output_preview
+
+
+def test_verify_persistent_shell_runs_in_workspace_root_after_cd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F42: persistent shell (--container-mode) cd'ing to a subdir must not shift verify's cwd."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    subdir = tmp_path / "tests"
+    subdir.mkdir()
+    sandbox = LocalSandbox(
+        workspace_root=tmp_path,
+        allow_outside_workspace=True,
+        persistent=True,
+    )
+    try:
+        # Agent moves persistent shell into tests/
+        cd_res = sandbox.run("cd tests && pwd")
+        assert cd_res.exit_code == 0
+        assert Path(cd_res.stdout.strip()).resolve() == subdir.resolve()
+
+        # Verify must run in workspace_root, not tests/
+        from maverick_harness.harness.verify import (
+            build_flag_verify_config,
+            run_verify_command,
+        )
+
+        vres = run_verify_command(
+            build_flag_verify_config("pwd"),
+            sandbox,
+            workspace_root=tmp_path,
+        )
+        assert vres.status == "passed"
+        assert Path(vres.output.strip()).resolve() == tmp_path.resolve()
+    finally:
+        sandbox.close()
 
 
 # ---------------------------------------------------------------------------

@@ -955,7 +955,10 @@ class HarnessRunner:
                     yield VerifyStarted(command=cfg.command, attempt=verify_attempt)
                     try:
                         vres = await asyncio.to_thread(
-                            run_verify_command, cfg, self.agent.sandbox
+                            run_verify_command,
+                            cfg,
+                            self.agent.sandbox,
+                            workspace_root=self.agent.workspace_root,
                         )
                     except asyncio.CancelledError:
                         self.agent.sandbox.cancel_running()
@@ -1222,7 +1225,10 @@ class HarnessRunner:
             yield VerifyStarted(command=cfg.command, attempt=1)
             try:
                 vres = await asyncio.to_thread(
-                    run_verify_command, cfg, self.agent.sandbox
+                    run_verify_command,
+                    cfg,
+                    self.agent.sandbox,
+                    workspace_root=self.agent.workspace_root,
                 )
             except asyncio.CancelledError:
                 self.agent.sandbox.cancel_running()

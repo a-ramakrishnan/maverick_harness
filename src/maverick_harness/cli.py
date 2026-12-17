@@ -2923,7 +2923,7 @@ def verify_group(
         else LocalSandbox(workspace_root=ws)
     )
     try:
-        outcome = run_verify_command(res.config, sandbox)
+        outcome = run_verify_command(res.config, sandbox, workspace_root=ws)
     finally:
         sandbox.close()
     if outcome.output:
