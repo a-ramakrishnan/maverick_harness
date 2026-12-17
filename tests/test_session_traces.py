@@ -20,6 +20,8 @@ from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.cli import main
 from maverick_harness.evals.replay import load_trace
+from maverick_harness.harness.events import TurnStarted
+from maverick_harness.harness.trace import resolve_session_tracer
 from maverick_harness.server.app import create_app
 
 
@@ -138,7 +140,7 @@ def test_web_ui_session_traces_two_turns_redacted_0600_api_mine_and_resume(
                 web_names = [n for n in names if n.startswith("web/")]
                 assert len(web_names) == 1
                 rel_name = web_names[0]
-                assert rel_name.endswith(f"-explore-{session_id[:8]}.jsonl")
+                assert rel_name.endswith(f"-explore-{session_id}.jsonl")
 
                 analyzed = await client.get(f"/api/traces/{rel_name}/analyze")
                 assert analyzed.status_code == 200
@@ -347,7 +349,7 @@ def test_zed_acp_session_traces_two_turns_redacted_0600_off_switch_and_resume(
     zed_files = list((traces_dir / "zed").glob("*.jsonl"))
     assert len(zed_files) == 1
     trace_file = zed_files[0]
-    assert trace_file.name.endswith(f"-explore-{session_id[:8]}.jsonl")
+    assert trace_file.name.endswith(f"-explore-{session_id}.jsonl")
 
     if os.name == "posix":
         assert stat.S_IMODE(trace_file.stat().st_mode) == 0o600
@@ -519,3 +521,59 @@ def test_cli_serve_and_acp_pass_trace_sessions_flag(
     r_acp_off = runner.invoke(main, ["acp", "--no-trace"])
     assert r_acp_off.exit_code == 0, r_acp_off.output
     assert captured_acp == [True, False]
+
+
+def test_sessions_sharing_first_8_chars_get_distinct_trace_files(
+    tmp_path: Path,
+) -> None:
+    traces_root = tmp_path / "traces"
+
+    # Web UI ids sharing the first 8 chars ("sess-abc")
+    t1 = resolve_session_tracer(
+        "web",
+        agent_name="build",
+        session_id="sess-abc12345",
+        traces_root=traces_root,
+    )
+    assert t1 is not None
+    t1.log_event(TurnStarted(prompt="Session 1", agent_name="build"))
+
+    t2 = resolve_session_tracer(
+        "web",
+        agent_name="build",
+        session_id="sess-abc99999",
+        traces_root=traces_root,
+    )
+    assert t2 is not None
+    t2.log_event(TurnStarted(prompt="Session 2", agent_name="build"))
+
+    assert t1.path != t2.path
+    assert t1.path.name.endswith("-build-sess-abc12345.jsonl")
+    assert t2.path.name.endswith("-build-sess-abc99999.jsonl")
+    assert [ev["prompt"] for ev in load_trace(t1.path)] == ["Session 1"]
+    assert [ev["prompt"] for ev in load_trace(t2.path)] == ["Session 2"]
+
+    # Zed ACP ids sharing the first 8 chars ("acp-abcd")
+    z1 = resolve_session_tracer(
+        "zed",
+        agent_name="build",
+        session_id="acp-abcd111111",
+        traces_root=traces_root,
+    )
+    assert z1 is not None
+    z1.log_event(TurnStarted(prompt="Zed 1", agent_name="build"))
+
+    z2 = resolve_session_tracer(
+        "zed",
+        agent_name="build",
+        session_id="acp-abcd222222",
+        traces_root=traces_root,
+    )
+    assert z2 is not None
+    z2.log_event(TurnStarted(prompt="Zed 2", agent_name="build"))
+
+    assert z1.path != z2.path
+    assert z1.path.name.endswith("-build-acp-abcd111111.jsonl")
+    assert z2.path.name.endswith("-build-acp-abcd222222.jsonl")
+    assert [ev["prompt"] for ev in load_trace(z1.path)] == ["Zed 1"]
+    assert [ev["prompt"] for ev in load_trace(z2.path)] == ["Zed 2"]

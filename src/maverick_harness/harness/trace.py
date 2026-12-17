@@ -43,7 +43,7 @@ def session_trace_path(
         "".join(c if c.isalnum() or c in "-_" else "_" for c in agent_name) or "agent"
     )
     safe_id = (
-        "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id[:8])
+        "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id[:64])
         or "session"
     )
     root = (
@@ -63,7 +63,7 @@ def resolve_session_tracer(
     existing_trace_path: str = "",
     enabled: bool = True,
 ) -> "TraceLogger | None":
-    """Return a TraceLogger for a Web UI or Zed session, reusing an existing file on resume."""
+    """Return a TraceLogger for a Web UI or Zed session, reusing existing_trace_path on resume."""
     if not enabled:
         return None
     root = (
@@ -82,19 +82,6 @@ def resolve_session_tracer(
             and candidate.is_relative_to(root)
         ):
             return TraceLogger(candidate)
-    safe_id = (
-        "".join(c if c.isalnum() or c in "-_" else "_" for c in session_id[:8])
-        or "session"
-    )
-    surface_dir = root / surface
-    if surface_dir.is_dir():
-        matches = [
-            p.resolve()
-            for p in surface_dir.glob(f"*-{safe_id}.jsonl")
-            if p.resolve().is_relative_to(root) and p.resolve().is_file()
-        ]
-        if matches:
-            return TraceLogger(max(matches, key=lambda p: p.stat().st_mtime))
     return TraceLogger(
         session_trace_path(
             surface,
