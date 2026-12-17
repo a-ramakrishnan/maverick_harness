@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, maverick-2.0, "track-*"]
+    branches: [main, maverick-2.0]
   pull_request:
     branches: [main]
 
