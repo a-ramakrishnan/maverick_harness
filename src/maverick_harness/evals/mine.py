@@ -246,6 +246,7 @@ def mine_trace_events(
     must_not_contain: Sequence[str] | None = None,
     setup_files: dict[str, str] | None = None,
     must_succeed: bool | None = None,
+    expect_todos_done: bool | None = None,
     allow_unreachable: bool = False,
 ) -> MineDraft:
     """Build a draft EvalCase and warnings from loaded JSONL trace events."""
@@ -276,6 +277,14 @@ def mine_trace_events(
         if must_succeed is not None
         else (analysis.failure_kind in AUTO_MUST_SUCCEED_FAILURES)
     )
+    resolved_expect_todos_done = (
+        expect_todos_done
+        if expect_todos_done is not None
+        else (
+            analysis.todos_created > 0
+            and (analysis.todos_open_at_end > 0 or analysis.completed_but_verify_failed)
+        )
+    )
     clean_expected = [p.strip() for p in (expected_files or []) if p and p.strip()]
     clean_must_contain = [s for s in (must_contain or []) if s]
     clean_must_not_contain = [s for s in (must_not_contain or []) if s]
@@ -287,6 +296,7 @@ def mine_trace_events(
         prompt=turn_prompts[0],
         turns=turn_prompts[1:],
         must_succeed=resolved_must_succeed,
+        expect_todos_done=resolved_expect_todos_done,
         verify=resolved_turn_verify,
         verify_command=resolved_verify,
         verify_must_fail_before=bool(verify_must_fail_before),
@@ -333,6 +343,7 @@ def mine_trace_file(
     must_not_contain: Sequence[str] | None = None,
     setup_files: dict[str, str] | None = None,
     must_succeed: bool | None = None,
+    expect_todos_done: bool | None = None,
     allow_unreachable: bool = False,
 ) -> MineDraft:
     """Load a trace JSONL file and mine it into a draft EvalCase."""
@@ -384,6 +395,7 @@ def serialize_eval_case(case: EvalCase) -> dict[str, Any]:
         "trace_summaries",
         "min_compactions",
         "must_succeed",
+        "expect_todos_done",
         "must_call_tools",
         "must_not_call_tools",
         "expect_decisions",

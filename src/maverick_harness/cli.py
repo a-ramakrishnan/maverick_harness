@@ -414,6 +414,7 @@ async def _run_eval_cli(
     table.add_column("Tools", justify="right")
     table.add_column("Repeats", justify="right")
     table.add_column("Verify")
+    table.add_column("Todos", justify="right")
     table.add_column("Tokens (in/out)", justify="right")
     table.add_column("Time", justify="right")
     table.add_column("Cost", justify="right")
@@ -443,6 +444,18 @@ async def _run_eval_cli(
                 verify_cell = f"[dim]{rich_escape(r.verify_status)}[/dim]"
         else:
             verify_cell = "-"
+        if r.todos_created > 0:
+            if r.completed_but_verify_failed:
+                todo_cell = f"[red]{r.todos_completed}/{r.todos_created} !verify[/red]"
+            elif r.todos_open_at_end == 0:
+                todo_cell = f"[green]{r.todos_completed}/{r.todos_created}[/green]"
+            else:
+                todo_cell = (
+                    f"[yellow]{r.todos_completed}/{r.todos_created} "
+                    f"({r.todos_open_at_end} open)[/yellow]"
+                )
+        else:
+            todo_cell = "-"
         failed = ", ".join(c.name for c in r.checks if not c.passed) or "-"
         row: list[str] = [r.case_id, kind_cell, pass_cell]
         if report.trials > 1:
@@ -454,6 +467,7 @@ async def _run_eval_cli(
                 str(r.tool_calls),
                 str(r.repeated_calls),
                 verify_cell,
+                todo_cell,
                 f"{r.input_tokens:,}/{r.output_tokens:,}",
                 format_duration_seconds(r.duration_seconds),
                 format_cost_usd(r.cost_usd),
@@ -520,12 +534,22 @@ async def _run_eval_cli(
         if report.total_verify_runs > 0
         else ""
     )
+    todo_summary = (
+        f" • todos={report.total_todos_completed}/{report.total_todos_created}"
+        + (
+            f" (dropped={report.total_todo_dropped})"
+            if report.total_todo_dropped > 0
+            else ""
+        )
+        if report.total_todos_created > 0
+        else ""
+    )
     console.print(
         f"{headline}{split_line} • "
         f"[bold]Mean score:[/bold] {report.mean_score:.2f} • "
         f"[bold]Time:[/bold] {format_duration_seconds(report.total_duration_seconds)} • "
         f"[bold]Cost:[/bold] {format_cost_usd(report.total_cost_usd)} • "
-        f"[dim]tools={report.total_tool_calls} • repeats={report.total_repeated_calls}{verify_summary} • tokens={report.total_input_tokens:,} in "
+        f"[dim]tools={report.total_tool_calls} • repeats={report.total_repeated_calls}{verify_summary}{todo_summary} • tokens={report.total_input_tokens:,} in "
         f"({report.total_cache_read_tokens:,} cached) / "
         f"{report.total_output_tokens:,} out[/dim]"
     )

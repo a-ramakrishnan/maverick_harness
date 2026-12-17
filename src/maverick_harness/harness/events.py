@@ -2,6 +2,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from maverick_harness.tools.todo import TodoItem
+
 PermissionOutcome = Literal[
     "allowed_auto",
     "approved_once",
@@ -143,6 +145,16 @@ class VerifyFinished(BaseModel):
     attempt: int = 1
 
 
+class TodoUpdated(BaseModel):
+    """Emitted whenever the agent or user updates the session todo list (M6)."""
+
+    items: list[TodoItem] = Field(default_factory=list)
+    source: Literal["model", "user"] = "model"
+    step: int = 0
+    tool_calls: int = 0
+    verify_status: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -162,6 +174,7 @@ HarnessEvent = (
     | RepeatedCall
     | VerifyStarted
     | VerifyFinished
+    | TodoUpdated
     | AssistantTextDelta
     | AssistantReply
     | ContextCompacted

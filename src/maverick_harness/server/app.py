@@ -115,6 +115,7 @@ from maverick_harness.store.tui_sessions import (
     safe_restore_mode,
 )
 from maverick_harness.tools.files import validate_workspace_root
+from maverick_harness.tools.todo import format_todo_list
 from maverick_harness.vcs.checkpoints import (
     CheckpointError,
     CheckpointNotFoundError,
@@ -400,6 +401,7 @@ class SessionInfo(BaseModel):
     project_mcp_approval: dict[str, Any] | None = None
     verify_enabled: bool = True
     verify_status: str = ""
+    todos: list[dict[str, Any]] = []
 
 
 @dataclass
@@ -527,6 +529,7 @@ class _ManagedSession:
                 enabled=self.runner.verify_enabled,
                 store_path=self.runner.verify_approvals_path,
             ),
+            todos=[item.model_dump() for item in self.runner.todos],
         )
 
 
@@ -2023,6 +2026,7 @@ def create_app(
         sess.runner.agent.message_history = deserialize_messages(
             stored_cp.conversation_json
         )
+        sess.runner.sync_todos_from_history()
         sess.runner.agent.output_store.clear()
         truncated_events = [
             e for e in sess.events if int(e.get("seq", 0)) <= stored_cp.event_count
@@ -2422,6 +2426,29 @@ def create_app(
         await _emit_queue_updated(sess)
         return {"status": "cancelled", "killed_command": killed, "queued": []}
 
+    @app.post("/api/sessions/{session_id}/todos/clear")
+    async def clear_session_todos(session_id: str) -> dict[str, Any]:
+        sess = await _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot clear todos while a turn is running for session '{session_id}'.",
+            )
+        clear_ev = sess.runner.clear_todos()
+        if sess.tracer is not None:
+            sess.tracer.log_event(clear_ev)
+        record = {
+            "ts": _utc_now(),
+            "event_type": "TodoUpdated",
+            **clear_ev.model_dump(),
+        }
+        redacted = _record_and_persist_event(sess, record)
+        _persist_session(sess)
+        return {
+            "event": redacted,
+            "session": sess.to_info().model_dump(),
+        }
+
     @app.post("/api/sessions/{session_id}/verify")
     async def verify_session_now(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
@@ -2466,7 +2493,7 @@ def create_app(
             sess.turns == 0
             and sess.title == "New session"
             and stripped_prompt
-            and not stripped_prompt.startswith("/verify")
+            and not stripped_prompt.startswith(("/verify", "/todos"))
         ):
             sess.title = stripped_prompt.splitlines()[0][:80]
 
@@ -2480,6 +2507,45 @@ def create_app(
             turns_before = sess.turns
             ran_tool = False
             trimmed = prompt_text.strip()
+            if trimmed == "/todos" or trimmed.startswith("/todos "):
+                arg = trimmed[len("/todos") :].strip().lower()
+                try:
+                    if arg == "clear":
+                        clear_ev = sess.runner.clear_todos()
+                        if sess.tracer is not None:
+                            sess.tracer.log_event(clear_ev)
+                        todo_rec = _record_and_persist_event(
+                            sess,
+                            {
+                                "ts": _utc_now(),
+                                "event_type": "TodoUpdated",
+                                **clear_ev.model_dump(),
+                            },
+                        )
+                        await queue.put(todo_rec)
+                        reply_text = "Todo list cleared."
+                    elif not arg:
+                        reply_text = format_todo_list(sess.runner.todos)
+                    else:
+                        reply_text = "Usage: /todos [clear]"
+                    reply_ev = AssistantReply(
+                        text=reply_text,
+                        model_spec=sess.runner.agent.model_spec,
+                    )
+                    reply_rec = _record_and_persist_event(
+                        sess,
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "AssistantReply",
+                            **reply_ev.model_dump(),
+                            "context_tokens": sess.current_context_tokens(),
+                            "context_window": sess.current_context_window(),
+                        },
+                    )
+                    await queue.put(reply_rec)
+                finally:
+                    _persist_session(sess)
+                return False
             if trimmed == "/verify" or trimmed.startswith("/verify "):
                 arg = trimmed[len("/verify") :].strip().lower()
                 try:

@@ -26,6 +26,7 @@ BUILTIN_TOOL_RISK: Mapping[str, RiskClass] = MappingProxyType(
         "grep_search": RiskClass.READ,
         "load_skill": RiskClass.READ,
         "recall_output": RiskClass.READ,
+        "todo_write": RiskClass.READ,
         "write_file": RiskClass.WRITE_LOCAL,
         "edit_file": RiskClass.WRITE_LOCAL,
         "run_bash": RiskClass.EXEC,

@@ -74,6 +74,13 @@ function ChatView() {
     [events, session],
   );
   const pins = useMemo(() => collectPins(events), [events]);
+  const todos = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev && ev.event_type === "TodoUpdated") return ev.items;
+    }
+    return session?.todos ?? [];
+  }, [events, session?.todos]);
   const usage = useMemo(() => sumUsage(events), [events]);
   const liveTurn = useMemo(() => activeTurnMetrics(events), [events]);
 
@@ -267,6 +274,8 @@ function ChatView() {
             sessionId={id}
             refreshKey={session.turns * 1000 + events.length}
             pins={pins}
+            todos={todos}
+            onClearTodos={() => void store.clearTodos(id)}
             usage={usage}
             mcpServers={session.mcp_servers ?? []}
             projectMcpApproval={session.project_mcp_approval ?? null}

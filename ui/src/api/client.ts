@@ -61,6 +61,22 @@ export type PermissionOutcome =
 export type PermissionDecider =
   "policy" | "user" | "user_terminal" | "user_web" | "user_zed" | "unattended";
 
+export type TodoStatus = "pending" | "in_progress" | "completed";
+
+export interface TodoItem {
+  text: string;
+  status: TodoStatus;
+}
+
+export interface TodoTimelineEntry {
+  text: string;
+  status: TodoStatus;
+  created_step: number;
+  started_step?: number | null;
+  completed_step?: number | null;
+  dropped?: boolean;
+}
+
 export interface PolicyToolEntry {
   name: string;
   risk_class: RiskClass;
@@ -193,6 +209,7 @@ export interface SessionInfo {
   project_mcp_approval?: ProjectMcpApprovalSummary | null;
   verify_enabled?: boolean;
   verify_status?: string;
+  todos?: TodoItem[];
 }
 
 export interface CheckpointRecord {
@@ -361,6 +378,15 @@ export type HarnessEvent =
       attempt: number;
     }
   | {
+      event_type: "TodoUpdated";
+      ts: string;
+      items: TodoItem[];
+      source: "model" | "user";
+      step: number;
+      tool_calls: number;
+      verify_status: string;
+    }
+  | {
       event_type: "ApprovalRequired";
       ts: string;
       call_id: string;
@@ -512,6 +538,7 @@ export type EvalCheckKind =
   | "max_repeated_calls"
   | "verify_status"
   | "min_verify_fixes"
+  | "expect_todos_done"
   | "model_unavailable";
 
 export interface EvalDecisionRecord {
@@ -554,6 +581,14 @@ export interface EvalTrialResult {
   verify_runs?: number;
   verify_fixes?: number;
   verify_status?: string;
+  todos_created?: number;
+  todos_completed?: number;
+  todos_open_at_end?: number;
+  todo_dropped?: number;
+  todo_rewrites?: number;
+  completed_but_verify_failed?: boolean;
+  final_todos?: TodoItem[];
+  todo_timeline?: TodoTimelineEntry[];
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -577,6 +612,14 @@ export interface EvalCaseResult {
   verify_runs?: number;
   verify_fixes?: number;
   verify_status?: string;
+  todos_created?: number;
+  todos_completed?: number;
+  todos_open_at_end?: number;
+  todo_dropped?: number;
+  todo_rewrites?: number;
+  completed_but_verify_failed?: boolean;
+  final_todos?: TodoItem[];
+  todo_timeline?: TodoTimelineEntry[];
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -649,6 +692,14 @@ export interface TraceAnalysis {
   verify_fixes?: number;
   verify_status?: string;
   verify_command?: string;
+  todos_created?: number;
+  todos_completed?: number;
+  todos_open_at_end?: number;
+  todo_dropped?: number;
+  todo_rewrites?: number;
+  completed_but_verify_failed?: boolean;
+  final_todos?: TodoItem[];
+  todo_timeline?: TodoTimelineEntry[];
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -867,6 +918,11 @@ export const verifySession = (
   id: string,
 ): Promise<{ events: HarnessEvent[]; session: SessionInfo }> =>
   USE_MOCK_DATA ? mock.verifySession(id) : post(`/api/sessions/${id}/verify`);
+
+export const clearSessionTodos = (
+  id: string,
+): Promise<{ event: HarnessEvent; session: SessionInfo }> =>
+  USE_MOCK_DATA ? mock.clearSessionTodos(id) : post(`/api/sessions/${id}/todos/clear`);
 
 export const resetSession = (id: string): Promise<void> =>
   USE_MOCK_DATA
@@ -1117,6 +1173,14 @@ interface RawEvalTrial {
   verify_runs?: number;
   verify_fixes?: number;
   verify_status?: string;
+  todos_created?: number;
+  todos_completed?: number;
+  todos_open_at_end?: number;
+  todo_dropped?: number;
+  todo_rewrites?: number;
+  completed_but_verify_failed?: boolean;
+  final_todos?: TodoItem[];
+  todo_timeline?: TodoTimelineEntry[];
   input_tokens?: number;
   output_tokens?: number;
   cache_read_tokens?: number;
@@ -1130,6 +1194,14 @@ interface RawEvalTrial {
     verify_runs?: number;
     verify_fixes?: number;
     verify_status?: string;
+    todos_created?: number;
+    todos_completed?: number;
+    todos_open_at_end?: number;
+    todo_dropped?: number;
+    todo_rewrites?: number;
+    completed_but_verify_failed?: boolean;
+    final_todos?: TodoItem[];
+    todo_timeline?: TodoTimelineEntry[];
   };
 }
 
@@ -1152,6 +1224,14 @@ interface RawEvalReport {
     verify_runs?: number;
     verify_fixes?: number;
     verify_status?: string;
+    todos_created?: number;
+    todos_completed?: number;
+    todos_open_at_end?: number;
+    todo_dropped?: number;
+    todo_rewrites?: number;
+    completed_but_verify_failed?: boolean;
+    final_todos?: TodoItem[];
+    todo_timeline?: TodoTimelineEntry[];
     input_tokens?: number;
     output_tokens?: number;
     cache_read_tokens?: number;
@@ -1171,6 +1251,14 @@ interface RawEvalReport {
       verify_runs?: number;
       verify_fixes?: number;
       verify_status?: string;
+      todos_created?: number;
+      todos_completed?: number;
+      todos_open_at_end?: number;
+      todo_dropped?: number;
+      todo_rewrites?: number;
+      completed_but_verify_failed?: boolean;
+      final_todos?: TodoItem[];
+      todo_timeline?: TodoTimelineEntry[];
       trace_path?: string | null;
     };
   }[];
@@ -1197,6 +1285,7 @@ function mapCheckKind(name: string): EvalCheckKind {
     prefix === "max_repeated_calls" ||
     prefix === "verify_status" ||
     prefix === "min_verify_fixes" ||
+    prefix === "expect_todos_done" ||
     prefix === "model_unavailable"
   ) {
     return prefix;
@@ -1236,6 +1325,15 @@ export async function runEvals(
       verify_runs: t.verify_runs ?? t.task_result?.verify_runs ?? 0,
       verify_fixes: t.verify_fixes ?? t.task_result?.verify_fixes ?? 0,
       verify_status: t.verify_status ?? t.task_result?.verify_status ?? "",
+      todos_created: t.todos_created ?? t.task_result?.todos_created ?? 0,
+      todos_completed: t.todos_completed ?? t.task_result?.todos_completed ?? 0,
+      todos_open_at_end: t.todos_open_at_end ?? t.task_result?.todos_open_at_end ?? 0,
+      todo_dropped: t.todo_dropped ?? t.task_result?.todo_dropped ?? 0,
+      todo_rewrites: t.todo_rewrites ?? t.task_result?.todo_rewrites ?? 0,
+      completed_but_verify_failed:
+        t.completed_but_verify_failed ?? t.task_result?.completed_but_verify_failed ?? false,
+      final_todos: t.final_todos ?? t.task_result?.final_todos ?? [],
+      todo_timeline: t.todo_timeline ?? t.task_result?.todo_timeline ?? [],
       input_tokens: t.input_tokens ?? t.task_result?.input_tokens ?? 0,
       cache_read_tokens: t.cache_read_tokens ?? t.task_result?.cache_read_tokens ?? 0,
       output_tokens: t.output_tokens ?? t.task_result?.output_tokens ?? 0,
@@ -1258,6 +1356,15 @@ export async function runEvals(
       verify_runs: r.verify_runs ?? r.task_result.verify_runs ?? 0,
       verify_fixes: r.verify_fixes ?? r.task_result.verify_fixes ?? 0,
       verify_status: r.verify_status ?? r.task_result.verify_status ?? "",
+      todos_created: r.todos_created ?? r.task_result.todos_created ?? 0,
+      todos_completed: r.todos_completed ?? r.task_result.todos_completed ?? 0,
+      todos_open_at_end: r.todos_open_at_end ?? r.task_result.todos_open_at_end ?? 0,
+      todo_dropped: r.todo_dropped ?? r.task_result.todo_dropped ?? 0,
+      todo_rewrites: r.todo_rewrites ?? r.task_result.todo_rewrites ?? 0,
+      completed_but_verify_failed:
+        r.completed_but_verify_failed ?? r.task_result.completed_but_verify_failed ?? false,
+      final_todos: r.final_todos ?? r.task_result.final_todos ?? [],
+      todo_timeline: r.todo_timeline ?? r.task_result.todo_timeline ?? [],
       input_tokens: r.input_tokens ?? r.task_result.input_tokens,
       cache_read_tokens: r.cache_read_tokens ?? r.task_result.cache_read_tokens ?? 0,
       output_tokens: r.output_tokens ?? r.task_result.output_tokens,
@@ -1302,6 +1409,14 @@ interface RawTraceAnalysis {
   verify_fixes?: number;
   verify_status?: string;
   verify_command?: string;
+  todos_created?: number;
+  todos_completed?: number;
+  todos_open_at_end?: number;
+  todo_dropped?: number;
+  todo_rewrites?: number;
+  completed_but_verify_failed?: boolean;
+  final_todos?: TodoItem[];
+  todo_timeline?: TodoTimelineEntry[];
   failure_kind: FailureKind;
   input_tokens: number;
   output_tokens: number;
@@ -1326,6 +1441,14 @@ export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse>
       verify_fixes: a.verify_fixes ?? 0,
       verify_status: a.verify_status ?? "",
       verify_command: a.verify_command ?? "",
+      todos_created: a.todos_created ?? 0,
+      todos_completed: a.todos_completed ?? 0,
+      todos_open_at_end: a.todos_open_at_end ?? 0,
+      todo_dropped: a.todo_dropped ?? 0,
+      todo_rewrites: a.todo_rewrites ?? 0,
+      completed_but_verify_failed: a.completed_but_verify_failed ?? false,
+      final_todos: a.final_todos ?? [],
+      todo_timeline: a.todo_timeline ?? [],
       input_tokens: a.input_tokens,
       cache_read_tokens: a.cache_read_tokens,
       output_tokens: a.output_tokens,

@@ -5,6 +5,8 @@ import type {
   EvalCheckSpec,
   FailureKind,
   HarnessEvent,
+  TodoItem,
+  TodoTimelineEntry,
   TraceAnalysis,
 } from "@/api/client";
 import { argString } from "./format";
@@ -19,6 +21,7 @@ const EVENT_TYPES = [
   "RepeatedCall",
   "VerifyStarted",
   "VerifyFinished",
+  "TodoUpdated",
   "ContextCompacted",
   "AssistantReply",
   "RunError",
@@ -72,6 +75,51 @@ export function classifyFailure(message: string, kind?: string): Exclude<Failure
   return "runtime_error";
 }
 
+const TODO_RENAME_MIN_SIMILARITY = 0.6;
+
+function sequenceMatcherMatches(a: string, b: string): number {
+  const stack: Array<[number, number, number, number]> = [[0, a.length, 0, b.length]];
+  let matches = 0;
+  while (stack.length > 0) {
+    const [alo, ahi, blo, bhi] = stack.pop()!;
+    let bestI = alo;
+    let bestJ = blo;
+    let bestSize = 0;
+    const prev = new Int32Array(bhi - blo + 1);
+    const curr = new Int32Array(bhi - blo + 1);
+    for (let i = alo; i < ahi; i += 1) {
+      curr.fill(0);
+      for (let j = blo; j < bhi; j += 1) {
+        if (a.charCodeAt(i) === b.charCodeAt(j)) {
+          const k = prev[j - blo]! + 1;
+          curr[j - blo + 1] = k;
+          if (k > bestSize) {
+            bestSize = k;
+            bestI = i - k + 1;
+            bestJ = j - k + 1;
+          }
+        }
+      }
+      prev.set(curr);
+    }
+    if (bestSize > 0) {
+      matches += bestSize;
+      if (alo < bestI && blo < bestJ) stack.push([alo, bestI, blo, bestJ]);
+      if (bestI + bestSize < ahi && bestJ + bestSize < bhi) {
+        stack.push([bestI + bestSize, ahi, bestJ + bestSize, bhi]);
+      }
+    }
+  }
+  return matches;
+}
+
+function isSimilarTodoRename(oldText: string, newText: string): boolean {
+  const a = oldText.toLowerCase().trim().replace(/\s+/g, " ");
+  const b = newText.toLowerCase().trim().replace(/\s+/g, " ");
+  if (!a || !b) return false;
+  return (2 * sequenceMatcherMatches(a, b)) / (a.length + b.length) >= TODO_RENAME_MIN_SIMILARITY;
+}
+
 export function analyzeTrace(name: string, events: readonly HarnessEvent[]): TraceAnalysis {
   const counts = new Map<string, number>();
   const analysis: TraceAnalysis = {
@@ -84,6 +132,14 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     verify_fixes: 0,
     verify_status: "",
     verify_command: "",
+    todos_created: 0,
+    todos_completed: 0,
+    todos_open_at_end: 0,
+    todo_dropped: 0,
+    todo_rewrites: 0,
+    completed_but_verify_failed: false,
+    final_todos: [],
+    todo_timeline: [],
     input_tokens: 0,
     cache_read_tokens: 0,
     output_tokens: 0,
@@ -105,6 +161,11 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     pendingTurn = null;
   };
   let turnVerifyFailed = false;
+  const todoEntries = new Map<string, TodoTimelineEntry>();
+  const todoOrder: string[] = [];
+  const everCompleted = new Set<string>();
+  let prevModelTodos: TodoItem[] | null = null;
+  let lastTodoVerifyStatus = "";
   for (const ev of events) {
     if (ev.event_type === "TurnStarted") {
       if (pendingTurn) commitTurn(pendingTurn);
@@ -116,6 +177,95 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
       analysis.compactions += 1;
     } else if (ev.event_type === "RepeatedCall") {
       analysis.repeated_calls = (analysis.repeated_calls ?? 0) + 1;
+    } else if (ev.event_type === "TodoUpdated") {
+      const curTexts = new Set<string>(ev.items.map((it) => it.text));
+      if (ev.verify_status) lastTodoVerifyStatus = ev.verify_status;
+      if (ev.source === "model") {
+        if (prevModelTodos !== null) {
+          const prevTexts = new Set<string>(prevModelTodos.map((it) => it.text));
+          const renames = new Map<string, string>();
+          const renameTargets = new Set<string>();
+          const pairCount = Math.min(prevModelTodos.length, ev.items.length);
+          for (let i = 0; i < pairCount; i += 1) {
+            const oldIt = prevModelTodos[i]!;
+            const newIt = ev.items[i]!;
+            if (
+              oldIt.status !== "completed" &&
+              !curTexts.has(oldIt.text) &&
+              !prevTexts.has(newIt.text) &&
+              !todoEntries.has(newIt.text) &&
+              !renameTargets.has(newIt.text) &&
+              isSimilarTodoRename(oldIt.text, newIt.text)
+            ) {
+              renames.set(oldIt.text, newIt.text);
+              renameTargets.add(newIt.text);
+            }
+          }
+          for (const [oldText, newText] of renames) {
+            const existing = todoEntries.get(oldText);
+            if (existing) {
+              todoEntries.delete(oldText);
+              existing.text = newText;
+              todoEntries.set(newText, existing);
+              const pos = todoOrder.indexOf(oldText);
+              if (pos >= 0) todoOrder[pos] = newText;
+              else todoOrder.push(newText);
+              if (everCompleted.delete(oldText)) everCompleted.add(newText);
+            }
+          }
+          for (const oldIt of prevModelTodos) {
+            if (
+              !curTexts.has(oldIt.text) &&
+              !renames.has(oldIt.text) &&
+              oldIt.status !== "completed"
+            ) {
+              analysis.todo_dropped = (analysis.todo_dropped ?? 0) + 1;
+              const ent = todoEntries.get(oldIt.text);
+              if (ent) ent.dropped = true;
+            }
+          }
+          if (prevModelTodos.length > 0) {
+            const normalizedPrev = new Set<string>(
+              prevModelTodos.map((it) => renames.get(it.text) ?? it.text),
+            );
+            const sameKeys =
+              normalizedPrev.size === curTexts.size &&
+              [...normalizedPrev].every((k) => curTexts.has(k));
+            if (!sameKeys) {
+              analysis.todo_rewrites = (analysis.todo_rewrites ?? 0) + 1;
+            }
+          }
+        }
+        prevModelTodos = ev.items.map((i): TodoItem => ({ text: i.text, status: i.status }));
+      } else {
+        prevModelTodos = ev.items.map((i): TodoItem => ({ text: i.text, status: i.status }));
+      }
+      for (const it of ev.items) {
+        let entry = todoEntries.get(it.text);
+        if (!entry) {
+          entry = {
+            text: it.text,
+            status: it.status,
+            created_step: ev.step,
+            started_step: it.status === "in_progress" ? ev.step : null,
+            completed_step: it.status === "completed" ? ev.step : null,
+            dropped: false,
+          };
+          todoEntries.set(it.text, entry);
+          todoOrder.push(it.text);
+        } else {
+          entry.status = it.status;
+          entry.dropped = false;
+          if (it.status === "in_progress" && entry.started_step == null) {
+            entry.started_step = ev.step;
+          }
+          if (it.status === "completed" && entry.completed_step == null) {
+            entry.completed_step = ev.step;
+          }
+        }
+        if (it.status === "completed") everCompleted.add(it.text);
+      }
+      analysis.final_todos = ev.items.map((i): TodoItem => ({ text: i.text, status: i.status }));
     } else if (ev.event_type === "VerifyStarted") {
       if (ev.command) analysis.verify_command = ev.command;
     } else if (ev.event_type === "VerifyFinished") {
@@ -157,6 +307,17 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     }
   }
   if (pendingTurn) commitTurn(pendingTurn);
+  const finalTodos = analysis.final_todos ?? [];
+  const openAtEnd = finalTodos.filter((i) => i.status !== "completed").length;
+  const effVerify = (analysis.verify_status || lastTodoVerifyStatus).toLowerCase();
+  analysis.todos_created = todoOrder.length;
+  analysis.todos_completed = everCompleted.size;
+  analysis.todos_open_at_end = openAtEnd;
+  analysis.completed_but_verify_failed =
+    finalTodos.length > 0 &&
+    openAtEnd === 0 &&
+    (effVerify === "failed" || effVerify === "verify_failed" || effVerify === "timeout");
+  analysis.todo_timeline = todoOrder.map((k) => todoEntries.get(k)!);
   analysis.tool_frequency = [...counts]
     .map(([tool_name, count]) => ({ tool_name, count }))
     .sort((a, b) => b.count - a.count);

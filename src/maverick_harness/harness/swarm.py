@@ -20,6 +20,7 @@ from maverick_harness.harness.events import (
     PermissionOutcome,
     RepeatedCall,
     RunError,
+    TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
     VerifyFinished,
@@ -38,6 +39,11 @@ from maverick_harness.permissions.policy import (
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.tools.todo import (
+    TodoItem,
+    TodoTimelineEntry,
+    compute_todo_metrics,
+)
 
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -100,6 +106,14 @@ class SwarmTaskResult(BaseModel):
     verify_runs: int = 0
     verify_fixes: int = 0
     verify_status: str = ""
+    todos_created: int = 0
+    todos_completed: int = 0
+    todos_open_at_end: int = 0
+    todo_dropped: int = 0
+    todo_rewrites: int = 0
+    completed_but_verify_failed: bool = False
+    final_todos: list[TodoItem] = Field(default_factory=list)
+    todo_timeline: list[TodoTimelineEntry] = Field(default_factory=list)
     tool_calls: list[str] = Field(default_factory=list)
     decisions: list[DecisionRecord] = Field(default_factory=list)
     input_tokens: int = 0
@@ -410,6 +424,7 @@ class SwarmRunner:
                 verify_runs = 0
                 verify_fixes = 0
                 verify_status = ""
+                todo_events: list[dict[str, Any]] = []
                 tool_calls: list[str] = []
                 decisions: list[DecisionRecord] = []
                 total_in = total_out = total_cache = total_req = 0
@@ -426,6 +441,8 @@ class SwarmRunner:
                             tool_calls.append(event.tool_name)
                         elif isinstance(event, RepeatedCall):
                             repeated_calls += 1
+                        elif isinstance(event, TodoUpdated):
+                            todo_events.append(event.model_dump())
                         elif isinstance(event, VerifyFinished):
                             if event.status in {"passed", "failed", "timeout", "error"}:
                                 verify_runs += 1
@@ -482,6 +499,9 @@ class SwarmRunner:
                         break
 
                 elapsed = round(time.monotonic() - start, 3)
+                todo_metrics = compute_todo_metrics(
+                    todo_events, final_verify_status=verify_status
+                )
                 if errors or reply is None:
                     return SwarmTaskResult(
                         task_id=task.id,
@@ -496,6 +516,14 @@ class SwarmRunner:
                         verify_runs=verify_runs,
                         verify_fixes=verify_fixes,
                         verify_status=verify_status,
+                        todos_created=todo_metrics.todos_created,
+                        todos_completed=todo_metrics.todos_completed,
+                        todos_open_at_end=todo_metrics.todos_open_at_end,
+                        todo_dropped=todo_metrics.todo_dropped,
+                        todo_rewrites=todo_metrics.todo_rewrites,
+                        completed_but_verify_failed=todo_metrics.completed_but_verify_failed,
+                        final_todos=todo_metrics.final_todos,
+                        todo_timeline=todo_metrics.todo_timeline,
                         tool_calls=tool_calls,
                         decisions=decisions,
                         input_tokens=total_in,
@@ -516,6 +544,14 @@ class SwarmRunner:
                     verify_runs=verify_runs,
                     verify_fixes=verify_fixes,
                     verify_status=verify_status,
+                    todos_created=todo_metrics.todos_created,
+                    todos_completed=todo_metrics.todos_completed,
+                    todos_open_at_end=todo_metrics.todos_open_at_end,
+                    todo_dropped=todo_metrics.todo_dropped,
+                    todo_rewrites=todo_metrics.todo_rewrites,
+                    completed_but_verify_failed=todo_metrics.completed_but_verify_failed,
+                    final_todos=todo_metrics.final_todos,
+                    todo_timeline=todo_metrics.todo_timeline,
                     tool_calls=tool_calls,
                     decisions=decisions,
                     input_tokens=total_in,

@@ -49,6 +49,7 @@ from maverick_harness.permissions.policy import (
     build_policy,
 )
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE
+from maverick_harness.tools.todo import TodoItem, TodoTimelineEntry
 
 EvalKind = Literal["capability", "regression"]
 EvalKindFilter = Literal["all", "capability", "regression"]
@@ -290,6 +291,7 @@ class EvalCase(BaseModel):
     trace_summaries: bool = False
     min_compactions: int = 0
     must_succeed: bool = False
+    expect_todos_done: bool = False
     expect_error_kind: str | None = None
     min_repeated_calls: int | None = None
     max_repeated_calls: int | None = None
@@ -369,6 +371,14 @@ class EvalTrialResult(BaseModel):
     verify_runs: int = 0
     verify_fixes: int = 0
     verify_status: str = ""
+    todos_created: int = 0
+    todos_completed: int = 0
+    todos_open_at_end: int = 0
+    todo_dropped: int = 0
+    todo_rewrites: int = 0
+    completed_but_verify_failed: bool = False
+    final_todos: list[TodoItem] = Field(default_factory=list)
+    todo_timeline: list[TodoTimelineEntry] = Field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -397,6 +407,14 @@ class EvalCaseResult(BaseModel):
     verify_runs: int = 0
     verify_fixes: int = 0
     verify_status: str = ""
+    todos_created: int = 0
+    todos_completed: int = 0
+    todos_open_at_end: int = 0
+    todo_dropped: int = 0
+    todo_rewrites: int = 0
+    completed_but_verify_failed: bool = False
+    final_todos: list[TodoItem] = Field(default_factory=list)
+    todo_timeline: list[TodoTimelineEntry] = Field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -428,6 +446,27 @@ class EvalCaseResult(BaseModel):
                 self.verify_fixes = self.task_result.verify_fixes
             if not self.verify_status and self.task_result.verify_status:
                 self.verify_status = self.task_result.verify_status
+            if self.todos_created == 0 and self.task_result.todos_created:
+                self.todos_created = self.task_result.todos_created
+            if self.todos_completed == 0 and self.task_result.todos_completed:
+                self.todos_completed = self.task_result.todos_completed
+            if self.todos_open_at_end == 0 and self.task_result.todos_open_at_end:
+                self.todos_open_at_end = self.task_result.todos_open_at_end
+            if self.todo_dropped == 0 and self.task_result.todo_dropped:
+                self.todo_dropped = self.task_result.todo_dropped
+            if self.todo_rewrites == 0 and self.task_result.todo_rewrites:
+                self.todo_rewrites = self.task_result.todo_rewrites
+            if (
+                not self.completed_but_verify_failed
+                and self.task_result.completed_but_verify_failed
+            ):
+                self.completed_but_verify_failed = (
+                    self.task_result.completed_but_verify_failed
+                )
+            if not self.final_todos and self.task_result.final_todos:
+                self.final_todos = list(self.task_result.final_todos)
+            if not self.todo_timeline and self.task_result.todo_timeline:
+                self.todo_timeline = list(self.task_result.todo_timeline)
             if self.input_tokens == 0 and self.task_result.input_tokens:
                 self.input_tokens = self.task_result.input_tokens
             if self.output_tokens == 0 and self.task_result.output_tokens:
@@ -613,6 +652,18 @@ class EvalReport(BaseModel):
     @property
     def total_verify_fixes(self) -> int:
         return sum(r.verify_fixes for r in self.results)
+
+    @property
+    def total_todos_created(self) -> int:
+        return sum(r.todos_created for r in self.results)
+
+    @property
+    def total_todos_completed(self) -> int:
+        return sum(r.todos_completed for r in self.results)
+
+    @property
+    def total_todo_dropped(self) -> int:
+        return sum(r.todo_dropped for r in self.results)
 
     @property
     def total_input_tokens(self) -> int:
@@ -1031,6 +1082,21 @@ def grade_case(
             )
         )
 
+    if case.expect_todos_done:
+        if result.todos_created == 0:
+            ok = False
+            detail = "No todos were created during the run"
+        elif result.todos_open_at_end > 0:
+            ok = False
+            detail = f"{result.todos_open_at_end} todo item(s) still open at end"
+        elif result.completed_but_verify_failed:
+            ok = False
+            detail = "All todos marked completed, but verify failed"
+        else:
+            ok = True
+            detail = ""
+        checks.append(CheckResult(name="expect_todos_done", passed=ok, detail=detail))
+
     if custom_grader is not None:
         checks.extend(custom_grader(case, result))
 
@@ -1063,6 +1129,14 @@ def grade_case(
         verify_runs=result.verify_runs,
         verify_fixes=result.verify_fixes,
         verify_status=result.verify_status,
+        todos_created=result.todos_created,
+        todos_completed=result.todos_completed,
+        todos_open_at_end=result.todos_open_at_end,
+        todo_dropped=result.todo_dropped,
+        todo_rewrites=result.todo_rewrites,
+        completed_but_verify_failed=result.completed_but_verify_failed,
+        final_todos=list(result.final_todos),
+        todo_timeline=list(result.todo_timeline),
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         cache_read_tokens=result.cache_read_tokens,
@@ -1087,6 +1161,14 @@ def grade_case(
         verify_runs=trial_res.verify_runs,
         verify_fixes=trial_res.verify_fixes,
         verify_status=trial_res.verify_status,
+        todos_created=trial_res.todos_created,
+        todos_completed=trial_res.todos_completed,
+        todos_open_at_end=trial_res.todos_open_at_end,
+        todo_dropped=trial_res.todo_dropped,
+        todo_rewrites=trial_res.todo_rewrites,
+        completed_but_verify_failed=trial_res.completed_but_verify_failed,
+        final_todos=list(trial_res.final_todos),
+        todo_timeline=list(trial_res.todo_timeline),
         input_tokens=trial_res.input_tokens,
         output_tokens=trial_res.output_tokens,
         cache_read_tokens=trial_res.cache_read_tokens,
@@ -1172,6 +1254,14 @@ def _aggregate_trials(
         verify_runs=sum(t.verify_runs for t in ordered),
         verify_fixes=sum(t.verify_fixes for t in ordered),
         verify_status=representative.verify_status,
+        todos_created=sum(t.todos_created for t in ordered),
+        todos_completed=sum(t.todos_completed for t in ordered),
+        todos_open_at_end=representative.todos_open_at_end,
+        todo_dropped=sum(t.todo_dropped for t in ordered),
+        todo_rewrites=sum(t.todo_rewrites for t in ordered),
+        completed_but_verify_failed=any(t.completed_but_verify_failed for t in ordered),
+        final_todos=list(representative.final_todos),
+        todo_timeline=list(representative.todo_timeline),
         input_tokens=sum(t.input_tokens for t in ordered),
         output_tokens=sum(t.output_tokens for t in ordered),
         cache_read_tokens=sum(t.cache_read_tokens for t in ordered),

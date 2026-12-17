@@ -23,6 +23,11 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
         "Toggle or run verify-before-finishing (on, off, now, status)",
         "/verify now",
     ),
+    (
+        "/todos",
+        "Show or clear the session todo list (/todos, /todos clear)",
+        "/todos",
+    ),
     ("/compact", "Manually compact conversation history now", "/compact"),
     (
         "/sessions",

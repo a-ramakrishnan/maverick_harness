@@ -517,6 +517,24 @@ export class HarnessStore {
     }
   }
 
+  async clearTodos(id: string) {
+    if (this.isBusy(id)) {
+      toast.error("Cannot clear todos while a turn is running.");
+      return;
+    }
+    try {
+      const res = await api.clearSessionTodos(id);
+      this.set((s) => ({
+        ...s,
+        sessions: s.sessions.map((i) => (i.session_id === id ? res.session : i)),
+        events: { ...s.events, [id]: [...(s.events[id] ?? []), res.event] },
+      }));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Could not clear todo list";
+      toast.error(msg);
+    }
+  }
+
   async resolveProjectMcpApproval(
     id: string,
     decision: "approve" | "decline",

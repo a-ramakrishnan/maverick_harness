@@ -92,6 +92,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   RepeatedCall: "warning",
   VerifyStarted: "info",
   VerifyFinished: "success",
+  TodoUpdated: "info",
   ContextCompacted: "compact",
   AssistantReply: "pinned",
   TurnStopped: "warning",
@@ -123,6 +124,11 @@ function summarize(ev: HarnessEvent): string {
       return `attempt ${ev.attempt}: ${ev.command}`;
     case "VerifyFinished":
       return `${ev.status} (attempt ${ev.attempt}, exit=${ev.exit_code ?? "n/a"}, ${ev.duration_ms}ms)  ${ev.command}`;
+    case "TodoUpdated": {
+      if (ev.items.length === 0) return `cleared (${ev.source}, step ${ev.step})`;
+      const done = ev.items.filter((i) => i.status === "completed").length;
+      return `${done}/${ev.items.length} completed (${ev.source}, step ${ev.step})`;
+    }
     case "ContextCompacted": {
       const who = ev.agent_name ? `[${ev.agent_name}] ` : "";
       const stages =
@@ -619,18 +625,71 @@ function TracesView() {
             <div className="grid gap-5 xl:grid-cols-[20rem_minmax(0,1fr)]">
               <section
                 aria-labelledby="freq-heading"
-                className="self-start rounded-lg border border-border/80 bg-card p-5 shadow-panel"
+                className="self-start space-y-5 rounded-lg border border-border/80 bg-card p-5 shadow-panel"
               >
-                <h2
-                  id="freq-heading"
-                  className="mb-3 text-xs font-medium tracking-wide text-muted-foreground uppercase"
-                >
-                  Tool Frequency
-                </h2>
-                <BarList
-                  data={a.tool_frequency.map((t) => ({ label: t.tool_name, value: t.count }))}
-                  empty="This trace has no tool calls"
-                />
+                <div>
+                  <h2
+                    id="freq-heading"
+                    className="mb-3 text-xs font-medium tracking-wide text-muted-foreground uppercase"
+                  >
+                    Tool Frequency
+                  </h2>
+                  <BarList
+                    data={a.tool_frequency.map((t) => ({ label: t.tool_name, value: t.count }))}
+                    empty="This trace has no tool calls"
+                  />
+                </div>
+                {((a.todo_timeline && a.todo_timeline.length > 0) ||
+                  (a.todos_created ?? 0) > 0) && (
+                  <div className="border-t border-border/70 pt-4">
+                    <h2
+                      id="todo-timeline-heading"
+                      className="mb-2 text-xs font-medium tracking-wide text-muted-foreground uppercase"
+                    >
+                      Todo Timeline
+                    </h2>
+                    <p className="mb-2.5 font-mono text-[11px] text-muted-foreground">
+                      {a.todos_completed ?? 0}/{a.todos_created ?? 0} completed ·{" "}
+                      {a.todos_open_at_end ?? 0} open · {a.todo_dropped ?? 0} dropped ·{" "}
+                      {a.todo_rewrites ?? 0} rewrites
+                    </p>
+                    {a.completed_but_verify_failed && (
+                      <p className="mb-2 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
+                        All todos marked completed, but verify failed
+                      </p>
+                    )}
+                    <ul className="space-y-1.5" aria-label="Trace todo timeline">
+                      {(a.todo_timeline ?? []).map((item, idx) => (
+                        <li
+                          key={`${idx}-${item.text}`}
+                          className="rounded border border-border/60 bg-background/60 px-2.5 py-1.5 font-mono text-[11px]"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <Tag
+                              tone={
+                                item.dropped
+                                  ? "danger"
+                                  : item.status === "completed"
+                                    ? "success"
+                                    : item.status === "in_progress"
+                                      ? "info"
+                                      : "neutral"
+                              }
+                            >
+                              {item.dropped ? "dropped" : item.status}
+                            </Tag>
+                            <span className="min-w-0 truncate text-foreground">{item.text}</span>
+                          </div>
+                          <div className="mt-1 text-[10px] text-muted-foreground">
+                            created s{item.created_step}
+                            {item.started_step != null ? ` · started s${item.started_step}` : ""}
+                            {item.completed_step != null ? ` · done s${item.completed_step}` : ""}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </section>
 
               <section aria-labelledby="events-heading" className="min-w-0">

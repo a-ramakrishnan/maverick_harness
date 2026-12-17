@@ -154,6 +154,7 @@ def test_legacy_tool_name_sets_match_exact_members() -> None:
         "grep_search",
         "load_skill",
         "recall_output",
+        "todo_write",
     }
     assert EDIT_TOOL_NAMES == {
         "write_file",

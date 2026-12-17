@@ -4,6 +4,7 @@ import type {
   HarnessEvent,
   PermissionDecider,
   PermissionOutcome,
+  TodoItem,
 } from "@/api/client";
 import { argString } from "./format";
 import { classifyFailure } from "./trace";
@@ -119,6 +120,14 @@ export type TimelineItem =
       exit_code?: number | null;
       duration_ms?: number;
       output_preview: string;
+    }
+  | {
+      kind: "todo";
+      id: string;
+      ts: string;
+      items: TodoItem[];
+      source: "model" | "user";
+      step: number;
     }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
@@ -346,6 +355,16 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         }
         break;
       }
+      case "TodoUpdated":
+        items.push({
+          kind: "todo",
+          id,
+          ts: ev.ts,
+          items: ev.items,
+          source: ev.source,
+          step: ev.step,
+        });
+        break;
       case "ModelSwitched":
         model = ev.model_spec;
         items.push({ kind: "model_switch", id, ts: ev.ts, model_spec: ev.model_spec });

@@ -150,6 +150,7 @@ def make_delegate_tool(
             sandbox=sandbox,
             workspace_root=effective_root,
             autonomous=True,
+            include_todo=False,
             toolsets=sub_toolsets,
             system_prompt=sub_prompt,
             agent_name=spec.name,

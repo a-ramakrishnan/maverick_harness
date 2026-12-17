@@ -146,7 +146,7 @@ export function EvalsView() {
       if (!next.delete(id)) next.add(id);
       return next;
     });
-  const colSpanTotal = showTrials ? 13 : 12;
+  const colSpanTotal = showTrials ? 14 : 13;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -306,6 +306,7 @@ export function EvalsView() {
                   <TableHead className="text-right">Tools</TableHead>
                   <TableHead className="text-right">Repeats</TableHead>
                   <TableHead>Verify</TableHead>
+                  <TableHead className="text-right">Todos</TableHead>
                   <TableHead className="text-right">Tokens</TableHead>
                   <TableHead className="text-right">Time</TableHead>
                   <TableHead className="text-right">Cost</TableHead>
@@ -401,6 +402,28 @@ export function EvalsView() {
                             >
                               {r.verify_status}
                               {(r.verify_fixes ?? 0) > 0 ? ` (+${r.verify_fixes} fix)` : ""}
+                            </Tag>
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {(r.todos_created ?? 0) > 0 ? (
+                            <Tag
+                              tone={
+                                r.completed_but_verify_failed
+                                  ? "danger"
+                                  : (r.todos_open_at_end ?? 0) === 0
+                                    ? "success"
+                                    : "warning"
+                              }
+                            >
+                              {r.todos_completed ?? 0}/{r.todos_created ?? 0}
+                              {r.completed_but_verify_failed
+                                ? " !verify"
+                                : (r.todos_open_at_end ?? 0) > 0
+                                  ? ` (${r.todos_open_at_end} open)`
+                                  : ""}
                             </Tag>
                           ) : (
                             <span className="text-muted-foreground">-</span>

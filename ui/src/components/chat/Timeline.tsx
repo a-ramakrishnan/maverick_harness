@@ -6,6 +6,7 @@ import {
   ChevronRight,
   CircleSlash,
   Clock,
+  ListTodo,
   Loader2,
   Package,
   Pin,
@@ -608,6 +609,27 @@ export function TimelineCard({
       return <DecisionLine item={item} />;
     case "verify":
       return <VerifyCard item={item} />;
+    case "todo": {
+      if (item.items.length === 0) {
+        return (
+          <Pill className="border-border bg-card text-muted-foreground">
+            <ListTodo className="size-3 shrink-0" />
+            <span>Todo list cleared ({item.source})</span>
+          </Pill>
+        );
+      }
+      const done = item.items.filter((t) => t.status === "completed").length;
+      const active = item.items.find((t) => t.status === "in_progress");
+      return (
+        <Pill className="border-border bg-card text-muted-foreground">
+          <ListTodo className="size-3 shrink-0 text-info" />
+          <span>
+            Todos {done}/{item.items.length}
+            {active ? ` · active: ${active.text}` : ""}
+          </span>
+        </Pill>
+      );
+    }
     case "repeated_call": {
       const who = item.agent_name ? `[${item.agent_name}] ` : "";
       const isStop = item.action === "stopped";

@@ -46,6 +46,7 @@ from maverick_harness.context.compaction import (
     estimate_tokens,
     extract_pinned_instructions,
     extract_pins_from_text,
+    extract_todos_from_transcript,
     format_trace_summary,
     maybe_compact_with_report,
     redact_secrets,
@@ -62,6 +63,7 @@ from maverick_harness.harness.events import (
     RepeatedCall,
     RulePinned,
     RunError,
+    TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
     TurnStarted,
@@ -82,7 +84,31 @@ from maverick_harness.harness.verify import (
     run_verify_command,
 )
 from maverick_harness.permissions.gate import ACTIVE_DECISION_CONTEXT
+from maverick_harness.tools.todo import (
+    TODO_CLEARED_NOTE,
+    TodoItem,
+    format_todo_carryover_note,
+    validate_todo_items,
+)
 from maverick_harness.tools.web import parse_web_fetch_trace_summary
+
+
+def extract_todos_from_messages(messages: list[ModelMessage]) -> list[TodoItem]:
+    """Reconstruct the active todo list from pydantic-ai ModelMessage history."""
+    if not messages:
+        return []
+    return extract_todos_from_transcript(from_pydantic_messages(messages))
+
+
+def _is_standalone_todo_clear_request(msg: ModelMessage) -> bool:
+    """True when ``msg`` is the standalone clear marker written by ``clear_todos()``."""
+    return (
+        isinstance(msg, ModelRequest)
+        and len(msg.parts) == 1
+        and isinstance(msg.parts[0], SystemPromptPart)
+        and msg.parts[0].content == TODO_CLEARED_NOTE
+    )
+
 
 _DOOM_LOOP_SUMMARY_PROMPT = (
     "You were stopped because you repeated the same tool call with identical "
@@ -255,6 +281,39 @@ class HarnessRunner:
         self.last_compaction_report: CompactionReport | None = None
         self.live_messages: list[ModelMessage] | None = None
         self.decision_counts: dict[str, int] = {}
+        self.todos: list[TodoItem] = extract_todos_from_messages(agent.message_history)
+        self._todo_cleared_pending: bool = False
+        self._todo_carryover_pending: bool = False
+        self._todo_step_count: int = 0
+        self._todo_tool_call_count: int = 0
+
+    def sync_todos_from_history(self) -> list[TodoItem]:
+        """Rebuild ``self.todos`` from ``self.agent.message_history`` (after resume/revert)."""
+        self.todos = extract_todos_from_messages(self.agent.message_history)
+        self._todo_cleared_pending = False
+        self._todo_carryover_pending = False
+        return list(self.todos)
+
+    def clear_todos(self) -> TodoUpdated:
+        """Clear the session todo list and persist the clear note to history immediately."""
+        self.todos = []
+        self._todo_carryover_pending = False
+        history = self.agent.message_history
+        if history:
+            if not _is_standalone_todo_clear_request(history[-1]):
+                history.append(
+                    ModelRequest(parts=[SystemPromptPart(content=TODO_CLEARED_NOTE)])
+                )
+            self._todo_cleared_pending = False
+        else:
+            self._todo_cleared_pending = True
+        return TodoUpdated(
+            items=[],
+            source="user",
+            step=self._todo_step_count,
+            tool_calls=self._todo_tool_call_count,
+            verify_status=self.last_verify_status,
+        )
 
     @property
     def agent(self) -> CodingAgent:
@@ -266,6 +325,11 @@ class HarnessRunner:
         self._last_request_input_tokens = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
+        if (
+            self.todos
+            and extract_todos_from_messages(new_agent.message_history) != self.todos
+        ):
+            self._todo_carryover_pending = True
 
     @property
     def max_context_tokens(self) -> int | None:
@@ -638,12 +702,50 @@ class HarnessRunner:
                 (self.agent.record_decision, self.agent.agent_name)
             )
             try:
-                next_prompt: str | None = user_prompt
                 next_history: list[ModelMessage] = list(self.agent.message_history)
+                if next_history and _is_standalone_todo_clear_request(next_history[-1]):
+                    self._todo_cleared_pending = False
+                    self._todo_carryover_pending = False
+                    next_history[-1] = ModelRequest(
+                        parts=[
+                            SystemPromptPart(content=TODO_CLEARED_NOTE),
+                            UserPromptPart(content=user_prompt),
+                        ]
+                    )
+                    next_prompt: str | None = None
+                elif self._todo_cleared_pending:
+                    self._todo_cleared_pending = False
+                    self._todo_carryover_pending = False
+                    next_history.append(
+                        ModelRequest(
+                            parts=[
+                                SystemPromptPart(content=TODO_CLEARED_NOTE),
+                                UserPromptPart(content=user_prompt),
+                            ]
+                        )
+                    )
+                    next_prompt = None
+                elif self._todo_carryover_pending and self.todos:
+                    self._todo_carryover_pending = False
+                    next_history.append(
+                        ModelRequest(
+                            parts=[
+                                SystemPromptPart(
+                                    content=format_todo_carryover_note(self.todos)
+                                ),
+                                UserPromptPart(content=user_prompt),
+                            ]
+                        )
+                    )
+                    next_prompt = None
+                else:
+                    next_prompt = user_prompt
                 emitted_text = False
                 verify_attempt = 0
                 final_reply_text: str | None = None
                 final_verify_status = ""
+                todo_call_args: dict[str, Any] = {}
+                turn_tool_calls = 0
 
                 while True:
                     self.agent._history_processor = _mid_turn_processor
@@ -667,6 +769,8 @@ class HarnessRunner:
                                     async with node.stream(run.ctx) as stream:
                                         async for event in stream:
                                             if isinstance(event, FunctionToolCallEvent):
+                                                turn_tool_calls += 1
+                                                self._todo_tool_call_count += 1
                                                 sig = (
                                                     event.part.tool_name,
                                                     event.part.args_as_json_str(),
@@ -677,6 +781,13 @@ class HarnessRunner:
                                                     )
                                                     or ""
                                                 )
+                                                if sig[0] == "todo_write" and call_id:
+                                                    try:
+                                                        todo_call_args[call_id] = (
+                                                            event.part.args_as_dict()
+                                                        )
+                                                    except Exception:  # noqa: BLE001
+                                                        todo_call_args[call_id] = None
                                                 if sig[0] == "run_bash" and call_id:
                                                     bash_pre_snapshots[call_id] = (
                                                         workspace_snapshot(
@@ -789,6 +900,35 @@ class HarnessRunner:
                                                     requests=reqs,
                                                     metadata=web_meta,
                                                 )
+                                                if event.part.tool_name == "todo_write":
+                                                    raw_todo_args = todo_call_args.pop(
+                                                        call_id, None
+                                                    )
+                                                    if not is_tool_error_result(
+                                                        content
+                                                    ) and isinstance(
+                                                        raw_todo_args, dict
+                                                    ):
+                                                        try:
+                                                            updated_todos = (
+                                                                validate_todo_items(
+                                                                    raw_todo_args.get(
+                                                                        "items"
+                                                                    )
+                                                                )
+                                                            )
+                                                        except (ValueError, TypeError):
+                                                            updated_todos = None
+                                                        if updated_todos is not None:
+                                                            self.todos = updated_todos
+                                                            self._todo_step_count = reqs
+                                                            yield TodoUpdated(
+                                                                items=list(self.todos),
+                                                                source="model",
+                                                                step=reqs,
+                                                                tool_calls=turn_tool_calls,
+                                                                verify_status=self.last_verify_status,
+                                                            )
                                 elif (
                                     self.stream_text
                                     and Agent.is_model_request_node(node)
@@ -1281,12 +1421,16 @@ class HarnessRunner:
             return cached_git
 
         final_keep: int | None = None
+        todos_ovr: list[TodoItem] | None = (
+            [] if (self._todo_cleared_pending or not self.todos) else None
+        )
         for keep in (DEFAULT_KEEP_RECENT, 4, 2):
             candidate = compact_messages(
                 current,
                 keep_recent=keep,
                 git_changed_files=_lazy_git,
                 summarizer=None,
+                todos_override=todos_ovr,
             )
             cand_est = estimate_tokens(candidate, overhead_tokens=overhead)
             if cand_est < prev_est:
@@ -1377,4 +1521,7 @@ class HarnessRunner:
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
         self.last_compaction_report = None
+        self.todos = []
+        self._todo_cleared_pending = False
+        self._todo_carryover_pending = False
         self.agent.reset()

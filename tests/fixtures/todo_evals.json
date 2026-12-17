@@ -1,0 +1,76 @@
+[
+  {
+    "id": "todo-survives-compaction",
+    "kind": "regression",
+    "agent_name": "explore",
+    "prompt": "Plan and complete a 3-step inspection of the repository: (1) inspect cli.py, (2) inspect compaction.py, and (3) summarize both files. Use todo_write to track all 3 steps and mark all of them completed before replying.",
+    "max_context_tokens": 6000,
+    "compaction_target_tokens": 2500,
+    "min_compactions": 1,
+    "must_succeed": true,
+    "expect_todos_done": true,
+    "must_call_tools": ["todo_write", "read_file"],
+    "must_contain": ["completed"],
+    "reference": {
+      "tool_calls": [
+        {
+          "tool": "todo_write",
+          "args": {
+            "items": [
+              {"text": "Inspect cli.py", "status": "in_progress"},
+              {"text": "Inspect compaction.py", "status": "pending"},
+              {"text": "Summarize findings", "status": "pending"}
+            ]
+          }
+        },
+        {
+          "tool": "read_file",
+          "args": {"path": "src/maverick_harness/cli.py", "start_line": 1, "end_line": 400}
+        },
+        {
+          "tool": "read_file",
+          "args": {"path": "src/maverick_harness/cli.py", "start_line": 401, "end_line": 800}
+        },
+        {
+          "tool": "todo_write",
+          "args": {
+            "items": [
+              {"text": "Inspect cli.py", "status": "completed"},
+              {"text": "Inspect compaction.py", "status": "in_progress"},
+              {"text": "Summarize findings", "status": "pending"}
+            ]
+          }
+        },
+        {
+          "tool": "read_file",
+          "args": {"path": "src/maverick_harness/context/compaction.py", "start_line": 1, "end_line": 400}
+        },
+        {
+          "tool": "read_file",
+          "args": {"path": "src/maverick_harness/context/compaction.py", "start_line": 401, "end_line": 800}
+        },
+        {
+          "tool": "todo_write",
+          "args": {
+            "items": [
+              {"text": "Inspect cli.py", "status": "completed"},
+              {"text": "Inspect compaction.py", "status": "completed"},
+              {"text": "Summarize findings", "status": "in_progress"}
+            ]
+          }
+        },
+        {
+          "tool": "todo_write",
+          "args": {
+            "items": [
+              {"text": "Inspect cli.py", "status": "completed"},
+              {"text": "Inspect compaction.py", "status": "completed"},
+              {"text": "Summarize findings", "status": "completed"}
+            ]
+          }
+        }
+      ],
+      "reply": "Completed all 3 steps: inspected cli.py and compaction.py and summarized both."
+    }
+  }
+]

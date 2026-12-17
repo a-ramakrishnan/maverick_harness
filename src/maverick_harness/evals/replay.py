@@ -16,6 +16,11 @@ from maverick_harness.evals.runner import EvalCase
 from maverick_harness.harness.events import HarnessEvent
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.tools.todo import (
+    TodoItem,
+    TodoTimelineEntry,
+    compute_todo_metrics,
+)
 
 MUTATING_TOOLS: frozenset[str] = frozenset({"run_bash", "write_file", "edit_file"})
 
@@ -96,6 +101,14 @@ class TraceAnalysis(BaseModel):
     verify_fixes: int = 0
     verify_status: str = ""
     verify_command: str = ""
+    todos_created: int = 0
+    todos_completed: int = 0
+    todos_open_at_end: int = 0
+    todo_dropped: int = 0
+    todo_rewrites: int = 0
+    completed_but_verify_failed: bool = False
+    final_todos: list[TodoItem] = Field(default_factory=list)
+    todo_timeline: list[TodoTimelineEntry] = Field(default_factory=list)
     compaction_stages: dict[str, int] = Field(default_factory=dict)
     compaction_summaries: list[str] = Field(default_factory=list)
     requests_between_compactions: list[int] = Field(default_factory=list)
@@ -155,6 +168,7 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     verify_status = ""
     verify_command = ""
     turn_verify_failed = False
+    todo_events: list[dict[str, Any]] = []
     compaction_request_points: list[int] = []
     compaction_summaries: list[str] = []
     estimate_ratios: list[float] = []
@@ -178,6 +192,8 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
             tool_counts[str(ev.get("tool_name", "unknown"))] += 1
         elif et == "RepeatedCall":
             repeated_calls += 1
+        elif et == "TodoUpdated":
+            todo_events.append(ev)
         elif et == "VerifyStarted":
             cmd_val = ev.get("command")
             if isinstance(cmd_val, str) and cmd_val.strip():
@@ -252,6 +268,8 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     else:
         failure_kind = "ok"
 
+    todo_metrics = compute_todo_metrics(todo_events, final_verify_status=verify_status)
+
     return TraceAnalysis(
         prompt=prompt,
         agent_name=agent_name,
@@ -265,6 +283,14 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         verify_fixes=verify_fixes,
         verify_status=verify_status,
         verify_command=verify_command,
+        todos_created=todo_metrics.todos_created,
+        todos_completed=todo_metrics.todos_completed,
+        todos_open_at_end=todo_metrics.todos_open_at_end,
+        todo_dropped=todo_metrics.todo_dropped,
+        todo_rewrites=todo_metrics.todo_rewrites,
+        completed_but_verify_failed=todo_metrics.completed_but_verify_failed,
+        final_todos=todo_metrics.final_todos,
+        todo_timeline=todo_metrics.todo_timeline,
         compaction_stages=dict(compaction_stages),
         compaction_summaries=compaction_summaries,
         requests_between_compactions=requests_between_compactions,

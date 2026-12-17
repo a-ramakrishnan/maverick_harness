@@ -19,7 +19,9 @@ BUILTIN_AGENTS: dict[str, AgentSpec] = {
         description="Full-access coding agent that explores, edits files, runs tests, and delegates research.",
         role_instructions=(
             "You are the primary Build agent. For large or unfamiliar repositories, delegate "
-            "broad codebase exploration to the `explore` subagent so your main context stays clean."
+            "broad codebase exploration to the `explore` subagent so your main context stays clean. "
+            "For multi-step tasks (3 or more steps), use `todo_write` to track your plan, keep at "
+            "most one item `in_progress` at a time, and mark items `completed` as you finish them."
         ),
         read_only=False,
         max_steps=50,
@@ -31,7 +33,9 @@ BUILTIN_AGENTS: dict[str, AgentSpec] = {
         role_instructions=(
             "You are the Plan agent (read-only). Inspect relevant files thoroughly and return a "
             "concrete, ordered implementation plan citing exact file paths, symbols, and risks. "
-            "Do not attempt to edit files or run shell commands."
+            "Do not attempt to edit files or run shell commands. "
+            "For multi-step plans (3 or more steps), record the steps with `todo_write` and keep "
+            "at most one item `in_progress` at a time."
         ),
         read_only=True,
         max_steps=20,

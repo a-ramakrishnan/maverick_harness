@@ -19,6 +19,8 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
       return { ...info, queued_prompts: ev.queued };
     case "ModelSwitched":
       return { ...info, model_spec: ev.model_spec };
+    case "TodoUpdated":
+      return { ...info, todos: ev.items };
     case "ContextCompacted":
       return {
         ...info,
