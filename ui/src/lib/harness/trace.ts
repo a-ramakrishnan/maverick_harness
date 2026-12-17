@@ -6,7 +6,6 @@ import type {
   FailureKind,
   HarnessEvent,
   TodoItem,
-  TodoStatus,
   TodoTimelineEntry,
   TraceAnalysis,
 } from "@/api/client";
@@ -120,7 +119,7 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
   const todoEntries = new Map<string, TodoTimelineEntry>();
   const todoOrder: string[] = [];
   const everCompleted = new Set<string>();
-  let prevModelTodos: Map<string, TodoStatus> | null = null;
+  let prevModelTodos: TodoItem[] | null = null;
   let lastTodoVerifyStatus = "";
   for (const ev of events) {
     if (ev.event_type === "TurnStarted") {
@@ -134,30 +133,66 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     } else if (ev.event_type === "RepeatedCall") {
       analysis.repeated_calls = (analysis.repeated_calls ?? 0) + 1;
     } else if (ev.event_type === "TodoUpdated") {
-      const curMap = new Map<string, TodoStatus>();
-      for (const it of ev.items) curMap.set(it.text, it.status);
+      const curTexts = new Set<string>(ev.items.map((it) => it.text));
       if (ev.verify_status) lastTodoVerifyStatus = ev.verify_status;
       if (ev.source === "model") {
         if (prevModelTodos !== null) {
-          for (const [oldText, oldStatus] of prevModelTodos) {
-            if (!curMap.has(oldText) && oldStatus !== "completed") {
+          const prevTexts = new Set<string>(prevModelTodos.map((it) => it.text));
+          const renames = new Map<string, string>();
+          const renameTargets = new Set<string>();
+          const pairCount = Math.min(prevModelTodos.length, ev.items.length);
+          for (let i = 0; i < pairCount; i += 1) {
+            const oldIt = prevModelTodos[i]!;
+            const newIt = ev.items[i]!;
+            if (
+              oldIt.status !== "completed" &&
+              !curTexts.has(oldIt.text) &&
+              !prevTexts.has(newIt.text) &&
+              !todoEntries.has(newIt.text) &&
+              !renameTargets.has(newIt.text)
+            ) {
+              renames.set(oldIt.text, newIt.text);
+              renameTargets.add(newIt.text);
+            }
+          }
+          for (const [oldText, newText] of renames) {
+            const existing = todoEntries.get(oldText);
+            if (existing) {
+              todoEntries.delete(oldText);
+              existing.text = newText;
+              todoEntries.set(newText, existing);
+              const pos = todoOrder.indexOf(oldText);
+              if (pos >= 0) todoOrder[pos] = newText;
+              else todoOrder.push(newText);
+              if (everCompleted.delete(oldText)) everCompleted.add(newText);
+            }
+          }
+          for (const oldIt of prevModelTodos) {
+            if (
+              !curTexts.has(oldIt.text) &&
+              !renames.has(oldIt.text) &&
+              oldIt.status !== "completed"
+            ) {
               analysis.todo_dropped = (analysis.todo_dropped ?? 0) + 1;
-              const ent = todoEntries.get(oldText);
+              const ent = todoEntries.get(oldIt.text);
               if (ent) ent.dropped = true;
             }
           }
-          if (prevModelTodos.size > 0) {
+          if (prevModelTodos.length > 0) {
+            const normalizedPrev = new Set<string>(
+              prevModelTodos.map((it) => renames.get(it.text) ?? it.text),
+            );
             const sameKeys =
-              prevModelTodos.size === curMap.size &&
-              [...prevModelTodos.keys()].every((k) => curMap.has(k));
+              normalizedPrev.size === curTexts.size &&
+              [...normalizedPrev].every((k) => curTexts.has(k));
             if (!sameKeys) {
               analysis.todo_rewrites = (analysis.todo_rewrites ?? 0) + 1;
             }
           }
         }
-        prevModelTodos = curMap;
+        prevModelTodos = ev.items.map((i): TodoItem => ({ text: i.text, status: i.status }));
       } else {
-        prevModelTodos = curMap;
+        prevModelTodos = ev.items.map((i): TodoItem => ({ text: i.text, status: i.status }));
       }
       for (const it of ev.items) {
         let entry = todoEntries.get(it.text);

@@ -374,6 +374,8 @@ def test_todo_list_survives_two_compactions_and_never_trimmed() -> None:
     assert PINNED_HEADER in summary_1
     assert SUMMARY_MARKER in summary_1
     assert TODO_SECTION_HEADER in summary_1
+    snapshot_note = "Snapshot at compaction time; your latest todo_write replaces it."
+    assert f"{TODO_SECTION_HEADER}\n{snapshot_note}\n" in summary_1
 
     # Verify ordering: PINNED_HEADER -> SUMMARY_MARKER -> ## Todo list -> ## Original goal
     pin_pos = summary_1.index(PINNED_HEADER)
@@ -412,6 +414,8 @@ def test_todo_list_survives_two_compactions_and_never_trimmed() -> None:
         p.content for p in compacted_2[0].parts if isinstance(p, TextItem)
     )
     assert TODO_SECTION_HEADER in summary_2
+    # F43: snapshot note is present exactly once (never duplicated across compactions)
+    assert summary_2.count(snapshot_note) == 1
     assert extract_todos_from_transcript(compacted_2) == todos
 
     # Round-trip parse_summary_block -> render_summary_block
@@ -650,6 +654,52 @@ def test_tui_session_resume_restores_todos_from_history(tmp_path: Path) -> None:
     resumed_runner = HarnessRunner(fresh_agent)
     assert [t.text for t in resumed_runner.todos] == ["Item 1", "Item 2"]
     assert resumed_runner.todos[1].status == "in_progress"
+
+    # F45: clearing without sending another turn persists clear note immediately
+    resumed_runner.clear_todos()
+    assert resumed_runner.todos == []
+    assert extract_todos_from_messages(fresh_agent.message_history) == []
+    mgr.save_session(
+        StoredSession(
+            session_id=sid,
+            title="Start TUI task",
+            agent_name="build",
+            model_spec="openai:gpt-4o-mini",
+            sandbox_type="local",
+            workspace_root=str(tmp_path),
+            permission_mode="supervised",
+            turns=1,
+            input_tokens=10,
+            output_tokens=5,
+            cache_read_tokens=0,
+            requests=2,
+            conversation_json=serialize_messages(fresh_agent.message_history),
+        )
+    )
+    reloaded = mgr.get_session(sid)
+    assert reloaded is not None
+    seen_after_resume: list[list[ModelMessage]] = []
+
+    def after_resume_fn(msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        seen_after_resume.append(list(msgs))
+        return ModelResponse(parts=[TextPart(content="After clear resume")])
+
+    resumed_agent_2 = _make_agent(tmp_path, after_resume_fn)
+    resumed_agent_2.message_history = load_session_history(reloaded)
+    resumed_runner_2 = HarnessRunner(resumed_agent_2)
+    assert resumed_runner_2.todos == []
+
+    # Next turn after clear+resume merges the user prompt cleanly with the clear note once
+    _collect_turn(resumed_runner_2, "Continue fresh")
+    last_req = seen_after_resume[-1][-1]
+    assert isinstance(last_req, ModelRequest)
+    req_texts = [
+        str(p.content)
+        for p in last_req.parts
+        if isinstance(p, (SystemPromptPart, UserPromptPart))
+    ]
+    assert any(TODO_CLEARED_NOTE in t for t in req_texts)
+    assert any("Continue fresh" in t for t in req_texts)
     mgr.close()
 
 
@@ -763,6 +813,22 @@ def test_web_api_todos_live_clear_and_resume_hydration(tmp_path: Path) -> None:
         assert info3["todos"] == []
     store2.close()
 
+    # F45: Reopen a 3rd time with NO turn after clear -> cleared list stays empty
+    store3 = SessionStore(db_path)
+    app3 = create_app(
+        traces_dir=tmp_path / "traces",
+        agent_builder=builder,
+        api_token="test-token",
+        default_workspace_root=tmp_path,
+        session_store=store3,
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+    with TestClient(app3, base_url="http://127.0.0.1:8420") as client3:
+        info4 = client3.get(f"/api/sessions/{sid}", headers=headers).json()
+        assert info4["todos"] == []
+    store3.close()
+
 
 def test_zed_acp_plan_updates_resume_and_clear(tmp_path: Path) -> None:
     call = 0
@@ -861,6 +927,24 @@ def test_zed_acp_plan_updates_resume_and_clear(tmp_path: Path) -> None:
         await acp_agent.close_all()
         await acp_agent2.close_all()
 
+        # F45: Reopen ACP session with NO turn after /todos clear -> stays empty
+        sent_updates.clear()
+        acp_agent3 = MelAcpAgent(
+            default_model="openai:gpt-4o-mini",
+            agent_builder=builder,
+            acp_db_path=acp_db,
+            mcp_enabled=False,
+            trace_sessions=False,
+        )
+        acp_agent3.on_connect(_FakeConn())  # type: ignore[arg-type]
+        await acp_agent3.load_session(cwd=str(tmp_path), session_id=sid, mcp_servers=[])
+        reloaded_plans = [
+            u for _, u in sent_updates if isinstance(u, s.AgentPlanUpdate)
+        ]
+        assert acp_agent3._sessions[sid].runner.todos == []
+        assert reloaded_plans == []
+        await acp_agent3.close_all()
+
     asyncio.run(_run())
 
 
@@ -893,6 +977,7 @@ def test_trace_and_metrics_with_drops_rewrites_and_verify_failed(
                             "items": [
                                 {"text": "Edit calc.py", "status": "in_progress"},
                                 {"text": "Drop me later", "status": "pending"},
+                                {"text": "Run tets", "status": "pending"},
                             ]
                         },
                         tool_call_id="m1",
@@ -910,7 +995,7 @@ def test_trace_and_metrics_with_drops_rewrites_and_verify_failed(
                 ]
             )
         if call == 3:
-            # Drop "Drop me later" (pending) and add "Wrap up" (completed)
+            # F44: fix wording "Run tets" -> "Run tests" at same index (not a drop/rewrite)
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -918,10 +1003,27 @@ def test_trace_and_metrics_with_drops_rewrites_and_verify_failed(
                         args={
                             "items": [
                                 {"text": "Edit calc.py", "status": "completed"},
-                                {"text": "Wrap up", "status": "completed"},
+                                {"text": "Drop me later", "status": "pending"},
+                                {"text": "Run tests", "status": "in_progress"},
                             ]
                         },
                         tool_call_id="m3",
+                    )
+                ]
+            )
+        if call == 4:
+            # Real drop: remove open "Drop me later" while keeping "Run tests"
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="todo_write",
+                        args={
+                            "items": [
+                                {"text": "Edit calc.py", "status": "completed"},
+                                {"text": "Run tests", "status": "completed"},
+                            ]
+                        },
+                        tool_call_id="m4",
                     )
                 ]
             )
@@ -950,6 +1052,52 @@ def test_trace_and_metrics_with_drops_rewrites_and_verify_failed(
     assert by_text["Edit calc.py"].completed_step is not None
     assert by_text["Drop me later"].dropped is True
     assert by_text["Drop me later"].completed_step is None
+    assert "Run tests" in by_text
+    assert "Run tets" not in by_text
+    assert by_text["Run tests"].dropped is False
+    assert by_text["Run tests"].completed_step is not None
+
+    # F44 direct check: pure wording fix at the same index has 0 drops and 0 rewrites
+    renamed_metrics = compute_todo_metrics(
+        [
+            {
+                "items": [
+                    {"text": "Write code", "status": "completed"},
+                    {"text": "Run tets", "status": "pending"},
+                ],
+                "source": "model",
+                "step": 1,
+            },
+            {
+                "items": [
+                    {"text": "Write code", "status": "completed"},
+                    {"text": "Run tests", "status": "in_progress"},
+                ],
+                "source": "model",
+                "step": 2,
+            },
+            {
+                "items": [
+                    {"text": "Write code", "status": "completed"},
+                    {"text": "Run tests", "status": "completed"},
+                ],
+                "source": "model",
+                "step": 3,
+            },
+        ]
+    )
+    assert renamed_metrics.todos_created == 2
+    assert renamed_metrics.todos_completed == 2
+    assert renamed_metrics.todos_open_at_end == 0
+    assert renamed_metrics.todo_dropped == 0
+    assert renamed_metrics.todo_rewrites == 0
+    assert [e.text for e in renamed_metrics.todo_timeline] == [
+        "Write code",
+        "Run tests",
+    ]
+    assert renamed_metrics.todo_timeline[1].created_step == 1
+    assert renamed_metrics.todo_timeline[1].started_step == 2
+    assert renamed_metrics.todo_timeline[1].completed_step == 3
 
     # Verify mining sets expect_todos_done=True when completed_but_verify_failed
     mined = mine_trace_events(loaded, trace_label="todo_run.jsonl")

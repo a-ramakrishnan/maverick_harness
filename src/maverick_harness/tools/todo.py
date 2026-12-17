@@ -216,7 +216,7 @@ def compute_todo_metrics(
     entries_by_key: dict[str, TodoTimelineEntry] = {}
     ordered_keys: list[str] = []
     ever_completed: set[str] = set()
-    prev_model_items: dict[str, TodoStatus] | None = None
+    prev_model_items: list[TodoItem] | None = None
     todo_dropped = 0
     todo_rewrites = 0
     final_todos: list[TodoItem] = []
@@ -240,25 +240,61 @@ def compute_todo_metrics(
         if ev_verify:
             last_verify_status = ev_verify
 
-        cur_map: dict[str, TodoStatus] = {it.text: it.status for it in parsed_items}
+        cur_texts: set[str] = {it.text for it in parsed_items}
 
         if source == "model":
             if prev_model_items is not None:
-                # Items removed while still pending or in_progress count as dropped
-                for old_text, old_status in prev_model_items.items():
-                    if old_text not in cur_map and old_status != "completed":
+                prev_texts = {it.text for it in prev_model_items}
+                # Detect in-place renames: an open item disappears and a brand-new item
+                # appears at the same index (e.g. fixing a typo "Run tets" -> "Run tests").
+                renames: dict[str, str] = {}
+                for idx in range(min(len(prev_model_items), len(parsed_items))):
+                    old_it = prev_model_items[idx]
+                    new_it = parsed_items[idx]
+                    if (
+                        old_it.status != "completed"
+                        and old_it.text not in cur_texts
+                        and new_it.text not in prev_texts
+                        and new_it.text not in entries_by_key
+                        and new_it.text not in renames.values()
+                    ):
+                        renames[old_it.text] = new_it.text
+
+                for old_text, new_text in renames.items():
+                    if old_text in entries_by_key:
+                        renamed_entry = entries_by_key.pop(old_text)
+                        renamed_entry.text = new_text
+                        entries_by_key[new_text] = renamed_entry
+                        try:
+                            pos = ordered_keys.index(old_text)
+                            ordered_keys[pos] = new_text
+                        except ValueError:
+                            ordered_keys.append(new_text)
+                        if old_text in ever_completed:
+                            ever_completed.discard(old_text)
+                            ever_completed.add(new_text)
+
+                # Items removed while still pending or in_progress (and not renamed) count as dropped
+                for old_it in prev_model_items:
+                    if (
+                        old_it.text not in cur_texts
+                        and old_it.text not in renames
+                        and old_it.status != "completed"
+                    ):
                         todo_dropped += 1
-                        if old_text in entries_by_key:
-                            entries_by_key[old_text].dropped = True
-                # Plan rewrite: item set changed after an initial non-empty list
-                if prev_model_items and set(cur_map.keys()) != set(
-                    prev_model_items.keys()
-                ):
+                        if old_it.text in entries_by_key:
+                            entries_by_key[old_it.text].dropped = True
+
+                # Plan rewrite: item set changed beyond pure in-place renames
+                normalized_prev = {
+                    renames.get(it.text, it.text) for it in prev_model_items
+                }
+                if prev_model_items and cur_texts != normalized_prev:
                     todo_rewrites += 1
-            prev_model_items = cur_map
+            prev_model_items = list(parsed_items)
         else:
             # User clear resets the baseline without penalizing the model
-            prev_model_items = cur_map
+            prev_model_items = list(parsed_items)
 
         for it in parsed_items:
             existing = entries_by_key.get(it.text)

@@ -131,7 +131,7 @@ describe("M6 Todo UI rendering and trace analytics", () => {
     expect(screen.getByText(/Todo list cleared/)).toBeInTheDocument();
   });
 
-  it("computes todo metrics, timeline steps, dropped items, and completed_but_verify_failed in analyzeTrace", () => {
+  it("computes todo metrics, same-position renames (F44), real drops, and completed_but_verify_failed in analyzeTrace", () => {
     const events: HarnessEvent[] = [
       {
         event_type: "TurnStarted",
@@ -145,6 +145,7 @@ describe("M6 Todo UI rendering and trace analytics", () => {
         items: [
           { text: "Step A", status: "in_progress" },
           { text: "Step B", status: "pending" },
+          { text: "Run tets", status: "pending" },
         ],
         source: "model",
         step: 1,
@@ -152,23 +153,26 @@ describe("M6 Todo UI rendering and trace analytics", () => {
         verify_status: "",
       },
       {
+        // F44: in-place rename "Run tets" -> "Run tests" is NOT a drop or rewrite
         event_type: "TodoUpdated",
         ts: "2026-12-17T10:00:02Z",
         items: [
           { text: "Step A", status: "completed" },
-          { text: "Step C", status: "in_progress" },
+          { text: "Step B", status: "pending" },
+          { text: "Run tests", status: "in_progress" },
         ],
         source: "model",
-        step: 3,
-        tool_calls: 4,
+        step: 2,
+        tool_calls: 2,
         verify_status: "",
       },
       {
+        // Real drop: remove open "Step B" while keeping "Run tests"
         event_type: "TodoUpdated",
         ts: "2026-12-17T10:00:03Z",
         items: [
           { text: "Step A", status: "completed" },
-          { text: "Step C", status: "completed" },
+          { text: "Run tests", status: "completed" },
         ],
         source: "model",
         step: 5,
@@ -211,7 +215,7 @@ describe("M6 Todo UI rendering and trace analytics", () => {
         status: "completed",
         created_step: 1,
         started_step: 1,
-        completed_step: 3,
+        completed_step: 2,
         dropped: false,
       },
       {
@@ -223,10 +227,10 @@ describe("M6 Todo UI rendering and trace analytics", () => {
         dropped: true,
       },
       {
-        text: "Step C",
+        text: "Run tests",
         status: "completed",
-        created_step: 3,
-        started_step: 3,
+        created_step: 1,
+        started_step: 2,
         completed_step: 5,
         dropped: false,
       },

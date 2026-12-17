@@ -1583,7 +1583,11 @@ class MelAcpAgent:
             sess.session_id,
             s.AgentMessageChunk(content=s.TextContentBlock(type="text", text=reply)),
         )
-        if cmd in {"/compact", "/clear"} or (cmd == "/model" and arg):
+        if (
+            cmd in {"/compact", "/clear"}
+            or (cmd == "/model" and arg)
+            or (cmd == "/todos" and arg.strip().lower() == "clear")
+        ):
             await self._persist_session(sess)
         return s.PromptResponse(stop_reason="end_turn")
 

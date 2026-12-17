@@ -100,6 +100,16 @@ def extract_todos_from_messages(messages: list[ModelMessage]) -> list[TodoItem]:
     return extract_todos_from_transcript(from_pydantic_messages(messages))
 
 
+def _is_standalone_todo_clear_request(msg: ModelMessage) -> bool:
+    """True when ``msg`` is the standalone clear marker written by ``clear_todos()``."""
+    return (
+        isinstance(msg, ModelRequest)
+        and len(msg.parts) == 1
+        and isinstance(msg.parts[0], SystemPromptPart)
+        and msg.parts[0].content == TODO_CLEARED_NOTE
+    )
+
+
 _DOOM_LOOP_SUMMARY_PROMPT = (
     "You were stopped because you repeated the same tool call with identical "
     "arguments too many times. Tools are now disabled. In about 5 short lines, "
@@ -285,10 +295,18 @@ class HarnessRunner:
         return list(self.todos)
 
     def clear_todos(self) -> TodoUpdated:
-        """Clear the session todo list and schedule a one-time Mel note on the next request."""
+        """Clear the session todo list and persist the clear note to history immediately."""
         self.todos = []
-        self._todo_cleared_pending = True
         self._todo_carryover_pending = False
+        history = self.agent.message_history
+        if history:
+            if not _is_standalone_todo_clear_request(history[-1]):
+                history.append(
+                    ModelRequest(parts=[SystemPromptPart(content=TODO_CLEARED_NOTE)])
+                )
+            self._todo_cleared_pending = False
+        else:
+            self._todo_cleared_pending = True
         return TodoUpdated(
             items=[],
             source="user",
@@ -685,7 +703,17 @@ class HarnessRunner:
             )
             try:
                 next_history: list[ModelMessage] = list(self.agent.message_history)
-                if self._todo_cleared_pending:
+                if next_history and _is_standalone_todo_clear_request(next_history[-1]):
+                    self._todo_cleared_pending = False
+                    self._todo_carryover_pending = False
+                    next_history[-1] = ModelRequest(
+                        parts=[
+                            SystemPromptPart(content=TODO_CLEARED_NOTE),
+                            UserPromptPart(content=user_prompt),
+                        ]
+                    )
+                    next_prompt: str | None = None
+                elif self._todo_cleared_pending:
                     self._todo_cleared_pending = False
                     self._todo_carryover_pending = False
                     next_history.append(
@@ -696,7 +724,7 @@ class HarnessRunner:
                             ]
                         )
                     )
-                    next_prompt: str | None = None
+                    next_prompt = None
                 elif self._todo_carryover_pending and self.todos:
                     self._todo_carryover_pending = False
                     next_history.append(
@@ -1393,7 +1421,9 @@ class HarnessRunner:
             return cached_git
 
         final_keep: int | None = None
-        todos_ovr: list[TodoItem] | None = [] if self._todo_cleared_pending else None
+        todos_ovr: list[TodoItem] | None = (
+            [] if (self._todo_cleared_pending or not self.todos) else None
+        )
         for keep in (DEFAULT_KEEP_RECENT, 4, 2):
             candidate = compact_messages(
                 current,

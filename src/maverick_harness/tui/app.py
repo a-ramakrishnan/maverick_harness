@@ -734,6 +734,7 @@ async def run_tui(
                 targ = tparts[1].strip().lower() if len(tparts) > 1 else ""
                 if targ == "clear":
                     clear_ev = runner.clear_todos()
+                    _save_current_session()
                     if tracer:
                         tracer.log_event(clear_ev)
                     console.print("[yellow]Todo list cleared.[/yellow]")

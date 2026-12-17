@@ -1159,7 +1159,11 @@ def render_summary_block(sections: SummarySections) -> str:
 
     if sections.todos:
         todo_lines = "\n".join(render_todo_summary_lines(sections.todos))
-        parts.append(f"{SECTION_TODO}\n{todo_lines}")
+        parts.append(
+            f"{SECTION_TODO}\n"
+            "Snapshot at compaction time; your latest todo_write replaces it.\n"
+            f"{todo_lines}"
+        )
 
     if sections.original_goal:
         parts.append(f"{SECTION_GOAL}\n{sections.original_goal}")
