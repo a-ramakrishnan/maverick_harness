@@ -4,6 +4,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
 ### Added
 - **Mine Failed Traces into Evals & Outcome Checks (M14):**
   - Added `evals/mine.py` and `mel evals mine <trace> | --last` (`--id`, `--suite` defaulting to `tasks/mined_evals.json`, `--verify`, `--verify-must-fail-before`, `--expect-file`, `--must-contain`, `--setup-file`, `--must-succeed/--no-must-succeed`, `--allow-unreachable`, `--dry-run`) to turn real failed traces into `capability` cases with all turns, agent name, `source_trace` (trace name + failure kind), `[REDACTED]` prompt warnings, duplicate-id checks, `model_unreachable` classification/refusal when the model was never reached, and `reference_skip` so CI stays green.
@@ -34,6 +36,9 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
   - Added SSRF-guarded `web_fetch(url)` (`tools/web.py`, built on `pydantic-ai-slim[web-fetch]` / `_ssrf.safe_download` with `allow_local=False`) that fetches `http(s)` pages with no cookies/credentials, blocks private/local/cloud-metadata addresses including redirects, enforces timeout and download byte caps, refuses binary payloads (PDFs/images), converts HTML/JSON to readable text, spills oversized text into `OutputStore` for `recall_output`, prepends an untrusted-content marker, and logs only URL/status/size metadata in traces without duplicating page bodies.
   - Added `web_search(query, max_results)` backed by Tavily when `TAVILY_API_KEY` is configured (and offered as optional setup choice `[5]` in `mel init`), falling back to DuckDuckGo (`ddgs`) without a key, or omitting the tool with a `mel doctor` **Web** row explaining why.
   - Classified both tools as built-in `RiskClass.EGRESS` (immutable), exposed them on read-only agents (`plan`, `explore`, `reviewer`) and delegated subagents only in `full_access`, added per-tool "Allow for session" handling and URL/query display across the Terminal UI, Web UI `ApprovalBanner`, and Zed ACP (`kind="fetch"`), and added `url_hosts` matching to `policy.toml` rules plus offline web eval fixtures (`tests/fixtures/web_evals.json`).
+
+### Fixed
+- **Secret redaction:** Hardened `redact_secrets()` / `redact_structure()` (F29–F32, F37) to cover keys without separators, nested lists, shell env assignments, URL credentials, query parameters, and rare colon-assignment patterns while preserving ordinary source code (including indented/long-condition Python clauses up to 512 chars) and staying linear-time (<1 s on 1 MB single-line inputs).
 
 ## [0.5.0] - 2026-12-16
 
