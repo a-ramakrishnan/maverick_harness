@@ -210,7 +210,12 @@ def make_reference_model(reference: EvalReference) -> FunctionModel:
         if turn_idx >= len(turns):
             return ModelResponse(parts=[TextPart(content="")])
         current = turns[turn_idx]
-        if info.function_tools and call_idx < len(current.tool_calls):
+        tool_choice = (info.model_settings or {}).get("tool_choice")
+        if (
+            info.function_tools
+            and tool_choice != "none"
+            and call_idx < len(current.tool_calls)
+        ):
             tc = current.tool_calls[call_idx]
             call_idx += 1
             seq += 1

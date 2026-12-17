@@ -208,7 +208,7 @@ Notes:
 ### 4. Swarm, Evals & Trace Analysis
 
 - **Swarm:** Run multiple specialized workers concurrently via the **Swarm** tab in the UI or `POST /api/swarm/run`.
-- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`, `tasks/permission_evals.json`, `tasks/loop_evals.json`, `tasks/mcp_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`.
+- **Evals:** Run declarative JSON eval suites (`tasks/maverick_evals.json`, `tasks/permission_evals.json`, `tasks/mcp_evals.json`) via the **Evals** tab, `EvalRunner`, or `--eval-file tasks/maverick_evals.json --auto-approve --yes --sandbox docker`.
   - **`kind` tags (`--eval-kind regression|capability|all`):** Every case is tagged as either `regression` (must stay at 100% — failing cases print `REGRESSION BROKEN` in red in the CLI and Web UI) or `capability` (the default; measures progress and is allowed to fail). Scorecards split pass rates by kind, and `--eval-kind` / the Web UI kind filter run or show just one kind:
     ```bash
     mel --eval-file tasks/permission_evals.json --eval-kind regression
@@ -248,8 +248,8 @@ Notes:
 - **Smarter Loop Detection:** Within a turn (and independently per delegated subagent), Mel counts identical `(tool, args)` calls even when other calls occur in between:
   - **Workspace-change safeguard:** Counts for other calls reset after any successful workspace modification (`write_file`, `edit_file`, or a `run_bash` command that changes workspace files), so normal edit → test → edit → test cycles are never flagged; failed writes/edits/commands never reset counts.
   - **3rd identical call:** Mel appends a one-time note to that tool result (`[Mel note: you've made this exact call 3 times ...]`) without mutating earlier messages (preserving prompt caching) and emits a `RepeatedCall` event.
-  - **4th identical call:** Mel stops the loop, makes one final request with **tools disabled** asking for a short summary (what was tried, what's done, what's blocking, what it needs from you), keeps that summary in the conversation, and ends the turn with `RunError(kind="doom_loop")`. Delegated subagents return their summary marked as stopped by a doom loop.
-  - `RepeatedCall` events are displayed in the terminal UI, Web UI timeline, Zed ACP, and secret-redacted JSONL traces. Regression suite: `tasks/loop_evals.json`.
+  - **4th identical call:** Mel stops the loop, makes one final request with `tool_choice="none"` (keeping tool definitions intact for providers like Anthropic while blocking calls) asking for a short summary (what was tried, what's done, what's blocking, what it needs from you), keeps that summary in the conversation, and ends the turn with `RunError(kind="doom_loop")`. Delegated subagents return their summary marked as stopped by a doom loop.
+  - `RepeatedCall` events are displayed in the terminal UI, Web UI timeline, Zed ACP, and secret-redacted JSONL traces. Offline regression fixture suite: `tests/fixtures/loop_evals.json`.
 - **Traces:** Redacted JSONL traces are saved to `~/.maverick/traces/` by default (mode `0600`; disable with `--no-trace`). Inspect the latest run with `maverick-harness replay --last` (or add `--show-summaries` / `--diff-summaries`).
 
 ### 5. MCP servers

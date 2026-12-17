@@ -32,12 +32,16 @@ from maverick_harness.evals.replay import analyze_trace
 from maverick_harness.evals.runner import (
     EvalCase,
     EvalReference,
+    EvalRunner,
     ReferenceToolCall,
+    load_eval_suite,
+    make_reference_model,
 )
 from maverick_harness.harness.events import (
     AssistantReply,
     RepeatedCall,
     RunError,
+    ToolCallStarted,
 )
 from maverick_harness.harness.loop_tracker import (
     REPEAT_NOTE_THRESHOLD,
@@ -311,13 +315,14 @@ def test_runner_stops_on_4th_repeat_with_tools_disabled_summary_and_keeps_histor
     (tmp_path / "loop.txt").write_text("hello\n", encoding="utf-8")
 
     call_num = 0
-    summary_tools_seen: list[int] = []
+    summary_requests: list[tuple[int, Any]] = []
 
     def model_fn(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal call_num
         call_num += 1
-        if not info.function_tools:
-            summary_tools_seen.append(len(info.function_tools))
+        tool_choice = (info.model_settings or {}).get("tool_choice")
+        if tool_choice == "none":
+            summary_requests.append((len(info.function_tools), tool_choice))
             return ModelResponse(
                 parts=[
                     TextPart(
@@ -352,7 +357,10 @@ def test_runner_stops_on_4th_repeat_with_tools_disabled_summary_and_keeps_histor
 
     assert [r.action for r in repeated] == ["noted", "stopped"]
     assert [r.count for r in repeated] == [3, 4]
-    assert summary_tools_seen == [0]
+    # Summary request keeps normal tool definitions (required by Anthropic) and sets tool_choice="none"
+    assert len(summary_requests) == 1
+    assert summary_requests[0][0] > 0
+    assert summary_requests[0][1] == "none"
     assert len(replies) == 1
     assert "Tried reading loop.txt 4 times." in replies[0].text
     assert len(errors) == 1
@@ -371,6 +379,43 @@ def test_runner_stops_on_4th_repeat_with_tools_disabled_summary_and_keeps_histor
     agent.close()
 
 
+def test_runner_doom_loop_summary_refuses_tool_calls_if_model_ignores_tool_choice_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "loop.txt").write_text("hello\n", encoding="utf-8")
+    call_num = 0
+
+    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal call_num
+        call_num += 1
+        # Deliberately ignores tool_choice="none" and returns a tool call every time
+        return ModelResponse(
+            parts=[ToolCallPart("read_file", {"path": "loop.txt"}, f"ign_{call_num}")]
+        )
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(model_fn),
+    )
+
+    agent = CodingAgent(workspace_root=tmp_path, read_only=True)
+    runner = HarnessRunner(agent)
+
+    async def _run() -> list[Any]:
+        return [ev async for ev in runner.run_turn("Read loop.txt")]
+
+    events = asyncio.run(_run())
+    tool_executions = sum(1 for e in events if isinstance(e, ToolCallStarted))
+    replies = [e for e in events if isinstance(e, AssistantReply)]
+    errors = [e for e in events if isinstance(e, RunError)]
+
+    assert tool_executions == 4
+    assert not replies
+    assert len(errors) == 1
+    assert errors[0].kind == "doom_loop"
+    agent.close()
+
+
 def test_runner_doom_loop_summary_failure_falls_back_to_run_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -380,7 +425,8 @@ def test_runner_doom_loop_summary_failure_falls_back_to_run_error(
     def model_fn(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal call_num
         call_num += 1
-        if not info.function_tools:
+        if (info.model_settings or {}).get("tool_choice") == "none":
+            assert len(info.function_tools) > 0
             raise RuntimeError("summary endpoint down")
         return ModelResponse(
             parts=[ToolCallPart("read_file", {"path": "loop.txt"}, f"f_{call_num}")]
@@ -537,7 +583,8 @@ def test_subagent_doom_loop_returns_summary_and_forwards_repeated_events(
     def sub_model(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal calls
         calls += 1
-        if not info.function_tools:
+        if (info.model_settings or {}).get("tool_choice") == "none":
+            assert len(info.function_tools) > 0
             return ModelResponse(
                 parts=[TextPart(content="Subagent summary: loop.txt kept repeating.")]
             )
@@ -578,7 +625,8 @@ def test_acp_emits_repeated_notice_and_summary_on_doom_loop(
     def model_fn(_messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         nonlocal step
         step += 1
-        if not info.function_tools:
+        if (info.model_settings or {}).get("tool_choice") == "none":
+            assert len(info.function_tools) > 0
             return ModelResponse(
                 parts=[TextPart(content="Zed summary: stuck reading loop.txt.")]
             )
@@ -733,3 +781,58 @@ def test_eval_cli_prints_repeats_column(
     assert res.exit_code == 0, res.output
     assert "Repeats" in res.output
     assert "repeats=1" in res.output
+
+
+def test_offline_loop_evals_fixture_reference_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All 4 offline loop-detection regression cases pass their scripted references."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    repo_root = Path(__file__).resolve().parents[1]
+    suite_path = repo_root / "tests" / "fixtures" / "loop_evals.json"
+    cases = load_eval_suite(suite_path)
+    assert len(cases) == 4
+    by_id = {c.id: c for c in cases}
+
+    from maverick_harness.agents.delegate import build_agent_from_spec
+    from maverick_harness.harness.swarm import SwarmTask
+    from maverick_harness.permissions.policy import PermissionPolicy
+
+    def _scripted_factory(
+        task: SwarmTask,
+        *,
+        policy: PermissionPolicy | None = None,
+        approver: Any = None,
+        workspace_root: Path | None = None,
+    ) -> CodingAgent:
+        case = by_id[task.id]
+        assert case.reference is not None
+        agent = build_agent_from_spec(
+            task.agent_name,
+            model_spec="openai:gpt-4o",
+            policy=policy,
+            approver=approver,
+            workspace_root=workspace_root,
+            autonomous=True,
+        )
+        agent._agent.model = make_reference_model(case.reference)
+        return agent
+
+    runner = EvalRunner(
+        suite_name="loop-fixture",
+        default_model="openai:gpt-4o",
+        workspace=repo_root,
+        isolation="copy",
+        mcp_enabled=False,
+        agent_factory=_scripted_factory,
+    )
+    report = asyncio.run(runner.run(cases))
+    failures = [
+        (r.case_id, [(c.name, c.detail) for c in r.checks if not c.passed])
+        for r in report.results
+        if not r.passed
+    ]
+    assert not failures, f"Offline loop fixture failures: {failures}"
+    assert report.regression_total == 4
+    assert report.regression_passed == 4
+    assert report.total_repeated_calls == 3

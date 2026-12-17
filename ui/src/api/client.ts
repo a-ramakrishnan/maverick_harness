@@ -1060,7 +1060,6 @@ export async function runSwarm(
 export const EVAL_SUITES = [
   "tasks/maverick_evals.json",
   "tasks/permission_evals.json",
-  "tasks/loop_evals.json",
   "tasks/mcp_evals.json",
 ] as const;
 

@@ -827,18 +827,28 @@ class HarnessRunner:
                 )
                 summary_text = ""
                 summary_usage = RunUsage()
+                # Clear the history processor so the summary request doesn't re-enter
+                # repeat detection, while keeping the agent's normal tool definitions
+                # (required by Anthropic when history contains tool calls) and blocking
+                # tool execution via tool_choice="none".
+                self.agent._history_processor = None
                 try:
-                    summary_agent = Agent(
-                        model=self.agent.model,
-                        instructions=self.agent._instructions,
-                    )
-                    summary_res = await summary_agent.run(
+                    async with self.agent._agent.iter(
                         _DOOM_LOOP_SUMMARY_PROMPT,
                         message_history=clean_messages,
+                        model_settings={"tool_choice": "none"},
                         usage_limits=UsageLimits(request_limit=1),
                         usage=summary_usage,
-                    )
-                    summary_text = str(summary_res.output or "").strip()
+                    ) as summary_run:
+                        async for node in summary_run:
+                            if Agent.is_call_tools_node(node) and any(
+                                isinstance(p, ToolCallPart)
+                                for p in node.model_response.parts
+                            ):
+                                # Model ignored tool_choice="none"; refuse to run tools.
+                                break
+                        if summary_run.result is not None:
+                            summary_text = str(summary_run.result.output or "").strip()
                 except Exception:  # noqa: BLE001
                     summary_text = ""
 
