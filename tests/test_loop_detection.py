@@ -871,6 +871,9 @@ def test_f41_ollama_load_errors_mark_model_unavailable_and_exclude_from_pass_rat
 ) -> None:
     """F41: Ollama memory/load errors mark cases model_unavailable without breaking regression."""
     assert is_model_unreachable_error(
+        "model requires 18.1 GiB but only 11.3 GiB are available"
+    )
+    assert is_model_unreachable_error(
         "status_code: 500, body: {'error': 'model requires more system memory (24.0 GiB) than is available (16.0 GiB)'}"
     )
     assert is_model_unreachable_error(
@@ -963,7 +966,7 @@ def test_f41_ollama_load_errors_mark_model_unavailable_and_exclude_from_pass_rat
     # CLI prints MODEL UNAVAILABLE (and does NOT print REGRESSION BROKEN)
     def _oom_model(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
         raise RuntimeError(
-            "status_code: 500, model requires more system memory (24 GiB) than available"
+            "status_code: 500, model requires 18.1 GiB but only 11.3 GiB are available"
         )
 
     monkeypatch.chdir(tmp_path)

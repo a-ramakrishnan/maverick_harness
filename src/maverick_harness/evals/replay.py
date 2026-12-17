@@ -52,6 +52,14 @@ def is_model_unreachable_error(message: str) -> bool:
     lower = message.lower()
     if any(marker in lower for marker in _UNREACHABLE_ERROR_MARKERS):
         return True
+    if "model requires" in lower and "available" in lower:
+        return True
+    if (
+        "requires" in lower
+        and ("gib" in lower or "mib" in lower)
+        and "available" in lower
+    ):
+        return True
     if "model '" in lower and "' not found" in lower:
         return True
     if 'model "' in lower and '" not found' in lower:
