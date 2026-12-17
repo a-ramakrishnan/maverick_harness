@@ -69,7 +69,11 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
-from maverick_harness.harness.trace import default_eval_traces_dir
+from maverick_harness.harness.trace import (
+    TraceLogger,
+    default_eval_traces_dir,
+    resolve_session_tracer,
+)
 from maverick_harness.mcp.approval import (
     APPROVAL_MISMATCH_DETAIL,
     ApprovalFingerprintMismatchError,
@@ -443,6 +447,7 @@ class _ManagedSession:
     cancel_reason: Literal["", "cancelled", "steered"] = ""
     last_saved_len: int = 0
     mcp_session: McpSession | None = None
+    tracer: TraceLogger | None = None
 
     def queued_list(self) -> list[dict[str, str]]:
         return [q.to_dict() for q in self.queued_prompts]
@@ -537,6 +542,7 @@ def create_app(
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
     mcp_client_overrides: Mapping[str, Any] | None = None,
+    trace_sessions: bool = True,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     sessions: dict[str, _ManagedSession] = {}
@@ -681,6 +687,21 @@ def create_app(
             return builder(agent_name, mcp_session=mcp_session, **kwargs)
         return builder(agent_name, **kwargs)
 
+    def _make_session_tracer(
+        *,
+        agent_name: str,
+        session_id: str,
+        existing_trace_path: str = "",
+    ) -> TraceLogger | None:
+        return resolve_session_tracer(
+            "web",
+            agent_name=agent_name,
+            session_id=session_id,
+            traces_root=traces_roots[0],
+            existing_trace_path=existing_trace_path,
+            enabled=trace_sessions,
+        )
+
     def _persist_session(
         sess: _ManagedSession,
         *,
@@ -712,6 +733,7 @@ def create_app(
                 max_context_tokens=sess.max_context_tokens,
                 compaction_target_tokens=sess.compaction_target_tokens,
                 trace_summaries=bool(sess.trace_summaries),
+                trace_path=str(sess.tracer.path) if sess.tracer is not None else "",
                 turns=sess.turns,
                 input_tokens=sess.input_tokens,
                 output_tokens=sess.output_tokens,
@@ -980,6 +1002,11 @@ def create_app(
                 compaction_target_tokens=stored.compaction_target_tokens,
             ),
             mcp_session=mcp_session,
+            tracer=_make_session_tracer(
+                agent_name=agent.agent_name,
+                session_id=stored.session_id,
+                existing_trace_path=stored.trace_path,
+            ),
         )
         session_ref.append(sess)
         sessions[stored.session_id] = sess
@@ -1274,6 +1301,10 @@ def create_app(
                 compaction_target_tokens=effective_target,
             ),
             mcp_session=mcp_session,
+            tracer=_make_session_tracer(
+                agent_name=agent.agent_name,
+                session_id=session_id,
+            ),
         )
         session_ref.append(sess)
         sessions[session_id] = sess
@@ -1473,6 +1504,10 @@ def create_app(
                 compaction_target_tokens=effective_target,
             ),
             mcp_session=mcp_session,
+            tracer=_make_session_tracer(
+                agent_name=agent.agent_name,
+                session_id=new_session_id,
+            ),
             turns=stored.turns,
             input_tokens=stored.input_tokens,
             output_tokens=stored.output_tokens,
@@ -2387,6 +2422,8 @@ def create_app(
             ran_tool = False
             try:
                 async for event in sess.runner.run_turn(prompt_text):
+                    if sess.tracer is not None:
+                        sess.tracer.log_event(event)
                     if isinstance(event, ContextCompacted):
                         sess.compactions += 1
                     elif isinstance(event, ToolCallFinished):
