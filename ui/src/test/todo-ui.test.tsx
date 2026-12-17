@@ -235,5 +235,62 @@ describe("M6 Todo UI rendering and trace analytics", () => {
         dropped: false,
       },
     ]);
+
+    // F46: same-slot replacement with an unrelated task counts as 1 dropped + 1 rewrite
+    const replaced = analyzeTrace("f46.jsonl", [
+      {
+        event_type: "TodoUpdated",
+        ts: "2026-12-17T10:00:01Z",
+        items: [
+          { text: "a", status: "completed" },
+          { text: "b", status: "pending" },
+        ],
+        source: "model",
+        step: 1,
+        tool_calls: 1,
+        verify_status: "",
+      },
+      {
+        event_type: "TodoUpdated",
+        ts: "2026-12-17T10:00:02Z",
+        items: [
+          { text: "a", status: "completed" },
+          { text: "totally new", status: "in_progress" },
+        ],
+        source: "model",
+        step: 2,
+        tool_calls: 2,
+        verify_status: "",
+      },
+    ]);
+    expect(replaced.todos_created).toBe(3);
+    expect(replaced.todo_dropped).toBe(1);
+    expect(replaced.todo_rewrites).toBe(1);
+    expect(replaced.todo_timeline).toEqual([
+      {
+        text: "a",
+        status: "completed",
+        created_step: 1,
+        started_step: null,
+        completed_step: 1,
+        dropped: false,
+      },
+      {
+        text: "b",
+        status: "pending",
+        created_step: 1,
+        started_step: null,
+        completed_step: null,
+        dropped: true,
+      },
+      {
+        text: "totally new",
+        status: "in_progress",
+        created_step: 2,
+        started_step: 2,
+        completed_step: null,
+        dropped: false,
+      },
+    ]);
   });
 });

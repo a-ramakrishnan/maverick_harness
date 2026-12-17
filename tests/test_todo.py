@@ -1099,6 +1099,35 @@ def test_trace_and_metrics_with_drops_rewrites_and_verify_failed(
     assert renamed_metrics.todo_timeline[1].started_step == 2
     assert renamed_metrics.todo_timeline[1].completed_step == 3
 
+    # F46: replacing an open item at the same index with an unrelated task counts as dropped + rewrite
+    replaced_metrics = compute_todo_metrics(
+        [
+            {
+                "items": [
+                    {"text": "a", "status": "completed"},
+                    {"text": "b", "status": "pending"},
+                ],
+                "source": "model",
+                "step": 1,
+            },
+            {
+                "items": [
+                    {"text": "a", "status": "completed"},
+                    {"text": "totally new", "status": "in_progress"},
+                ],
+                "source": "model",
+                "step": 2,
+            },
+        ]
+    )
+    assert replaced_metrics.todos_created == 3
+    assert replaced_metrics.todo_dropped == 1
+    assert replaced_metrics.todo_rewrites == 1
+    rep_by_text = {e.text: e for e in replaced_metrics.todo_timeline}
+    assert rep_by_text["b"].dropped is True
+    assert rep_by_text["totally new"].dropped is False
+    assert rep_by_text["totally new"].created_step == 2
+
     # Verify mining sets expect_todos_done=True when completed_but_verify_failed
     mined = mine_trace_events(loaded, trace_label="todo_run.jsonl")
     assert mined.case.expect_todos_done is True

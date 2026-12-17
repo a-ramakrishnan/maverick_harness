@@ -4,13 +4,26 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from difflib import SequenceMatcher
 from typing import Any, Literal, TypedDict
 
 from pydantic import BaseModel, Field
 
 MAX_TODO_ITEMS: int = 30
 MAX_TODO_TEXT_CHARS: int = 200
+TODO_RENAME_MIN_SIMILARITY: float = 0.6
 TodoStatus = Literal["pending", "in_progress", "completed"]
+
+
+def _is_similar_todo_rename(old_text: str, new_text: str) -> bool:
+    """Return True when two same-slot todo texts look like a wording fix rather than a new task."""
+    a = " ".join(old_text.lower().split())
+    b = " ".join(new_text.lower().split())
+    if not a or not b:
+        return False
+    return SequenceMatcher(None, a, b).ratio() >= TODO_RENAME_MIN_SIMILARITY
+
+
 VALID_TODO_STATUSES: tuple[TodoStatus, ...] = ("pending", "in_progress", "completed")
 
 TODO_SECTION_HEADER: str = "## Todo list"
@@ -257,6 +270,7 @@ def compute_todo_metrics(
                         and new_it.text not in prev_texts
                         and new_it.text not in entries_by_key
                         and new_it.text not in renames.values()
+                        and _is_similar_todo_rename(old_it.text, new_it.text)
                     ):
                         renames[old_it.text] = new_it.text
 

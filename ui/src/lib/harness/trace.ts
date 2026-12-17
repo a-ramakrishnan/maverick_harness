@@ -75,6 +75,51 @@ export function classifyFailure(message: string, kind?: string): Exclude<Failure
   return "runtime_error";
 }
 
+const TODO_RENAME_MIN_SIMILARITY = 0.6;
+
+function sequenceMatcherMatches(a: string, b: string): number {
+  const stack: Array<[number, number, number, number]> = [[0, a.length, 0, b.length]];
+  let matches = 0;
+  while (stack.length > 0) {
+    const [alo, ahi, blo, bhi] = stack.pop()!;
+    let bestI = alo;
+    let bestJ = blo;
+    let bestSize = 0;
+    const prev = new Int32Array(bhi - blo + 1);
+    const curr = new Int32Array(bhi - blo + 1);
+    for (let i = alo; i < ahi; i += 1) {
+      curr.fill(0);
+      for (let j = blo; j < bhi; j += 1) {
+        if (a.charCodeAt(i) === b.charCodeAt(j)) {
+          const k = prev[j - blo]! + 1;
+          curr[j - blo + 1] = k;
+          if (k > bestSize) {
+            bestSize = k;
+            bestI = i - k + 1;
+            bestJ = j - k + 1;
+          }
+        }
+      }
+      prev.set(curr);
+    }
+    if (bestSize > 0) {
+      matches += bestSize;
+      if (alo < bestI && blo < bestJ) stack.push([alo, bestI, blo, bestJ]);
+      if (bestI + bestSize < ahi && bestJ + bestSize < bhi) {
+        stack.push([bestI + bestSize, ahi, bestJ + bestSize, bhi]);
+      }
+    }
+  }
+  return matches;
+}
+
+function isSimilarTodoRename(oldText: string, newText: string): boolean {
+  const a = oldText.toLowerCase().trim().replace(/\s+/g, " ");
+  const b = newText.toLowerCase().trim().replace(/\s+/g, " ");
+  if (!a || !b) return false;
+  return (2 * sequenceMatcherMatches(a, b)) / (a.length + b.length) >= TODO_RENAME_MIN_SIMILARITY;
+}
+
 export function analyzeTrace(name: string, events: readonly HarnessEvent[]): TraceAnalysis {
   const counts = new Map<string, number>();
   const analysis: TraceAnalysis = {
@@ -149,7 +194,8 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
               !curTexts.has(oldIt.text) &&
               !prevTexts.has(newIt.text) &&
               !todoEntries.has(newIt.text) &&
-              !renameTargets.has(newIt.text)
+              !renameTargets.has(newIt.text) &&
+              isSimilarTodoRename(oldIt.text, newIt.text)
             ) {
               renames.set(oldIt.text, newIt.text);
               renameTargets.add(newIt.text);
