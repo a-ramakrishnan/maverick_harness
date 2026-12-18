@@ -144,22 +144,30 @@ def _can_stream(model: Any) -> bool:
     return not (isinstance(model, FunctionModel) and model.stream_function is None)
 
 
-def _append_system_note_to_last_request(
+def _append_note_to_last_request(
     msgs: list[ModelMessage], note: str
 ) -> list[ModelMessage]:
+    """Append a harness note to the latest ModelRequest without breaking prompt caching.
+
+    Uses ``UserPromptPart`` rather than ``SystemPromptPart`` because adding the first
+    mid-conversation ``SystemPromptPart`` causes pydantic-ai's ``AnthropicModel`` to
+    prepend an extra preamble block at ``system[0]``, invalidating the entire cached
+    prefix. Returning the updated list from ``ProcessHistory`` keeps the note in the
+    saved message history so subsequent requests keep the exact same prefix.
+    """
     for idx in range(len(msgs) - 1, -1, -1):
         m = msgs[idx]
         if isinstance(m, ModelRequest):
             out = list(msgs)
             out[idx] = ModelRequest(
-                parts=[*m.parts, SystemPromptPart(content=note)],
+                parts=[*m.parts, UserPromptPart(content=note)],
                 instructions=m.instructions,
                 timestamp=m.timestamp,
                 run_id=m.run_id,
                 metadata=m.metadata,
             )
             return out
-    return [*msgs, ModelRequest(parts=[SystemPromptPart(content=note)])]
+    return [*msgs, ModelRequest(parts=[UserPromptPart(content=note)])]
 
 
 def _budget_warning_from_notice(notice: Any, model_spec: str) -> BudgetWarning:
@@ -1366,7 +1374,7 @@ class HarnessRunner:
 
                 if inject_80_model_note_pending:
                     inject_80_model_note_pending = False
-                    processed = _append_system_note_to_last_request(
+                    processed = _append_note_to_last_request(
                         processed, BUDGET_WARN_MODEL_NOTE
                     )
 

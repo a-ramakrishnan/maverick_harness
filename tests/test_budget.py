@@ -594,6 +594,143 @@ def test_turn_limit_80_warn_and_100_stop_keeps_edits_lists_files_and_skips_verif
     assert "/budget +1" in err.message
 
 
+def test_80_percent_note_stays_in_history_and_preserves_anthropic_prompt_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adding the 80% budget note must not alter system[0] or drop out of the next request."""
+    import httpx2
+    from anthropic import AsyncAnthropic
+    from pydantic_ai.models.anthropic import AnthropicModel
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    clear_price_table_cache()
+    ws = tmp_path / "ws_80_cache"
+    ws.mkdir()
+    (ws / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (ws / "b.txt").write_text("beta\n", encoding="utf-8")
+
+    def _strip_cache_control(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {
+                k: _strip_cache_control(v)
+                for k, v in obj.items()
+                if k != "cache_control"
+            }
+        if isinstance(obj, list):
+            return [_strip_cache_control(v) for v in obj]
+        return obj
+
+    captured_bodies: list[dict[str, Any]] = []
+    cache_reads_per_req: list[int] = []
+    req_count = {"n": 0}
+
+    def _mock_anthropic(request: httpx2.Request) -> httpx2.Response:
+        req_count["n"] += 1
+        body = json.loads(request.content.decode("utf-8"))
+        captured_bodies.append(body)
+
+        # Simulate Anthropic's exact prefix cache check: system + prior messages must match.
+        cache_read = 0
+        if len(captured_bodies) >= 2:
+            prev = captured_bodies[-2]
+            prev_sys = _strip_cache_control(prev.get("system"))
+            cur_sys = _strip_cache_control(body.get("system"))
+            prev_msgs = _strip_cache_control(prev.get("messages", []))
+            cur_msgs = _strip_cache_control(body.get("messages", []))
+            if prev_sys == cur_sys and cur_msgs[: len(prev_msgs)] == prev_msgs:
+                cache_read = 11_000 + (req_count["n"] - 2) * 500
+        cache_reads_per_req.append(cache_read)
+
+        # Req 1 spends $0.0085 (85% of $0.01 -> triggers 80% warning & note on Req 2);
+        # Req 2 spends ~$0.0005 (with note, total $0.0090 < $0.01);
+        # Req 3 runs AFTER the note and finishes cleanly!
+        if req_count["n"] == 1:
+            in_uncached, out_tok = 80_000, 1_000
+            sse = (
+                f'event: message_start\ndata: {{"type":"message_start","message":{{"id":"m1","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{in_uncached},"cache_read_input_tokens":{cache_read},"output_tokens":1}}}}}}\n\n'
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"read_file","input":{}}}\n\n'
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"a.txt\\"}"}}\n\n'
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+                f'event: message_delta\ndata: {{"type":"message_delta","delta":{{"stop_reason":"tool_use","stop_sequence":null}},"usage":{{"output_tokens":{out_tok}}}}}\n\n'
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            )
+        elif req_count["n"] == 2:
+            in_uncached, out_tok = 500, 200
+            sse = (
+                f'event: message_start\ndata: {{"type":"message_start","message":{{"id":"m2","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{in_uncached},"cache_read_input_tokens":{cache_read},"output_tokens":1}}}}}}\n\n'
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c2","name":"read_file","input":{}}}\n\n'
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"b.txt\\"}"}}\n\n'
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+                f'event: message_delta\ndata: {{"type":"message_delta","delta":{{"stop_reason":"tool_use","stop_sequence":null}},"usage":{{"output_tokens":{out_tok}}}}}\n\n'
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            )
+        else:
+            in_uncached, out_tok = 500, 100
+            sse = (
+                f'event: message_start\ndata: {{"type":"message_start","message":{{"id":"m3","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{in_uncached},"cache_read_input_tokens":{cache_read},"output_tokens":1}}}}}}\n\n'
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All done."}}\n\n'
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+                f'event: message_delta\ndata: {{"type":"message_delta","delta":{{"stop_reason":"end_turn","stop_sequence":null}},"usage":{{"output_tokens":{out_tok}}}}}\n\n'
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            )
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse.encode("utf-8"),
+        )
+
+    fake_http = httpx2.AsyncClient(transport=httpx2.MockTransport(_mock_anthropic))
+    cached_model = AnthropicModel(
+        "claude-haiku-5-5",
+        provider=AnthropicProvider(
+            anthropic_client=AsyncAnthropic(
+                api_key="sk-ant-dummy", http_client=fake_http
+            )
+        ),
+        settings={"anthropic_cache": True},
+    )
+
+    import maverick_harness.agent.loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "create_model", lambda _spec: cached_model)
+
+    agent = CodingAgent(
+        model_spec="anthropic:claude-haiku-5-5",
+        policy=PermissionPolicy(mode="full_access", workspace_root=ws),
+        sandbox=LocalSandbox(workspace_root=ws),
+        workspace_root=ws,
+    )
+    tracker = BudgetTracker(BudgetLimits(max_turn_cost_usd=0.0100))
+    runner = HarnessRunner(agent, budget_tracker=tracker)
+
+    events: list[Any] = []
+
+    async def _go() -> None:
+        async for ev in runner.run_turn("Read a.txt then b.txt"):
+            events.append(ev)
+
+    asyncio.run(_go())
+
+    assert req_count["n"] == 3
+    assert any(isinstance(e, BudgetWarning) and e.scope == "turn" for e in events)
+    assert any(isinstance(e, AssistantReply) for e in events)
+    # System prompt must stay identical across all 3 requests (no mid-turn system preamble!)
+    assert _strip_cache_control(captured_bodies[1]["system"]) == _strip_cache_control(
+        captured_bodies[0]["system"]
+    )
+    assert _strip_cache_control(captured_bodies[2]["system"]) == _strip_cache_control(
+        captured_bodies[0]["system"]
+    )
+    # The 80% note appears in Request 2 AND remains in Request 3 and saved history
+    assert BUDGET_WARN_MODEL_NOTE in json.dumps(captured_bodies[1]["messages"])
+    assert BUDGET_WARN_MODEL_NOTE in json.dumps(captured_bodies[2]["messages"][2])
+    assert any(BUDGET_WARN_MODEL_NOTE in str(m) for m in agent.message_history)
+    # Both Request 2 (with note) AND Request 3 (after note) get cache reads!
+    assert cache_reads_per_req[1] > 0
+    assert cache_reads_per_req[2] > 0
+
+
 def test_before_request_check_stops_oversized_request_without_calling_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
