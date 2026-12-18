@@ -349,6 +349,8 @@ def make_web_fetch_tool(
                 ref_id = ACTIVE_TOOL_CALL_ID.get() or f"web_{uuid.uuid4().hex[:10]}"
                 full_doc = f"{header}\n\n{body}"
                 store.put(ref_id, full_doc)
+                if ref_id in store:
+                    store.mark_pre_saved(ref_id)
                 note = (
                     f"\n\n[Truncated: showing {max_chars:,} of {len(body):,} chars. "
                     f"Full output stored as '{ref_id}'; use "

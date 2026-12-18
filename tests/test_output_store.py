@@ -48,9 +48,13 @@ def test_step1_output_store_slices_immutability_eviction_and_isolation() -> None
     for n in range(2000, 2011):
         assert f"{n:>4} | line-{n:04d}-payload" in sliced
 
-    # Second put for the same id keeps the first full text unchanged
-    store.put("c1", "shortened copy")
+    # overwrite=False keeps the first full text unchanged (used by compaction)
+    store.put("c1", "shortened copy", overwrite=False)
     assert "line-2005-payload" in (store.get_lines("c1", 2005, 2005) or "")
+
+    # Default put() overwrites when a call_id is reused across turns (F48)
+    store.put("c1", "fresh turn payload")
+    assert "fresh turn payload" in (store.get_lines("c1", 1, 1) or "")
 
     # Size cap drops the oldest id first
     tiny = OutputStore(max_bytes=50)

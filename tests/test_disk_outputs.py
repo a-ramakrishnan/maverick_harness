@@ -937,3 +937,218 @@ def test_eval_output_fixture_metrics_and_no_trace_behavior(tmp_path: Path) -> No
     assert rep_nt.passed_count == 1
     assert rep_nt.total_outputs_bytes == 0
     assert not no_trace_out.exists()
+
+
+def test_f48_reused_call_id_overwrites_across_turns_and_preserves_uncut(
+    tmp_path: Path,
+) -> None:
+    """F48: reusing a call_id across turns replaces the old output; uncut run_bash & compaction stay intact."""
+    base = tmp_path / "outputs"
+    sess_dir = session_outputs_dir("tui", "sess-f48", base_dir=base)
+    store = OutputStore(session_dir=sess_dir, base_dir=base)
+
+    ref1 = store.put("dup_1", "OLD_OUTPUT_VALUE")
+    assert ref1 is not None
+    assert store.read_text("dup_1") == "OLD_OUTPUT_VALUE"
+
+    # overwrite=False (compaction) preserves existing full text
+    ref_keep = store.put("dup_1", "SHORTENED_COPY", overwrite=False)
+    assert ref_keep == ref1
+    assert store.read_text("dup_1") == "OLD_OUTPUT_VALUE"
+
+    # Default put() overwrites when a call_id is reused
+    ref2 = store.put("dup_1", "NEW_OUTPUT_VALUE_LONGER")
+    assert ref2 is not None
+    assert ref2.sha256 != ref1.sha256
+    assert ref2.size_bytes == len(b"NEW_OUTPUT_VALUE_LONGER")
+    assert store.total_bytes == ref2.size_bytes
+    assert store.read_text("dup_1") == "NEW_OUTPUT_VALUE_LONGER"
+    assert "NEW_OUTPUT_VALUE_LONGER" in (store.get_lines("dup_1", 1, 5) or "")
+
+    # Fresh reloaded store also reads the newer output
+    reloaded = OutputStore(session_dir=sess_dir, base_dir=base)
+    assert reloaded.read_text("dup_1") == "NEW_OUTPUT_VALUE_LONGER"
+
+    # End-to-end 2-turn HarnessRunner:
+    # Turn 1: long run_bash with call_id="shared_call" -> uncut middle saved on disk
+    # Turn 2: read_file reuses call_id="shared_call" -> recall returns Turn 2's file content
+    ws = tmp_path / "ws_f48"
+    ws.mkdir()
+    (ws / "note.txt").write_text("FRESH_TURN2_FILE_CONTENT\n", encoding="utf-8")
+
+    turn2_store_dir = session_outputs_dir("tui", "sess-f48-runner", base_dir=base)
+    runner_store = OutputStore(session_dir=turn2_store_dir, base_dir=base)
+
+    import sys
+
+    long_cmd = (
+        f'{sys.executable} -c "'
+        "for i in range(1, 2001): "
+        "print(f'line-{i:04d} ' + ('TURN1_MIDDLE_NEEDLE' if i == 1000 else 'x'*30))"
+        '"'
+    )
+    phase = {"turn": 1, "step": 0}
+
+    def _model(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        phase["step"] += 1
+        if phase["turn"] == 1:
+            if phase["step"] == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="run_bash",
+                            args={"command": long_cmd},
+                            tool_call_id="shared_call",
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content="turn1 done")])
+        if phase["step"] == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "note.txt"},
+                        tool_call_id="shared_call",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="turn2 done")])
+
+    agent = _make_agent(ws, _model, output_store=runner_store)
+    runner = HarnessRunner(agent)
+
+    async def _run_turn(prompt: str) -> None:
+        async for _ in runner.run_turn(prompt):
+            pass
+
+    asyncio.run(_run_turn("run long command"))
+    # Turn 1 kept the full uncut bash output (runner did not overwrite with the cut result)
+    t1_recalled = runner_store.get_lines("shared_call", 998, 1005) or ""
+    assert "TURN1_MIDDLE_NEEDLE" in t1_recalled
+
+    phase["turn"] = 2
+    phase["step"] = 0
+    asyncio.run(_run_turn("read note with reused call id"))
+    t2_recalled = runner_store.get_lines("shared_call", 1, 10) or ""
+    assert "FRESH_TURN2_FILE_CONTENT" in t2_recalled
+    assert "TURN1_MIDDLE_NEEDLE" not in t2_recalled
+
+
+def test_f49_resolve_output_file_no_tree_scan_and_api_422_line_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F49: resolve_output_file does not rglob the whole tree, and /api/outputs rejects invalid line bounds with 422."""
+    import maverick_harness.context.output_store as output_store_mod
+
+    base = tmp_path / "outputs"
+    target_dir = session_outputs_dir("web", "sess-target", base_dir=base)
+    sibling_dir = session_outputs_dir("web", "sess-sibling", base_dir=base)
+    store = OutputStore(session_dir=target_dir, base_dir=base)
+    ref = store.put("c1", "line1\nline2\nline3\nline4\n")
+    assert ref is not None
+
+    sub_store = store.make_subagent_store("run-abc")
+    sub_ref = sub_store.put("sc1", "sub_line1\nsub_line2\n")
+    assert sub_ref is not None
+
+    sib_store = OutputStore(session_dir=sibling_dir, base_dir=base)
+    sib_store.put("other_1", "sibling payload")
+
+    # Guard: neither build_output_file_index nor Path.rglob may be invoked by resolve_output_file
+    def _forbid_full_scan(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("resolve_output_file must not scan the whole outputs tree")
+
+    monkeypatch.setattr(output_store_mod, "build_output_file_index", _forbid_full_scan)
+    monkeypatch.setattr(Path, "rglob", _forbid_full_scan)
+
+    resolved_main = resolve_output_file(ref.path, base_dir=base)
+    assert resolved_main is not None
+    assert resolved_main.read_text(encoding="utf-8") == "line1\nline2\nline3\nline4\n"
+
+    resolved_sub = resolve_output_file(sub_ref.path, base_dir=base)
+    assert resolved_sub is not None
+    assert resolved_sub.read_text(encoding="utf-8") == "sub_line1\nsub_line2\n"
+
+    # Rejects traversal, bad surface, wrong depth, non-.txt, and symlinks
+    assert resolve_output_file("unknown/sess-target/c1.txt", base_dir=base) is None
+    assert resolve_output_file("web/sess-target/sub/c1.txt", base_dir=base) is None
+    assert resolve_output_file("web/../web/sess-target/c1.txt", base_dir=base) is None
+    assert resolve_output_file("web/sess-target/c1.json", base_dir=base) is None
+
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+    link = target_dir / "escape.txt"
+    link.symlink_to(outside)
+    assert resolve_output_file("web/sess-target/escape.txt", base_dir=base) is None
+
+    # API 422 validation for start_line / end_line
+    app = create_app(
+        api_token="tok-f49",
+        default_workspace_root=tmp_path,
+        outputs_dir=base,
+        session_store=SessionStore(tmp_path / "web_f49.db"),
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-f49"}
+
+    for query in (
+        "start_line=0",
+        "start_line=-2",
+        "end_line=0",
+        "end_line=-1",
+        "start_line=4&end_line=2",
+    ):
+        resp = client.get(f"/api/outputs/{ref.path}?{query}", headers=headers)
+        assert resp.status_code == 422, (
+            f"Expected 422 for {query}, got {resp.status_code}"
+        )
+
+    # Valid line range returns exact slice
+    ok_resp = client.get(
+        f"/api/outputs/{ref.path}?start_line=2&end_line=3", headers=headers
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["content"] == "line2\nline3"
+
+
+def test_f50_truncated_flag_survives_reload_and_api_read(tmp_path: Path) -> None:
+    """F50: truncated=True on outputs cut by the per-output cap survives OutputStore reload and API read."""
+    base = tmp_path / "outputs"
+    sess_dir = session_outputs_dir("web", "sess-f50", base_dir=base)
+    store1 = OutputStore(session_dir=sess_dir, base_dir=base, max_output_bytes=1000)
+
+    huge = "HEAD_F50\n" + ("Z" * 4000) + "\nTAIL_F50"
+    ref_huge = store1.put("huge_f50", huge)
+    ref_small = store1.put("small_f50", "short output")
+    assert ref_huge is not None and ref_huge.truncated is True
+    assert ref_small is not None and ref_small.truncated is False
+
+    # Reload with a brand-new OutputStore (empty in-memory cache and refs)
+    store2 = OutputStore(session_dir=sess_dir, base_dir=base, max_output_bytes=1000)
+    reloaded_huge = store2.get_ref("huge_f50")
+    reloaded_small = store2.get_ref("small_f50")
+    assert reloaded_huge is not None
+    assert reloaded_huge.truncated is True
+    assert reloaded_huge.to_dict().get("truncated") is True
+    assert reloaded_small is not None
+    assert reloaded_small.truncated is False
+    assert "truncated" not in reloaded_small.to_dict()
+
+    # Web API also reports truncated=True for the cap-truncated file and False for the normal file
+    app = create_app(
+        api_token="tok-f50",
+        default_workspace_root=tmp_path,
+        outputs_dir=base,
+        session_store=SessionStore(tmp_path / "web_f50.db"),
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-f50"}
+
+    r_huge = client.get(f"/api/outputs/{reloaded_huge.path}", headers=headers)
+    assert r_huge.status_code == 200
+    assert r_huge.json()["truncated"] is True
+
+    r_small = client.get(f"/api/outputs/{reloaded_small.path}", headers=headers)
+    assert r_small.status_code == 200
+    assert r_small.json()["truncated"] is False

@@ -28,6 +28,7 @@ def _truncate_head_tail(
         ref_id = (call_id or "").strip() or f"bash_{uuid.uuid4().hex[:10]}"
         store.put(ref_id, text)
         if ref_id in store:
+            store.mark_pre_saved(ref_id)
             stored_lines = store.line_count(ref_id) or total_lines
             return (
                 text[:HEAD_CHARS]
