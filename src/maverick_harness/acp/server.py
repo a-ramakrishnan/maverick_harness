@@ -36,6 +36,7 @@ from maverick_harness.commands import TUI_COMMANDS
 from maverick_harness.context.compaction import (
     estimate_tokens,
     extract_pinned_instructions,
+    is_mel_note,
 )
 from maverick_harness.context.output_store import (
     copy_session_outputs,
@@ -1129,6 +1130,16 @@ class MelAcpAgent:
                         and isinstance(part.content, str)
                         and part.content
                     ):
+                        if is_mel_note(part.content):
+                            await self._send_update(
+                                session_id,
+                                s.SessionUpdateNotice(
+                                    severity="info",
+                                    title="Mel note",
+                                    description=part.content.strip(),
+                                ),
+                            )
+                            continue
                         if not turn_had_output:
                             await self._send_update(
                                 session_id,

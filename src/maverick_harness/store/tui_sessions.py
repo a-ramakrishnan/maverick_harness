@@ -43,6 +43,7 @@ from maverick_harness.agent.pydantic_adapter import (
 )
 from maverick_harness.context.compaction import (
     estimate_tokens,
+    is_mel_note,
     maybe_compact_with_report,
     redact_secrets,
 )
@@ -125,6 +126,7 @@ def derive_title_from_history(
                     isinstance(part, UserPromptPart)
                     and isinstance(part.content, str)
                     and part.content.strip()
+                    and not is_mel_note(part.content)
                 ):
                     return redact_session_title(part.content)
     return fallback
@@ -218,14 +220,22 @@ def build_ui_events_from_history(
                     and isinstance(part.content, str)
                     and part.content
                 ):
-                    _emit(
-                        {
-                            "event_type": "TurnStarted",
-                            "prompt": part.content,
-                            "agent_name": agent_name,
-                            "model_spec": model_spec,
-                        }
-                    )
+                    if is_mel_note(part.content):
+                        _emit(
+                            {
+                                "event_type": "MelNote",
+                                "message": part.content.strip(),
+                            }
+                        )
+                    else:
+                        _emit(
+                            {
+                                "event_type": "TurnStarted",
+                                "prompt": part.content,
+                                "agent_name": agent_name,
+                                "model_spec": model_spec,
+                            }
+                        )
                 elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
                     tool_name = (
                         getattr(part, "tool_name", None)

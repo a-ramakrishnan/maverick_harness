@@ -99,6 +99,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   QueueUpdated: "neutral",
   ChecksNote: "warning",
   BudgetWarning: "warning",
+  MelNote: "neutral",
   RunError: "danger",
 };
 
@@ -152,6 +153,8 @@ function summarize(ev: HarnessEvent): string {
     case "ChecksNote":
       return ev.note;
     case "BudgetWarning":
+      return ev.message;
+    case "MelNote":
       return ev.message;
     case "RunError":
       return ev.message;

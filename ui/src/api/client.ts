@@ -525,6 +525,11 @@ export type HarnessEvent =
       budget?: BudgetSnapshot | null;
     }
   | {
+      event_type: "MelNote";
+      ts: string;
+      message: string;
+    }
+  | {
       event_type: "TurnStopped";
       ts: string;
       reason?: "cancelled" | "steered" | "server_restarted";

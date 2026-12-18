@@ -183,4 +183,45 @@ describe("M10 Budget UI rendering and state", () => {
     expect(kpis.passRate).toBe(100);
     expect(kpis.meanScore).toBe(1);
   });
+
+  it("renders MelNote events and legacy [Mel note: TurnStarted prompts as dim notes instead of user messages", () => {
+    const events: HarnessEvent[] = [
+      {
+        event_type: "TurnStarted",
+        ts: "2026-12-18T10:00:00Z",
+        prompt: "Real user request",
+        agent_name: "build",
+        model_spec: "anthropic:claude-haiku-5-5",
+      },
+      {
+        event_type: "MelNote",
+        ts: "2026-12-18T10:00:01Z",
+        message: "[Mel note: 80% of the budget is used; finish this step and wrap up.]",
+      },
+      {
+        event_type: "TurnStarted",
+        ts: "2026-12-18T10:00:02Z",
+        prompt: "[Mel note: legacy note stored as TurnStarted]",
+        agent_name: "build",
+        model_spec: "anthropic:claude-haiku-5-5",
+      },
+    ];
+
+    const items = buildTimeline(events);
+    expect(items.filter((i) => i.kind === "user")).toHaveLength(1);
+    expect(items.filter((i) => i.kind === "mel_note")).toHaveLength(2);
+
+    render(
+      <div>
+        {items.map((item) => (
+          <TimelineCard key={item.id} item={item} />
+        ))}
+      </div>,
+    );
+    expect(screen.getByText("Real user request")).toBeInTheDocument();
+    expect(
+      screen.getByText("[Mel note: 80% of the budget is used; finish this step and wrap up.]"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("[Mel note: legacy note stored as TurnStarted]")).toBeInTheDocument();
+  });
 });
