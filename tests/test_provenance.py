@@ -1294,3 +1294,127 @@ def test_f56_snapshot_cache_reuses_post_snapshot_between_bash_calls(
     run_bash(command="echo d > f4.txt")
     assert git_calls["n"] == 6
     assert str((repo / "f4.txt").resolve()) in tracker.records
+
+
+def test_invalid_write_and_run_bash_in_same_step_does_not_hang(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An invalid write_file/edit_file + run_bash in the same step must finish without hanging."""
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from maverick_harness.agent.loop import CodingAgent
+    from maverick_harness.harness.events import AssistantReply
+    from maverick_harness.harness.runner import HarnessRunner
+    from maverick_harness.sandbox.local import LocalSandbox
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _init_git_repo(ws)
+
+    step = 0
+
+    def _bad_write_and_bash_model(_messages: Any, _info: Any) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={
+                            "path": "hello.py",
+                            "content": "print('hi')\n",
+                            "mode": "w",  # invalid unexpected kwarg -> fails validation
+                        },
+                        tool_call_id="w_bad_args",
+                    ),
+                    ToolCallPart(
+                        tool_name="edit_file",
+                        args={
+                            "path": "README.md",
+                            "old_text": "# repo",
+                            "new_text": "# repo2",
+                            "extra": True,  # invalid unexpected kwarg -> fails validation
+                        },
+                        tool_call_id="e_bad_args",
+                    ),
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={"command": "echo ok"},
+                        tool_call_id="b_same_step",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="DONE")])
+
+    import maverick_harness.agent.loop as loop_mod
+
+    monkeypatch.setattr(
+        loop_mod,
+        "create_model",
+        lambda _spec: FunctionModel(_bad_write_and_bash_model),
+    )
+
+    tracker = ProvenanceTracker(
+        surface="tui", session_id="sess-bad-write", workspace_root=ws, store=None
+    )
+    policy = PermissionPolicy(
+        mode="auto_edits",
+        allowed_tools={"run_bash"},
+        workspace_root=ws,
+        provenance_tracker=tracker,
+    )
+    agent = CodingAgent(
+        model_spec="ollama:qwen3.5:9b",
+        policy=policy,
+        sandbox=LocalSandbox(workspace_root=ws),
+        workspace_root=ws,
+    )
+    runner = HarnessRunner(agent, surface="tui", session_id="sess-bad-write")
+
+    events: list[Any] = []
+
+    async def _run() -> None:
+        async for ev in runner.run_turn("invalid write + run_bash in one step"):
+            events.append(ev)
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+    replies = [e for e in events if isinstance(e, AssistantReply)]
+    assert len(replies) == 1
+    assert replies[0].text == "DONE"
+
+
+def test_wait_for_pending_writes_timeout_and_release_by_id(tmp_path: Path) -> None:
+    """Pending-write waits have a finite timeout and release immediately on end_pending_write_by_id."""
+    import time
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    tracker = ProvenanceTracker(
+        surface="tui", session_id="sess-timeout", workspace_root=ws, store=None
+    )
+
+    # 1. Dangling pending write: sync & async waits return after timeout (no hang),
+    # and check_bash_command still flags the pending path.
+    tracker.begin_pending_write("orphan.py", origin="write_file", tool_call_id="c_hang")
+    t0 = time.monotonic()
+    tracker.wait_for_pending_writes_sync(timeout=0.05)
+    assert time.monotonic() - t0 < 1.0
+
+    async def _async_timeout_check() -> None:
+        t1 = time.monotonic()
+        await tracker.wait_for_pending_writes(timeout=0.05)
+        assert time.monotonic() - t1 < 1.0
+
+    asyncio.run(_async_timeout_check())
+
+    matches, _, _ = tracker.check_bash_command("python3 orphan.py")
+    assert len(matches) == 1
+    assert matches[0].record.display_path == "orphan.py"
+
+    # 2. Releasing by tool_call_id unblocks immediately.
+    tracker.end_pending_write_by_id("c_hang")
+    t2 = time.monotonic()
+    tracker.wait_for_pending_writes_sync(timeout=5.0)
+    assert time.monotonic() - t2 < 0.2

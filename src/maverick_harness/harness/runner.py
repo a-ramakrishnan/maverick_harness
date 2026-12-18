@@ -794,7 +794,10 @@ class HarnessRunner:
                                     # pydantic-ai dispatches tool calls concurrently, so any same-step
                                     # run_bash waits for the writes to land and record provenance first.
                                     prov_tracker = self.agent.policy.provenance_tracker
-                                    if prov_tracker is not None:
+                                    if (
+                                        prov_tracker is not None
+                                        and not self.agent.read_only
+                                    ):
                                         resp_parts = getattr(
                                             getattr(node, "model_response", None),
                                             "parts",
@@ -821,16 +824,18 @@ class HarnessRunner:
                                                 or not p_path.strip()
                                             ):
                                                 continue
-                                            if (
-                                                resp_part.tool_name == "write_file"
-                                                and not isinstance(
+                                            if resp_part.tool_name == "write_file" and (
+                                                set(p_args.keys())
+                                                != {"path", "content"}
+                                                or not isinstance(
                                                     p_args.get("content"), str
                                                 )
                                             ):
                                                 continue
-                                            if (
-                                                resp_part.tool_name == "edit_file"
-                                                and not (
+                                            if resp_part.tool_name == "edit_file" and (
+                                                set(p_args.keys())
+                                                != {"path", "old_text", "new_text"}
+                                                or not (
                                                     isinstance(
                                                         p_args.get("old_text"), str
                                                     )
@@ -850,193 +855,230 @@ class HarnessRunner:
                                                     or ""
                                                 ),
                                             )
-                                    async with node.stream(run.ctx) as stream:
-                                        async for event in stream:
-                                            if isinstance(event, FunctionToolCallEvent):
-                                                turn_tool_calls += 1
-                                                self._todo_tool_call_count += 1
-                                                sig = (
-                                                    event.part.tool_name,
-                                                    event.part.args_as_json_str(),
-                                                )
-                                                call_id = (
-                                                    getattr(
-                                                        event.part, "tool_call_id", ""
-                                                    )
-                                                    or ""
-                                                )
-                                                if sig[0] == "todo_write" and call_id:
-                                                    try:
-                                                        todo_call_args[call_id] = (
-                                                            event.part.args_as_dict()
-                                                        )
-                                                    except Exception:  # noqa: BLE001
-                                                        todo_call_args[call_id] = None
-                                                if sig[0] == "run_bash" and call_id:
-                                                    bash_pre_snapshots[call_id] = (
-                                                        workspace_snapshot(
-                                                            self.agent.workspace_root
-                                                        )
-                                                    )
-                                                self.live_messages = list(
-                                                    run.all_messages()
-                                                )
-                                                yield ToolCallStarted(
-                                                    tool_name=sig[0],
-                                                    args=sig[1],
-                                                    tool_call_id=call_id,
-                                                )
-                                            elif isinstance(
-                                                event, FunctionToolResultEvent
-                                            ):
-                                                for dec in _drain_decisions():
-                                                    yield dec
-                                                for prov in _drain_provenance():
-                                                    yield prov
-                                                for rep in _drain_repeated_calls():
-                                                    yield rep
-                                                call_id = (
-                                                    getattr(
-                                                        event.part, "tool_call_id", ""
-                                                    )
-                                                    or ""
-                                                )
-                                                if (
-                                                    event.part.tool_name == "run_bash"
-                                                    and call_id
-                                                ):
-                                                    before_snap = (
-                                                        bash_pre_snapshots.pop(
-                                                            call_id, None
-                                                        )
-                                                    )
-                                                    if before_snap is not None:
-                                                        after_snap = workspace_snapshot(
-                                                            self.agent.workspace_root
-                                                        )
-                                                        if after_snap is not None:
-                                                            bash_workspace_changed[
-                                                                call_id
-                                                            ] = (
-                                                                after_snap
-                                                                != before_snap
-                                                            )
+                                    try:
+                                        async with node.stream(run.ctx) as stream:
+                                            async for event in stream:
                                                 if isinstance(
-                                                    event.part, ToolReturnPart
+                                                    event, FunctionToolCallEvent
                                                 ):
-                                                    completed_returns[
-                                                        event.part.tool_call_id
-                                                    ] = event.part
-                                                content = str(event.part.content)
-                                                if (
-                                                    event.part.tool_name
-                                                    in MUTATING_FILE_TOOLS
-                                                    and not is_tool_error_result(
-                                                        content
+                                                    turn_tool_calls += 1
+                                                    self._todo_tool_call_count += 1
+                                                    sig = (
+                                                        event.part.tool_name,
+                                                        event.part.args_as_json_str(),
                                                     )
+                                                    call_id = (
+                                                        getattr(
+                                                            event.part,
+                                                            "tool_call_id",
+                                                            "",
+                                                        )
+                                                        or ""
+                                                    )
+                                                    if (
+                                                        sig[0] == "todo_write"
+                                                        and call_id
+                                                    ):
+                                                        try:
+                                                            todo_call_args[call_id] = (
+                                                                event.part.args_as_dict()
+                                                            )
+                                                        except Exception:  # noqa: BLE001
+                                                            todo_call_args[call_id] = (
+                                                                None
+                                                            )
+                                                    if sig[0] == "run_bash" and call_id:
+                                                        bash_pre_snapshots[call_id] = (
+                                                            workspace_snapshot(
+                                                                self.agent.workspace_root
+                                                            )
+                                                        )
+                                                    self.live_messages = list(
+                                                        run.all_messages()
+                                                    )
+                                                    yield ToolCallStarted(
+                                                        tool_name=sig[0],
+                                                        args=sig[1],
+                                                        tool_call_id=call_id,
+                                                    )
+                                                elif isinstance(
+                                                    event, FunctionToolResultEvent
                                                 ):
-                                                    mutated_in_turn = True
-                                                web_meta: dict[str, Any] | None = None
-                                                if event.part.tool_name == "web_fetch":
-                                                    parsed_web = (
-                                                        parse_web_fetch_trace_summary(
+                                                    call_id = (
+                                                        getattr(
+                                                            event.part,
+                                                            "tool_call_id",
+                                                            "",
+                                                        )
+                                                        or ""
+                                                    )
+                                                    if (
+                                                        prov_tracker is not None
+                                                        and call_id
+                                                    ):
+                                                        prov_tracker.end_pending_write_by_id(
+                                                            call_id
+                                                        )
+                                                    for dec in _drain_decisions():
+                                                        yield dec
+                                                    for prov in _drain_provenance():
+                                                        yield prov
+                                                    for rep in _drain_repeated_calls():
+                                                        yield rep
+                                                    if (
+                                                        event.part.tool_name
+                                                        == "run_bash"
+                                                        and call_id
+                                                    ):
+                                                        before_snap = (
+                                                            bash_pre_snapshots.pop(
+                                                                call_id, None
+                                                            )
+                                                        )
+                                                        if before_snap is not None:
+                                                            after_snap = workspace_snapshot(
+                                                                self.agent.workspace_root
+                                                            )
+                                                            if after_snap is not None:
+                                                                bash_workspace_changed[
+                                                                    call_id
+                                                                ] = (
+                                                                    after_snap
+                                                                    != before_snap
+                                                                )
+                                                    if isinstance(
+                                                        event.part, ToolReturnPart
+                                                    ):
+                                                        completed_returns[
+                                                            event.part.tool_call_id
+                                                        ] = event.part
+                                                    content = str(event.part.content)
+                                                    if (
+                                                        event.part.tool_name
+                                                        in MUTATING_FILE_TOOLS
+                                                        and not is_tool_error_result(
                                                             content
                                                         )
+                                                    ):
+                                                        mutated_in_turn = True
+                                                    web_meta: dict[str, Any] | None = (
+                                                        None
                                                     )
-                                                    if parsed_web is not None:
-                                                        preview, web_meta = parsed_web
+                                                    if (
+                                                        event.part.tool_name
+                                                        == "web_fetch"
+                                                    ):
+                                                        parsed_web = parse_web_fetch_trace_summary(
+                                                            content
+                                                        )
+                                                        if parsed_web is not None:
+                                                            preview, web_meta = (
+                                                                parsed_web
+                                                            )
+                                                        else:
+                                                            preview = (
+                                                                content[:200] + "..."
+                                                                if len(content) > 200
+                                                                else content
+                                                            )
                                                     else:
                                                         preview = (
                                                             content[:200] + "..."
                                                             if len(content) > 200
                                                             else content
                                                         )
-                                                else:
-                                                    preview = (
-                                                        content[:200] + "..."
-                                                        if len(content) > 200
-                                                        else content
-                                                    )
-                                                if call_id:
-                                                    if self.agent.output_store.consume_pre_saved(
-                                                        call_id
-                                                    ):
-                                                        stored_ref = self.agent.output_store.get_ref(
+                                                    if call_id:
+                                                        if self.agent.output_store.consume_pre_saved(
                                                             call_id
-                                                        )
-                                                    else:
-                                                        stored_ref = (
-                                                            self.agent.output_store.put(
+                                                        ):
+                                                            stored_ref = self.agent.output_store.get_ref(
+                                                                call_id
+                                                            )
+                                                        else:
+                                                            stored_ref = self.agent.output_store.put(
                                                                 call_id, content
                                                             )
-                                                        )
-                                                else:
-                                                    stored_ref = None
-                                                in_t, out_t, cache_t, reqs = (
-                                                    self._total_usage(run_usage)
-                                                )
-                                                self.live_messages = list(
-                                                    run.all_messages()
-                                                )
-                                                yield ToolCallFinished(
-                                                    tool_name=event.part.tool_name,
-                                                    output_preview=preview,
-                                                    full_output=(
-                                                        content
-                                                        if event.part.tool_name
-                                                        == "delegate_task"
-                                                        else None
-                                                    ),
-                                                    tool_call_id=call_id,
-                                                    is_error=content.startswith(
-                                                        (
-                                                            "Error:",
-                                                            "Permission denied",
-                                                            "Denied:",
-                                                        )
-                                                    ),
-                                                    input_tokens=in_t,
-                                                    output_tokens=out_t,
-                                                    cache_read_tokens=cache_t,
-                                                    requests=reqs,
-                                                    metadata=web_meta,
-                                                    output_ref=(
-                                                        stored_ref.to_dict()
-                                                        if stored_ref is not None
-                                                        else None
-                                                    ),
-                                                )
-                                                if event.part.tool_name == "todo_write":
-                                                    raw_todo_args = todo_call_args.pop(
-                                                        call_id, None
+                                                    else:
+                                                        stored_ref = None
+                                                    in_t, out_t, cache_t, reqs = (
+                                                        self._total_usage(run_usage)
                                                     )
-                                                    if not is_tool_error_result(
-                                                        content
-                                                    ) and isinstance(
-                                                        raw_todo_args, dict
+                                                    self.live_messages = list(
+                                                        run.all_messages()
+                                                    )
+                                                    yield ToolCallFinished(
+                                                        tool_name=event.part.tool_name,
+                                                        output_preview=preview,
+                                                        full_output=(
+                                                            content
+                                                            if event.part.tool_name
+                                                            == "delegate_task"
+                                                            else None
+                                                        ),
+                                                        tool_call_id=call_id,
+                                                        is_error=content.startswith(
+                                                            (
+                                                                "Error:",
+                                                                "Permission denied",
+                                                                "Denied:",
+                                                            )
+                                                        ),
+                                                        input_tokens=in_t,
+                                                        output_tokens=out_t,
+                                                        cache_read_tokens=cache_t,
+                                                        requests=reqs,
+                                                        metadata=web_meta,
+                                                        output_ref=(
+                                                            stored_ref.to_dict()
+                                                            if stored_ref is not None
+                                                            else None
+                                                        ),
+                                                    )
+                                                    if (
+                                                        event.part.tool_name
+                                                        == "todo_write"
                                                     ):
-                                                        try:
-                                                            updated_todos = (
-                                                                validate_todo_items(
+                                                        raw_todo_args = (
+                                                            todo_call_args.pop(
+                                                                call_id, None
+                                                            )
+                                                        )
+                                                        if not is_tool_error_result(
+                                                            content
+                                                        ) and isinstance(
+                                                            raw_todo_args, dict
+                                                        ):
+                                                            try:
+                                                                updated_todos = validate_todo_items(
                                                                     raw_todo_args.get(
                                                                         "items"
                                                                     )
                                                                 )
-                                                            )
-                                                        except (ValueError, TypeError):
-                                                            updated_todos = None
-                                                        if updated_todos is not None:
-                                                            self.todos = updated_todos
-                                                            self._todo_step_count = reqs
-                                                            yield TodoUpdated(
-                                                                items=list(self.todos),
-                                                                source="model",
-                                                                step=reqs,
-                                                                tool_calls=turn_tool_calls,
-                                                                verify_status=self.last_verify_status,
-                                                            )
-                                    if prov_tracker is not None:
-                                        prov_tracker.clear_pending_writes()
+                                                            except (
+                                                                ValueError,
+                                                                TypeError,
+                                                            ):
+                                                                updated_todos = None
+                                                            if (
+                                                                updated_todos
+                                                                is not None
+                                                            ):
+                                                                self.todos = (
+                                                                    updated_todos
+                                                                )
+                                                                self._todo_step_count = reqs
+                                                                yield TodoUpdated(
+                                                                    items=list(
+                                                                        self.todos
+                                                                    ),
+                                                                    source="model",
+                                                                    step=reqs,
+                                                                    tool_calls=turn_tool_calls,
+                                                                    verify_status=self.last_verify_status,
+                                                                )
+                                    finally:
+                                        if prov_tracker is not None:
+                                            prov_tracker.clear_pending_writes()
                                 elif (
                                     self.stream_text
                                     and Agent.is_model_request_node(node)

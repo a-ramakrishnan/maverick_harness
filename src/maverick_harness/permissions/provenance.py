@@ -21,6 +21,7 @@ import sqlite3
 import stat
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -39,6 +40,7 @@ PROVENANCE_RETENTION_DAYS = 30
 PROVENANCE_MAX_GIT_FILES = 20_000
 PROVENANCE_MAX_CLONE_WALK_FILES = 2_000
 PROVENANCE_SNAPSHOT_TIMEOUT_SECONDS = 2
+PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS = 30.0
 PROVENANCE_PREVIEW_LINES = 20
 PROVENANCE_MAX_PREVIEW_BYTES = 16_384
 PROVENANCE_MAX_LINE_COUNT_BYTES = 262_144
@@ -2772,6 +2774,23 @@ class ProvenanceTracker:
                 self._pending_writes.remove(entry)
         self._signal_pending_entry(entry)
 
+    def end_pending_write_by_id(self, tool_call_id: str) -> None:
+        """Release any pending write entry matching ``tool_call_id`` (e.g. on validation failure)."""
+        if not tool_call_id:
+            return
+        removed: list[_PendingWriteEntry] = []
+        with self._pending_lock:
+            remaining: list[_PendingWriteEntry] = []
+            for entry in self._pending_writes:
+                if entry.tool_call_id == tool_call_id:
+                    removed.append(entry)
+                else:
+                    remaining.append(entry)
+            if removed:
+                self._pending_writes = remaining
+        for entry in removed:
+            self._signal_pending_entry(entry)
+
     def clear_pending_writes(self) -> None:
         """Release all remaining pending write entries at the end of a tool-call step."""
         with self._pending_lock:
@@ -2780,28 +2799,70 @@ class ProvenanceTracker:
         for entry in entries:
             self._signal_pending_entry(entry)
 
-    def wait_for_pending_writes_sync(self) -> None:
+    def wait_for_pending_writes_sync(
+        self, timeout: float = PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS
+    ) -> None:
         """Block a worker-thread ``run_bash`` until same-step ``write_file``/``edit_file`` calls finish."""
+        deadline = time.monotonic() + max(0.0, timeout)
         while True:
             with self._pending_lock:
                 events = [e.thread_event for e in self._pending_writes]
             if not events:
                 return
             for ev in events:
-                ev.wait()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "Timed out after %.1fs waiting for pending write(s) before provenance check.",
+                        timeout,
+                    )
+                    return
+                if not ev.wait(timeout=remaining):
+                    logger.warning(
+                        "Timed out after %.1fs waiting for pending write(s) before provenance check.",
+                        timeout,
+                    )
+                    return
 
-    async def wait_for_pending_writes(self) -> None:
+    async def wait_for_pending_writes(
+        self, timeout: float = PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS
+    ) -> None:
         """Await any in-flight same-step ``write_file``/``edit_file`` calls before checking ``run_bash``."""
+        deadline = time.monotonic() + max(0.0, timeout)
         while True:
             with self._pending_lock:
                 entries = list(self._pending_writes)
             if not entries:
                 return
             for entry in entries:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "Timed out after %.1fs waiting for pending write(s) before provenance check.",
+                        timeout,
+                    )
+                    return
                 if entry.async_event is not None:
-                    await entry.async_event.wait()
+                    try:
+                        await asyncio.wait_for(
+                            entry.async_event.wait(), timeout=remaining
+                        )
+                    except TimeoutError:
+                        logger.warning(
+                            "Timed out after %.1fs waiting for pending write(s) before provenance check.",
+                            timeout,
+                        )
+                        return
                 else:
-                    await asyncio.to_thread(entry.thread_event.wait)
+                    finished = await asyncio.to_thread(
+                        entry.thread_event.wait, remaining
+                    )
+                    if not finished:
+                        logger.warning(
+                            "Timed out after %.1fs waiting for pending write(s) before provenance check.",
+                            timeout,
+                        )
+                        return
 
     def set_on_record(self, callback: ProvenanceRecordCallback | None) -> None:
         """Attach or update the trace callback invoked whenever a file is recorded."""
