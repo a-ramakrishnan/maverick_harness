@@ -29,6 +29,8 @@ class TurnStarted(BaseModel):
     prompt: str
     agent_name: str = "build"
     model_spec: str = ""
+    surface: str = ""
+    session_id: str = ""
 
 
 class RulePinned(BaseModel):

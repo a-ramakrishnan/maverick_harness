@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as EvalsRouteImport } from './routes/evals'
 import { Route as SwarmRouteImport } from './routes/swarm'
+import { Route as TelemetryRouteImport } from './routes/telemetry'
 import { Route as TracesRouteImport } from './routes/traces'
 
 const IndexRoute = IndexRouteImport.update({
@@ -29,6 +30,11 @@ const SwarmRoute = SwarmRouteImport.update({
   path: '/swarm',
   getParentRoute: () => rootRouteImport,
 } as any)
+const TelemetryRoute = TelemetryRouteImport.update({
+  id: '/telemetry',
+  path: '/telemetry',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const TracesRoute = TracesRouteImport.update({
   id: '/traces',
   path: '/traces',
@@ -39,12 +45,14 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/evals': typeof EvalsRoute
   '/swarm': typeof SwarmRoute
+  '/telemetry': typeof TelemetryRoute
   '/traces': typeof TracesRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/evals': typeof EvalsRoute
   '/swarm': typeof SwarmRoute
+  '/telemetry': typeof TelemetryRoute
   '/traces': typeof TracesRoute
 }
 export interface FileRoutesById {
@@ -52,20 +60,22 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/evals': typeof EvalsRoute
   '/swarm': typeof SwarmRoute
+  '/telemetry': typeof TelemetryRoute
   '/traces': typeof TracesRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/evals' | '/swarm' | '/traces'
+  fullPaths: '/' | '/evals' | '/swarm' | '/telemetry' | '/traces'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/evals' | '/swarm' | '/traces'
-  id: '__root__' | '/' | '/evals' | '/swarm' | '/traces'
+  to: '/' | '/evals' | '/swarm' | '/telemetry' | '/traces'
+  id: '__root__' | '/' | '/evals' | '/swarm' | '/telemetry' | '/traces'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   EvalsRoute: typeof EvalsRoute
   SwarmRoute: typeof SwarmRoute
+  TelemetryRoute: typeof TelemetryRoute
   TracesRoute: typeof TracesRoute
 }
 
@@ -92,6 +102,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SwarmRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/telemetry': {
+      id: '/telemetry'
+      path: '/telemetry'
+      fullPath: '/telemetry'
+      preLoaderRoute: typeof TelemetryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/traces': {
       id: '/traces'
       path: '/traces'
@@ -106,6 +123,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   EvalsRoute: EvalsRoute,
   SwarmRoute: SwarmRoute,
+  TelemetryRoute: TelemetryRoute,
   TracesRoute: TracesRoute,
 }
 export const routeTree = rootRouteImport

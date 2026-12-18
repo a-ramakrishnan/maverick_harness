@@ -74,6 +74,7 @@ from maverick_harness.store.tui_sessions import (
     safe_restore_mode,
     snapshot_agent_session,
 )
+from maverick_harness.telemetry.store import index_trace_file_safe
 from maverick_harness.tools.todo import format_todo_list
 
 
@@ -186,6 +187,7 @@ async def run_tui(
     session_id: str | None = None,
     session_lock: TuiSessionLock | None = None,
     explicit_permission_mode: PermissionMode | None = None,
+    telemetry_db_path: Path | None = None,
 ) -> None:
     """Interactive terminal REPL connected to the headless HarnessRunner."""
     console = console or Console()
@@ -200,6 +202,8 @@ async def run_tui(
         if initial_session is not None
         else (session_id or manager.generate_session_id())
     )
+    runner.surface = "tui"
+    runner.session_id = active_session_id
     active_created_at = (
         initial_session.created_at
         if initial_session is not None and initial_session.created_at
@@ -552,6 +556,7 @@ async def run_tui(
                 stripped = restore_history_onto_agent(runner.agent, target)
                 runner.sync_todos_from_history()
                 active_session_id = target.session_id
+                runner.session_id = active_session_id
                 active_created_at = target.created_at or datetime.now(UTC).isoformat()
                 active_title = target.title
                 total_turns = target.turns
@@ -624,6 +629,7 @@ async def run_tui(
                     active_lock.release()
                 runner.reset()
                 active_session_id = manager.generate_session_id()
+                runner.session_id = active_session_id
                 active_lock = manager.acquire_lock(active_session_id)
                 if runner.agent.output_store.is_disk_backed:
                     base_out = (
@@ -1071,6 +1077,12 @@ async def run_tui(
                     await timer_task
                 status.stop()
                 _save_current_session()
+                if tracer is not None:
+                    await asyncio.to_thread(
+                        index_trace_file_safe,
+                        tracer.path,
+                        db_path=telemetry_db_path,
+                    )
     finally:
         with suppress(Exception):
             _save_current_session()

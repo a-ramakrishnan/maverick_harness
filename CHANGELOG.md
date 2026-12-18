@@ -4,6 +4,14 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Local Telemetry Index, Reports & Read-Only SQL (M32 Phase 1):**
+  - Added `telemetry/store.py` managing `~/.maverick/telemetry.db` (`0600`, SQLite WAL mode + busy timeout, automatic schema-version rebuild) with 8 normalized tables (`traces`, `turns`, `tool_calls`, `permission_decisions`, `errors`, `compactions`, `verify_runs`, `repeated_calls`), incremental byte-offset indexing (with rewrite/truncation re-index, deleted-file cascade cleanup, broken-line counting, defensive secret redaction, and no full tool output storage), and legacy path inference for `web/`, `zed/`, `evals/`, and root TUI traces.
+  - Added optional `surface` and `session_id` fields to `TurnStarted` and wired non-fatal, off-event-loop turn-end indexing across TUI, headless CLI, Web UI, Zed ACP, and evals/swarm.
+  - Added `telemetry/reports.py` and `telemetry/query.py` powering `mel telemetry overview|tools|shell|approvals|failures|cost` (`--since`, `--surface`, `--model`, `--include-evals`, `--path`, `--json`), `mel telemetry rebuild`, `mel telemetry schema`, read-only `mel telemetry query` (SQLite `mode=ro` + `PRAGMA query_only = ON` + strict `set_authorizer` blocking writes/PRAGMAs/ATTACH/extensions, 1,000-row cap, 10s timeout, table/`--json`/`--csv`), and a **Telemetry** row in `mel doctor`.
+  - Added Bearer-protected read-only `GET /api/telemetry/reports/{name}` endpoints (422 on invalid ranges/surfaces, no SQL endpoint in Phase 1) and a **Telemetry** page in the Web UI with filter controls, shell tool-candidate badges, and clickable trace viewer links (rebuilt static bundle).
+  - Added `claude-haiku-4-5` and `claude-haiku-5-5` token pricing entries to `MODEL_PRICING_PER_MILLION` for cost reporting.
+
 ### Fixed
 - **Disk output store & API hardening (F48–F50):** `OutputStore.put()` now overwrites reused `call_id`s across turns by default (while preserving uncut `run_bash`/`web_fetch` pre-saves within the same tool call and passing `overwrite=False` during compaction) (F48); `resolve_output_file()` resolves `<surface>/<session>/[sub/<run>/]<file>.txt` step-by-step via single-level `iterdir()` without full-tree `rglob` scanning, and `GET /api/outputs/{output_path:path}` validates `start_line >= 1`, `end_line >= 1`, and `end_line >= start_line` with HTTP 422 (F49); `OutputStore._load_entry()` and `GET /api/outputs` preserve `truncated=True` across reloads for outputs cut by the per-output cap (F50).
 

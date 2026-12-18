@@ -1,0 +1,1521 @@
+"""Local SQLite telemetry index, incremental trace indexer, reports, and read-only SQL query (M32)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shlex
+import sqlite3
+import stat
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from maverick_harness.agent.factory import default_traces_dir, estimate_cost_usd
+from maverick_harness.context.compaction import redact_secrets
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+DEFAULT_BUSY_TIMEOUT_MS = 10_000
+VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
+    "tui",
+    "cli",
+    "web",
+    "zed",
+    "eval",
+    "other",
+)
+
+# Multi-command CLIs where `<cmd> <subcmd>` is the meaningful grouping key
+_SUBCOMMAND_BINARIES: frozenset[str] = frozenset(
+    {
+        "git",
+        "gh",
+        "uv",
+        "npm",
+        "npx",
+        "yarn",
+        "pnpm",
+        "docker",
+        "kubectl",
+        "cargo",
+        "go",
+        "mel",
+        "pip",
+        "pip3",
+        "poetry",
+        "ruff",
+        "brew",
+        "systemctl",
+        "terraform",
+        "aws",
+        "gcloud",
+        "az",
+        "make",
+        "pytest",
+    }
+)
+_SHELL_WRAPPERS: frozenset[str] = frozenset({"sudo", "env", "time", "nohup", "command"})
+_ENV_ASSIGN_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SESSION_FILENAME_RE = re.compile(r"^\d{8}-\d{6}-[^-]+-(.+)$")
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS traces (
+    trace_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_path TEXT NOT NULL UNIQUE,
+    rel_path TEXT NOT NULL,
+    source_root TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL DEFAULT '',
+    model_spec TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL DEFAULT '',
+    ended_at TEXT NOT NULL DEFAULT '',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    file_mtime REAL NOT NULL DEFAULT 0.0,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    first_line_sha256 TEXT NOT NULL DEFAULT '',
+    line_count INTEGER NOT NULL DEFAULT 0,
+    broken_lines INTEGER NOT NULL DEFAULT 0,
+    indexed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL,
+    ts_start TEXT NOT NULL DEFAULT '',
+    ts_end TEXT NOT NULL DEFAULT '',
+    surface TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL DEFAULT '',
+    model_spec TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'in_progress',
+    verify_status TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    tool_calls_count INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(trace_id, turn_index)
+);
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    ts_start TEXT NOT NULL DEFAULT '',
+    ts_end TEXT NOT NULL DEFAULT '',
+    duration_ms INTEGER,
+    tool_name TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL DEFAULT '',
+    args TEXT NOT NULL DEFAULT '',
+    shell_command TEXT NOT NULL DEFAULT '',
+    shell_key TEXT NOT NULL DEFAULT '',
+    output_preview TEXT NOT NULL DEFAULT '',
+    output_ref_path TEXT NOT NULL DEFAULT '',
+    output_size_bytes INTEGER NOT NULL DEFAULT 0,
+    output_line_count INTEGER NOT NULL DEFAULT 0,
+    is_error INTEGER NOT NULL DEFAULT 0,
+    is_recall_miss INTEGER NOT NULL DEFAULT 0,
+    agent_name TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS permission_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL DEFAULT '',
+    args_json TEXT NOT NULL DEFAULT '{}',
+    risk_class TEXT NOT NULL DEFAULT '',
+    outcome TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT '',
+    agent_name TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS errors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS compactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT '',
+    before_messages INTEGER NOT NULL DEFAULT 0,
+    after_messages INTEGER NOT NULL DEFAULT 0,
+    tokens_before INTEGER NOT NULL DEFAULT 0,
+    tokens_after INTEGER NOT NULL DEFAULT 0,
+    decision_tokens INTEGER NOT NULL DEFAULT 0,
+    decision_source TEXT NOT NULL DEFAULT '',
+    summary_chars INTEGER NOT NULL DEFAULT 0,
+    still_over_budget INTEGER NOT NULL DEFAULT 0,
+    agent_name TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS verify_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT '',
+    command TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    exit_code INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    attempt INTEGER NOT NULL DEFAULT 1,
+    output_preview TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS repeated_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    args_preview TEXT NOT NULL DEFAULT '',
+    count INTEGER NOT NULL DEFAULT 0,
+    action TEXT NOT NULL DEFAULT '',
+    agent_name TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
+CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at);
+CREATE INDEX IF NOT EXISTS idx_turns_trace ON turns(trace_id);
+CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts_start);
+CREATE INDEX IF NOT EXISTS idx_turns_surface_model ON turns(surface, model_spec);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_trace ON tool_calls(trace_id);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_name ON tool_calls(tool_name);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_shell_key ON tool_calls(shell_key);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts_start);
+CREATE INDEX IF NOT EXISTS idx_decisions_trace ON permission_decisions(trace_id);
+CREATE INDEX IF NOT EXISTS idx_decisions_tool_risk ON permission_decisions(tool_name, risk_class);
+CREATE INDEX IF NOT EXISTS idx_errors_trace ON errors(trace_id);
+CREATE INDEX IF NOT EXISTS idx_errors_kind ON errors(kind);
+CREATE INDEX IF NOT EXISTS idx_compactions_trace ON compactions(trace_id);
+CREATE INDEX IF NOT EXISTS idx_verify_trace ON verify_runs(trace_id);
+CREATE INDEX IF NOT EXISTS idx_repeated_trace ON repeated_calls(trace_id);
+"""
+
+_ALL_TABLES: tuple[str, ...] = (
+    "repeated_calls",
+    "verify_runs",
+    "compactions",
+    "errors",
+    "permission_decisions",
+    "tool_calls",
+    "turns",
+    "traces",
+    "meta",
+)
+
+
+@dataclass(frozen=True)
+class IndexStats:
+    """Summary of an indexing or refresh pass."""
+
+    db_path: Path
+    files_scanned: int
+    files_indexed: int
+    files_skipped: int
+    files_reindexed: int
+    files_deleted: int
+    lines_indexed: int
+    broken_lines: int
+    schema_rebuilt: bool = False
+
+
+@dataclass(frozen=True)
+class TelemetryStatus:
+    """Status snapshot for `mel doctor` and UI diagnostics."""
+
+    db_path: Path
+    exists: bool
+    size_bytes: int
+    last_updated_at: str
+    trace_count: int
+    turn_count: int
+    tool_call_count: int
+    broken_lines: int
+
+
+def default_telemetry_db_path() -> Path:
+    """Return the default SQLite telemetry index path (~/.maverick/telemetry.db)."""
+    return Path.home() / ".maverick" / "telemetry.db"
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _parse_iso_ts(ts: str) -> datetime | None:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt
+    except ValueError:
+        return None
+
+
+def _duration_between_ms(ts_start: str, ts_end: str) -> int | None:
+    t0 = _parse_iso_ts(ts_start)
+    t1 = _parse_iso_ts(ts_end)
+    if t0 is None or t1 is None:
+        return None
+    delta = int((t1 - t0).total_seconds() * 1000)
+    return max(0, delta)
+
+
+def _restrict_file_mode(path: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.parent.resolve() == (Path.home() / ".maverick").resolve():
+            path.parent.chmod(stat.S_IRWXU)
+        if path.exists():
+            path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        for suffix in ("-wal", "-shm"):
+            side = Path(f"{path}{suffix}")
+            if side.exists():
+                side.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
+def _open_write_conn(db_path: Path) -> tuple[sqlite3.Connection, bool]:
+    """Open telemetry SQLite DB for writing with 0600 permissions, WAL mode, and schema check."""
+    resolved = db_path.expanduser().resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix" and not resolved.exists():
+        # Create atomically with 0600 so the file is never world-readable
+        try:
+            fd = os.open(
+                resolved,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                stat.S_IRUSR | stat.S_IWUSR,
+            )
+            os.close(fd)
+        except FileExistsError:
+            pass
+    conn = sqlite3.connect(
+        str(resolved),
+        timeout=DEFAULT_BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=None,  # explicit transactions
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS}")
+
+    def _init_db() -> bool:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        return bool(_ensure_schema(conn))
+
+    rebuilt = _run_with_lock_retry(_init_db)
+    _restrict_file_mode(resolved)
+    return conn, rebuilt
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> bool:
+    """Create tables or rebuild automatically on schema version mismatch. Returns True if rebuilt."""
+    existing_tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    }
+    if not existing_tables:
+        conn.executescript(_SCHEMA_SQL)
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+        return False
+
+    current_version: str | None = None
+    if "meta" in existing_tables:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if row is not None:
+            current_version = str(row[0])
+
+    if current_version == str(SCHEMA_VERSION):
+        # Ensure any missing index/table is present without dropping data
+        conn.executescript(_SCHEMA_SQL)
+        return False
+
+    # Schema changed or corrupt -> rebuild cleanly
+    conn.execute("PRAGMA foreign_keys = OFF")
+    for tbl in _ALL_TABLES:
+        conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(_SCHEMA_SQL)
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
+    return True
+
+
+def _run_with_lock_retry(fn: Any, *, retries: int = 8) -> Any:
+    """Execute a SQLite write callable with small exponential backoff on transient busy/locked."""
+    delay = 0.02
+    for attempt in range(retries):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and attempt < retries - 1:
+                time.sleep(delay)
+                delay = min(0.5, delay * 1.8)
+                continue
+            raise
+
+
+def infer_surface_and_session(
+    trace_path: Path,
+    source_root: Path | None = None,
+) -> tuple[str, str, str]:
+    """Infer `(surface, session_id, rel_path)` from a trace file's path."""
+    resolved = trace_path.expanduser().resolve()
+    rel_path = resolved.name
+    if source_root is not None:
+        root_resolved = source_root.expanduser().resolve()
+        try:
+            rel_path = resolved.relative_to(root_resolved).as_posix()
+        except ValueError:
+            rel_path = resolved.name
+
+    parts = rel_path.split("/")
+    stem = resolved.stem
+
+    if parts[0] == "evals" or "evals" in parts[:-1]:
+        session_id = f"{parts[1]}/{stem}" if len(parts) >= 3 else stem
+        return "eval", session_id, rel_path
+
+    if parts[0] in ("web", "zed"):
+        m = _SESSION_FILENAME_RE.match(stem)
+        session_id = m.group(1) if m else stem
+        return parts[0], session_id, rel_path
+
+    # Root traces (~/.maverick/traces/<ts>-<agent>.jsonl or explicit --path)
+    return "tui", stem, rel_path
+
+
+def extract_shell_command(args_str: str) -> str:
+    """Extract the `command` string from a `run_bash` ToolCallStarted args JSON string."""
+    raw = (args_str or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            cmd = parsed.get("command")
+            if isinstance(cmd, str):
+                return redact_secrets(cmd.strip())
+    except (ValueError, TypeError):
+        pass
+    return redact_secrets(raw)
+
+
+def extract_shell_command_key(command: str) -> str:
+    """Normalize a shell command to `<command>` or `<command> <subcommand>` for repetition grouping."""
+    raw = (command or "").strip()
+    if not raw:
+        return ""
+    # Take the first pipeline/chain segment (skip leading `cd <dir> &&` prefixes)
+    segments = re.split(r"\s*(?:&&|\|\||;|\|)\s*", raw)
+    chosen = ""
+    for seg in segments:
+        s = seg.strip()
+        if not s:
+            continue
+        if s == "cd" or s.startswith(("cd ", "export ")):
+            continue
+        chosen = s
+        break
+    if not chosen:
+        chosen = segments[0].strip() if segments else raw
+
+    try:
+        tokens = shlex.split(chosen)
+    except ValueError:
+        tokens = chosen.split()
+
+    # Strip leading env assignments and wrapper commands
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if _ENV_ASSIGN_TOKEN_RE.match(tok):
+            idx += 1
+            continue
+        base = os.path.basename(tok).lower()
+        if base in _SHELL_WRAPPERS:
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+
+    if idx >= len(tokens):
+        return ""
+
+    bin_name = os.path.basename(tokens[idx]).lower()
+    if not bin_name:
+        return ""
+    rest = tokens[idx + 1 :]
+
+    # Normalize python / python3 -m <module>
+    if bin_name in ("python", "python3") or bin_name.startswith("python3."):
+        if len(rest) >= 2 and rest[0] == "-m" and not rest[1].startswith("-"):
+            return f"python -m {rest[1].lower()}"
+        return "python"
+
+    # `uv run <tool> [subcmd]` -> `uv run <tool>`
+    if bin_name == "uv" and rest and rest[0].lower() == "run":
+        for tok in rest[1:]:
+            if tok.startswith("-"):
+                continue
+            return f"uv run {os.path.basename(tok).lower()}"
+        return "uv run"
+
+    if bin_name in _SUBCOMMAND_BINARIES:
+        # Find first non-flag subcommand token (skipping common `-C <dir>` style pairs)
+        j = 0
+        while j < len(rest):
+            tok = rest[j]
+            if tok in ("-C", "-f", "--file", "-n", "--namespace", "-p", "--project"):
+                j += 2
+                continue
+            if tok.startswith("-"):
+                j += 1
+                continue
+            if "/" in tok or "." in tok or "=" in tok:
+                # Looks like a file path or assignment, not a subcommand
+                return bin_name
+            return f"{bin_name} {tok.lower()}"
+        return bin_name
+
+    return bin_name
+
+
+def _classify_run_error_kind(message: str, raw_kind: str) -> str:
+    """Normalize a RunError kind (preferring explicit M4+ kind, else classifying message)."""
+    k = (raw_kind or "").strip().lower()
+    mapping = {
+        "doom_loop": "doom_loop",
+        "max_steps": "max_steps_exceeded",
+        "max_steps_exceeded": "max_steps_exceeded",
+        "refusal": "policy_refusal",
+        "policy_refusal": "policy_refusal",
+        "max_tokens": "max_tokens",
+        "model_unreachable": "model_unreachable",
+        "runtime_error": "runtime_error",
+    }
+    if k in mapping:
+        return mapping[k]
+    lower = (message or "").lower()
+    if "doom-loop" in lower or "doom loop" in lower or "doom_loop" in lower:
+        return "doom_loop"
+    if "max_steps" in lower or "max steps" in lower or "step limit" in lower:
+        return "max_steps_exceeded"
+    if "policy" in lower or "denied" in lower or "refus" in lower:
+        return "policy_refusal"
+    if (
+        "connection refused" in lower
+        or "connection error" in lower
+        or "not allowed for http" in lower
+        or ("model requires" in lower and "available" in lower)
+    ):
+        return "model_unreachable"
+    return "runtime_error"
+
+
+def _is_recall_miss(tool_name: str, preview: str) -> bool:
+    return (
+        tool_name == "recall_output"
+        and "no longer available" in (preview or "").lower()
+    )
+
+
+def _parse_args_dict(args: Any) -> str:
+    if isinstance(args, str):
+        return redact_secrets(args)
+    try:
+        return redact_secrets(json.dumps(args, ensure_ascii=False, sort_keys=True))
+    except (TypeError, ValueError):
+        return redact_secrets(str(args))
+
+
+def _index_single_file_conn(
+    conn: sqlite3.Connection,
+    trace_path: Path,
+    source_root: Path | None = None,
+    *,
+    force_rebuild: bool = False,
+) -> tuple[bool, bool, int, int]:
+    """Incrementally index one JSONL file inside an active connection.
+
+    Returns `(was_indexed, was_reindexed, lines_added, broken_added)`.
+    """
+    resolved = trace_path.expanduser().resolve()
+    if not resolved.is_file():
+        return False, False, 0, 0
+
+    root = (
+        source_root.expanduser().resolve()
+        if source_root is not None
+        else default_traces_dir().expanduser().resolve()
+    )
+    inferred_surface, inferred_session, rel_path = infer_surface_and_session(
+        resolved, root
+    )
+
+    try:
+        with resolved.open("rb") as f:
+            st = os.fstat(f.fileno())
+            file_size = st.st_size
+            file_mtime = st.st_mtime
+            first_line = f.readline()
+            first_line_sha = (
+                hashlib.sha256(first_line).hexdigest() if first_line else ""
+            )
+
+            existing = conn.execute(
+                """
+                SELECT trace_id, byte_offset, file_size, file_mtime, first_line_sha256,
+                       surface, session_id, agent_name, model_spec, started_at, ended_at,
+                       line_count, broken_lines
+                FROM traces
+                WHERE file_path = ?
+                """,
+                (str(resolved),),
+            ).fetchone()
+
+            if (
+                not force_rebuild
+                and existing is not None
+                and existing["byte_offset"] == file_size
+                and existing["file_size"] == file_size
+                and existing["first_line_sha256"] == first_line_sha
+                and abs(float(existing["file_mtime"]) - file_mtime) < 1e-6
+            ):
+                return False, False, 0, 0
+
+            reindexed = False
+            start_offset = 0
+
+            if existing is not None:
+                truncated_or_rewritten = (
+                    force_rebuild
+                    or file_size < int(existing["byte_offset"])
+                    or (
+                        bool(existing["first_line_sha256"])
+                        and first_line_sha != str(existing["first_line_sha256"])
+                    )
+                )
+                if truncated_or_rewritten:
+                    reindexed = True
+                    start_offset = 0
+                else:
+                    start_offset = int(existing["byte_offset"])
+
+            f.seek(start_offset)
+            chunk = f.read()
+    except OSError as exc:
+        logger.warning("Telemetry indexer could not read %s: %s", resolved, exc)
+        return False, False, 0, 0
+
+    raw_lines = chunk.splitlines(keepends=True)
+    new_offset = start_offset + len(chunk)
+
+    def _apply() -> tuple[bool, bool, int, int]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Re-read existing row under the write lock so concurrent indexers never collide
+            cur_existing = conn.execute(
+                """
+                SELECT trace_id, byte_offset, file_size, file_mtime, first_line_sha256,
+                       surface, session_id, agent_name, model_spec, started_at, ended_at,
+                       line_count, broken_lines
+                FROM traces
+                WHERE file_path = ?
+                """,
+                (str(resolved),),
+            ).fetchone()
+
+            if (
+                not force_rebuild
+                and cur_existing is not None
+                and int(cur_existing["byte_offset"]) >= new_offset
+                and str(cur_existing["first_line_sha256"]) == first_line_sha
+                and int(cur_existing["file_size"]) == file_size
+            ):
+                conn.execute("COMMIT")
+                return False, False, 0, 0
+
+            # If another writer advanced offset while we read, re-read the exact remaining slice
+            local_reindexed = reindexed
+            local_raw_lines = raw_lines
+            local_new_offset = new_offset
+            local_trace_id: int | None = None
+
+            if cur_existing is not None:
+                cur_offset = int(cur_existing["byte_offset"])
+                cur_sha = str(cur_existing["first_line_sha256"])
+                cur_trunc = (
+                    force_rebuild
+                    or file_size < cur_offset
+                    or (bool(cur_sha) and first_line_sha != cur_sha)
+                )
+                if cur_trunc:
+                    local_reindexed = True
+                    if start_offset != 0:
+                        with resolved.open("rb") as rf:
+                            full_chunk = rf.read()
+                        local_raw_lines = full_chunk.splitlines(keepends=True)
+                        local_new_offset = len(full_chunk)
+                    conn.execute(
+                        "DELETE FROM traces WHERE trace_id = ?",
+                        (int(cur_existing["trace_id"]),),
+                    )
+                    local_trace_id = None
+                else:
+                    local_reindexed = False
+                    local_trace_id = int(cur_existing["trace_id"])
+                    if cur_offset != start_offset:
+                        with resolved.open("rb") as rf:
+                            rf.seek(cur_offset)
+                            delta_chunk = rf.read()
+                        local_raw_lines = delta_chunk.splitlines(keepends=True)
+                        local_new_offset = cur_offset + len(delta_chunk)
+            elif start_offset != 0:
+                with resolved.open("rb") as rf:
+                    full_chunk = rf.read()
+                local_raw_lines = full_chunk.splitlines(keepends=True)
+                local_new_offset = len(full_chunk)
+
+            if local_trace_id is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO traces (
+                        file_path, rel_path, source_root, surface, session_id,
+                        file_size, file_mtime, byte_offset, first_line_sha256,
+                        line_count, broken_lines, indexed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                    """,
+                    (
+                        str(resolved),
+                        rel_path,
+                        str(root),
+                        inferred_surface,
+                        inferred_session,
+                        file_size,
+                        file_mtime,
+                        0,
+                        first_line_sha,
+                        _utc_now(),
+                    ),
+                )
+                assert cur.lastrowid is not None
+                local_trace_id = int(cur.lastrowid)
+                surface = inferred_surface
+                session_id = inferred_session
+                agent_name = ""
+                model_spec = ""
+                started_at = ""
+                ended_at = ""
+                line_count = 0
+                broken_lines = 0
+                current_turn_index = 0
+                open_calls_by_id: dict[str, tuple[int, str]] = {}
+                open_calls_by_name: dict[str, list[tuple[int, str]]] = {}
+            else:
+                assert cur_existing is not None
+                surface = str(cur_existing["surface"])
+                session_id = str(cur_existing["session_id"])
+                agent_name = str(cur_existing["agent_name"])
+                model_spec = str(cur_existing["model_spec"])
+                started_at = str(cur_existing["started_at"])
+                ended_at = str(cur_existing["ended_at"])
+                line_count = int(cur_existing["line_count"])
+                broken_lines = int(cur_existing["broken_lines"])
+                trow = conn.execute(
+                    "SELECT COALESCE(MAX(turn_index), 0) AS mx FROM turns WHERE trace_id = ?",
+                    (local_trace_id,),
+                ).fetchone()
+                current_turn_index = int(trow["mx"]) if trow is not None else 0
+                open_calls_by_id = {}
+                open_calls_by_name = {}
+                for crow in conn.execute(
+                    """
+                    SELECT id, tool_name, tool_call_id, ts_start
+                    FROM tool_calls
+                    WHERE trace_id = ? AND ts_end = ''
+                    ORDER BY id ASC
+                    """,
+                    (local_trace_id,),
+                ).fetchall():
+                    pair = (int(crow["id"]), str(crow["ts_start"]))
+                    cid = str(crow["tool_call_id"])
+                    if cid:
+                        open_calls_by_id[cid] = pair
+                    open_calls_by_name.setdefault(str(crow["tool_name"]), []).append(
+                        pair
+                    )
+
+            trace_id = local_trace_id
+
+            def _ensure_turn(ts_val: str) -> int:
+                nonlocal current_turn_index
+                if current_turn_index > 0:
+                    return current_turn_index
+                current_turn_index = 1
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO turns (
+                        trace_id, turn_index, ts_start, surface, session_id,
+                        agent_name, model_spec, prompt, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'in_progress')
+                    """,
+                    (
+                        trace_id,
+                        current_turn_index,
+                        ts_val,
+                        surface,
+                        session_id,
+                        agent_name,
+                        model_spec,
+                    ),
+                )
+                return current_turn_index
+
+            lines_added = 0
+            broken_added = 0
+
+            for raw_line in local_raw_lines:
+                decoded = raw_line.decode("utf-8", errors="replace").strip()
+                if not decoded:
+                    continue
+                try:
+                    ev = json.loads(decoded)
+                except ValueError:
+                    broken_lines += 1
+                    broken_added += 1
+                    continue
+                if not isinstance(ev, dict):
+                    broken_lines += 1
+                    broken_added += 1
+                    continue
+
+                line_count += 1
+                lines_added += 1
+                et = str(ev.get("event_type") or "")
+                ts_val = str(ev.get("ts") or "")
+                if ts_val:
+                    if not started_at:
+                        started_at = ts_val
+                    ended_at = ts_val
+
+                if et == "TurnStarted":
+                    ev_surface = str(ev.get("surface") or "").strip().lower()
+                    ev_session = str(ev.get("session_id") or "").strip()
+                    ev_agent = str(ev.get("agent_name") or "").strip()
+                    ev_model = str(ev.get("model_spec") or "").strip()
+                    # Eval folder always keeps surface="eval"
+                    if inferred_surface == "eval":
+                        turn_surface = "eval"
+                    elif ev_surface in VALID_TELEMETRY_SURFACES:
+                        turn_surface = ev_surface
+                        surface = ev_surface
+                    else:
+                        turn_surface = surface
+                    if ev_session:
+                        session_id = ev_session
+                    if ev_agent:
+                        agent_name = ev_agent
+                    if ev_model:
+                        model_spec = ev_model
+
+                    current_turn_index += 1
+                    prompt_text = redact_secrets(str(ev.get("prompt") or ""))
+                    conn.execute(
+                        """
+                        INSERT INTO turns (
+                            trace_id, turn_index, ts_start, surface, session_id,
+                            agent_name, model_spec, prompt, status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress')
+                        """,
+                        (
+                            trace_id,
+                            current_turn_index,
+                            ts_val,
+                            turn_surface,
+                            session_id,
+                            ev_agent or agent_name,
+                            ev_model or model_spec,
+                            prompt_text,
+                        ),
+                    )
+
+                elif et == "ToolCallStarted":
+                    t_idx = _ensure_turn(ts_val)
+                    tname = str(ev.get("tool_name") or "")
+                    cid = str(ev.get("tool_call_id") or "")
+                    args_str = redact_secrets(str(ev.get("args") or ""))
+                    shell_cmd = (
+                        extract_shell_command(args_str) if tname == "run_bash" else ""
+                    )
+                    shell_key = (
+                        extract_shell_command_key(shell_cmd) if shell_cmd else ""
+                    )
+                    cur = conn.execute(
+                        """
+                        INSERT INTO tool_calls (
+                            trace_id, turn_index, ts_start, tool_name, tool_call_id,
+                            args, shell_command, shell_key, agent_name
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            ts_val,
+                            tname,
+                            cid,
+                            args_str,
+                            shell_cmd,
+                            shell_key,
+                            agent_name,
+                        ),
+                    )
+                    assert cur.lastrowid is not None
+                    row_id = int(cur.lastrowid)
+                    if cid:
+                        open_calls_by_id[cid] = (row_id, ts_val)
+                    open_calls_by_name.setdefault(tname, []).append((row_id, ts_val))
+                    conn.execute(
+                        """
+                        UPDATE turns
+                        SET tool_calls_count = tool_calls_count + 1
+                        WHERE trace_id = ? AND turn_index = ?
+                        """,
+                        (trace_id, t_idx),
+                    )
+
+                elif et == "ToolCallFinished":
+                    t_idx = _ensure_turn(ts_val)
+                    tname = str(ev.get("tool_name") or "")
+                    cid = str(ev.get("tool_call_id") or "")
+                    preview = redact_secrets(str(ev.get("output_preview") or ""))
+                    is_err = 1 if bool(ev.get("is_error")) else 0
+                    miss = 1 if _is_recall_miss(tname, preview) else 0
+                    ref = ev.get("output_ref")
+                    ref_path = ""
+                    out_size = len(preview.encode("utf-8"))
+                    out_lines = len(preview.splitlines())
+                    if isinstance(ref, dict):
+                        ref_path = str(ref.get("path") or "")
+                        if isinstance(ref.get("size_bytes"), int):
+                            out_size = int(ref["size_bytes"])
+                        if isinstance(ref.get("line_count"), int):
+                            out_lines = int(ref["line_count"])
+
+                    matched: tuple[int, str] | None = None
+                    if cid and cid in open_calls_by_id:
+                        matched = open_calls_by_id.pop(cid)
+                        q = open_calls_by_name.get(tname)
+                        if q:
+                            for qi, item in enumerate(q):
+                                if item[0] == matched[0]:
+                                    q.pop(qi)
+                                    break
+                    elif open_calls_by_name.get(tname):
+                        matched = open_calls_by_name[tname].pop(0)
+
+                    if matched is not None:
+                        row_id, t_start = matched
+                        dur_ms = _duration_between_ms(t_start, ts_val)
+                        conn.execute(
+                            """
+                            UPDATE tool_calls
+                            SET ts_end = ?, duration_ms = ?, output_preview = ?,
+                                output_ref_path = ?, output_size_bytes = ?,
+                                output_line_count = ?, is_error = ?, is_recall_miss = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                ts_val,
+                                dur_ms,
+                                preview,
+                                ref_path,
+                                out_size,
+                                out_lines,
+                                is_err,
+                                miss,
+                                row_id,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO tool_calls (
+                                trace_id, turn_index, ts_start, ts_end, duration_ms,
+                                tool_name, tool_call_id, output_preview, output_ref_path,
+                                output_size_bytes, output_line_count, is_error,
+                                is_recall_miss, agent_name
+                            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                trace_id,
+                                t_idx,
+                                ts_val,
+                                ts_val,
+                                tname,
+                                cid,
+                                preview,
+                                ref_path,
+                                out_size,
+                                out_lines,
+                                is_err,
+                                miss,
+                                agent_name,
+                            ),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE turns
+                            SET tool_calls_count = tool_calls_count + 1
+                            WHERE trace_id = ? AND turn_index = ?
+                            """,
+                            (trace_id, t_idx),
+                        )
+
+                elif et == "PermissionDecision":
+                    t_idx = _ensure_turn(ts_val)
+                    conn.execute(
+                        """
+                        INSERT INTO permission_decisions (
+                            trace_id, turn_index, ts, tool_name, tool_call_id,
+                            args_json, risk_class, outcome, source, reason,
+                            decided_by, agent_name
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            ts_val,
+                            str(ev.get("tool_name") or ""),
+                            str(ev.get("tool_call_id") or ""),
+                            _parse_args_dict(ev.get("args") or {}),
+                            str(ev.get("risk_class") or ""),
+                            str(ev.get("outcome") or ""),
+                            str(ev.get("source") or ""),
+                            redact_secrets(str(ev.get("reason") or "")),
+                            str(ev.get("decided_by") or ""),
+                            str(ev.get("agent_name") or agent_name),
+                        ),
+                    )
+
+                elif et == "ContextCompacted":
+                    t_idx = _ensure_turn(ts_val)
+                    conn.execute(
+                        """
+                        INSERT INTO compactions (
+                            trace_id, turn_index, ts, before_messages, after_messages,
+                            tokens_before, tokens_after, decision_tokens,
+                            decision_source, summary_chars, still_over_budget, agent_name
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            ts_val,
+                            int(ev.get("before_messages") or 0),
+                            int(ev.get("after_messages") or 0),
+                            int(ev.get("tokens_before") or 0),
+                            int(ev.get("tokens_after") or 0),
+                            int(ev.get("decision_tokens") or 0),
+                            str(ev.get("decision_source") or ""),
+                            int(ev.get("summary_chars") or 0),
+                            1 if bool(ev.get("still_over_budget")) else 0,
+                            str(ev.get("agent_name") or agent_name),
+                        ),
+                    )
+
+                elif et == "VerifyFinished":
+                    t_idx = _ensure_turn(ts_val)
+                    raw_exit = ev.get("exit_code")
+                    exit_code = int(raw_exit) if isinstance(raw_exit, int) else None
+                    conn.execute(
+                        """
+                        INSERT INTO verify_runs (
+                            trace_id, turn_index, ts, command, status, exit_code,
+                            duration_ms, attempt, output_preview
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            ts_val,
+                            redact_secrets(str(ev.get("command") or "")),
+                            str(ev.get("status") or ""),
+                            exit_code,
+                            int(ev.get("duration_ms") or 0),
+                            int(ev.get("attempt") or 1),
+                            redact_secrets(str(ev.get("output_preview") or "")),
+                        ),
+                    )
+
+                elif et == "RepeatedCall":
+                    t_idx = _ensure_turn(ts_val)
+                    conn.execute(
+                        """
+                        INSERT INTO repeated_calls (
+                            trace_id, turn_index, ts, tool_name, args_preview,
+                            count, action, agent_name
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            ts_val,
+                            str(ev.get("tool_name") or ""),
+                            redact_secrets(str(ev.get("args_preview") or "")),
+                            int(ev.get("count") or 0),
+                            str(ev.get("action") or ""),
+                            str(ev.get("agent_name") or agent_name),
+                        ),
+                    )
+
+                elif et == "AssistantReply":
+                    t_idx = _ensure_turn(ts_val)
+                    ev_model = str(ev.get("model_spec") or "").strip()
+                    active_model = ev_model or model_spec
+                    if ev_model:
+                        model_spec = ev_model
+                    in_t = int(ev.get("input_tokens") or 0)
+                    out_t = int(ev.get("output_tokens") or 0)
+                    cache_t = int(ev.get("cache_read_tokens") or 0)
+                    reqs = int(ev.get("requests") or 0)
+                    dur_ms = int(ev.get("duration_ms") or 0)
+                    v_status = str(ev.get("verify_status") or "")
+                    cost = (
+                        estimate_cost_usd(active_model, in_t, out_t, cache_t)
+                        if active_model
+                        else None
+                    )
+                    conn.execute(
+                        """
+                        UPDATE turns
+                        SET ts_end = ?, model_spec = ?, status = 'ok',
+                            verify_status = ?, input_tokens = ?, output_tokens = ?,
+                            cache_read_tokens = ?, requests = ?, duration_ms = ?,
+                            cost_usd = ?
+                        WHERE trace_id = ? AND turn_index = ?
+                        """,
+                        (
+                            ts_val,
+                            active_model,
+                            v_status,
+                            in_t,
+                            out_t,
+                            cache_t,
+                            reqs,
+                            dur_ms,
+                            cost,
+                            trace_id,
+                            t_idx,
+                        ),
+                    )
+
+                elif et == "RunError":
+                    t_idx = _ensure_turn(ts_val)
+                    msg = redact_secrets(str(ev.get("message") or ""))
+                    raw_kind = str(ev.get("kind") or "").strip()
+                    norm_kind = _classify_run_error_kind(msg, raw_kind)
+                    in_t = int(ev.get("input_tokens") or 0)
+                    out_t = int(ev.get("output_tokens") or 0)
+                    cache_t = int(ev.get("cache_read_tokens") or 0)
+                    reqs = int(ev.get("requests") or 0)
+                    dur_ms = int(ev.get("duration_ms") or 0)
+                    conn.execute(
+                        """
+                        INSERT INTO errors (
+                            trace_id, turn_index, ts, kind, message,
+                            input_tokens, output_tokens, cache_read_tokens,
+                            requests, duration_ms
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            ts_val,
+                            norm_kind,
+                            msg,
+                            in_t,
+                            out_t,
+                            cache_t,
+                            reqs,
+                            dur_ms,
+                        ),
+                    )
+                    cost = (
+                        estimate_cost_usd(model_spec, in_t, out_t, cache_t)
+                        if model_spec and (in_t or out_t)
+                        else None
+                    )
+                    conn.execute(
+                        """
+                        UPDATE turns
+                        SET ts_end = ?, status = 'error',
+                            input_tokens = CASE WHEN ? > 0 THEN ? ELSE input_tokens END,
+                            output_tokens = CASE WHEN ? > 0 THEN ? ELSE output_tokens END,
+                            cache_read_tokens = CASE WHEN ? > 0 THEN ? ELSE cache_read_tokens END,
+                            requests = CASE WHEN ? > 0 THEN ? ELSE requests END,
+                            duration_ms = CASE WHEN ? > 0 THEN ? ELSE duration_ms END,
+                            cost_usd = COALESCE(?, cost_usd)
+                        WHERE trace_id = ? AND turn_index = ?
+                        """,
+                        (
+                            ts_val,
+                            in_t,
+                            in_t,
+                            out_t,
+                            out_t,
+                            cache_t,
+                            cache_t,
+                            reqs,
+                            reqs,
+                            dur_ms,
+                            dur_ms,
+                            cost,
+                            trace_id,
+                            t_idx,
+                        ),
+                    )
+
+            now_iso = _utc_now()
+            conn.execute(
+                """
+                UPDATE traces
+                SET rel_path = ?, surface = ?, session_id = ?,
+                    agent_name = ?, model_spec = ?,
+                    started_at = ?, ended_at = ?,
+                    file_size = ?, file_mtime = ?, byte_offset = ?,
+                    first_line_sha256 = ?, line_count = ?, broken_lines = ?,
+                    indexed_at = ?
+                WHERE trace_id = ?
+                """,
+                (
+                    rel_path,
+                    surface,
+                    session_id,
+                    agent_name,
+                    model_spec,
+                    started_at,
+                    ended_at,
+                    file_size,
+                    file_mtime,
+                    local_new_offset,
+                    first_line_sha,
+                    line_count,
+                    broken_lines,
+                    now_iso,
+                    trace_id,
+                ),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_updated_at', ?)",
+                (now_iso,),
+            )
+            conn.execute("COMMIT")
+            return True, local_reindexed, lines_added, broken_added
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    return _run_with_lock_retry(_apply)
+
+
+def _discover_trace_files(roots: list[Path]) -> list[tuple[Path, Path]]:
+    """Return `(resolved_file, resolved_root)` pairs for all non-symlink `.jsonl` files."""
+    seen: set[Path] = set()
+    found: list[tuple[Path, Path]] = []
+    for raw_root in roots:
+        root = raw_root.expanduser().resolve()
+        if not root.is_dir() or root.is_symlink():
+            continue
+        for p in sorted(root.rglob("*.jsonl")):
+            if p.is_symlink():
+                continue
+            try:
+                resolved = p.resolve()
+                resolved.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if not resolved.is_file() or resolved in seen:
+                continue
+            seen.add(resolved)
+            found.append((resolved, root))
+    return found
+
+
+def index_trace_file(
+    trace_path: Path,
+    *,
+    db_path: Path | None = None,
+    traces_root: Path | None = None,
+) -> IndexStats:
+    """Incrementally index a single trace file into the telemetry SQLite database."""
+    target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
+    conn, rebuilt = _open_write_conn(target_db)
+    try:
+        was_idx, was_reidx, lines, broken = _index_single_file_conn(
+            conn, trace_path, source_root=traces_root
+        )
+        _restrict_file_mode(target_db)
+        return IndexStats(
+            db_path=target_db,
+            files_scanned=1,
+            files_indexed=1 if was_idx else 0,
+            files_skipped=0 if was_idx else 1,
+            files_reindexed=1 if was_reidx else 0,
+            files_deleted=0,
+            lines_indexed=lines,
+            broken_lines=broken,
+            schema_rebuilt=rebuilt,
+        )
+    finally:
+        conn.close()
+
+
+def index_trace_file_safe(
+    trace_path: Path | None,
+    *,
+    db_path: Path | None = None,
+    traces_root: Path | None = None,
+) -> None:
+    """Non-fatal wrapper for turn-end automatic indexing; logs errors and never raises."""
+    if trace_path is None:
+        return
+    try:
+        index_trace_file(trace_path, db_path=db_path, traces_root=traces_root)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Telemetry indexing skipped for %s: %s", trace_path, exc)
+
+
+def refresh_index(
+    *,
+    db_path: Path | None = None,
+    traces_dir: Path | None = None,
+    extra_paths: list[Path] | None = None,
+    force_rebuild: bool = False,
+) -> IndexStats:
+    """Incrementally refresh the telemetry DB across traces_dir (and optional extra_paths).
+
+    Prunes rows for deleted trace files under the scanned roots.
+    """
+    target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
+    roots: list[Path] = []
+    primary = (traces_dir or default_traces_dir()).expanduser().resolve()
+    roots.append(primary)
+    for ep in extra_paths or []:
+        ep_resolved = ep.expanduser().resolve()
+        if ep_resolved not in roots:
+            roots.append(ep_resolved)
+
+    conn, rebuilt = _open_write_conn(target_db)
+    try:
+        root_strs = {str(r) for r in roots}
+        files_deleted = 0
+
+        if force_rebuild:
+
+            def _wipe() -> None:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute("DELETE FROM traces")
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_updated_at', ?)",
+                        (_utc_now(),),
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+
+            _run_with_lock_retry(_wipe)
+        else:
+            # Prune deleted files under the scanned roots
+            existing_rows = conn.execute(
+                "SELECT trace_id, file_path, source_root FROM traces"
+            ).fetchall()
+            to_delete: list[int] = []
+            for row in existing_rows:
+                fpath = Path(str(row["file_path"]))
+                sroot = str(row["source_root"])
+                if sroot in root_strs and not fpath.is_file():
+                    to_delete.append(int(row["trace_id"]))
+            if to_delete:
+
+                def _prune() -> None:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        conn.executemany(
+                            "DELETE FROM traces WHERE trace_id = ?",
+                            [(tid,) for tid in to_delete],
+                        )
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_updated_at', ?)",
+                            (_utc_now(),),
+                        )
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        conn.execute("ROLLBACK")
+                        raise
+
+                _run_with_lock_retry(_prune)
+                files_deleted = len(to_delete)
+
+        discovered = _discover_trace_files(roots)
+        files_indexed = 0
+        files_skipped = 0
+        files_reindexed = 0
+        lines_indexed = 0
+        broken_lines = 0
+
+        for fpath, root in discovered:
+            was_idx, was_reidx, lines, broken = _index_single_file_conn(
+                conn, fpath, source_root=root, force_rebuild=force_rebuild
+            )
+            if was_idx:
+                files_indexed += 1
+            else:
+                files_skipped += 1
+            if was_reidx:
+                files_reindexed += 1
+            lines_indexed += lines
+            broken_lines += broken
+
+        _restrict_file_mode(target_db)
+        return IndexStats(
+            db_path=target_db,
+            files_scanned=len(discovered),
+            files_indexed=files_indexed,
+            files_skipped=files_skipped,
+            files_reindexed=files_reindexed,
+            files_deleted=files_deleted,
+            lines_indexed=lines_indexed,
+            broken_lines=broken_lines,
+            schema_rebuilt=rebuilt,
+        )
+    finally:
+        conn.close()
+
+
+def rebuild_index(
+    *,
+    db_path: Path | None = None,
+    traces_dir: Path | None = None,
+    extra_paths: list[Path] | None = None,
+) -> IndexStats:
+    """Drop all indexed rows and re-index every trace file from scratch."""
+    return refresh_index(
+        db_path=db_path,
+        traces_dir=traces_dir,
+        extra_paths=extra_paths,
+        force_rebuild=True,
+    )
+
+
+def get_telemetry_status(db_path: Path | None = None) -> TelemetryStatus:
+    """Return index path, size, last update timestamp, and trace/turn/tool counts."""
+    target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
+    if not target_db.is_file():
+        return TelemetryStatus(
+            db_path=target_db,
+            exists=False,
+            size_bytes=0,
+            last_updated_at="",
+            trace_count=0,
+            turn_count=0,
+            tool_call_count=0,
+            broken_lines=0,
+        )
+    size_bytes = target_db.stat().st_size
+    try:
+        conn = sqlite3.connect(
+            f"file:{quote(str(target_db))}?mode=ro",
+            uri=True,
+            timeout=5.0,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            meta_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'last_updated_at'"
+            ).fetchone()
+            last_updated = str(meta_row["value"]) if meta_row is not None else ""
+            tr_row = conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(broken_lines), 0) AS broken FROM traces"
+            ).fetchone()
+            tu_row = conn.execute("SELECT COUNT(*) AS cnt FROM turns").fetchone()
+            tc_row = conn.execute("SELECT COUNT(*) AS cnt FROM tool_calls").fetchone()
+            return TelemetryStatus(
+                db_path=target_db,
+                exists=True,
+                size_bytes=size_bytes,
+                last_updated_at=last_updated,
+                trace_count=int(tr_row["cnt"]) if tr_row else 0,
+                turn_count=int(tu_row["cnt"]) if tu_row else 0,
+                tool_call_count=int(tc_row["cnt"]) if tc_row else 0,
+                broken_lines=int(tr_row["broken"]) if tr_row else 0,
+            )
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return TelemetryStatus(
+            db_path=target_db,
+            exists=True,
+            size_bytes=size_bytes,
+            last_updated_at="",
+            trace_count=0,
+            turn_count=0,
+            tool_call_count=0,
+            broken_lines=0,
+        )

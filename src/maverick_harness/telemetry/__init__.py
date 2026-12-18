@@ -1,0 +1,61 @@
+"""Local telemetry SQLite index, reports, and read-only SQL query engine (M32 Phase 1)."""
+
+from maverick_harness.telemetry.query import (
+    DEFAULT_QUERY_TIMEOUT_SECONDS,
+    MAX_QUERY_ROWS,
+    QueryResult,
+    QueryTimeoutError,
+    UnsafeQueryError,
+    describe_schema,
+    run_readonly_query,
+)
+from maverick_harness.telemetry.reports import (
+    REPORT_NAMES,
+    ReportFilters,
+    generate_report,
+    parse_since,
+    validate_filters,
+)
+from maverick_harness.telemetry.store import (
+    SCHEMA_VERSION,
+    VALID_TELEMETRY_SURFACES,
+    IndexStats,
+    TelemetryStatus,
+    default_telemetry_db_path,
+    extract_shell_command,
+    extract_shell_command_key,
+    get_telemetry_status,
+    index_trace_file,
+    index_trace_file_safe,
+    infer_surface_and_session,
+    rebuild_index,
+    refresh_index,
+)
+
+__all__ = [
+    "DEFAULT_QUERY_TIMEOUT_SECONDS",
+    "MAX_QUERY_ROWS",
+    "REPORT_NAMES",
+    "SCHEMA_VERSION",
+    "VALID_TELEMETRY_SURFACES",
+    "IndexStats",
+    "QueryResult",
+    "QueryTimeoutError",
+    "ReportFilters",
+    "TelemetryStatus",
+    "UnsafeQueryError",
+    "default_telemetry_db_path",
+    "describe_schema",
+    "extract_shell_command",
+    "extract_shell_command_key",
+    "generate_report",
+    "get_telemetry_status",
+    "index_trace_file",
+    "index_trace_file_safe",
+    "infer_surface_and_session",
+    "parse_since",
+    "rebuild_index",
+    "refresh_index",
+    "run_readonly_query",
+    "validate_filters",
+]

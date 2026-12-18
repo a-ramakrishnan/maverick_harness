@@ -39,6 +39,7 @@ from maverick_harness.permissions.policy import (
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.telemetry.store import index_trace_file_safe
 from maverick_harness.tools.todo import (
     TodoItem,
     TodoTimelineEntry,
@@ -193,6 +194,7 @@ class SwarmRunner:
         workspace_root: Path | None = None,
         traces_dir: Path | None = None,
         outputs_dir: Path | None = None,
+        telemetry_db_path: Path | None = None,
         agent_factory: AgentFactory | None = None,
         mcp_config_path: Path | None = None,
         mcp_enabled: bool = True,
@@ -217,6 +219,11 @@ class SwarmRunner:
         self.traces_dir = traces_dir
         self.outputs_dir = (
             outputs_dir.expanduser().resolve() if outputs_dir is not None else None
+        )
+        self.telemetry_db_path = (
+            telemetry_db_path.expanduser().resolve()
+            if telemetry_db_path is not None
+            else None
         )
         self.mcp_config_path = mcp_config_path
         self.mcp_enabled = mcp_enabled
@@ -418,6 +425,9 @@ class SwarmRunner:
                 effective_verify = (
                     task.verify if task.verify is not None else self.verify_command
                 )
+                is_eval_trace = bool(
+                    trace_file is not None and "evals" in trace_file.parts
+                )
                 runner = HarnessRunner(
                     agent,
                     max_context_tokens=task.max_context_tokens,
@@ -426,6 +436,8 @@ class SwarmRunner:
                     verify_enabled=effective_verify is not None,
                     verify_command=effective_verify,
                     verify_source="eval" if effective_verify is not None else "project",
+                    surface="eval" if is_eval_trace else "cli",
+                    session_id=task.id,
                 )
 
                 reply: AssistantReply | None = None
@@ -608,6 +620,12 @@ class SwarmRunner:
                     trace_path=str(trace_file) if trace_file else None,
                 )
             finally:
+                if tracer is not None:
+                    await asyncio.to_thread(
+                        index_trace_file_safe,
+                        tracer.path,
+                        db_path=self.telemetry_db_path,
+                    )
                 if mcp_session is not None:
                     await mcp_session.aclose()
                 if agent is not None:

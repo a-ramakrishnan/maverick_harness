@@ -257,6 +257,8 @@ class HarnessRunner:
         verify_approvals_path: Path | None = None,
         verify_source: str = "flag",
         is_subagent: bool = False,
+        surface: str = "",
+        session_id: str = "",
     ) -> None:
         self._agent = agent
         self._lock = asyncio.Lock()
@@ -268,6 +270,8 @@ class HarnessRunner:
         self.verify_approvals_path = verify_approvals_path
         self._verify_source = "eval" if verify_source == "eval" else "flag"
         self.is_subagent = is_subagent
+        self.surface = surface
+        self.session_id = session_id
         self.last_verify_status: str = ""
         if context_window is not None:
             self._agent.context_window = context_window
@@ -487,6 +491,8 @@ class HarnessRunner:
                 prompt=user_prompt,
                 agent_name=self.agent.agent_name,
                 model_spec=self.agent.model_spec,
+                surface=self.surface,
+                session_id=self.session_id,
             )
 
             new_pins = extract_pins_from_text(user_prompt)

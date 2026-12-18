@@ -99,6 +99,7 @@ from maverick_harness.store.tui_sessions import (
     load_session_history,
     restore_history_onto_agent,
 )
+from maverick_harness.telemetry.store import index_trace_file_safe
 from maverick_harness.tools.files import _is_secret_path, validate_workspace_root
 from maverick_harness.tools.todo import format_todo_list
 
@@ -378,6 +379,7 @@ class MelAcpAgent:
         mcp_client_overrides: Mapping[str, Any] | None = None,
         traces_dir: Path | None = None,
         outputs_dir: Path | None = None,
+        telemetry_db_path: Path | None = None,
         trace_sessions: bool = True,
         verify_command: str | None = None,
     ) -> None:
@@ -398,6 +400,11 @@ class MelAcpAgent:
             outputs_dir.expanduser().resolve()
             if outputs_dir is not None
             else default_outputs_dir().resolve()
+        )
+        self._telemetry_db_path = (
+            telemetry_db_path.expanduser().resolve()
+            if telemetry_db_path is not None
+            else None
         )
         self._trace_sessions = trace_sessions
         self._verify_command = verify_command
@@ -744,6 +751,8 @@ class MelAcpAgent:
             context_window=self._context_window,
             stream_text=True,
             verify_command=self._verify_command,
+            surface="zed",
+            session_id=session_id,
         )
         tracer = resolve_session_tracer(
             "zed",
@@ -1492,6 +1501,13 @@ class MelAcpAgent:
             return s.PromptResponse(stop_reason=stop_reason, usage=usage)
         finally:
             await self._persist_session(sess)
+            if sess.tracer is not None:
+                await asyncio.to_thread(
+                    index_trace_file_safe,
+                    sess.tracer.path,
+                    db_path=self._telemetry_db_path,
+                    traces_root=self._traces_root,
+                )
 
     async def _maybe_handle_slash_command(
         self, sess: _AcpSession, prompt_text: str

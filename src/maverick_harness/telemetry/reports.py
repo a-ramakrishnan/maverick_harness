@@ -1,0 +1,1002 @@
+"""Telemetry report queries over ~/.maverick/telemetry.db (M32 Phase 1)."""
+
+from __future__ import annotations
+
+import math
+import re
+import sqlite3
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from maverick_harness.telemetry.store import (
+    VALID_TELEMETRY_SURFACES,
+    default_telemetry_db_path,
+    get_telemetry_status,
+)
+
+REPORT_NAMES: tuple[str, ...] = (
+    "overview",
+    "tools",
+    "shell",
+    "approvals",
+    "failures",
+    "cost",
+)
+
+_DURATION_RE = re.compile(r"^(\d+)([dh])$", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LOCAL_MODEL_PREFIXES = ("ollama:", "lmstudio:")
+
+
+@dataclass(frozen=True)
+class ReportFilters:
+    """Validated filters shared across all telemetry reports."""
+
+    since: str = "30d"
+    since_iso: str | None = None
+    surface: str | None = None
+    model: str | None = None
+    include_evals: bool = False
+
+
+def parse_since(since: str | None, *, now: datetime | None = None) -> str | None:
+    """Validate and convert `--since` (`30d`, `24h`, `YYYY-MM-DD`, ISO timestamp, or `all`).
+
+    Returns an ISO-8601 UTC cutoff string, or `None` when `since == 'all'`.
+    Raises `ValueError` on invalid ranges/formats (surfaced as HTTP 422 in Web API).
+    """
+    raw = (since if since is not None else "30d").strip()
+    if not raw:
+        raise ValueError("Invalid 'since' range: value cannot be empty.")
+    lower = raw.lower()
+    if lower == "all":
+        return None
+
+    ref_now = now if now is not None else datetime.now(UTC)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+
+    m = _DURATION_RE.match(lower)
+    if m:
+        amount = int(m.group(1))
+        unit = m.group(2)
+        if amount <= 0 or amount > 36500:
+            raise ValueError(
+                f"Invalid 'since' range '{raw}': duration must be between 1 and 36500."
+            )
+        delta = timedelta(days=amount) if unit == "d" else timedelta(hours=amount)
+        return (ref_now - delta).isoformat()
+
+    if _ISO_DATE_RE.match(raw):
+        try:
+            dt = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=UTC)
+        except ValueError as exc:
+            raise ValueError(f"Invalid 'since' date '{raw}'.") from exc
+        if dt > ref_now + timedelta(days=1):
+            raise ValueError(f"Invalid 'since' date '{raw}': date is in the future.")
+        return dt.isoformat()
+
+    try:
+        iso_raw = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(iso_raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        if dt > ref_now + timedelta(days=1):
+            raise ValueError(
+                f"Invalid 'since' timestamp '{raw}': timestamp is in the future."
+            )
+        return dt.astimezone(UTC).isoformat()
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid 'since' range '{raw}'. Use e.g. '7d', '30d', '24h', 'YYYY-MM-DD', or 'all'."
+        ) from exc
+
+
+def validate_filters(
+    *,
+    since: str = "30d",
+    surface: str | None = None,
+    model: str | None = None,
+    include_evals: bool = False,
+    now: datetime | None = None,
+) -> ReportFilters:
+    """Validate report filters, raising ValueError on bad ranges or surfaces."""
+    since_iso = parse_since(since, now=now)
+    norm_surface: str | None = None
+    if surface is not None and surface.strip():
+        s = surface.strip().lower()
+        if s == "all":
+            norm_surface = None
+        elif s in VALID_TELEMETRY_SURFACES:
+            norm_surface = s
+        else:
+            valid = ", ".join((*VALID_TELEMETRY_SURFACES, "all"))
+            raise ValueError(f"Invalid surface '{surface}'. Must be one of: {valid}.")
+    norm_model = model.strip() if model and model.strip() else None
+    effective_include_evals = include_evals or (norm_surface == "eval")
+    return ReportFilters(
+        since=since.strip() if since else "30d",
+        since_iso=since_iso,
+        surface=norm_surface,
+        model=norm_model,
+        include_evals=effective_include_evals,
+    )
+
+
+def _open_ro_conn(db_path: Path) -> sqlite3.Connection:
+    resolved = db_path.expanduser().resolve()
+    uri = f"file:{quote(str(resolved))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _percentile(sorted_vals: list[int], pct: float) -> int | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return int(sorted_vals[0])
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
+    if lo == hi:
+        return int(sorted_vals[lo])
+    frac = rank - lo
+    return round(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]))
+
+
+def _is_local_model(model_spec: str) -> bool:
+    return (model_spec or "").strip().lower().startswith(_LOCAL_MODEL_PREFIXES)
+
+
+def _trace_where(
+    filters: ReportFilters,
+    *,
+    trace_alias: str = "tr",
+    ts_expr: str | None = None,
+    model_expr: str | None = None,
+    surface_expr: str | None = None,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = ["1 = 1"]
+    params: list[Any] = []
+    s_col = surface_expr or f"{trace_alias}.surface"
+    m_col = model_expr or f"{trace_alias}.model_spec"
+    t_col = (
+        ts_expr
+        or f"COALESCE(NULLIF({trace_alias}.started_at, ''), {trace_alias}.indexed_at)"
+    )
+
+    if not filters.include_evals:
+        clauses.append(f"{s_col} != 'eval'")
+    if filters.surface is not None:
+        clauses.append(f"{s_col} = ?")
+        params.append(filters.surface)
+    if filters.model is not None:
+        clauses.append(f"LOWER({m_col}) LIKE ?")
+        params.append(f"%{filters.model.lower()}%")
+    if filters.since_iso is not None:
+        clauses.append(f"{t_col} >= ?")
+        params.append(filters.since_iso)
+    return " AND ".join(clauses), params
+
+
+def _report_meta(db_path: Path, filters: ReportFilters) -> dict[str, Any]:
+    st = get_telemetry_status(db_path)
+    return {
+        "since": filters.since,
+        "surface": filters.surface,
+        "model": filters.model,
+        "include_evals": filters.include_evals,
+        "db_path": str(st.db_path),
+        "last_updated_at": st.last_updated_at,
+        "indexed_traces": st.trace_count,
+        "indexed_turns": st.turn_count,
+        "broken_lines": st.broken_lines,
+    }
+
+
+def _build_overview(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, Any]:
+    tr_where, tr_params = _trace_where(filters)
+    tu_where, tu_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+        model_expr="COALESCE(NULLIF(tu.model_spec, ''), tr.model_spec)",
+        surface_expr="tu.surface",
+    )
+    tc_where, tc_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(tc.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    er_where, er_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(e.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    cp_where, cp_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(c.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    vr_where, vr_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(v.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    rc_where, rc_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(r.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+
+    tr_row = conn.execute(
+        f"""
+        SELECT COUNT(*) AS traces,
+               COUNT(DISTINCT tr.session_id) AS sessions,
+               COALESCE(SUM(tr.broken_lines), 0) AS broken_lines
+        FROM traces tr
+        WHERE {tr_where}
+        """,
+        tr_params,
+    ).fetchone()
+    tu_row = conn.execute(
+        f"""
+        SELECT COUNT(*) AS turns,
+               COALESCE(SUM(tu.input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(tu.cache_read_tokens), 0) AS cache_read_tokens,
+               COALESCE(SUM(tu.output_tokens), 0) AS output_tokens,
+               SUM(tu.cost_usd) AS cost_usd
+        FROM turns tu
+        JOIN traces tr ON tr.trace_id = tu.trace_id
+        WHERE {tu_where}
+        """,
+        tu_params,
+    ).fetchone()
+    tc_cnt = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM tool_calls tc JOIN traces tr ON tr.trace_id = tc.trace_id WHERE {tc_where}",
+            tc_params,
+        ).fetchone()[0]
+    )
+    er_cnt = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM errors e JOIN traces tr ON tr.trace_id = e.trace_id WHERE {er_where}",
+            er_params,
+        ).fetchone()[0]
+    )
+    cp_cnt = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM compactions c JOIN traces tr ON tr.trace_id = c.trace_id WHERE {cp_where}",
+            cp_params,
+        ).fetchone()[0]
+    )
+    vr_cnt = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM verify_runs v JOIN traces tr ON tr.trace_id = v.trace_id WHERE {vr_where}",
+            vr_params,
+        ).fetchone()[0]
+    )
+    rc_cnt = int(
+        conn.execute(
+            f"SELECT COUNT(*) FROM repeated_calls r JOIN traces tr ON tr.trace_id = r.trace_id WHERE {rc_where}",
+            rc_params,
+        ).fetchone()[0]
+    )
+
+    # Aggregate daily breakdown
+    days: dict[str, dict[str, Any]] = {}
+
+    def _day_bucket(day: str) -> dict[str, Any]:
+        if day not in days:
+            days[day] = {
+                "day": day,
+                "runs": 0,
+                "turns": 0,
+                "tool_calls": 0,
+                "errors": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": None,
+            }
+        return days[day]
+
+    for row in conn.execute(
+        f"""
+        SELECT substr(COALESCE(NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
+               COUNT(*) AS runs
+        FROM traces tr
+        WHERE {tr_where}
+        GROUP BY day
+        """,
+        tr_params,
+    ).fetchall():
+        d = str(row["day"] or "unknown")
+        _day_bucket(d)["runs"] = int(row["runs"])
+
+    for row in conn.execute(
+        f"""
+        SELECT substr(COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
+               COUNT(*) AS turns,
+               COALESCE(SUM(tu.input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(tu.cache_read_tokens), 0) AS cache_read_tokens,
+               COALESCE(SUM(tu.output_tokens), 0) AS output_tokens,
+               SUM(tu.cost_usd) AS cost_usd
+        FROM turns tu
+        JOIN traces tr ON tr.trace_id = tu.trace_id
+        WHERE {tu_where}
+        GROUP BY day
+        """,
+        tu_params,
+    ).fetchall():
+        b = _day_bucket(str(row["day"] or "unknown"))
+        b["turns"] = int(row["turns"])
+        b["input_tokens"] = int(row["input_tokens"])
+        b["cache_read_tokens"] = int(row["cache_read_tokens"])
+        b["output_tokens"] = int(row["output_tokens"])
+        b["cost_usd"] = (
+            round(float(row["cost_usd"]), 6) if row["cost_usd"] is not None else None
+        )
+
+    for row in conn.execute(
+        f"""
+        SELECT substr(COALESCE(NULLIF(tc.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
+               COUNT(*) AS tool_calls
+        FROM tool_calls tc
+        JOIN traces tr ON tr.trace_id = tc.trace_id
+        WHERE {tc_where}
+        GROUP BY day
+        """,
+        tc_params,
+    ).fetchall():
+        _day_bucket(str(row["day"] or "unknown"))["tool_calls"] = int(row["tool_calls"])
+
+    for row in conn.execute(
+        f"""
+        SELECT substr(COALESCE(NULLIF(e.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
+               COUNT(*) AS errors
+        FROM errors e
+        JOIN traces tr ON tr.trace_id = e.trace_id
+        WHERE {er_where}
+        GROUP BY day
+        """,
+        er_params,
+    ).fetchall():
+        _day_bucket(str(row["day"] or "unknown"))["errors"] = int(row["errors"])
+
+    by_day = sorted(days.values(), key=lambda x: x["day"], reverse=True)
+
+    recent_traces = [
+        {
+            "rel_path": str(row["rel_path"]),
+            "surface": str(row["surface"]),
+            "session_id": str(row["session_id"]),
+            "agent_name": str(row["agent_name"]),
+            "model_spec": str(row["model_spec"]),
+            "started_at": str(row["started_at"]),
+            "turns": int(row["turns"]),
+            "tool_calls": int(row["tool_calls"]),
+            "errors": int(row["errors"]),
+        }
+        for row in conn.execute(
+            f"""
+            SELECT tr.rel_path, tr.surface, tr.session_id, tr.agent_name,
+                   tr.model_spec, tr.started_at,
+                   (SELECT COUNT(*) FROM turns t WHERE t.trace_id = tr.trace_id) AS turns,
+                   (SELECT COUNT(*) FROM tool_calls tc WHERE tc.trace_id = tr.trace_id) AS tool_calls,
+                   (SELECT COUNT(*) FROM errors e WHERE e.trace_id = tr.trace_id) AS errors
+            FROM traces tr
+            WHERE {tr_where}
+            ORDER BY COALESCE(NULLIF(tr.started_at, ''), tr.indexed_at) DESC
+            LIMIT 25
+            """,
+            tr_params,
+        ).fetchall()
+    ]
+
+    total_cost = (
+        round(float(tu_row["cost_usd"]), 6)
+        if tu_row and tu_row["cost_usd"] is not None
+        else None
+    )
+    return {
+        "summary": {
+            "runs": int(tr_row["traces"]) if tr_row else 0,
+            "sessions": int(tr_row["sessions"]) if tr_row else 0,
+            "turns": int(tu_row["turns"]) if tu_row else 0,
+            "tool_calls": tc_cnt,
+            "errors": er_cnt,
+            "compactions": cp_cnt,
+            "verify_runs": vr_cnt,
+            "repeated_calls": rc_cnt,
+            "input_tokens": int(tu_row["input_tokens"]) if tu_row else 0,
+            "cache_read_tokens": int(tu_row["cache_read_tokens"]) if tu_row else 0,
+            "output_tokens": int(tu_row["output_tokens"]) if tu_row else 0,
+            "cost_usd": total_cost,
+            "broken_lines": int(tr_row["broken_lines"]) if tr_row else 0,
+        },
+        "by_day": by_day,
+        "recent_traces": recent_traces,
+    }
+
+
+def _build_tools(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, Any]:
+    tc_where, tc_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(tc.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    rows = conn.execute(
+        f"""
+        SELECT tc.tool_name, tc.is_error, tc.duration_ms, tc.output_size_bytes,
+               tr.rel_path, tc.ts_start
+        FROM tool_calls tc
+        JOIN traces tr ON tr.trace_id = tc.trace_id
+        WHERE {tc_where}
+        ORDER BY tc.ts_start DESC
+        """,
+        tc_params,
+    ).fetchall()
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        name = str(row["tool_name"])
+        bucket = grouped.get(name)
+        if bucket is None:
+            bucket = {
+                "tool_name": name,
+                "calls": 0,
+                "errors": 0,
+                "durations": [],
+                "total_output_bytes": 0,
+                "sample_trace": str(row["rel_path"]),
+            }
+            grouped[name] = bucket
+        bucket["calls"] += 1
+        bucket["errors"] += int(row["is_error"] or 0)
+        bucket["total_output_bytes"] += int(row["output_size_bytes"] or 0)
+        if row["duration_ms"] is not None:
+            bucket["durations"].append(int(row["duration_ms"]))
+
+    tools_out: list[dict[str, Any]] = []
+    for b in grouped.values():
+        durs = sorted(b["durations"])
+        calls = int(b["calls"])
+        errs = int(b["errors"])
+        tools_out.append(
+            {
+                "tool_name": b["tool_name"],
+                "calls": calls,
+                "errors": errs,
+                "error_rate": round(errs / calls, 4) if calls > 0 else 0.0,
+                "p50_duration_ms": _percentile(durs, 50),
+                "p95_duration_ms": _percentile(durs, 95),
+                "total_output_bytes": int(b["total_output_bytes"]),
+                "sample_trace": b["sample_trace"],
+            }
+        )
+    tools_out.sort(key=lambda x: (-x["calls"], x["tool_name"]))
+    total_calls = sum(t["calls"] for t in tools_out)
+    total_errors = sum(t["errors"] for t in tools_out)
+    return {
+        "summary": {
+            "unique_tools": len(tools_out),
+            "total_calls": total_calls,
+            "total_errors": total_errors,
+            "error_rate": round(total_errors / total_calls, 4)
+            if total_calls > 0
+            else 0.0,
+        },
+        "tools": tools_out,
+    }
+
+
+def _build_shell(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, Any]:
+    tc_where, tc_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(tc.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    rows = conn.execute(
+        f"""
+        SELECT tc.shell_key, tc.shell_command, tc.is_error, tr.session_id,
+               tr.rel_path, tc.ts_start
+        FROM tool_calls tc
+        JOIN traces tr ON tr.trace_id = tc.trace_id
+        WHERE {tc_where}
+          AND tc.tool_name = 'run_bash'
+          AND tc.shell_key != ''
+        ORDER BY tc.ts_start DESC
+        """,
+        tc_params,
+    ).fetchall()
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = str(row["shell_key"])
+        bucket = grouped.get(key)
+        if bucket is None:
+            bucket = {
+                "command_key": key,
+                "uses": 0,
+                "sessions": set(),
+                "errors": 0,
+                "example_command": str(row["shell_command"]),
+                "sample_trace": str(row["rel_path"]),
+            }
+            grouped[key] = bucket
+        bucket["uses"] += 1
+        bucket["sessions"].add(str(row["session_id"]))
+        bucket["errors"] += int(row["is_error"] or 0)
+
+    commands_out: list[dict[str, Any]] = []
+    for b in grouped.values():
+        uses = int(b["uses"])
+        sess_count = len(b["sessions"])
+        candidate = uses >= 3 and sess_count >= 2
+        commands_out.append(
+            {
+                "command_key": b["command_key"],
+                "uses": uses,
+                "sessions": sess_count,
+                "errors": int(b["errors"]),
+                "tool_candidate": candidate,
+                "example_command": b["example_command"],
+                "sample_trace": b["sample_trace"],
+            }
+        )
+    commands_out.sort(
+        key=lambda x: (
+            not x["tool_candidate"],
+            -x["uses"],
+            -x["sessions"],
+            x["command_key"],
+        )
+    )
+    candidates_count = sum(1 for c in commands_out if c["tool_candidate"])
+    return {
+        "summary": {
+            "total_shell_calls": len(rows),
+            "unique_commands": len(commands_out),
+            "tool_candidates": candidates_count,
+        },
+        "commands": commands_out,
+    }
+
+
+def _build_approvals(
+    conn: sqlite3.Connection, filters: ReportFilters
+) -> dict[str, Any]:
+    pd_where, pd_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(pd.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    rows = conn.execute(
+        f"""
+        SELECT pd.tool_name, pd.risk_class, pd.outcome, pd.source, tr.rel_path, pd.ts
+        FROM permission_decisions pd
+        JOIN traces tr ON tr.trace_id = pd.trace_id
+        WHERE {pd_where}
+        ORDER BY pd.ts DESC
+        """,
+        pd_params,
+    ).fetchall()
+
+    totals = {
+        "total": 0,
+        "allowed_auto": 0,
+        "asked": 0,
+        "approved_once": 0,
+        "approved_session": 0,
+        "rejected": 0,
+        "denied_rule": 0,
+        "denied_unattended": 0,
+    }
+    by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    by_source: dict[str, dict[str, Any]] = {}
+
+    for row in rows:
+        tname = str(row["tool_name"])
+        rclass = str(row["risk_class"] or "unknown")
+        outcome = str(row["outcome"])
+        source = str(row["source"] or "unknown")
+        rel = str(row["rel_path"])
+
+        totals["total"] += 1
+        if outcome in totals:
+            totals[outcome] += 1
+        is_asked = outcome in {
+            "approved_once",
+            "approved_session",
+            "rejected",
+            "denied_unattended",
+        }
+        if is_asked:
+            totals["asked"] += 1
+
+        pair = (tname, rclass)
+        pb = by_pair.get(pair)
+        if pb is None:
+            pb = {
+                "tool_name": tname,
+                "risk_class": rclass,
+                "total": 0,
+                "allowed_auto": 0,
+                "asked": 0,
+                "approved": 0,
+                "rejected": 0,
+                "denied_rule": 0,
+                "denied_unattended": 0,
+                "sample_trace": rel,
+            }
+            by_pair[pair] = pb
+        pb["total"] += 1
+        if outcome == "allowed_auto":
+            pb["allowed_auto"] += 1
+        if is_asked:
+            pb["asked"] += 1
+        if outcome in {"approved_once", "approved_session"}:
+            pb["approved"] += 1
+        elif outcome == "rejected":
+            pb["rejected"] += 1
+        elif outcome == "denied_rule":
+            pb["denied_rule"] += 1
+        elif outcome == "denied_unattended":
+            pb["denied_unattended"] += 1
+
+        sb = by_source.get(source)
+        if sb is None:
+            sb = {"source": source, "count": 0, "denied_or_rejected": 0}
+            by_source[source] = sb
+        sb["count"] += 1
+        if outcome in {"rejected", "denied_rule", "denied_unattended"}:
+            sb["denied_or_rejected"] += 1
+
+    pair_list = sorted(
+        by_pair.values(),
+        key=lambda x: (
+            -(x["rejected"] + x["denied_rule"] + x["denied_unattended"]),
+            -x["asked"],
+            -x["total"],
+            x["tool_name"],
+        ),
+    )
+    source_list = sorted(by_source.values(), key=lambda x: (-x["count"], x["source"]))
+    return {
+        "summary": totals,
+        "by_tool_risk": pair_list,
+        "by_source": source_list,
+    }
+
+
+def _build_failures(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, Any]:
+    er_where, er_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(e.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    vr_where, vr_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(v.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    tc_where, tc_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(tc.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+
+    err_rows = conn.execute(
+        f"""
+        SELECT e.kind, e.message, e.ts, tr.surface, tr.model_spec, tr.rel_path
+        FROM errors e
+        JOIN traces tr ON tr.trace_id = e.trace_id
+        WHERE {er_where}
+        ORDER BY e.ts DESC
+        """,
+        er_params,
+    ).fetchall()
+
+    kind_map: dict[str, dict[str, Any]] = {}
+    recent_errors: list[dict[str, Any]] = []
+    for row in err_rows:
+        k = str(row["kind"] or "runtime_error")
+        if k not in kind_map:
+            kind_map[k] = {
+                "kind": k,
+                "count": 0,
+                "sample_message": str(row["message"])[:160],
+                "sample_trace": str(row["rel_path"]),
+            }
+        kind_map[k]["count"] += 1
+        if len(recent_errors) < 25:
+            recent_errors.append(
+                {
+                    "ts": str(row["ts"]),
+                    "kind": k,
+                    "message": str(row["message"])[:200],
+                    "surface": str(row["surface"]),
+                    "model_spec": str(row["model_spec"]),
+                    "rel_path": str(row["rel_path"]),
+                }
+            )
+    error_kinds = sorted(kind_map.values(), key=lambda x: (-x["count"], x["kind"]))
+
+    vf_rows = conn.execute(
+        f"""
+        SELECT v.command, v.status, v.ts, tr.rel_path
+        FROM verify_runs v
+        JOIN traces tr ON tr.trace_id = v.trace_id
+        WHERE {vr_where}
+          AND v.status IN ('failed', 'timeout')
+        ORDER BY v.ts DESC
+        """,
+        vr_params,
+    ).fetchall()
+    vf_map: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in vf_rows:
+        pair = (str(row["command"]), str(row["status"]))
+        if pair not in vf_map:
+            vf_map[pair] = {
+                "command": pair[0],
+                "status": pair[1],
+                "count": 0,
+                "sample_trace": str(row["rel_path"]),
+            }
+        vf_map[pair]["count"] += 1
+    verify_failures = sorted(vf_map.values(), key=lambda x: (-x["count"], x["command"]))
+
+    miss_rows = conn.execute(
+        f"""
+        SELECT tr.rel_path, COUNT(*) AS misses
+        FROM tool_calls tc
+        JOIN traces tr ON tr.trace_id = tc.trace_id
+        WHERE {tc_where}
+          AND tc.is_recall_miss = 1
+        GROUP BY tr.rel_path
+        ORDER BY misses DESC, tr.rel_path ASC
+        """,
+        tc_params,
+    ).fetchall()
+    recall_miss_traces = [
+        {"rel_path": str(r["rel_path"]), "misses": int(r["misses"])} for r in miss_rows
+    ]
+    total_recall_misses = sum(r["misses"] for r in recall_miss_traces)
+
+    return {
+        "summary": {
+            "total_errors": len(err_rows),
+            "verify_failures": len(vf_rows),
+            "recall_misses": total_recall_misses,
+        },
+        "error_kinds": error_kinds,
+        "verify_failures": verify_failures,
+        "recall_miss_traces": recall_miss_traces,
+        "recent_errors": recent_errors,
+    }
+
+
+def _build_cost(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, Any]:
+    tu_where, tu_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+        model_expr="COALESCE(NULLIF(tu.model_spec, ''), tr.model_spec)",
+        surface_expr="tu.surface",
+    )
+    rows = conn.execute(
+        f"""
+        SELECT substr(COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
+               COALESCE(NULLIF(tu.model_spec, ''), NULLIF(tr.model_spec, ''), 'unknown') AS eff_model,
+               COUNT(*) AS turns,
+               COALESCE(SUM(tu.input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(tu.cache_read_tokens), 0) AS cache_read_tokens,
+               COALESCE(SUM(tu.output_tokens), 0) AS output_tokens,
+               SUM(tu.cost_usd) AS cost_usd,
+               COUNT(tu.cost_usd) AS priced_turns
+        FROM turns tu
+        JOIN traces tr ON tr.trace_id = tu.trace_id
+        WHERE {tu_where}
+        GROUP BY day, eff_model
+        ORDER BY day DESC, eff_model ASC
+        """,
+        tu_params,
+    ).fetchall()
+
+    by_model_day: list[dict[str, Any]] = []
+    by_model_map: dict[str, dict[str, Any]] = {}
+    total_in = 0
+    total_cache = 0
+    total_out = 0
+    total_cost: float | None = None
+    priced_turns = 0
+    unpriced_turns = 0
+
+    for row in rows:
+        day = str(row["day"] or "unknown")
+        model_spec = str(row["eff_model"])
+        turns = int(row["turns"])
+        in_t = int(row["input_tokens"])
+        cache_t = int(row["cache_read_tokens"])
+        out_t = int(row["output_tokens"])
+        is_local = _is_local_model(model_spec)
+        p_turns = int(row["priced_turns"] or 0)
+        cost = (
+            None
+            if (is_local or row["cost_usd"] is None or p_turns == 0)
+            else round(float(row["cost_usd"]), 6)
+        )
+
+        total_in += in_t
+        total_cache += cache_t
+        total_out += out_t
+        priced_turns += p_turns if not is_local else 0
+        unpriced_turns += turns - (p_turns if not is_local else 0)
+        if cost is not None:
+            total_cost = round((total_cost or 0.0) + cost, 6)
+
+        by_model_day.append(
+            {
+                "day": day,
+                "model_spec": model_spec,
+                "turns": turns,
+                "input_tokens": in_t,
+                "cache_read_tokens": cache_t,
+                "output_tokens": out_t,
+                "cost_usd": cost,
+                "is_local": is_local,
+            }
+        )
+
+        mb = by_model_map.get(model_spec)
+        if mb is None:
+            mb = {
+                "model_spec": model_spec,
+                "turns": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": None,
+                "is_local": is_local,
+            }
+            by_model_map[model_spec] = mb
+        mb["turns"] += turns
+        mb["input_tokens"] += in_t
+        mb["cache_read_tokens"] += cache_t
+        mb["output_tokens"] += out_t
+        if cost is not None:
+            mb["cost_usd"] = round((mb["cost_usd"] or 0.0) + cost, 6)
+
+    by_model = sorted(
+        by_model_map.values(),
+        key=lambda x: (
+            -(x["cost_usd"] or 0.0),
+            -(x["input_tokens"] + x["output_tokens"]),
+            x["model_spec"],
+        ),
+    )
+
+    return {
+        "summary": {
+            "input_tokens": total_in,
+            "cache_read_tokens": total_cache,
+            "output_tokens": total_out,
+            "cost_usd": total_cost,
+            "priced_turns": priced_turns,
+            "local_or_unpriced_turns": unpriced_turns,
+        },
+        "by_model_day": by_model_day,
+        "by_model": by_model,
+    }
+
+
+def generate_report(
+    report_name: str,
+    *,
+    db_path: Path | None = None,
+    since: str = "30d",
+    surface: str | None = None,
+    model: str | None = None,
+    include_evals: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate one of the 6 telemetry reports from the SQLite index."""
+    name = (report_name or "").strip().lower()
+    if name not in REPORT_NAMES:
+        raise KeyError(
+            f"Unknown telemetry report '{report_name}'. Valid reports: {', '.join(REPORT_NAMES)}."
+        )
+    filters = validate_filters(
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        now=now,
+    )
+    target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
+    meta = _report_meta(target_db, filters)
+    if not target_db.is_file():
+        empty_builders: dict[str, dict[str, Any]] = {
+            "overview": {
+                "summary": {
+                    "runs": 0,
+                    "sessions": 0,
+                    "turns": 0,
+                    "tool_calls": 0,
+                    "errors": 0,
+                    "compactions": 0,
+                    "verify_runs": 0,
+                    "repeated_calls": 0,
+                    "input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": None,
+                    "broken_lines": 0,
+                },
+                "by_day": [],
+                "recent_traces": [],
+            },
+            "tools": {
+                "summary": {
+                    "unique_tools": 0,
+                    "total_calls": 0,
+                    "total_errors": 0,
+                    "error_rate": 0.0,
+                },
+                "tools": [],
+            },
+            "shell": {
+                "summary": {
+                    "total_shell_calls": 0,
+                    "unique_commands": 0,
+                    "tool_candidates": 0,
+                },
+                "commands": [],
+            },
+            "approvals": {
+                "summary": {
+                    "total": 0,
+                    "allowed_auto": 0,
+                    "asked": 0,
+                    "approved_once": 0,
+                    "approved_session": 0,
+                    "rejected": 0,
+                    "denied_rule": 0,
+                    "denied_unattended": 0,
+                },
+                "by_tool_risk": [],
+                "by_source": [],
+            },
+            "failures": {
+                "summary": {
+                    "total_errors": 0,
+                    "verify_failures": 0,
+                    "recall_misses": 0,
+                },
+                "error_kinds": [],
+                "verify_failures": [],
+                "recall_miss_traces": [],
+                "recent_errors": [],
+            },
+            "cost": {
+                "summary": {
+                    "input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": None,
+                    "priced_turns": 0,
+                    "local_or_unpriced_turns": 0,
+                },
+                "by_model_day": [],
+                "by_model": [],
+            },
+        }
+        return {"report": name, "meta": meta, **empty_builders[name]}
+
+    conn = _open_ro_conn(target_db)
+    try:
+        builders = {
+            "overview": _build_overview,
+            "tools": _build_tools,
+            "shell": _build_shell,
+            "approvals": _build_approvals,
+            "failures": _build_failures,
+            "cost": _build_cost,
+        }
+        payload = builders[name](conn, filters)
+        return {"report": name, "meta": meta, **payload}
+    finally:
+        conn.close()

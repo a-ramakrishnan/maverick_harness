@@ -56,6 +56,8 @@ MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float, float]] = {
     "gpt-4o": (2.50, 1.25, 10.00),
     "gpt-4.1-mini": (0.40, 0.10, 1.60),
     "gpt-4.1": (2.00, 0.50, 8.00),
+    "claude-haiku-4-5": (1.00, 0.10, 5.00),
+    "claude-haiku-5-5": (1.00, 0.10, 5.00),
     "claude-sonnet-4": (3.00, 0.30, 15.00),
     "claude-sonnet-4.5": (3.00, 0.30, 15.00),
     "claude-sonnet-4-5": (3.00, 0.30, 15.00),

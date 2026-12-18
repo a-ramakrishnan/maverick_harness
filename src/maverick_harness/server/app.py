@@ -124,6 +124,16 @@ from maverick_harness.store.tui_sessions import (
     restore_history_onto_agent,
     safe_restore_mode,
 )
+from maverick_harness.telemetry.reports import (
+    REPORT_NAMES,
+    generate_report,
+    validate_filters,
+)
+from maverick_harness.telemetry.store import (
+    default_telemetry_db_path,
+    index_trace_file_safe,
+    refresh_index,
+)
 from maverick_harness.tools.files import validate_workspace_root
 from maverick_harness.tools.todo import format_todo_list
 from maverick_harness.vcs.checkpoints import (
@@ -564,6 +574,7 @@ def create_app(
     session_store: SessionStore | None = None,
     sessions_db_path: Path | None = None,
     tui_sessions_db_path: Path | None = None,
+    telemetry_db_path: Path | None = None,
     acquire_db_lock: bool = True,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
@@ -662,6 +673,12 @@ def create_app(
         else default_outputs_dir().resolve()
     )
     app.state.outputs_dir = resolved_outputs_dir
+    resolved_telemetry_db_path = (
+        telemetry_db_path.expanduser().resolve()
+        if telemetry_db_path is not None
+        else default_telemetry_db_path().resolve()
+    )
+    app.state.telemetry_db_path = resolved_telemetry_db_path
     if trace_sessions:
         try:
             prune_old_output_dirs(resolved_outputs_dir)
@@ -1048,6 +1065,8 @@ def create_app(
                 compaction_target_tokens=stored.compaction_target_tokens,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
+                surface="web",
+                session_id=stored.session_id,
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1354,6 +1373,8 @@ def create_app(
                 compaction_target_tokens=effective_target,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
+                surface="web",
+                session_id=session_id,
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1570,6 +1591,8 @@ def create_app(
                 compaction_target_tokens=effective_target,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
+                surface="web",
+                session_id=new_session_id,
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -2703,6 +2726,13 @@ def create_app(
                 if sess.turns > turns_before:
                     await _record_checkpoint(sess, sess.turns)
                 _persist_session(sess)
+                if sess.tracer is not None:
+                    await asyncio.to_thread(
+                        index_trace_file_safe,
+                        sess.tracer.path,
+                        db_path=resolved_telemetry_db_path,
+                        traces_root=traces_roots[0],
+                    )
             return turn_had_error
 
         async def _producer() -> None:
@@ -3063,6 +3093,52 @@ def create_app(
             "sha256": digest,
             "truncated": truncated,
         }
+
+    @app.get("/api/telemetry/reports/{report_name}")
+    async def get_telemetry_report(
+        report_name: str,
+        since: str = "30d",
+        surface: str | None = None,
+        model: str | None = None,
+        include_evals: bool = False,
+    ) -> dict[str, Any]:
+        norm_name = report_name.strip().lower()
+        if norm_name not in REPORT_NAMES:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"Unknown telemetry report '{report_name}'. "
+                    f"Valid reports: {', '.join(REPORT_NAMES)}."
+                ),
+            )
+        try:
+            validate_filters(
+                since=since,
+                surface=surface,
+                model=model,
+                include_evals=include_evals,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        try:
+            await asyncio.to_thread(
+                refresh_index,
+                db_path=resolved_telemetry_db_path,
+                traces_dir=traces_roots[0],
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warning] telemetry refresh failed: {exc}", file=sys.stderr)
+
+        return await asyncio.to_thread(
+            generate_report,
+            norm_name,
+            db_path=resolved_telemetry_db_path,
+            since=since,
+            surface=surface,
+            model=model,
+            include_evals=include_evals,
+        )
 
     ui_root = get_static_ui_dir(static_ui_dir)
     if ui_root is not None:
