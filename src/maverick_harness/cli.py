@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import webbrowser
+from contextlib import suppress
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Literal, cast
@@ -132,6 +133,12 @@ from maverick_harness.mcp.session import (
 )
 from maverick_harness.permissions.evaluators import format_policy_status
 from maverick_harness.permissions.policy import PermissionMode, build_policy
+from maverick_harness.permissions.provenance import (
+    ProvenanceCheckSetting,
+    ProvenanceStore,
+    ProvenanceTracker,
+    default_provenance_db_path,
+)
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -1219,7 +1226,7 @@ def _run_doctor(
         table.add_row(
             "Policy rules",
             "[dim]Default[/dim]",
-            "Built-in risk model & hard floors (no ~/.maverick/policy.toml or project rules)",
+            f"Built-in risk model & hard floors (provenance_check={policy_check.provenance_check}; no ~/.maverick/policy.toml or project rules)",
         )
     else:
         has_policy_err = bool(policy_check.warnings) or any(
@@ -1228,7 +1235,12 @@ def _run_doctor(
         table.add_row(
             "Policy rules",
             "[red]WARN[/red]" if has_policy_err else "[green]OK[/green]",
-            "\n".join(rich_escape(line) for line in policy_lines),
+            "\n".join(
+                [
+                    f"provenance_check={policy_check.provenance_check}",
+                    *(rich_escape(line) for line in policy_lines),
+                ]
+            ),
         )
 
     try:
@@ -1498,6 +1510,13 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help="How much to ask before acting. --auto-approve is the same as full_access.",
 )
 @click.option(
+    "--provenance-check",
+    "provenance_check",
+    type=click.Choice(["off", "default", "always"]),
+    default=None,
+    help="Ask before running files written or downloaded by the agent ('default': supervised/auto_edits; 'always': even full_access; 'off': disabled).",
+)
+@click.option(
     "--yes",
     "-y",
     is_flag=True,
@@ -1731,6 +1750,7 @@ def main(
     trace_summaries: bool,
     auto_approve: bool,
     permission_mode: str | None,
+    provenance_check: str | None,
     yes: bool,
     profile: str,
     prompt: str | None,
@@ -1895,6 +1915,7 @@ def main(
                 mcp_enabled=not no_mcp,
                 trace_sessions=not no_trace,
                 verify_command=verify_command,
+                provenance_check=cast(ProvenanceCheckSetting | None, provenance_check),
             )
         except DatabaseLockedError as e:
             click.echo(f"[error] {e}", err=True)
@@ -2204,10 +2225,25 @@ def main(
         _cleanup_resumed()
         click.echo(f"[error] {e}", err=True)
         sys.exit(1)
+    prov_tracker: ProvenanceTracker | None = None
+    if resumed_session is not None:
+        try:
+            prov_store = ProvenanceStore()
+            prov_store.prune_older_than()
+            prov_tracker = ProvenanceTracker(
+                surface="tui",
+                session_id=resumed_session.session_id,
+                workspace_root=cwd_resolved,
+                store=prov_store,
+            )
+        except Exception:  # noqa: BLE001
+            prov_tracker = None
     policy = build_policy(
         mode=resolved_permission_mode,
         container_mode=container_mode,
         workspace_root=cwd_resolved,
+        provenance_check=provenance_check,
+        provenance_tracker=prov_tracker,
     )
     for policy_warn in policy.warnings:
         click.echo(f"[warning] {policy_warn}", err=True)
@@ -2569,6 +2605,13 @@ def replay_cmd(
     default=None,
     help="Verify command to run after file-editing turns (overrides .maverick/verify.toml).",
 )
+@click.option(
+    "--provenance-check",
+    "provenance_check",
+    type=click.Choice(["off", "default", "always"]),
+    default=None,
+    help="Ask before running files written or downloaded by the agent (off | default | always).",
+)
 def acp_cmd(
     agent_name: str,
     model: str | None,
@@ -2581,6 +2624,7 @@ def acp_cmd(
     no_mcp: bool,
     no_trace: bool,
     verify_command: str | None,
+    provenance_check: str | None,
 ) -> None:
     """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
     import stat
@@ -2657,6 +2701,7 @@ def acp_cmd(
             mcp_enabled=not no_mcp,
             trace_sessions=not no_trace,
             verify_command=verify_command,
+            provenance_check=cast(ProvenanceCheckSetting | None, provenance_check),
         )
     )
 
@@ -2848,6 +2893,9 @@ def sessions_delete_cmd(session_ref: str) -> None:
             click.echo(f"[error] {e}", err=True)
             sys.exit(1)
         delete_session_outputs(session_outputs_dir("tui", target.session_id))
+        if default_provenance_db_path().exists():
+            with suppress(Exception):
+                ProvenanceStore().delete_session(target.session_id, surface="tui")
         click.echo(f"Deleted terminal session: {target.session_id}")
     finally:
         mgr.close()

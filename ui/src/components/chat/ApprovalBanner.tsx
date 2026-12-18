@@ -1,9 +1,16 @@
-import { ShieldAlert } from "lucide-react";
+import { FileDiff, ShieldAlert } from "lucide-react";
 
 import type { ApprovalDecision, HarnessEvent, PermissionMode, RiskClass } from "@/api/client";
 import { Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+
+function formatFileSize(bytes: number): string {
+  const safe = Math.max(0, bytes);
+  if (safe < 1024) return `${safe} B`;
+  if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KB`;
+  return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const BUILTIN_TOOL_NAMES = new Set([
   "read_file",
@@ -38,6 +45,7 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
   if (!source) return "";
   if (source === "hard_floor") return "hard floor";
   if (source === "hard_deny") return "hard deny";
+  if (source === "provenance") return "agent-written file";
   if (source === "mode") return mode ? `mode (${mode})` : "mode";
   if (source === "read") return "read-only";
   if (source === "allowed_tools") return "allowed for session";
@@ -58,15 +66,19 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
 export function ApprovalBanner({
   approval,
   onDecide,
+  onViewDiff,
   allowSession = true,
   permissionMode,
 }: {
   approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
   onDecide: (decision: ApprovalDecision) => void;
+  onViewDiff?: ((filePath: string) => void) | undefined;
   allowSession?: boolean;
   permissionMode?: PermissionMode | undefined;
 }) {
-  const isOnceOnly = Boolean(approval.once_only || approval.hard_floor);
+  const provenanceFiles = approval.provenance ?? [];
+  const isProvenance = approval.policy_source === "provenance" || provenanceFiles.length > 0;
+  const isOnceOnly = Boolean(approval.once_only || approval.hard_floor || isProvenance);
   const isEditTool = approval.tool_name === "write_file" || approval.tool_name === "edit_file";
   const isPerToolAllow =
     approval.tool_name === "web_fetch" ||
@@ -77,6 +89,10 @@ export function ApprovalBanner({
     : isPerToolAllow
       ? `Allow ${approval.tool_name} for this session`
       : "Allow everything for this session";
+  const allowUntilChangedLabel =
+    provenanceFiles.length > 1
+      ? "Allow these files until they change"
+      : "Allow this file until it changes";
   const whyLabel = formatWhyLabel(approval.policy_source, permissionMode);
   const webTarget =
     approval.tool_name === "web_fetch" && typeof approval.args["url"] === "string"
@@ -106,6 +122,49 @@ export function ApprovalBanner({
         )}
         {whyLabel && <span className="text-[11px] text-muted-foreground">why: {whyLabel}</span>}
       </div>
+      {provenanceFiles.length > 0 && (
+        <div className="mt-2.5 space-y-2" aria-label="Agent-written files">
+          {provenanceFiles.map((item) => (
+            <div
+              key={item.path}
+              className="rounded-md border border-destructive/30 bg-background/90 p-2.5 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-medium text-foreground">{item.reason_note}</p>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[10.5px] text-muted-foreground">
+                    {formatFileSize(item.size_bytes)}
+                    {item.is_binary ? " · binary" : ""}
+                  </span>
+                  {item.in_workspace && onViewDiff && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 gap-1 px-1.5 text-[11px] text-primary"
+                      onClick={() => onViewDiff(item.rel_path ?? item.display_path)}
+                    >
+                      <FileDiff className="size-3" /> View diff
+                    </Button>
+                  )}
+                </div>
+              </div>
+              {item.is_binary ? (
+                <p className="mt-1.5 font-mono text-[11px] text-muted-foreground">
+                  Binary file ({formatFileSize(item.size_bytes)}) — no preview
+                </p>
+              ) : (
+                <pre className="mt-1.5 max-h-48 overflow-auto rounded border border-border/70 bg-muted/30 px-2.5 py-2 font-mono text-[11px] leading-relaxed">
+                  {item.preview_lines.length > 0 ? item.preview_lines.join("\n") : "(empty file)"}
+                  {item.truncated
+                    ? `\n… (${Math.max(0, item.total_lines - item.preview_lines.length)} more lines)`
+                    : ""}
+                </pre>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
       {webTarget && (
         <div className="mt-2 flex items-baseline gap-1.5 rounded-md border border-border bg-background/80 px-3 py-1.5 text-xs">
           <span className="shrink-0 font-medium text-muted-foreground">{webTarget.label}:</span>
@@ -115,11 +174,23 @@ export function ApprovalBanner({
       <pre className="mt-2 max-h-32 overflow-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11.5px] leading-relaxed">
         {JSON.stringify(approval.args, null, 2)}
       </pre>
-      <p className="mt-2 text-xs text-muted-foreground">{approval.reason}</p>
+      {provenanceFiles.length === 0 && (
+        <p className="mt-2 text-xs text-muted-foreground">{approval.reason}</p>
+      )}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button size="sm" className="h-8 text-xs" onClick={() => onDecide("allow")}>
-          {isOnceOnly ? "Allow once only" : "Allow Once"}
+          {isProvenance ? "Allow once" : isOnceOnly ? "Allow once only" : "Allow Once"}
         </Button>
+        {isProvenance && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs"
+            onClick={() => onDecide("allow_until_changed")}
+          >
+            {allowUntilChangedLabel}
+          </Button>
+        )}
         {!isOnceOnly && (
           <Button
             size="sm"

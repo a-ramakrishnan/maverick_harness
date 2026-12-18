@@ -50,6 +50,7 @@ export function setApiToken(token: string): void {
 
 export type AgentName = "build" | "plan" | "explore" | "reviewer";
 export type PermissionMode = "supervised" | "auto_edits" | "full_access";
+export type ProvenanceCheckSetting = "off" | "default" | "always";
 export type RiskClass = "read" | "write_local" | "exec" | "egress" | "external";
 export type PermissionOutcome =
   | "allowed_auto"
@@ -90,6 +91,22 @@ export interface PolicyEvaluatorEntry {
   detail: string;
 }
 
+export interface ProvenanceMatchInfo {
+  path: string;
+  display_path: string;
+  rel_path?: string | null;
+  in_workspace: boolean;
+  origin: string;
+  created_at: string;
+  size_bytes: number;
+  is_binary: boolean;
+  preview_lines: string[];
+  total_lines: number;
+  truncated: boolean;
+  reason_note: string;
+  via_tool?: string;
+}
+
 export interface SessionPolicySummary {
   mode: PermissionMode;
   class_actions: Record<RiskClass, "allow" | "ask">;
@@ -98,6 +115,7 @@ export interface SessionPolicySummary {
   tools: PolicyToolEntry[];
   evaluators: PolicyEvaluatorEntry[];
   warnings: string[];
+  provenance_check?: ProvenanceCheckSetting;
 }
 
 export interface ApprovalSubmitResult {
@@ -436,6 +454,7 @@ export type HarnessEvent =
       hard_floor?: boolean;
       once_only?: boolean;
       policy_source?: string;
+      provenance?: ProvenanceMatchInfo[];
     }
   | {
       event_type: "ContextCompacted";
@@ -502,7 +521,7 @@ export type HarnessEvent =
     };
 
 export type Sandbox = SessionInfo["sandbox"];
-export type ApprovalDecision = "allow" | "allow_session" | "deny";
+export type ApprovalDecision = "allow" | "allow_session" | "allow_until_changed" | "deny";
 export type FailureKind =
   | "ok"
   | "no_reply"

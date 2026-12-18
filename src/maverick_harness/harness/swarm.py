@@ -36,6 +36,10 @@ from maverick_harness.permissions.policy import (
     PermissionPolicy,
     build_policy,
 )
+from maverick_harness.permissions.provenance import (
+    ProvenanceCheckSetting,
+    ProvenanceTracker,
+)
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
@@ -64,6 +68,7 @@ class SwarmTask(BaseModel):
     trace_summaries: bool = False
     permission_mode: PermissionMode | None = None
     auto_approve: bool | None = None
+    provenance_check: ProvenanceCheckSetting | None = None
     verify: str | None = None
 
     @field_validator("id")
@@ -242,6 +247,12 @@ class SwarmRunner:
             if workspace_root is not None
             else self.workspace_root
         )
+        tracker = ProvenanceTracker(
+            surface="eval",
+            session_id=f"swarm-{task.id}",
+            workspace_root=effective_root,
+            store=None,
+        )
         if task.permission_mode is not None:
             return build_policy(
                 mode=task.permission_mode,
@@ -249,6 +260,8 @@ class SwarmRunner:
                 workspace_root=effective_root,
                 load_user_file=self.load_user_policy,
                 load_plugins=self.load_policy_plugins,
+                provenance_check=task.provenance_check,
+                provenance_tracker=tracker,
             )
         effective_auto = (
             task.auto_approve if task.auto_approve is not None else self.auto_approve
@@ -259,6 +272,8 @@ class SwarmRunner:
             workspace_root=effective_root,
             load_user_file=self.load_user_policy,
             load_plugins=self.load_policy_plugins,
+            provenance_check=task.provenance_check,
+            provenance_tracker=tracker,
         )
 
     def _default_agent_factory(

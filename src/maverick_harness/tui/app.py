@@ -56,6 +56,11 @@ from maverick_harness.permissions.policy import (
     PermissionMode,
     PermissionPolicy,
 )
+from maverick_harness.permissions.provenance import (
+    ProvenanceStore,
+    ProvenanceTracker,
+    format_file_size,
+)
 from maverick_harness.permissions.summary import (
     format_decision_counts,
     format_permissions_block,
@@ -119,6 +124,9 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
             else policy.evaluate_detailed(tool_name, args)
         )
         is_once_only = eval_res.once_only
+        is_provenance = eval_res.source == "provenance" and bool(
+            eval_res.provenance_matches
+        )
         why_label = format_policy_why(eval_res.source, policy.mode)
         risk_line = (
             f"[dim]Risk:[/dim] {rich_escape(eval_res.risk_class.value)} · "
@@ -128,6 +136,75 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
             f"  {k}: {str(v)[:300] if k in {'url', 'query'} else str(v)[:160]}"
             for k, v in args.items()
         )
+        if is_provenance:
+            prov_blocks: list[str] = []
+            for m in eval_res.provenance_matches:
+                size_str = format_file_size(m.size_bytes)
+                header = f"[bold red]{rich_escape(m.reason_note)}[/bold red]\n[dim]File:[/dim] {rich_escape(m.record.display_path)} ({size_str}"
+                if m.is_binary:
+                    prov_blocks.append(f"{header}, binary — no preview)")
+                else:
+                    body_lines = [
+                        f"  {idx:>2} | {rich_escape(ln)}"
+                        for idx, ln in enumerate(m.preview_lines, start=1)
+                    ]
+                    if m.truncated:
+                        rem = max(0, m.total_lines - len(m.preview_lines))
+                        more_txt = (
+                            f"  ... ({rem} more line(s))"
+                            if rem > 0
+                            else "  ... (truncated)"
+                        )
+                        body_lines.append(f"[dim]{more_txt}[/dim]")
+                    preview_block = (
+                        "\n".join(body_lines)
+                        if body_lines
+                        else "  [dim](empty file)[/dim]"
+                    )
+                    prov_blocks.append(f"{header})\n{preview_block}")
+            prov_section = "\n\n".join(prov_blocks) + "\n\n"
+            console.print(
+                Panel(
+                    f"{prov_section}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
+                    title="[bold red]Approval Required — Agent-Written File[/bold red]",
+                    border_style="red",
+                )
+            )
+            until_label = (
+                "allow these files until they change"
+                if len(eval_res.provenance_matches) > 1
+                else "allow this file until it changes"
+            )
+            answer = (
+                console.input(
+                    f"[bold yellow]Allow? [y (once) / u ({until_label}) / N (deny)]: [/bold yellow]"
+                )
+                .strip()
+                .lower()
+            )
+            if answer in {"u", "until"}:
+                if policy.provenance_tracker is not None:
+                    policy.provenance_tracker.approve_matches(
+                        eval_res.provenance_matches
+                    )
+                names = ", ".join(
+                    m.record.display_path for m in eval_res.provenance_matches
+                )
+                console.print(
+                    f"[dim]Allowed {rich_escape(names)} until it changes.[/dim]"
+                )
+                reply = ApprovalReply(
+                    decision="allow_once",
+                    decided_by="user_terminal",
+                    reason_override=f"{eval_res.reason} [approved until changed]",
+                )
+                return reply if return_decision else True
+            if answer in {"y", "yes"}:
+                reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
+                return reply if return_decision else True
+            reply = ApprovalReply(decision="deny", decided_by="user_terminal")
+            return reply if return_decision else False
+
         reason_line = (
             f"[bold red]{rich_escape(eval_res.reason)}[/bold red]\n"
             if is_once_only
@@ -191,6 +268,7 @@ async def run_tui(
     session_lock: TuiSessionLock | None = None,
     explicit_permission_mode: PermissionMode | None = None,
     telemetry_db_path: Path | None = None,
+    provenance_db_path: Path | None = None,
 ) -> None:
     """Interactive terminal REPL connected to the headless HarnessRunner."""
     console = console or Console()
@@ -230,6 +308,20 @@ async def run_tui(
                 session_outputs_dir("tui", active_session_id, base_dir=base_out),
                 base_dir=base_out,
             )
+
+    prov_store: ProvenanceStore | None = None
+    try:
+        prov_store = ProvenanceStore(provenance_db_path)
+        prov_store.prune_older_than()
+    except Exception:  # noqa: BLE001
+        prov_store = None
+    runner.agent.policy.provenance_tracker = ProvenanceTracker(
+        surface="tui",
+        session_id=active_session_id,
+        workspace_root=runner.agent.workspace_root,
+        store=prov_store,
+        on_record=runner.agent.record_provenance,
+    )
 
     total_turns = initial_session.turns if initial_session is not None else 0
     total_in = initial_session.input_tokens if initial_session is not None else 0
@@ -561,6 +653,14 @@ async def run_tui(
                 runner.sync_todos_from_history()
                 active_session_id = target.session_id
                 runner.session_id = active_session_id
+                if runner.agent.policy.provenance_tracker is not None:
+                    runner.agent.policy.provenance_tracker.rebind_session(
+                        active_session_id,
+                        workspace_root=runner.agent.workspace_root,
+                    )
+                    runner.agent.policy.provenance_tracker.set_on_record(
+                        runner.agent.record_provenance
+                    )
                 active_created_at = target.created_at or datetime.now(UTC).isoformat()
                 active_title = target.title
                 total_turns = target.turns
@@ -634,6 +734,14 @@ async def run_tui(
                 runner.reset()
                 active_session_id = manager.generate_session_id()
                 runner.session_id = active_session_id
+                if runner.agent.policy.provenance_tracker is not None:
+                    runner.agent.policy.provenance_tracker.rebind_session(
+                        active_session_id,
+                        workspace_root=runner.agent.workspace_root,
+                    )
+                    runner.agent.policy.provenance_tracker.set_on_record(
+                        runner.agent.record_provenance
+                    )
                 active_lock = manager.acquire_lock(active_session_id)
                 if runner.agent.output_store.is_disk_backed:
                     base_out = (
@@ -752,6 +860,10 @@ async def run_tui(
                     mcp_session=mcp_session,
                     output_store=runner.agent.output_store,
                 )
+                if runner.agent.policy.provenance_tracker is not None:
+                    runner.agent.policy.provenance_tracker.set_on_record(
+                        runner.agent.record_provenance
+                    )
                 _save_current_session()
                 console.print(
                     f"[cyan]Switched active agent to '{new_name}' "

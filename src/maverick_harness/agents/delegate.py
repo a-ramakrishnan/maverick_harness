@@ -120,6 +120,8 @@ def make_delegate_tool(
                     risk_registry=resolved_parent_policy.risk_registry.clone(),
                     evaluators=list(resolved_parent_policy.evaluators),
                     warnings=list(resolved_parent_policy.warnings),
+                    provenance_check=resolved_parent_policy.provenance_check,
+                    provenance_tracker=resolved_parent_policy.provenance_tracker,
                 )
             else:
                 sub_policy = PermissionPolicy(
@@ -129,6 +131,8 @@ def make_delegate_tool(
                     risk_registry=resolved_parent_policy.risk_registry.clone(),
                     evaluators=list(resolved_parent_policy.evaluators),
                     warnings=list(resolved_parent_policy.warnings),
+                    provenance_check=resolved_parent_policy.provenance_check,
+                    provenance_tracker=resolved_parent_policy.provenance_tracker,
                 )
         else:
             sub_policy = build_policy(

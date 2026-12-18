@@ -374,6 +374,59 @@ async def _check_permission_async(
     return None
 
 
+def _is_write_result_error(result: Any) -> bool:
+    text = str(result or "").lstrip()
+    return text.startswith(("Error:", "Permission denied", "Denied:", "Blocked:"))
+
+
+def _sync_tracker_warnings(policy: PermissionPolicy) -> None:
+    tracker = policy.provenance_tracker
+    if tracker is None or not tracker.warnings:
+        return
+    for w in tracker.warnings:
+        if w not in policy.warnings:
+            policy.warnings.append(w)
+
+
+def _record_provenance_after_tool(
+    tool_name: str,
+    kwargs: dict[str, Any],
+    result: Any,
+    policy: PermissionPolicy,
+    *,
+    pre_snapshot: Any = None,
+    tool_call_id: str = "",
+    agent_name: str = "",
+) -> None:
+    tracker = policy.provenance_tracker
+    if tracker is None:
+        return
+    active_ctx = ACTIVE_DECISION_CONTEXT.get()
+    resolved_agent = agent_name or (active_ctx[1] if active_ctx is not None else "")
+    if tool_name in {"write_file", "edit_file"}:
+        if _is_write_result_error(result):
+            return
+        raw_path = kwargs.get("path")
+        if isinstance(raw_path, str) and raw_path.strip():
+            tracker.record_path(
+                raw_path,
+                origin=tool_name,
+                tool_call_id=tool_call_id,
+                agent_name=resolved_agent,
+            )
+    elif tool_name == "run_bash":
+        command = str(kwargs.get("command", ""))
+        workdir = str(kwargs.get("workdir", "."))
+        tracker.record_bash_effects(
+            command,
+            workdir=workdir,
+            pre_snapshot=pre_snapshot,
+            tool_call_id=tool_call_id,
+            agent_name=resolved_agent,
+        )
+    _sync_tracker_warnings(policy)
+
+
 def _attach_ctx_signature(
     wrapper: Callable[..., Any], tool_fn: Callable[..., Any]
 ) -> None:
@@ -412,69 +465,172 @@ def wrap_tool_with_permission(
                 ctx: RunContext[Any], *args: Any, **kwargs: Any
             ) -> Any:
                 call_id = str(getattr(ctx, "tool_call_id", "") or "")
-                denied = await _check_permission_async(
-                    tool_fn.__name__,
-                    kwargs,
-                    policy,
-                    approver,
-                    tool_call_id=call_id,
-                    on_decision=on_decision,
-                    agent_name=agent_name,
-                )
-                if denied is not None:
-                    return denied
-                call_tok = ACTIVE_TOOL_CALL_ID.set(call_id)
-                try:
-                    if is_async_tool:
-                        return await tool_fn(*args, **kwargs)
-                    fut = asyncio.ensure_future(
-                        asyncio.to_thread(tool_fn, *args, **kwargs)
+                tracker = policy.provenance_tracker
+                pending_write = (
+                    tracker.begin_pending_write(
+                        kwargs.get("path"),
+                        origin=tool_fn.__name__,
+                        tool_call_id=call_id,
                     )
+                    if (
+                        tracker is not None
+                        and tool_fn.__name__ in {"write_file", "edit_file"}
+                    )
+                    else None
+                )
+                try:
+                    if tracker is not None and tool_fn.__name__ == "run_bash":
+                        await tracker.wait_for_pending_writes()
+                    denied = await _check_permission_async(
+                        tool_fn.__name__,
+                        kwargs,
+                        policy,
+                        approver,
+                        tool_call_id=call_id,
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    if denied is not None:
+                        return denied
+                    pre_snap = (
+                        tracker.snapshot_for_bash()
+                        if (tool_fn.__name__ == "run_bash" and tracker is not None)
+                        else None
+                    )
+                    _sync_tracker_warnings(policy)
+                    call_tok = ACTIVE_TOOL_CALL_ID.set(call_id)
                     try:
-                        return await asyncio.shield(fut)
-                    except asyncio.CancelledError:
-                        if tool_fn.__name__ in {"write_file", "edit_file"}:
-                            try:
-                                result = (
-                                    await fut
-                                )  # the thread is already writing; let it land
-                            except Exception as e:  # noqa: BLE001
-                                result = f"Error: {e}"
-                            if on_late_result is not None:
-                                on_late_result(tool_fn.__name__, dict(kwargs), result)
-                        raise
+                        if is_async_tool:
+                            res = await tool_fn(*args, **kwargs)
+                            _record_provenance_after_tool(
+                                tool_fn.__name__,
+                                kwargs,
+                                res,
+                                policy,
+                                pre_snapshot=pre_snap,
+                                tool_call_id=call_id,
+                                agent_name=agent_name,
+                            )
+                            return res
+                        fut = asyncio.ensure_future(
+                            asyncio.to_thread(tool_fn, *args, **kwargs)
+                        )
+                        try:
+                            res = await asyncio.shield(fut)
+                            _record_provenance_after_tool(
+                                tool_fn.__name__,
+                                kwargs,
+                                res,
+                                policy,
+                                pre_snapshot=pre_snap,
+                                tool_call_id=call_id,
+                                agent_name=agent_name,
+                            )
+                            return res
+                        except asyncio.CancelledError:
+                            if tool_fn.__name__ in {"write_file", "edit_file"}:
+                                try:
+                                    result = (
+                                        await fut
+                                    )  # the thread is already writing; let it land
+                                except Exception as e:  # noqa: BLE001
+                                    result = f"Error: {e}"
+                                _record_provenance_after_tool(
+                                    tool_fn.__name__,
+                                    kwargs,
+                                    result,
+                                    policy,
+                                    tool_call_id=call_id,
+                                    agent_name=agent_name,
+                                )
+                                if on_late_result is not None:
+                                    on_late_result(
+                                        tool_fn.__name__, dict(kwargs), result
+                                    )
+                            raise
+                    finally:
+                        ACTIVE_TOOL_CALL_ID.reset(call_tok)
                 finally:
-                    ACTIVE_TOOL_CALL_ID.reset(call_tok)
+                    if pending_write is not None and tracker is not None:
+                        tracker.end_pending_write(pending_write)
 
             _attach_ctx_signature(gated_async_ctx_tool, tool_fn)
             return gated_async_ctx_tool
 
         @wraps(tool_fn)
         async def gated_async_tool(*args: Any, **kwargs: Any) -> Any:
-            denied = await _check_permission_async(
-                tool_fn.__name__,
-                kwargs,
-                policy,
-                approver,
-                on_decision=on_decision,
-                agent_name=agent_name,
+            tracker = policy.provenance_tracker
+            pending_write = (
+                tracker.begin_pending_write(kwargs.get("path"), origin=tool_fn.__name__)
+                if (
+                    tracker is not None
+                    and tool_fn.__name__ in {"write_file", "edit_file"}
+                )
+                else None
             )
-            if denied is not None:
-                return denied
-            if is_async_tool:
-                return await tool_fn(*args, **kwargs)
-            fut = asyncio.ensure_future(asyncio.to_thread(tool_fn, *args, **kwargs))
             try:
-                return await asyncio.shield(fut)
-            except asyncio.CancelledError:
-                if tool_fn.__name__ in {"write_file", "edit_file"}:
-                    try:
-                        result = await fut  # the thread is already writing; let it land
-                    except Exception as e:  # noqa: BLE001
-                        result = f"Error: {e}"
-                    if on_late_result is not None:
-                        on_late_result(tool_fn.__name__, dict(kwargs), result)
-                raise
+                if tracker is not None and tool_fn.__name__ == "run_bash":
+                    await tracker.wait_for_pending_writes()
+                denied = await _check_permission_async(
+                    tool_fn.__name__,
+                    kwargs,
+                    policy,
+                    approver,
+                    on_decision=on_decision,
+                    agent_name=agent_name,
+                )
+                if denied is not None:
+                    return denied
+                pre_snap = (
+                    tracker.snapshot_for_bash()
+                    if (tool_fn.__name__ == "run_bash" and tracker is not None)
+                    else None
+                )
+                _sync_tracker_warnings(policy)
+                if is_async_tool:
+                    res = await tool_fn(*args, **kwargs)
+                    _record_provenance_after_tool(
+                        tool_fn.__name__,
+                        kwargs,
+                        res,
+                        policy,
+                        pre_snapshot=pre_snap,
+                        agent_name=agent_name,
+                    )
+                    return res
+                fut = asyncio.ensure_future(asyncio.to_thread(tool_fn, *args, **kwargs))
+                try:
+                    res = await asyncio.shield(fut)
+                    _record_provenance_after_tool(
+                        tool_fn.__name__,
+                        kwargs,
+                        res,
+                        policy,
+                        pre_snapshot=pre_snap,
+                        agent_name=agent_name,
+                    )
+                    return res
+                except asyncio.CancelledError:
+                    if tool_fn.__name__ in {"write_file", "edit_file"}:
+                        try:
+                            result = (
+                                await fut
+                            )  # the thread is already writing; let it land
+                        except Exception as e:  # noqa: BLE001
+                            result = f"Error: {e}"
+                        _record_provenance_after_tool(
+                            tool_fn.__name__,
+                            kwargs,
+                            result,
+                            policy,
+                            agent_name=agent_name,
+                        )
+                        if on_late_result is not None:
+                            on_late_result(tool_fn.__name__, dict(kwargs), result)
+                    raise
+            finally:
+                if pending_write is not None and tracker is not None:
+                    tracker.end_pending_write(pending_write)
 
         return gated_async_tool
 
@@ -483,38 +639,100 @@ def wrap_tool_with_permission(
         @wraps(tool_fn)
         def gated_ctx_tool(ctx: RunContext[Any], *args: Any, **kwargs: Any) -> Any:
             call_id = str(getattr(ctx, "tool_call_id", "") or "")
-            denied = _check_permission_sync(
-                tool_name=tool_fn.__name__,
-                kwargs=kwargs,
-                policy=policy,
-                approver=approver,
-                tool_call_id=call_id,
-                on_decision=on_decision,
-                agent_name=agent_name,
+            tracker = policy.provenance_tracker
+            pending_write = (
+                tracker.begin_pending_write(
+                    kwargs.get("path"),
+                    origin=tool_fn.__name__,
+                    tool_call_id=call_id,
+                )
+                if (
+                    tracker is not None
+                    and tool_fn.__name__ in {"write_file", "edit_file"}
+                )
+                else None
             )
-            if denied is not None:
-                return denied
-            call_tok = ACTIVE_TOOL_CALL_ID.set(call_id)
             try:
-                return tool_fn(*args, **kwargs)
+                if tracker is not None and tool_fn.__name__ == "run_bash":
+                    tracker.wait_for_pending_writes_sync()
+                denied = _check_permission_sync(
+                    tool_name=tool_fn.__name__,
+                    kwargs=kwargs,
+                    policy=policy,
+                    approver=approver,
+                    tool_call_id=call_id,
+                    on_decision=on_decision,
+                    agent_name=agent_name,
+                )
+                if denied is not None:
+                    return denied
+                pre_snap = (
+                    tracker.snapshot_for_bash()
+                    if (tool_fn.__name__ == "run_bash" and tracker is not None)
+                    else None
+                )
+                _sync_tracker_warnings(policy)
+                call_tok = ACTIVE_TOOL_CALL_ID.set(call_id)
+                try:
+                    res = tool_fn(*args, **kwargs)
+                    _record_provenance_after_tool(
+                        tool_fn.__name__,
+                        kwargs,
+                        res,
+                        policy,
+                        pre_snapshot=pre_snap,
+                        tool_call_id=call_id,
+                        agent_name=agent_name,
+                    )
+                    return res
+                finally:
+                    ACTIVE_TOOL_CALL_ID.reset(call_tok)
             finally:
-                ACTIVE_TOOL_CALL_ID.reset(call_tok)
+                if pending_write is not None and tracker is not None:
+                    tracker.end_pending_write(pending_write)
 
         _attach_ctx_signature(gated_ctx_tool, tool_fn)
         return gated_ctx_tool
 
     @wraps(tool_fn)
     def gated_tool(*args: Any, **kwargs: Any) -> Any:
-        denied = _check_permission_sync(
-            tool_name=tool_fn.__name__,
-            kwargs=kwargs,
-            policy=policy,
-            approver=approver,
-            on_decision=on_decision,
-            agent_name=agent_name,
+        tracker = policy.provenance_tracker
+        pending_write = (
+            tracker.begin_pending_write(kwargs.get("path"), origin=tool_fn.__name__)
+            if (tracker is not None and tool_fn.__name__ in {"write_file", "edit_file"})
+            else None
         )
-        if denied is not None:
-            return denied
-        return tool_fn(*args, **kwargs)
+        try:
+            if tracker is not None and tool_fn.__name__ == "run_bash":
+                tracker.wait_for_pending_writes_sync()
+            denied = _check_permission_sync(
+                tool_name=tool_fn.__name__,
+                kwargs=kwargs,
+                policy=policy,
+                approver=approver,
+                on_decision=on_decision,
+                agent_name=agent_name,
+            )
+            if denied is not None:
+                return denied
+            pre_snap = (
+                tracker.snapshot_for_bash()
+                if (tool_fn.__name__ == "run_bash" and tracker is not None)
+                else None
+            )
+            _sync_tracker_warnings(policy)
+            res = tool_fn(*args, **kwargs)
+            _record_provenance_after_tool(
+                tool_fn.__name__,
+                kwargs,
+                res,
+                policy,
+                pre_snapshot=pre_snap,
+                agent_name=agent_name,
+            )
+            return res
+        finally:
+            if pending_write is not None and tracker is not None:
+                tracker.end_pending_write(pending_write)
 
     return gated_tool

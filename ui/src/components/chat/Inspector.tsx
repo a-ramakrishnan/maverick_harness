@@ -72,6 +72,9 @@ export function Inspector({
   onResolveProjectMcp,
   sandbox = "local",
   permissionMode,
+  activeTab,
+  onTabChange,
+  focusDiffFile = null,
   onCommentLine,
 }: {
   sessionId: string;
@@ -87,9 +90,17 @@ export function Inspector({
     ((decision: "approve" | "decline", fingerprint: string) => void) | undefined;
   sandbox?: Sandbox | undefined;
   permissionMode?: PermissionMode | undefined;
+  activeTab?: "details" | "changes" | undefined;
+  onTabChange?: ((next: "details" | "changes") => void) | undefined;
+  focusDiffFile?: string | null | undefined;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
-  const [tab, setTab] = useState<"details" | "changes">("details");
+  const [localTab, setLocalTab] = useState<"details" | "changes">("details");
+  const tab = activeTab ?? localTab;
+  const setTab = (next: "details" | "changes") => {
+    setLocalTab(next);
+    onTabChange?.(next);
+  };
   const [policy, setPolicy] = useState<SessionPolicySummary | null>(null);
   const pct = cachedPct(usage.input_tokens, usage.cache_read_tokens);
 
@@ -147,7 +158,12 @@ export function Inspector({
         </Button>
       </div>
       {tab === "changes" ? (
-        <ChangesPanel sessionId={sessionId} refreshKey={refreshKey} onCommentLine={onCommentLine} />
+        <ChangesPanel
+          sessionId={sessionId}
+          refreshKey={refreshKey}
+          focusFile={focusDiffFile}
+          onCommentLine={onCommentLine}
+        />
       ) : (
         <>
           <Panel title="Pinned Rules" count={pins.length}>
@@ -474,6 +490,22 @@ export function Inspector({
                     {policy.mode}
                   </Tag>
                 </div>
+                {policy.provenance_check && (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-muted-foreground">Provenance check</span>
+                    <Tag
+                      tone={
+                        policy.provenance_check === "always"
+                          ? "info"
+                          : policy.provenance_check === "off"
+                            ? "danger"
+                            : "neutral"
+                      }
+                    >
+                      {policy.provenance_check}
+                    </Tag>
+                  </div>
+                )}
                 <dl className="space-y-1 rounded-md border border-border/60 bg-card/50 px-2.5 py-2">
                   {RISK_CLASSES.map((cls) => {
                     const action = policy.class_actions[cls] ?? "ask";

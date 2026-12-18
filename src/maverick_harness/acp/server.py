@@ -77,6 +77,12 @@ from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.gate import ApprovalReply
 from maverick_harness.permissions.policy import PermissionPolicy, build_policy
+from maverick_harness.permissions.provenance import (
+    ProvenanceCheckSetting,
+    ProvenanceStore,
+    ProvenanceTracker,
+    format_provenance_preview_markdown,
+)
 from maverick_harness.permissions.risk import classify_tool
 from maverick_harness.permissions.summary import (
     format_decision_counts,
@@ -384,6 +390,8 @@ class MelAcpAgent:
         traces_dir: Path | None = None,
         outputs_dir: Path | None = None,
         telemetry_db_path: Path | None = None,
+        provenance_db_path: Path | None = None,
+        provenance_check: ProvenanceCheckSetting | None = None,
         trace_sessions: bool = True,
         verify_command: str | None = None,
     ) -> None:
@@ -412,6 +420,13 @@ class MelAcpAgent:
         )
         self._trace_sessions = trace_sessions
         self._verify_command = verify_command
+        self._provenance_check = provenance_check
+        self._provenance_store: ProvenanceStore | None = None
+        try:
+            self._provenance_store = ProvenanceStore(provenance_db_path)
+            self._provenance_store.prune_older_than()
+        except Exception:  # noqa: BLE001
+            self._provenance_store = None
         if self._trace_sessions:
             try:
                 prune_old_output_dirs(self._outputs_root)
@@ -486,6 +501,9 @@ class MelAcpAgent:
                 else policy.evaluate_detailed(tool_name, args)
             )
             is_once_only = eval_res.once_only
+            is_provenance = eval_res.source == "provenance" and bool(
+                eval_res.provenance_matches
+            )
             key = (
                 None
                 if is_once_only
@@ -531,6 +549,19 @@ class MelAcpAgent:
                 if is_once_only
                 else f"{base_title} {risk_tag}"
             )
+            content_blocks: list[Any] = []
+            if diff is not None:
+                content_blocks.append(diff)
+            if is_provenance:
+                preview_md = format_provenance_preview_markdown(
+                    eval_res.provenance_matches
+                )
+                content_blocks.append(
+                    s.ContentToolCallContent(
+                        type="content",
+                        content=s.TextContentBlock(type="text", text=preview_md),
+                    )
+                )
             tool_update = s.ToolCallUpdate(
                 tool_call_id=call_id,
                 title=title,
@@ -538,7 +569,7 @@ class MelAcpAgent:
                 kind=_tool_kind(tool_name, policy),
                 status="pending",
                 raw_input=args,
-                content=[diff] if diff is not None else None,
+                content=content_blocks or None,
             )
             options = [
                 s.PermissionOption(
@@ -547,7 +578,20 @@ class MelAcpAgent:
                     kind="allow_once",
                 ),
             ]
-            if key is not None:
+            if is_provenance:
+                until_name = (
+                    "Allow these files until they change"
+                    if len(eval_res.provenance_matches) > 1
+                    else "Allow this file until it changes"
+                )
+                options.append(
+                    s.PermissionOption(
+                        option_id="allow_until_changed",
+                        name=until_name,
+                        kind="allow_once",
+                    )
+                )
+            elif key is not None:
                 always_name = (
                     f"Allow always: '{key.split(':', 1)[1]}' commands (this session)"
                     if tool_name == "run_bash"
@@ -580,6 +624,21 @@ class MelAcpAgent:
 
             outcome = resp.outcome
             if isinstance(outcome, s.AllowedOutcome):
+                if outcome.option_id == "allow_until_changed":
+                    if is_provenance and policy.provenance_tracker is not None:
+                        policy.provenance_tracker.approve_matches(
+                            eval_res.provenance_matches
+                        )
+                    reply = ApprovalReply(
+                        decision="allow_once",
+                        decided_by="user_zed",
+                        reason_override=(
+                            f"{eval_res.reason} [approved until changed]"
+                            if is_provenance
+                            else None
+                        ),
+                    )
+                    return reply if return_decision else True
                 if outcome.option_id == "allow_always":
                     if key is not None:
                         sess.always_allowed_tools.add(key)
@@ -697,7 +756,18 @@ class MelAcpAgent:
         session_ref: list[_AcpSession] = []
         sandbox = self._make_sandbox(workspace_root)
         # Always enforce auto_approve=False in ACP mode so the client's permission mode decides.
-        policy = build_policy(auto_approve=False, workspace_root=workspace_root)
+        tracker = ProvenanceTracker(
+            surface="zed",
+            session_id=session_id,
+            workspace_root=workspace_root,
+            store=self._provenance_store,
+        )
+        policy = build_policy(
+            auto_approve=False,
+            workspace_root=workspace_root,
+            provenance_check=self._provenance_check,
+            provenance_tracker=tracker,
+        )
         approver = self._make_acp_approver(session_ref)
 
         mcp_cfg = resolve_mcp_config(
@@ -910,6 +980,18 @@ class MelAcpAgent:
             else self._agent_name
         )
         resume_trace_path = "" if from_terminal else stored.trace_path
+        if from_terminal and self._provenance_store is not None:
+            try:
+                self._provenance_store.copy_session(
+                    session_id,
+                    session_id,
+                    src_surface="tui",
+                    dst_surface="zed",
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.debug(
+                    "Failed to copy terminal provenance for %s: %s", session_id, e
+                )
         try:
             sess = await self._open_session(
                 session_id,
@@ -1181,6 +1263,13 @@ class MelAcpAgent:
                 await sess.mcp_session.aclose()
             sess.runner.agent.close()
         await asyncio.to_thread(self._store.delete_session, session_id)
+        if self._provenance_store is not None:
+            try:
+                await asyncio.to_thread(
+                    self._provenance_store.delete_session, session_id, surface="zed"
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.debug("Failed to delete provenance for %s: %s", session_id, e)
         if self._trace_sessions:
             delete_session_outputs(
                 session_outputs_dir("zed", session_id, base_dir=self._outputs_root),
@@ -1928,6 +2017,7 @@ async def run_acp_stdio(
     traces_dir: Path | None = None,
     trace_sessions: bool = True,
     verify_command: str | None = None,
+    provenance_check: ProvenanceCheckSetting | None = None,
 ) -> None:
     """Run MelAcpAgent over stdio with strict stdout isolation (all logs -> stderr)."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -1948,6 +2038,7 @@ async def run_acp_stdio(
         traces_dir=traces_dir,
         trace_sessions=trace_sessions,
         verify_command=verify_command,
+        provenance_check=provenance_check,
     )
     try:
         await acp.run_agent(

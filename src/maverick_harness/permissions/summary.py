@@ -10,6 +10,7 @@ from maverick_harness.permissions.evaluators import (
     PermissionMode,
     format_policy_status,
 )
+from maverick_harness.permissions.provenance import ProvenanceCheckSetting
 from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 
 if TYPE_CHECKING:
@@ -65,6 +66,8 @@ def format_policy_why(source: str, mode: PermissionMode | None = None) -> str:
         return "hard floor"
     if source == "hard_deny":
         return "hard deny"
+    if source == "provenance":
+        return "agent-written file"
     if source == "mode":
         return f"mode ({mode})" if mode else "mode"
     if source == "read":
@@ -127,6 +130,7 @@ class PolicySummary:
     tools: list[PolicyToolEntry] = field(default_factory=list)
     evaluators: list[PolicyEvaluatorEntry] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    provenance_check: ProvenanceCheckSetting = "default"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +141,7 @@ class PolicySummary:
             "tools": [t.to_dict() for t in self.tools],
             "evaluators": [e.to_dict() for e in self.evaluators],
             "warnings": list(self.warnings),
+            "provenance_check": self.provenance_check,
         }
 
 
@@ -189,6 +194,7 @@ def describe_policy(
         tools=tools,
         evaluators=evaluators,
         warnings=list(policy.warnings),
+        provenance_check=policy.provenance_check,
     )
 
 
@@ -201,6 +207,7 @@ def format_permissions_block(
     class_parts = [f"{cls}: {act}" for cls, act in summary.class_actions.items()]
     lines: list[str] = [
         f"Mode: {summary.mode} ({' · '.join(class_parts)})",
+        f"Provenance check: {summary.provenance_check}",
     ]
     if summary.allowed_tools:
         lines.append(f"Allow always: {', '.join(summary.allowed_tools)}")

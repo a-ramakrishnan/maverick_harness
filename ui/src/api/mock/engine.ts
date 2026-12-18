@@ -499,7 +499,8 @@ export async function submitApproval(
   const mode: PermissionMode = s?.permission_mode ?? "supervised";
   return {
     call_id: callId,
-    approved: decision === "allow" || decision === "allow_session",
+    approved:
+      decision === "allow" || decision === "allow_session" || decision === "allow_until_changed",
     hard_floor: isOnceOnly,
     once_only: isOnceOnly,
     permission_mode: mode,

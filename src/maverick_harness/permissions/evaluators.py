@@ -17,6 +17,11 @@ from types import MappingProxyType
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
+from maverick_harness.permissions.provenance import (
+    ProvenanceCheckSetting,
+    ProvenanceMatch,
+    normalize_provenance_check,
+)
 from maverick_harness.permissions.risk import RiskClass
 
 logger = logging.getLogger(__name__)
@@ -25,7 +30,12 @@ POLICY_EVALUATOR_ENTRY_POINT_GROUP = "maverick_harness.policy_evaluators"
 MAX_POLICY_REGEX_LENGTH = 500
 MAX_POLICY_COMMAND_SEARCH_CHARS = 32_000
 
-_ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"rules"})
+_ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"rules", "provenance_check"})
+_PROVENANCE_STRICTNESS: dict[ProvenanceCheckSetting, int] = {
+    "off": 0,
+    "default": 1,
+    "always": 2,
+}
 _ALLOWED_RULE_KEYS: frozenset[str] = frozenset(
     {
         "name",
@@ -66,6 +76,7 @@ class PolicyResult:
     risk_class: RiskClass
     source: str
     once_only: bool = False
+    provenance_matches: tuple[ProvenanceMatch, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,6 +114,7 @@ class PolicyLoadResult:
 
     evaluators: tuple[NamedPolicyEvaluator, ...] = ()
     warnings: tuple[str, ...] = ()
+    provenance_check: ProvenanceCheckSetting | None = None
 
 
 def freeze_args(args: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -669,6 +681,14 @@ def load_policy_rules_file(
             raise ValueError(
                 f"Unknown top-level key(s): {', '.join(sorted(unknown_top))}."
             )
+        raw_prov = data.get("provenance_check")
+        file_provenance: ProvenanceCheckSetting | None = None
+        if raw_prov is not None:
+            if not isinstance(raw_prov, str):
+                raise TypeError(
+                    "'provenance_check' must be a string ('off', 'default', or 'always')."
+                )
+            file_provenance = normalize_provenance_check(raw_prov)
         raw_rules = data.get("rules", [])
         if not isinstance(raw_rules, list):
             raise TypeError("'rules' must be an array of tables ([[rules]]).")
@@ -688,7 +708,7 @@ def load_policy_rules_file(
         )
 
     if not compiled:
-        return PolicyLoadResult()
+        return PolicyLoadResult(provenance_check=file_provenance)
 
     rule_names = ", ".join(r.name for r in compiled)
 
@@ -722,6 +742,7 @@ def load_policy_rules_file(
             ),
         ),
         warnings=(),
+        provenance_check=file_provenance,
     )
 
 
@@ -736,6 +757,7 @@ def load_policy_files(
     evaluators: list[NamedPolicyEvaluator] = []
     warnings: list[str] = []
     seen_paths: set[Path] = set()
+    effective_provenance: ProvenanceCheckSetting | None = None
 
     if load_user_file:
         user_path = (
@@ -751,6 +773,8 @@ def load_policy_files(
             )
             evaluators.extend(res.evaluators)
             warnings.extend(res.warnings)
+            if res.provenance_check is not None:
+                effective_provenance = res.provenance_check
 
     if load_project_file and workspace_root is not None:
         proj_path = workspace_root / ".maverick" / "policy.toml"
@@ -763,8 +787,28 @@ def load_policy_files(
                 )
                 evaluators.extend(res.evaluators)
                 warnings.extend(res.warnings)
+                if res.provenance_check is not None:
+                    baseline: ProvenanceCheckSetting = effective_provenance or "default"
+                    if (
+                        _PROVENANCE_STRICTNESS[res.provenance_check]
+                        > _PROVENANCE_STRICTNESS[baseline]
+                    ):
+                        effective_provenance = res.provenance_check
+                    elif (
+                        _PROVENANCE_STRICTNESS[res.provenance_check]
+                        < _PROVENANCE_STRICTNESS[baseline]
+                    ):
+                        warnings.append(
+                            f"Ignored project policy '{proj_path}' attempt to relax "
+                            f"provenance_check to '{res.provenance_check}' "
+                            f"(keeping '{baseline}')."
+                        )
 
-    return PolicyLoadResult(evaluators=tuple(evaluators), warnings=tuple(warnings))
+    return PolicyLoadResult(
+        evaluators=tuple(evaluators),
+        warnings=tuple(warnings),
+        provenance_check=effective_provenance,
+    )
 
 
 # ---------------------------------------------------------------------------
