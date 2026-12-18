@@ -3,6 +3,7 @@
 from maverick_harness.telemetry.query import (
     DEFAULT_QUERY_TIMEOUT_SECONDS,
     MAX_QUERY_ROWS,
+    MAX_QUERY_VALUE_BYTES,
     QueryResult,
     QueryTimeoutError,
     UnsafeQueryError,
@@ -24,6 +25,7 @@ from maverick_harness.telemetry.store import (
     default_telemetry_db_path,
     extract_shell_command,
     extract_shell_command_key,
+    extract_shell_command_parts,
     get_telemetry_status,
     index_trace_file,
     index_trace_file_safe,
@@ -35,6 +37,7 @@ from maverick_harness.telemetry.store import (
 __all__ = [
     "DEFAULT_QUERY_TIMEOUT_SECONDS",
     "MAX_QUERY_ROWS",
+    "MAX_QUERY_VALUE_BYTES",
     "REPORT_NAMES",
     "SCHEMA_VERSION",
     "VALID_TELEMETRY_SURFACES",
@@ -48,6 +51,7 @@ __all__ = [
     "describe_schema",
     "extract_shell_command",
     "extract_shell_command_key",
+    "extract_shell_command_parts",
     "generate_report",
     "get_telemetry_status",
     "index_trace_file",

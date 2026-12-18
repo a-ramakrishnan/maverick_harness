@@ -22,7 +22,7 @@ from maverick_harness.context.compaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
     "tui",
@@ -207,6 +207,16 @@ CREATE TABLE IF NOT EXISTS repeated_calls (
     agent_name TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS shell_commands (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    tool_call_row_id INTEGER NOT NULL REFERENCES tool_calls(id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    part_index INTEGER NOT NULL DEFAULT 0,
+    command_key TEXT NOT NULL,
+    raw_part TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
 CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at);
 CREATE INDEX IF NOT EXISTS idx_turns_trace ON turns(trace_id);
@@ -216,6 +226,9 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_trace ON tool_calls(trace_id);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_name ON tool_calls(tool_name);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_shell_key ON tool_calls(shell_key);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_ts ON tool_calls(ts_start);
+CREATE INDEX IF NOT EXISTS idx_shell_commands_trace ON shell_commands(trace_id);
+CREATE INDEX IF NOT EXISTS idx_shell_commands_key ON shell_commands(command_key);
+CREATE INDEX IF NOT EXISTS idx_shell_commands_tc ON shell_commands(tool_call_row_id);
 CREATE INDEX IF NOT EXISTS idx_decisions_trace ON permission_decisions(trace_id);
 CREATE INDEX IF NOT EXISTS idx_decisions_tool_risk ON permission_decisions(tool_name, risk_class);
 CREATE INDEX IF NOT EXISTS idx_errors_trace ON errors(trace_id);
@@ -226,6 +239,7 @@ CREATE INDEX IF NOT EXISTS idx_repeated_trace ON repeated_calls(trace_id);
 """
 
 _ALL_TABLES: tuple[str, ...] = (
+    "shell_commands",
     "repeated_calls",
     "verify_runs",
     "compactions",
@@ -454,25 +468,59 @@ def extract_shell_command(args_str: str) -> str:
     return redact_secrets(raw)
 
 
-def extract_shell_command_key(command: str) -> str:
-    """Normalize a shell command to `<command>` or `<command> <subcommand>` for repetition grouping."""
-    raw = (command or "").strip()
-    if not raw:
-        return ""
-    # Take the first pipeline/chain segment (skip leading `cd <dir> &&` prefixes)
-    segments = re.split(r"\s*(?:&&|\|\||;|\|)\s*", raw)
-    chosen = ""
-    for seg in segments:
-        s = seg.strip()
-        if not s:
+def _split_shell_segments(raw: str) -> list[str]:
+    """Split a shell command on unquoted &&, ||, ;, |, or newlines."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and not in_single and i + 1 < n:
+            buf.append(ch)
+            buf.append(raw[i + 1])
+            i += 2
             continue
-        if s == "cd" or s.startswith(("cd ", "export ")):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
             continue
-        chosen = s
-        break
-    if not chosen:
-        chosen = segments[0].strip() if segments else raw
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if raw[i : i + 2] in ("&&", "||"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 2
+                continue
+            if ch in (";", "|", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
 
+
+def _extract_segment_command_key(segment: str) -> str:
+    """Extract normalized `<cmd>` or `<cmd> <subcmd>` from one shell segment."""
+    chosen = (segment or "").strip()
+    if not chosen:
+        return ""
     try:
         tokens = shlex.split(chosen)
     except ValueError:
@@ -533,6 +581,32 @@ def extract_shell_command_key(command: str) -> str:
         return bin_name
 
     return bin_name
+
+
+def extract_shell_command_parts(command: str) -> list[tuple[str, str]]:
+    """Return `(command_key, raw_segment)` for every meaningful part of a compound command."""
+    raw = (command or "").strip()
+    if not raw:
+        return []
+    segments = _split_shell_segments(raw)
+    parts: list[tuple[str, str]] = []
+    for seg in segments:
+        if seg == "cd" or seg.startswith(("cd ", "export ")):
+            continue
+        key = _extract_segment_command_key(seg)
+        if key:
+            parts.append((key, seg))
+    if not parts and segments:
+        fallback_key = _extract_segment_command_key(segments[0])
+        if fallback_key:
+            parts.append((fallback_key, segments[0]))
+    return parts
+
+
+def extract_shell_command_key(command: str) -> str:
+    """Normalize a shell command to its primary `<command>` or `<command> <subcommand>` key."""
+    parts = extract_shell_command_parts(command)
+    return parts[0][0] if parts else ""
 
 
 def _classify_run_error_kind(message: str, raw_kind: str) -> str:
@@ -920,9 +994,10 @@ def _index_single_file_conn(
                     shell_cmd = (
                         extract_shell_command(args_str) if tname == "run_bash" else ""
                     )
-                    shell_key = (
-                        extract_shell_command_key(shell_cmd) if shell_cmd else ""
+                    shell_parts = (
+                        extract_shell_command_parts(shell_cmd) if shell_cmd else []
                     )
+                    shell_key = shell_parts[0][0] if shell_parts else ""
                     cur = conn.execute(
                         """
                         INSERT INTO tool_calls (
@@ -944,6 +1019,23 @@ def _index_single_file_conn(
                     )
                     assert cur.lastrowid is not None
                     row_id = int(cur.lastrowid)
+                    for part_idx, (part_key, raw_part) in enumerate(shell_parts):
+                        conn.execute(
+                            """
+                            INSERT INTO shell_commands (
+                                trace_id, tool_call_row_id, turn_index,
+                                part_index, command_key, raw_part
+                            ) VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                trace_id,
+                                row_id,
+                                t_idx,
+                                part_idx,
+                                part_key,
+                                raw_part,
+                            ),
+                        )
                     if cid:
                         open_calls_by_id[cid] = (row_id, ts_val)
                     open_calls_by_name.setdefault(tname, []).append((row_id, ts_val))

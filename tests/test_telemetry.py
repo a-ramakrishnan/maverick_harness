@@ -1071,3 +1071,138 @@ def test_half_written_last_line_and_haiku_55_pricing(tmp_path: Path) -> None:
     assert reb.broken_lines == 0
     ov_reb = generate_report("overview", db_path=db_path, since="30d")
     assert ov_reb["summary"] == ov_inc["summary"]
+
+
+def test_f51_query_string_length_limit_and_f52_compound_shell_commands(
+    tmp_path: Path,
+) -> None:
+    """F51 caps SQL string/blob size at 10 MB; F52 records every part of compound shell commands."""
+    from maverick_harness.telemetry import extract_shell_command_parts
+
+    # F52: unit-level compound command extraction (including quotes and pipes)
+    assert extract_shell_command_parts("git status . && wc -l app.log") == [
+        ("git status", "git status ."),
+        ("wc", "wc -l app.log"),
+    ]
+    assert extract_shell_command_parts("cd sub && git status . && wc -l app.log") == [
+        ("git status", "git status ."),
+        ("wc", "wc -l app.log"),
+    ]
+    assert extract_shell_command_parts("grep 'a && b' app.log | wc -l") == [
+        ("grep", "grep 'a && b' app.log"),
+        ("wc", "wc -l"),
+    ]
+
+    traces_dir = tmp_path / "traces"
+    db_path = tmp_path / "telemetry.db"
+
+    # Session 1: 2 compound calls `git status . && wc -l app.log`
+    _write_jsonl(
+        traces_dir / "web" / "20261218-140000-build-sess-c1.jsonl",
+        [
+            {
+                "ts": _ts(0),
+                "event_type": "TurnStarted",
+                "prompt": "Check repo and log lines",
+                "agent_name": "build",
+                "model_spec": "ollama:qwen3.5:9b",
+                "surface": "web",
+                "session_id": "sess-c1",
+            },
+            *[
+                ev
+                for k in range(2)
+                for ev in (
+                    {
+                        "ts": _ts(1 + k * 2),
+                        "event_type": "ToolCallStarted",
+                        "tool_name": "run_bash",
+                        "tool_call_id": f"c1_{k}",
+                        "args": json.dumps(
+                            {"command": "git status . && wc -l app.log"}
+                        ),
+                    },
+                    {
+                        "ts": _ts(2 + k * 2),
+                        "event_type": "ToolCallFinished",
+                        "tool_name": "run_bash",
+                        "tool_call_id": f"c1_{k}",
+                        "output_preview": "ok",
+                        "is_error": False,
+                    },
+                )
+            ],
+        ],
+    )
+
+    # Session 2: 1 compound call `git status . && wc -l app.log`
+    _write_jsonl(
+        traces_dir / "20261218-140500-build.jsonl",
+        [
+            {
+                "ts": _ts(10),
+                "event_type": "TurnStarted",
+                "prompt": "Check again",
+                "agent_name": "build",
+                "model_spec": "ollama:qwen3.5:9b",
+                "surface": "tui",
+                "session_id": "sess-c2",
+            },
+            {
+                "ts": _ts(11),
+                "event_type": "ToolCallStarted",
+                "tool_name": "run_bash",
+                "tool_call_id": "c2_0",
+                "args": json.dumps({"command": "git status . && wc -l app.log"}),
+            },
+            {
+                "ts": _ts(12),
+                "event_type": "ToolCallFinished",
+                "tool_name": "run_bash",
+                "tool_call_id": "c2_0",
+                "output_preview": "ok",
+                "is_error": False,
+            },
+        ],
+    )
+
+    refresh_index(db_path=db_path, traces_dir=traces_dir)
+
+    # F52: BOTH `git status` and `wc` appear with 3 uses across 2 sessions -> both tool candidates!
+    shell = generate_report("shell", db_path=db_path, since="30d")
+    by_cmd = {c["command_key"]: c for c in shell["commands"]}
+    assert shell["summary"]["total_shell_calls"] == 3
+    assert shell["summary"]["tool_candidates"] == 2
+    assert by_cmd["git status"]["uses"] == 3
+    assert by_cmd["git status"]["sessions"] == 2
+    assert by_cmd["git status"]["tool_candidate"] is True
+    assert by_cmd["wc"]["uses"] == 3
+    assert by_cmd["wc"]["sessions"] == 2
+    assert by_cmd["wc"]["tool_candidate"] is True
+
+    # F51: SQLITE_LIMIT_LENGTH (10 MB) prevents building huge strings:
+    # - printf('%.*c', 300000000, 'x') returns NULL instead of allocating 300 MB
+    # - replace() expanding past 10 MB raises sqlite3.DataError ("string or blob too big")
+    res_printf = run_readonly_query(
+        "SELECT printf('%.*c', 300000000, 'x')", db_path=db_path
+    )
+    assert res_printf.rows == [[None]]
+
+    with pytest.raises(sqlite3.DataError):
+        run_readonly_query(
+            "SELECT replace(printf('%.*c', 5000000, 'x'), 'x', 'xxx')",
+            db_path=db_path,
+        )
+
+    cli_res = CliRunner().invoke(
+        cli_main,
+        [
+            "telemetry",
+            "query",
+            "SELECT replace(printf('%.*c', 5000000, 'x'), 'x', 'xxx')",
+            "--db",
+            str(db_path),
+        ],
+    )
+    assert cli_res.exit_code != 0
+    assert "too big" in cli_res.output.lower() or "failed" in cli_res.output.lower()

@@ -13,6 +13,7 @@ from urllib.parse import quote
 from maverick_harness.telemetry.store import default_telemetry_db_path
 
 MAX_QUERY_ROWS = 1_000
+MAX_QUERY_VALUE_BYTES = 10_000_000
 DEFAULT_QUERY_TIMEOUT_SECONDS = 10.0
 
 # Strict allowlist of read-only SQLite scalar/aggregate/JSON/date functions
@@ -196,6 +197,8 @@ def run_readonly_query(
     uri = f"file:{quote(str(target_db))}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=min(5.0, effective_timeout))
     try:
+        if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_QUERY_VALUE_BYTES)
         conn.execute("PRAGMA query_only = ON")
         conn.set_authorizer(_authorizer)
         t0 = time.monotonic()

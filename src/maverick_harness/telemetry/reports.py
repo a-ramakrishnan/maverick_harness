@@ -496,21 +496,24 @@ def _build_shell(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, 
     )
     rows = conn.execute(
         f"""
-        SELECT tc.shell_key, tc.shell_command, tc.is_error, tr.session_id,
+        SELECT sc.command_key, sc.raw_part, sc.tool_call_row_id,
+               tc.shell_command, tc.is_error, tr.session_id,
                tr.rel_path, tc.ts_start
-        FROM tool_calls tc
-        JOIN traces tr ON tr.trace_id = tc.trace_id
+        FROM shell_commands sc
+        JOIN tool_calls tc ON tc.id = sc.tool_call_row_id
+        JOIN traces tr ON tr.trace_id = sc.trace_id
         WHERE {tc_where}
-          AND tc.tool_name = 'run_bash'
-          AND tc.shell_key != ''
-        ORDER BY tc.ts_start DESC
+          AND sc.command_key != ''
+        ORDER BY tc.ts_start DESC, sc.part_index ASC
         """,
         tc_params,
     ).fetchall()
 
     grouped: dict[str, dict[str, Any]] = {}
+    distinct_calls: set[int] = set()
     for row in rows:
-        key = str(row["shell_key"])
+        distinct_calls.add(int(row["tool_call_row_id"]))
+        key = str(row["command_key"])
         bucket = grouped.get(key)
         if bucket is None:
             bucket = {
@@ -518,7 +521,7 @@ def _build_shell(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, 
                 "uses": 0,
                 "sessions": set(),
                 "errors": 0,
-                "example_command": str(row["shell_command"]),
+                "example_command": str(row["raw_part"] or row["shell_command"]),
                 "sample_trace": str(row["rel_path"]),
             }
             grouped[key] = bucket
@@ -553,7 +556,7 @@ def _build_shell(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, 
     candidates_count = sum(1 for c in commands_out if c["tool_candidate"])
     return {
         "summary": {
-            "total_shell_calls": len(rows),
+            "total_shell_calls": len(distinct_calls),
             "unique_commands": len(commands_out),
             "tool_candidates": candidates_count,
         },
