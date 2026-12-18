@@ -527,6 +527,7 @@ class HarnessRunner:
             pre_turn_history = list(self.agent.message_history)
             pre_turn_len = len(pre_turn_history)
             completed_returns: dict[str, ToolReturnPart] = {}
+            self.agent.output_store.clear_pre_saved()
             self.last_verify_status = ""
             turn_start_snapshot = (
                 workspace_snapshot(self.agent.workspace_root)
@@ -871,13 +872,21 @@ class HarnessRunner:
                                                         if len(content) > 200
                                                         else content
                                                     )
-                                                stored_ref = (
-                                                    self.agent.output_store.put(
-                                                        call_id, content
-                                                    )
-                                                    if call_id
-                                                    else None
-                                                )
+                                                if call_id:
+                                                    if self.agent.output_store.consume_pre_saved(
+                                                        call_id
+                                                    ):
+                                                        stored_ref = self.agent.output_store.get_ref(
+                                                            call_id
+                                                        )
+                                                    else:
+                                                        stored_ref = (
+                                                            self.agent.output_store.put(
+                                                                call_id, content
+                                                            )
+                                                        )
+                                                else:
+                                                    stored_ref = None
                                                 in_t, out_t, cache_t, reqs = (
                                                     self._total_usage(run_usage)
                                                 )

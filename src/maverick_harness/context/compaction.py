@@ -1343,7 +1343,8 @@ def shorten_tool_outputs(
         stored = False
         orig_lines: int | None = None
         if store is not None:
-            store.put(part.tool_call_id, full_text)
+            if part.tool_call_id not in store:
+                store.put(part.tool_call_id, full_text)
             stored = part.tool_call_id in store
             if stored:
                 orig_lines = store.line_count(part.tool_call_id)

@@ -15,7 +15,7 @@ from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -46,6 +46,7 @@ from maverick_harness.context.output_store import (
     copy_session_outputs,
     default_outputs_dir,
     delete_session_outputs,
+    is_cap_truncated_text,
     prune_old_output_dirs,
     resolve_output_file,
     session_outputs_dir,
@@ -3017,9 +3018,14 @@ def create_app(
     @app.get("/api/outputs/{output_path:path}")
     async def get_output_file(
         output_path: str,
-        start_line: int | None = None,
-        end_line: int | None = None,
+        start_line: int | None = Query(default=None, ge=1),
+        end_line: int | None = Query(default=None, ge=1),
     ) -> dict[str, Any]:
+        if start_line is not None and end_line is not None and end_line < start_line:
+            raise HTTPException(
+                status_code=422,
+                detail="end_line must be greater than or equal to start_line.",
+            )
         target = resolve_output_file(output_path, base_dir=resolved_outputs_dir)
         if target is None:
             raise HTTPException(status_code=404, detail="Output file not found.")
@@ -3034,10 +3040,10 @@ def create_app(
         all_lines = text.splitlines()
         total_lines = len(all_lines)
         max_display_chars = 2 * 1024 * 1024  # 2 MB cap per API response
-        truncated = False
+        truncated = is_cap_truncated_text(text)
         if start_line is not None or end_line is not None:
-            s_idx = max(0, (start_line or 1) - 1)
-            e_idx = min(total_lines, max(s_idx + 1, end_line or total_lines))
+            s_idx = (start_line - 1) if start_line is not None else 0
+            e_idx = min(total_lines, end_line) if end_line is not None else total_lines
             content = "\n".join(all_lines[s_idx:e_idx])
         else:
             content = text

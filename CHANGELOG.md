@@ -4,6 +4,9 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **Disk output store & API hardening (F48–F50):** `OutputStore.put()` now overwrites reused `call_id`s across turns by default (while preserving uncut `run_bash`/`web_fetch` pre-saves within the same tool call and passing `overwrite=False` during compaction) (F48); `resolve_output_file()` resolves `<surface>/<session>/[sub/<run>/]<file>.txt` step-by-step via single-level `iterdir()` without full-tree `rglob` scanning, and `GET /api/outputs/{output_path:path}` validates `start_line >= 1`, `end_line >= 1`, and `end_line >= start_line` with HTTP 422 (F49); `OutputStore._load_entry()` and `GET /api/outputs` preserve `truncated=True` across reloads for outputs cut by the per-output cap (F50).
+
 ## [0.7.0] - 2026-12-18
 
 ### Added

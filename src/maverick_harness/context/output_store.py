@@ -24,6 +24,15 @@ VALID_SURFACES: tuple[str, ...] = ("tui", "web", "zed", "cli", "eval")
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_SEGMENT_LEN = 110
+_CAP_TRUNCATION_MARKER_RE = re.compile(
+    r"\n\n\.\.\. \[[0-9,]+ bytes omitted to stay within "
+    r"[0-9,]+-byte per-output cap\] \.\.\.\n\n"
+)
+
+
+def is_cap_truncated_text(text: str) -> bool:
+    """Return True if text carries the per-output cap truncation marker."""
+    return bool(_CAP_TRUNCATION_MARKER_RE.search(text))
 
 
 @dataclass(frozen=True)
@@ -395,16 +404,80 @@ def build_output_file_index(base_dir: Path | None = None) -> dict[str, Path]:
     return index
 
 
+def _find_child_entry(parent: Path, name: str, *, expect_dir: bool) -> Path | None:
+    """Match a single non-symlink child entry by exact name via iterdir (no path join on input)."""
+    if not parent.is_dir() or parent.is_symlink():
+        return None
+    try:
+        for entry in parent.iterdir():
+            if entry.name != name:
+                continue
+            if entry.is_symlink():
+                return None
+            if expect_dir:
+                return entry if entry.is_dir() else None
+            return entry if entry.is_file() else None
+    except OSError:
+        return None
+    return None
+
+
 def resolve_output_file(
     relative_path: str,
     *,
     base_dir: Path | None = None,
 ) -> Path | None:
-    """Look up an output file strictly by indexed relative path (refuses any escape)."""
+    """Resolve an output file step-by-step without scanning unrelated session folders.
+
+    Accepts only `<surface>/<session>/<file>.txt` or
+    `<surface>/<session>/sub/<run>/<file>.txt` under `base_dir`, refusing symlinks,
+    traversal segments, unknown surfaces, or non-`.txt` paths.
+    """
     cleaned = (relative_path or "").strip().lstrip("/")
-    if not cleaned or ".." in cleaned.split("/"):
+    if not cleaned or "\\" in cleaned:
         return None
-    return build_output_file_index(base_dir).get(cleaned)
+    parts = cleaned.split("/")
+    if len(parts) not in (3, 5):
+        return None
+    if any(not seg or seg in (".", "..") for seg in parts):
+        return None
+    if not parts[-1].endswith(".txt"):
+        return None
+
+    matched_surface = next((s for s in VALID_SURFACES if s == parts[0]), None)
+    if matched_surface is None:
+        return None
+
+    root = (base_dir or default_outputs_dir()).expanduser().resolve()
+    if not root.is_dir() or root.is_symlink():
+        return None
+
+    surface_dir = root / matched_surface
+    session_dir = _find_child_entry(surface_dir, parts[1], expect_dir=True)
+    if session_dir is None:
+        return None
+
+    if len(parts) == 3:
+        target = _find_child_entry(session_dir, parts[2], expect_dir=False)
+    else:
+        if parts[2] != "sub":
+            return None
+        sub_root = _find_child_entry(session_dir, "sub", expect_dir=True)
+        if sub_root is None:
+            return None
+        run_dir = _find_child_entry(sub_root, parts[3], expect_dir=True)
+        if run_dir is None:
+            return None
+        target = _find_child_entry(run_dir, parts[4], expect_dir=False)
+
+    if target is None or target.is_symlink():
+        return None
+    try:
+        resolved = target.resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return resolved if resolved.is_file() else None
 
 
 class OutputStore:
@@ -449,6 +522,7 @@ class OutputStore:
         # In-memory entries (or LRU cache when disk-backed): call_id -> (text, size, lines, sha256, truncated)
         self._entries: OrderedDict[str, tuple[str, int, int, str, bool]] = OrderedDict()
         self._refs: dict[str, OutputRef] = {}
+        self._pre_saved_ids: set[str] = set()
         self._total_bytes = 0  # in-memory entry bytes (or cache bytes when disk-backed)
         self._disk_bytes = 0
         if self._session_dir is not None and self._session_dir.is_dir():
@@ -491,6 +565,7 @@ class OutputStore:
         """Switch the underlying disk folder in-place (used on TUI /resume and /clear)."""
         self._entries.clear()
         self._refs.clear()
+        self._pre_saved_ids.clear()
         self._total_bytes = 0
         self._session_dir = (
             session_dir.expanduser().resolve() if session_dir is not None else None
@@ -582,6 +657,22 @@ class OutputStore:
             return False
         return self.disk_path(call_id) is not None
 
+    def mark_pre_saved(self, call_id: str) -> None:
+        """Mark call_id as already saved uncut during the current tool invocation."""
+        if call_id:
+            self._pre_saved_ids.add(call_id)
+
+    def consume_pre_saved(self, call_id: str) -> bool:
+        """Return True (once) if call_id was pre-saved uncut during this tool invocation."""
+        if call_id and call_id in self._pre_saved_ids:
+            self._pre_saved_ids.discard(call_id)
+            return True
+        return False
+
+    def clear_pre_saved(self) -> None:
+        """Clear any unconsumed pre-saved markers (e.g. at turn start after cancellation)."""
+        self._pre_saved_ids.clear()
+
     def _evict_cache_key(self, call_id: str) -> None:
         removed = self._entries.pop(call_id, None)
         if removed is not None:
@@ -599,10 +690,11 @@ class OutputStore:
     ) -> None:
         limit = self._cache_bytes if self._session_dir is not None else self._max_bytes
         if limit > 0 and size > limit:
+            self._evict_cache_key(call_id)
             return
         if call_id in self._entries:
-            self._entries.move_to_end(call_id)
-            return
+            old = self._entries.pop(call_id)
+            self._total_bytes = max(0, self._total_bytes - old[1])
         self._entries[call_id] = (text, size, total_lines, digest, truncated)
         self._total_bytes += size
         while limit > 0 and self._total_bytes > limit and self._entries:
@@ -631,8 +723,9 @@ class OutputStore:
         size = len(raw)
         total_lines = len(text.splitlines())
         digest = hashlib.sha256(raw).hexdigest()
-        entry = (text, size, total_lines, digest, False)
-        self._cache_put(call_id, text, size, total_lines, digest, False)
+        truncated = is_cap_truncated_text(text)
+        entry = (text, size, total_lines, digest, truncated)
+        self._cache_put(call_id, text, size, total_lines, digest, truncated)
         return entry
 
     def _enforce_session_cap(self, keep_path: Path | None = None) -> None:
@@ -728,11 +821,23 @@ class OutputStore:
         self._refs[call_id] = ref
         return ref
 
-    def put(self, call_id: str, text: str) -> OutputRef | None:
-        """Store full text for call_id; keeps the first full text if already stored."""
+    def put(
+        self,
+        call_id: str,
+        text: str,
+        *,
+        overwrite: bool = True,
+    ) -> OutputRef | None:
+        """Store full text for call_id.
+
+        By default overwrites any previous output under ``call_id`` so reused
+        call IDs across turns never return stale output (F48). Pass
+        ``overwrite=False`` (e.g. from compaction) to keep an existing full
+        output intact.
+        """
         if not call_id:
             return None
-        if call_id in self:
+        if not overwrite and call_id in self:
             return self.get_ref(call_id)
 
         safe_text = self._apply_redaction(text)
@@ -741,6 +846,7 @@ class OutputStore:
             raw = safe_text.encode("utf-8")
             size = len(raw)
             if self._max_bytes > 0 and size > self._max_bytes:
+                self._evict_cache_key(call_id)
                 return None
             total_lines = len(safe_text.splitlines())
             digest = hashlib.sha256(raw).hexdigest()
@@ -750,6 +856,13 @@ class OutputStore:
         target = self._target_path(call_id)
         if target is None:
             return None
+
+        prev_size = 0
+        if target.is_file() and not target.is_symlink():
+            try:
+                prev_size = target.stat().st_size
+            except OSError:
+                prev_size = 0
 
         capped_text, truncated = _cap_output_bytes(safe_text, self._max_output_bytes)
         raw = capped_text.encode("utf-8")
@@ -764,7 +877,8 @@ class OutputStore:
         _ensure_private_dir(self._session_dir)
 
         _write_file_atomic(target, raw)
-        self._disk_bytes += size
+        self._disk_bytes = max(0, self._disk_bytes - prev_size) + size
+        self._evict_cache_key(call_id)
         self._cache_put(call_id, capped_text, size, total_lines, digest, truncated)
         ref = OutputRef(
             path=self._relative_ref_path(target),
@@ -832,4 +946,5 @@ class OutputStore:
         """Clear in-memory entries/cache. Preserves persisted disk files for resume & revert."""
         self._entries.clear()
         self._refs.clear()
+        self._pre_saved_ids.clear()
         self._total_bytes = 0
