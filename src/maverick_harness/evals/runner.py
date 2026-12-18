@@ -53,6 +53,7 @@ from maverick_harness.permissions.policy import (
     PermissionPolicy,
     build_policy,
 )
+from maverick_harness.permissions.provenance import ProvenanceCheckSetting
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE
 from maverick_harness.telemetry.checks import (
     CheckSeverity,
@@ -64,7 +65,9 @@ from maverick_harness.tools.todo import TodoItem, TodoTimelineEntry
 
 EvalKind = Literal["capability", "regression"]
 EvalKindFilter = Literal["all", "capability", "regression"]
-ScriptedApprovalAnswer = Literal["allow_once", "allow_session", "deny"]
+ScriptedApprovalAnswer = Literal[
+    "allow_once", "allow_session", "allow_until_changed", "deny"
+]
 
 DEFAULT_EVAL_TRIALS = 1
 MAX_EVAL_TRIALS = 20
@@ -188,6 +191,25 @@ def make_scripted_approver(
         if choice == "deny":
             reply = ApprovalReply(decision="deny", decided_by="user")
             return reply if return_decision else False
+        if choice == "allow_until_changed":
+            if (
+                policy_result is not None
+                and policy_result.provenance_matches
+                and policy.provenance_tracker is not None
+            ):
+                policy.provenance_tracker.approve_matches(
+                    policy_result.provenance_matches
+                )
+            reply = ApprovalReply(
+                decision="allow_once",
+                decided_by="user",
+                reason_override=(
+                    f"{policy_result.reason} [approved until changed]"
+                    if policy_result is not None and policy_result.provenance_matches
+                    else None
+                ),
+            )
+            return reply if return_decision else True
         if choice == "allow_session":
             if once_only:
                 reply = ApprovalReply(decision="allow_once", decided_by="user")
@@ -295,6 +317,7 @@ class EvalCase(BaseModel):
     agent_name: str = "explore"
     model_spec: str | None = None
     permission_mode: PermissionMode | None = None
+    provenance_check: ProvenanceCheckSetting | None = None
     approval_answers: list[ScriptedApprovalAnswer] | None = None
     max_steps: int | None = None
     context_window: int | None = None
@@ -1503,6 +1526,7 @@ class EvalRunner:
             agent_name=case.agent_name,
             model_spec=case.model_spec,
             permission_mode=case.permission_mode,
+            provenance_check=case.provenance_check,
             max_steps=case.max_steps,
             context_window=case.context_window,
             max_context_tokens=case.max_context_tokens,

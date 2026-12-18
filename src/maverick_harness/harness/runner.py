@@ -60,6 +60,7 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     HarnessEvent,
     PermissionDecision,
+    ProvenanceRecorded,
     RepeatedCall,
     RulePinned,
     RunError,
@@ -482,6 +483,20 @@ class HarnessRunner:
                     drained.append(self.agent.subagent_repeated_calls.pop(0))
                 return drained
 
+            def _drain_provenance() -> list[ProvenanceRecorded]:
+                drained: list[ProvenanceRecorded] = []
+                while self.agent.pending_provenance:
+                    drained.append(self.agent.pending_provenance.pop(0))
+                return drained
+
+            if (
+                self.agent.policy.provenance_tracker is not None
+                and self.agent.policy.provenance_tracker._on_record is None
+            ):
+                self.agent.policy.provenance_tracker.set_on_record(
+                    self.agent.record_provenance
+                )
+
             if self._last_request_model_spec != self.agent.model_spec:
                 self._last_request_input_tokens = 0
                 self._last_request_message_count = 0
@@ -771,6 +786,8 @@ class HarnessRunner:
                                     yield self.agent.subagent_compactions.pop(0)
                                 for dec in _drain_decisions():
                                     yield dec
+                                for prov in _drain_provenance():
+                                    yield prov
                                 for rep in _drain_repeated_calls():
                                     yield rep
                                 if Agent.is_call_tools_node(node):
@@ -815,6 +832,8 @@ class HarnessRunner:
                                             ):
                                                 for dec in _drain_decisions():
                                                     yield dec
+                                                for prov in _drain_provenance():
+                                                    yield prov
                                                 for rep in _drain_repeated_calls():
                                                     yield rep
                                                 call_id = (
@@ -1040,6 +1059,8 @@ class HarnessRunner:
 
                     for dec in _drain_decisions():
                         yield dec
+                    for prov in _drain_provenance():
+                        yield prov
                     for rep in _drain_repeated_calls():
                         yield rep
 
@@ -1199,6 +1220,8 @@ class HarnessRunner:
                     yield self.agent.subagent_compactions.pop(0)
                 for dec in _drain_decisions():
                     yield dec
+                for prov in _drain_provenance():
+                    yield prov
                 for rep in _drain_repeated_calls():
                     yield rep
 
@@ -1274,6 +1297,8 @@ class HarnessRunner:
                     yield self.agent.subagent_compactions.pop(0)
                 for dec in _drain_decisions():
                     yield dec
+                for prov in _drain_provenance():
+                    yield prov
                 for rep in _drain_repeated_calls():
                     yield rep
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
@@ -1289,6 +1314,8 @@ class HarnessRunner:
             except UsageLimitExceeded:
                 for dec in _drain_decisions():
                     yield dec
+                for prov in _drain_provenance():
+                    yield prov
                 for rep in _drain_repeated_calls():
                     yield rep
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)

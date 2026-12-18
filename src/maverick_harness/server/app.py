@@ -74,6 +74,7 @@ from maverick_harness.evals.workspace import EvalIsolation
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
+    ProvenanceRecorded,
     RunError,
     ToolCallFinished,
 )
@@ -102,6 +103,11 @@ from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES, extract_toolset_sc
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.gate import ApprovalReply
 from maverick_harness.permissions.policy import PermissionMode, build_policy
+from maverick_harness.permissions.provenance import (
+    ProvenanceCheckSetting,
+    ProvenanceStore,
+    ProvenanceTracker,
+)
 from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 from maverick_harness.permissions.summary import describe_policy
 from maverick_harness.sandbox.base import SandboxBackend
@@ -289,7 +295,7 @@ class TurnRequest(BaseModel):
 
 
 class ApprovalDecisionRequest(BaseModel):
-    decision: Literal["allow", "allow_session", "deny"]
+    decision: Literal["allow", "allow_session", "allow_until_changed", "deny"]
 
 
 class OpenTerminalSessionRequest(BaseModel):
@@ -475,6 +481,7 @@ class _ManagedSession:
     pending_approvals: dict[str, asyncio.Future[ApprovalReply]] = field(
         default_factory=dict
     )
+    pending_approval_results: dict[str, PolicyResult] = field(default_factory=dict)
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
     active_turn_task: asyncio.Task[bool] | None = None
@@ -583,6 +590,8 @@ def create_app(
     sessions_db_path: Path | None = None,
     tui_sessions_db_path: Path | None = None,
     telemetry_db_path: Path | None = None,
+    provenance_db_path: Path | None = None,
+    provenance_check: ProvenanceCheckSetting | None = None,
     acquire_db_lock: bool = True,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
@@ -595,6 +604,21 @@ def create_app(
     sessions: dict[str, _ManagedSession] = {}
     hydrating_locks: dict[str, asyncio.Lock] = {}
     mcp_warnings_shown: set[str] = set()
+    provenance_store: ProvenanceStore | None = None
+    try:
+        provenance_store = ProvenanceStore(provenance_db_path)
+        provenance_store.prune_older_than()
+    except Exception:  # noqa: BLE001
+        provenance_store = None
+
+    def _make_provenance_tracker(
+        session_id: str, workspace_root: Path
+    ) -> ProvenanceTracker:
+        return ProvenanceTracker(
+            session_id=session_id,
+            workspace_root=workspace_root,
+            store=provenance_store,
+        )
 
     def _emit_mcp_warnings(cfg: Any) -> None:
         for warning in format_mcp_config_warnings(cfg):
@@ -927,7 +951,8 @@ def create_app(
                 if policy_result is not None
                 else policy.evaluate_detailed(tool_name, args)
             )
-            record = {
+            sess.pending_approval_results[call_id] = eval_res
+            record: dict[str, Any] = {
                 "event_type": "ApprovalRequired",
                 "ts": _utc_now(),
                 "call_id": call_id,
@@ -940,6 +965,10 @@ def create_app(
                 "once_only": eval_res.once_only,
                 "policy_source": eval_res.source,
             }
+            if eval_res.provenance_matches:
+                record["provenance"] = [
+                    m.to_dict() for m in eval_res.provenance_matches
+                ]
             redacted_record = _record_and_persist_event(sess, record)
             _persist_session(
                 sess,
@@ -954,6 +983,7 @@ def create_app(
                 return reply if return_decision else bool(reply)
             finally:
                 sess.pending_approvals.pop(call_id, None)
+                sess.pending_approval_results.pop(call_id, None)
                 if not fut.done() or fut.cancelled():
                     resolved_rec = {
                         "ts": _utc_now(),
@@ -983,7 +1013,14 @@ def create_app(
                 ) from e
         session_ref: list[_ManagedSession] = []
         effective_mode = _effective_stored_mode(stored)
-        policy = build_policy(mode=effective_mode, workspace_root=session_root)
+        policy = build_policy(
+            mode=effective_mode,
+            workspace_root=session_root,
+            provenance_check=provenance_check,
+            provenance_tracker=_make_provenance_tracker(
+                stored.session_id, session_root
+            ),
+        )
         sandbox = _make_sandbox(stored.sandbox_type, session_root)
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
@@ -1292,7 +1329,12 @@ def create_app(
                         "new worktree. Commit it first, or turn off Worktree."
                     ),
                 )
-        policy = build_policy(mode=requested_mode, workspace_root=session_root)
+        policy = build_policy(
+            mode=requested_mode,
+            workspace_root=session_root,
+            provenance_check=provenance_check,
+            provenance_tracker=_make_provenance_tracker(session_id, session_root),
+        )
         sandbox = _make_sandbox(req.sandbox, session_root)
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
@@ -1483,7 +1525,15 @@ def create_app(
         sandbox_type: Literal["local", "docker"] = (
             "docker" if stored.sandbox_type == "docker" else "local"
         )
-        policy = build_policy(mode=restored_mode, workspace_root=session_root)
+        if provenance_store is not None:
+            with suppress(Exception):
+                provenance_store.copy_session(terminal_session_id, new_session_id)
+        policy = build_policy(
+            mode=restored_mode,
+            workspace_root=session_root,
+            provenance_check=provenance_check,
+            provenance_tracker=_make_provenance_tracker(new_session_id, session_root),
+        )
         try:
             sandbox = _make_sandbox(sandbox_type, session_root)
         except RuntimeError as e:
@@ -1656,6 +1706,9 @@ def create_app(
                 mgr.delete_session(terminal_session_id)
             except SessionInUseError as e:
                 raise HTTPException(status_code=409, detail=str(e)) from e
+            if provenance_store is not None:
+                with suppress(Exception):
+                    provenance_store.delete_session(terminal_session_id)
             return {"deleted": terminal_session_id}
         finally:
             mgr.close()
@@ -1872,6 +1925,9 @@ def create_app(
             sess.runner.agent.close()
         hydrating_locks.pop(session_id, None)
         store.delete_session(session_id)
+        if provenance_store is not None:
+            with suppress(Exception):
+                provenance_store.delete_session(session_id)
         if trace_sessions:
             delete_session_outputs(
                 session_outputs_dir("web", session_id, base_dir=resolved_outputs_dir),
@@ -2364,8 +2420,20 @@ def create_app(
             is_once_only = bool(
                 tool and policy.evaluate_detailed(tool, approval_args).once_only
             )
+        pending_eval = sess.pending_approval_results.get(call_id)
         effective_decision = req.decision
-        if req.decision == "allow_session":
+        reason_override: str | None = None
+        if req.decision == "allow_until_changed":
+            if (
+                pending_eval is not None
+                and pending_eval.provenance_matches
+                and policy.provenance_tracker is not None
+            ):
+                policy.provenance_tracker.approve_matches(
+                    pending_eval.provenance_matches
+                )
+                reason_override = f"{pending_eval.reason} [approved until changed]"
+        elif req.decision == "allow_session":
             if is_once_only:
                 effective_decision = "allow"
             else:
@@ -2379,11 +2447,15 @@ def create_app(
                 else:
                     policy.mode = "full_access"
                 _persist_session(sess)
-        allowed = req.decision in {"allow", "allow_session"}
+        allowed = req.decision in {"allow", "allow_session", "allow_until_changed"}
         if effective_decision == "allow_session":
             reply = ApprovalReply(decision="allow_session", decided_by="user_web")
         elif allowed:
-            reply = ApprovalReply(decision="allow_once", decided_by="user_web")
+            reply = ApprovalReply(
+                decision="allow_once",
+                decided_by="user_web",
+                reason_override=reason_override,
+            )
         else:
             reply = ApprovalReply(decision="deny", decided_by="user_web")
         fut.set_result(reply)
@@ -2728,6 +2800,8 @@ def create_app(
                 async for event in sess.runner.run_turn(prompt_text):
                     if sess.tracer is not None:
                         sess.tracer.log_event(event)
+                    if isinstance(event, ProvenanceRecorded):
+                        continue
                     if isinstance(event, ContextCompacted):
                         sess.compactions += 1
                     elif isinstance(event, ToolCallFinished):

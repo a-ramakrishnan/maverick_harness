@@ -56,6 +56,8 @@ function ChatView() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [focusTick, setFocusTick] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<"details" | "changes">("details");
+  const [focusDiffFile, setFocusDiffFile] = useState<string | null>(null);
   const [decisionFilter, setDecisionFilter] = useState<"all" | "only" | "hide">("all");
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -250,6 +252,11 @@ function ChatView() {
                   approval={approval}
                   allowSession={state.allowApiAutoApprove}
                   permissionMode={session.permission_mode}
+                  onViewDiff={(filePath) => {
+                    setInspectorOpen(true);
+                    setInspectorTab("changes");
+                    setFocusDiffFile(filePath);
+                  }}
                   onDecide={(d) => void store.decide(id, d)}
                 />
               )}
@@ -285,6 +292,9 @@ function ChatView() {
             }
             sandbox={session.sandbox}
             permissionMode={session.permission_mode}
+            activeTab={inspectorTab}
+            onTabChange={setInspectorTab}
+            focusDiffFile={focusDiffFile}
             onCommentLine={commentOnLine}
           />
         )}

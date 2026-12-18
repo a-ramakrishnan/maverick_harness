@@ -28,16 +28,26 @@ const STATUS_BADGE: Record<FileDiff["status"], { label: string; cls: string }> =
 function FileDiffCard({
   file,
   defaultOpen,
+  highlighted = false,
   onCommentLine,
 }: {
   file: FileDiff;
   defaultOpen: boolean;
+  highlighted?: boolean;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(defaultOpen || highlighted);
+  useEffect(() => {
+    if (highlighted) setOpen(true);
+  }, [highlighted]);
   const badge = STATUS_BADGE[file.status];
   return (
-    <div className="overflow-hidden rounded-lg border border-border/80 bg-card">
+    <div
+      className={cn(
+        "overflow-hidden rounded-lg border bg-card",
+        highlighted ? "border-primary/70 ring-1 ring-primary/40" : "border-border/80",
+      )}
+    >
       <button
         type="button"
         aria-expanded={open}
@@ -145,10 +155,12 @@ function FileDiffCard({
 export function ChangesPanel({
   sessionId,
   refreshKey,
+  focusFile = null,
   onCommentLine,
 }: {
   sessionId: string;
   refreshKey: number;
+  focusFile?: string | null | undefined;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
   const [scope, setScope] = useState<DiffScope>("uncommitted");
@@ -269,6 +281,7 @@ export function ChangesPanel({
                 key={`${scope}-${file.path}`}
                 file={file}
                 defaultOpen={!file.generated && !file.too_large && diff.files.length <= 5}
+                highlighted={Boolean(focusFile && file.path === focusFile)}
                 onCommentLine={onCommentLine}
               />
             ))}

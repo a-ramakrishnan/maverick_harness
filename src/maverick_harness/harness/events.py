@@ -112,6 +112,18 @@ class PermissionDecision(BaseModel):
     agent_name: str = ""
 
 
+class ProvenanceRecorded(BaseModel):
+    """Audit record emitted whenever the agent writes or downloads a tracked file (M11)."""
+
+    path: str
+    display_path: str
+    sha256: str
+    origin: str
+    tool_call_id: str = ""
+    agent_name: str = ""
+    size_bytes: int = 0
+
+
 class RepeatedCall(BaseModel):
     """Emitted when Mel detects a repeated identical tool call (M4)."""
 
@@ -175,6 +187,7 @@ HarnessEvent = (
     | ToolCallStarted
     | ToolCallFinished
     | PermissionDecision
+    | ProvenanceRecorded
     | RepeatedCall
     | VerifyStarted
     | VerifyFinished

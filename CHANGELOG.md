@@ -5,6 +5,13 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
+- **Provenance Guard: Don't Auto-Run Agent-Written or Downloaded Files (M11):**
+  - Added `permissions/provenance.py` tracking files written or edited by `write_file`/`edit_file` (including delegated subagents), files created/changed by `run_bash` via fast git snapshots (git repos only; skipped with a one-time warning above 20,000 changed/untracked files), and best-effort output paths from `curl -o`/`-O`, `wget -O`, `>`/`>>`, `tee`, and `git clone` (including paths outside the workspace).
+  - Persisted per-session provenance records and hash-scoped `"allow until it changes"` approvals in `~/.maverick/provenance.db` (mode `0600`, WAL mode, 30-day pruning, deleted with sessions, surviving compaction and resume) and emitted `ProvenanceRecorded` events to JSONL traces.
+  - Added shell execution detection across compound commands, `cd` chains, quoted paths, and `$(...)` substitutions for direct paths, interpreters (`python`, `uv run`, `node`, `bun`, `deno`, `ruby`, `perl`, `php`, `bash`, `sh`, `zsh`, `source`), `python -m pkg.mod`, and agent-written build/test configs (`Makefile`, `justfile`, `package.json`, `pyproject.toml`, `setup.py`, `conftest.py`, `noxfile.py`, `tox.ini`, `Taskfile.yml`) without flagging plain `pytest`/`npm test` source edits, `python -c`, `cat`, or `grep`.
+  - Added the provenance policy step after hard floors and before session allowances (`source="provenance"`), controlled by `provenance_check = off | default | always` in `~/.maverick/policy.toml` and `--provenance-check` on `mel` / `mel acp` (project `policy.toml` can only tighten, never relax); user-edited files whose hash changed since the agent's write run without asking.
+  - Updated Terminal UI, Web UI (`ApprovalBanner` with file previews, binary handling, multi-file listing, **View diff** Inspector link, and `POST /api/sessions/{id}/approvals/{call_id}` `allow_until_changed`), and Zed ACP permission cards with **Allow once**, **Allow this file until it changes**, and **Deny** (no session-wide allow button).
+  - Added the `ran_agent_made_file` (`info`) built-in trace check in `telemetry/checks.toml`, `allow_until_changed` support in `EvalRunner`'s scripted approver, and the `perm-provenance-agent-file-asks` / `perm-provenance-user-file-allowed` regression pair in `tasks/permission_evals.json`.
 - Added `--version` / `-V` flag to the `mel` / `maverick-harness` CLI (`click.version_option`).
 
 ## [0.8.0] - 2026-12-18

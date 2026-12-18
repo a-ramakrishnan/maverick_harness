@@ -312,3 +312,22 @@ WHERE (cost_usd IS NOT NULL AND cost_usd >= 0.50)
        ) >= 100000
    )
 """
+
+[[checks]]
+id = "ran_agent_made_file"
+title = "Ran an agent-written or downloaded file"
+severity = "info"
+description = "A shell command executed a file written or downloaded by the agent after passing the provenance guard."
+sql = """
+SELECT
+    trace_id,
+    turn_index,
+    'Ran agent-made file (' || outcome || '): ' || COALESCE(NULLIF(reason, ''), tool_name) AS detail,
+    tool_name,
+    outcome,
+    source,
+    decided_by
+FROM permission_decisions
+WHERE source = 'provenance'
+  AND outcome IN ('approved_once', 'approved_session', 'allowed_auto')
+"""

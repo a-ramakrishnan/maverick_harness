@@ -392,6 +392,29 @@ Every approval prompt and status view reports the tool's **risk class** (`read`,
 - **Zed (`mel acp`):** Permission prompt titles include `[<risk_class>]`, tool icons map from the tool's risk class (`read` → `read`, `write_local` → `edit`, `exec` → `execute`, `egress` → `fetch`, `external` → `other`), and `/status` includes the same **Permissions** block.
 - **`/mcp` across all three UIs:** Lists each connected MCP tool with its resolved risk class and marks `always_ask` tools (for example, `github_search_issues (read)`, `github_merge_pull_request (external, always_ask)`).
 
+#### What Mel asks before running (agent-written & downloaded files)
+
+Even after you allow `run_bash` for the session (or run in `auto_edits`), Mel tracks every file the agent creates, edits, or downloads and **asks before running it** until you review it:
+
+- **What Mel tracks:**
+  - Files written or edited with `write_file` and `edit_file` (including files written by delegated subagents).
+  - Files created or modified by `run_bash`, detected via fast git snapshots before and after each call (in git repositories only; skipped with a one-time warning above 20,000 changed or untracked files).
+  - Best-effort output paths parsed from `curl -o`/`-O`, `wget -O`, shell redirections (`>` / `>>`), `tee`, and `git clone` — including paths outside the workspace such as `/tmp/x.sh`.
+  - Records and per-file approvals are persisted per session in a private SQLite store (`~/.maverick/provenance.db`, mode `0600`) so they survive compaction and session resume, are deleted with the session, and are pruned automatically after 30 days. Every recorded file is also written to the JSONL trace (`ProvenanceRecorded`).
+- **What triggers a prompt:**
+  - Direct executable paths (`./run.sh`, `sub/tool`, `/tmp/x.sh`).
+  - Interpreters running a script (`python`, `uv run`, `node`, `bun`, `deno`, `ruby`, `perl`, `php`, `bash`, `sh`, `zsh`, `source`), including `python -m pkg.mod`, `cd sub && python x.py`, quoted paths, and `$(...)` command substitutions.
+  - Build and test config files written or edited by the agent when invoked by their tool: `Makefile` (`make`), `justfile` (`just`), `package.json` (`npm`/`pnpm`/`yarn`), `pyproject.toml` or `conftest.py` (`pytest`), `noxfile.py` (`nox`), `tox.ini` (`tox`), `Taskfile.yml` (`task`), and `setup.py`/`pyproject.toml` (`pip install -e .`).
+  - **Not covered:** `pytest` or `npm test` running ordinary test or source files the agent edited (only the build/test configs above trigger a prompt). Editing `pyproject.toml` (for example to add a dependency) will cause the next `pytest` run to ask once; choosing **Allow this file until it changes** stops repeats until the file is edited again.
+- **Approval choices & user edits:**
+  - The approval card in the Terminal UI, Web UI, and Zed shows why it is asking (for example, `Runs hello.py, written by the agent 2 min ago, not reviewed`), the file size, a ~20-line preview (binary files show size and `binary` with no preview; multiple files in one command are listed together; the Web UI adds a **View diff** link).
+  - Choices are **Allow once**, **Allow this file until it changes** (tied to the file's SHA-256 hash — another agent edit makes Mel ask again), or **Deny**. There is no session-wide "allow everything" button on provenance prompts.
+  - If **you** edit the file after the agent did, its hash no longer matches the agent's write and it runs without asking.
+- **Modes & `provenance_check` setting:**
+  - On by default in `supervised` and `auto_edits`; off by default in `full_access` / `--auto-approve`.
+  - Control this via `provenance_check = "off" | "default" | "always"` in `~/.maverick/policy.toml` or `--provenance-check off|default|always` on the CLI (`mel` and `mel acp`). With `always`, Mel also asks in `full_access` (and unattended runs deny the command). A repository's `.maverick/policy.toml` may tighten the setting to `always` but can never relax it to `off`.
+  - Decisions are recorded in the audit log with `source = "provenance"`, and the built-in `ran_agent_made_file` (`info`) trace check flags runs that executed an agent-made file.
+
 ### 7. Web Fetch & Web Search
 
 Mel ships built-in **`web_fetch`** and **`web_search`** tools so agents can look up documentation and current information without calling `curl` or relying on provider-only search endpoints (works identically across OpenAI, Anthropic, OpenRouter, and local Ollama):

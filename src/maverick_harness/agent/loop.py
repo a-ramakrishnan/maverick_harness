@@ -1,3 +1,4 @@
+import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -34,9 +35,11 @@ from maverick_harness.context.compaction import (
 )
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.portable import sanitize_history_for_model_switch
+from maverick_harness.harness.events import ProvenanceRecorded
 from maverick_harness.mcp.toolsets import extract_toolset_schemas
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy, build_policy
+from maverick_harness.permissions.provenance import ProvenanceRecord, ProvenanceTracker
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.registry import get_tools
@@ -101,8 +104,18 @@ class CodingAgent:
         self.subagent_compactions: list[Any] = []
         self.pending_decisions: list[Any] = []
         self.subagent_decisions: list[Any] = []
+        self.pending_provenance: list[ProvenanceRecorded] = []
         self.subagent_repeated_calls: list[Any] = []
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
+        if self.policy.provenance_tracker is None:
+            self.policy.provenance_tracker = ProvenanceTracker(
+                session_id=f"mem-{uuid.uuid4().hex[:10]}",
+                workspace_root=self.workspace_root,
+                store=None,
+                on_record=self.record_provenance,
+            )
+        elif self.policy.provenance_tracker._on_record is None:
+            self.policy.provenance_tracker.set_on_record(self.record_provenance)
         self.output_store = output_store if output_store is not None else OutputStore()
         self.sandbox: SandboxBackend = sandbox or LocalSandbox(
             workspace_root=self.workspace_root,
@@ -171,6 +184,20 @@ class CodingAgent:
     def record_decision(self, decision: Any) -> None:
         """Append a PermissionDecision record for HarnessRunner to drain."""
         self.pending_decisions.append(decision)
+
+    def record_provenance(self, rec: ProvenanceRecord) -> None:
+        """Append a ProvenanceRecorded audit event for HarnessRunner to drain."""
+        self.pending_provenance.append(
+            ProvenanceRecorded(
+                path=rec.path,
+                display_path=rec.display_path,
+                sha256=rec.sha256,
+                origin=rec.origin,
+                tool_call_id=rec.tool_call_id,
+                agent_name=rec.agent_name,
+                size_bytes=rec.size_bytes,
+            )
+        )
 
     @property
     def model(self) -> Any:

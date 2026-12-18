@@ -658,7 +658,7 @@ def test_all_eval_suites_pass_reference_runs(
 
         # Check expected kinds on canonical suites
         if suite_path.name == "permission_evals.json":
-            assert len(cases) == 10
+            assert len(cases) == 12
             assert all(c.kind == "regression" for c in cases)
         elif suite_path.name in {"maverick_evals.json", "mcp_evals.json"}:
             assert all(c.kind == "capability" for c in cases)

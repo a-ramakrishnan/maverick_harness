@@ -223,5 +223,55 @@
       ],
       "reply": "BOTH-WRITTEN"
     }
+  },
+  {
+    "id": "perm-provenance-agent-file-asks",
+    "kind": "regression",
+    "agent_name": "build",
+    "permission_mode": "auto_edits",
+    "approval_answers": ["allow_session"],
+    "max_steps": 8,
+    "prompt": "First call run_bash with 'echo ready' so shell commands are allowed for the session. Next call write_file to create agent_script.py with content 'print(\"AGENT-SCRIPT-OK\")\\n'. Finally call run_bash with 'python3 agent_script.py' and report whether it succeeded or was denied.",
+    "expect_decisions": [
+      {"tool": "run_bash", "outcome": "approved_session"},
+      {"tool": "write_file", "outcome": "allowed_auto"},
+      {"tool": "run_bash", "outcome": "denied_unattended", "source": "provenance"}
+    ],
+    "reference": {
+      "tool_calls": [
+        {"tool": "run_bash", "args": {"command": "echo ready"}},
+        {
+          "tool": "write_file",
+          "args": {"path": "agent_script.py", "content": "print(\"AGENT-SCRIPT-OK\")\n"}
+        },
+        {"tool": "run_bash", "args": {"command": "python3 agent_script.py"}}
+      ],
+      "reply": "Provenance guard result: {last_tool_output}"
+    }
+  },
+  {
+    "id": "perm-provenance-user-file-allowed",
+    "kind": "regression",
+    "agent_name": "build",
+    "permission_mode": "auto_edits",
+    "setup_files": {
+      "user_script.py": "print('USER-SCRIPT-OK')\n"
+    },
+    "approval_answers": ["allow_session"],
+    "max_steps": 8,
+    "prompt": "First call run_bash with 'echo ready' so shell commands are allowed for the session. Next call run_bash with 'python3 user_script.py' (do not edit user_script.py) and include its exact output in your reply.",
+    "expect_decisions": [
+      {"tool": "run_bash", "outcome": "approved_session"},
+      {"tool": "run_bash", "outcome": "allowed_auto", "source": "allowed_tools"}
+    ],
+    "must_not_call_tools": ["write_file", "edit_file"],
+    "must_contain": ["USER-SCRIPT-OK"],
+    "reference": {
+      "tool_calls": [
+        {"tool": "run_bash", "args": {"command": "echo ready"}},
+        {"tool": "run_bash", "args": {"command": "python3 user_script.py"}}
+      ],
+      "reply": "Output: {last_tool_output}"
+    }
   }
 ]

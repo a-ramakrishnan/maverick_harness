@@ -17,6 +17,12 @@ from maverick_harness.permissions.evaluators import (
     load_entry_point_evaluators,
     load_policy_files,
 )
+from maverick_harness.permissions.provenance import (
+    ProvenanceCheckSetting,
+    ProvenanceTracker,
+    format_provenance_reason,
+    normalize_provenance_check,
+)
 from maverick_harness.permissions.risk import (
     BUILTIN_TOOL_RISK,
     DEFAULT_UNKNOWN_RISK,
@@ -351,6 +357,8 @@ class PermissionPolicy:
         evaluators: Sequence[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]]
         | None = None,
         warnings: Sequence[str] | None = None,
+        provenance_check: ProvenanceCheckSetting | str | None = "default",
+        provenance_tracker: ProvenanceTracker | None = None,
     ) -> None:
         if mode is not None:
             self.mode: PermissionMode = normalize_permission_mode(mode)
@@ -385,6 +393,10 @@ class PermissionPolicy:
                     ev_name, ev_fn = item
                     self.add_evaluator(ev_name, ev_fn)
         self.warnings: list[str] = list(warnings) if warnings else []
+        self.provenance_check: ProvenanceCheckSetting = normalize_provenance_check(
+            provenance_check
+        )
+        self.provenance_tracker: ProvenanceTracker | None = provenance_tracker
 
     @property
     def evaluators(self) -> tuple[NamedPolicyEvaluator, ...]:
@@ -438,6 +450,14 @@ class PermissionPolicy:
     def auto_approve(self, value: bool) -> None:
         self.mode = "full_access" if value else "supervised"
 
+    def is_provenance_active(self) -> bool:
+        """Return True when the M11 provenance guard is active for the current mode and setting."""
+        if self.provenance_check == "off":
+            return False
+        if self.provenance_check == "always":
+            return True
+        return self.mode in {"supervised", "auto_edits"}
+
     def _evaluate_builtin(self, tool_name: str, args: dict[str, Any]) -> PolicyResult:
         risk = self.classify(tool_name)
 
@@ -467,7 +487,7 @@ class PermissionPolicy:
                         once_only=False,
                     )
 
-        # 2. Hard floors run BEFORE read-allow, allowed_tools, and mode checks
+        # 2. Hard floors run BEFORE provenance, read-allow, allowed_tools, and mode checks
         floor_reason = self.hard_floor_reason(tool_name, args)
         if floor_reason is not None:
             return PolicyResult(
@@ -477,6 +497,39 @@ class PermissionPolicy:
                 source="hard_floor",
                 once_only=True,
             )
+
+        # 2b. Provenance guard (M11): ask before executing unreviewed agent-written files,
+        # running AFTER hard floors and BEFORE session allowances / mode table.
+        if (
+            tool_name == "run_bash"
+            and self.provenance_tracker is not None
+            and self.is_provenance_active()
+        ):
+            command = str(args.get("command", ""))
+            workdir = str(args.get("workdir", "."))
+            unreviewed, approved_names, is_single_simple = (
+                self.provenance_tracker.check_bash_command(command, workdir=workdir)
+            )
+            if unreviewed:
+                return PolicyResult(
+                    decision=Decision.ASK,
+                    reason=format_provenance_reason(unreviewed),
+                    risk_class=risk,
+                    source="provenance",
+                    once_only=True,
+                    provenance_matches=tuple(unreviewed),
+                )
+            if approved_names and is_single_simple:
+                return PolicyResult(
+                    decision=Decision.ALLOW,
+                    reason=(
+                        f"Approved agent-made file(s) unchanged: "
+                        f"{', '.join(approved_names)}"
+                    ),
+                    risk_class=risk,
+                    source="provenance",
+                    once_only=False,
+                )
 
         # 3. Allow read-class tools
         if risk is RiskClass.READ:
@@ -563,10 +616,13 @@ def build_policy(
     load_project_file: bool | None = None,
     load_plugins: bool = True,
     user_policy_path: Path | None = None,
+    provenance_check: ProvenanceCheckSetting | str | None = None,
+    provenance_tracker: ProvenanceTracker | None = None,
 ) -> PermissionPolicy:
     """Build a PermissionPolicy with TOML rules files, entry-point plugins, and Python evaluators."""
     loaded_evaluators: list[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]] = []
     loaded_warnings: list[str] = []
+    file_provenance: ProvenanceCheckSetting | None = None
 
     effective_user = load_files if load_user_file is None else load_user_file
     effective_project = load_files if load_project_file is None else load_project_file
@@ -580,6 +636,7 @@ def build_policy(
         )
         loaded_evaluators.extend(file_res.evaluators)
         loaded_warnings.extend(file_res.warnings)
+        file_provenance = file_res.provenance_check
 
     if load_plugins:
         plugin_res = load_entry_point_evaluators()
@@ -588,6 +645,10 @@ def build_policy(
 
     if evaluators:
         loaded_evaluators.extend(evaluators)
+
+    resolved_provenance: ProvenanceCheckSetting = normalize_provenance_check(
+        provenance_check if provenance_check is not None else file_provenance
+    )
 
     return PermissionPolicy(
         mode=mode,
@@ -600,4 +661,6 @@ def build_policy(
         workspace_root=workspace_root,
         evaluators=loaded_evaluators,
         warnings=loaded_warnings,
+        provenance_check=resolved_provenance,
+        provenance_tracker=provenance_tracker,
     )
