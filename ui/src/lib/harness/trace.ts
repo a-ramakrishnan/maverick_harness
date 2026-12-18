@@ -140,6 +140,9 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     completed_but_verify_failed: false,
     final_todos: [],
     todo_timeline: [],
+    recall_calls: 0,
+    recall_misses: 0,
+    outputs_bytes: 0,
     input_tokens: 0,
     cache_read_tokens: 0,
     output_tokens: 0,
@@ -166,6 +169,7 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
   const everCompleted = new Set<string>();
   let prevModelTodos: TodoItem[] | null = null;
   let lastTodoVerifyStatus = "";
+  const seenOutputPaths = new Set<string>();
   for (const ev of events) {
     if (ev.event_type === "TurnStarted") {
       if (pendingTurn) commitTurn(pendingTurn);
@@ -173,6 +177,9 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
     } else if (ev.event_type === "ToolCallStarted") {
       analysis.total_tool_calls += 1;
       counts.set(ev.tool_name, (counts.get(ev.tool_name) ?? 0) + 1);
+      if (ev.tool_name === "recall_output") {
+        analysis.recall_calls = (analysis.recall_calls ?? 0) + 1;
+      }
     } else if (ev.event_type === "ContextCompacted") {
       analysis.compactions += 1;
     } else if (ev.event_type === "RepeatedCall") {
@@ -286,6 +293,17 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
       }
       analysis.verify_status = ev.status;
     } else if (ev.event_type === "ToolCallFinished") {
+      if (ev.tool_name === "recall_output") {
+        const lower = (ev.output_preview || "").toLowerCase();
+        if (lower.includes("is no longer available") || lower.includes("output has only")) {
+          analysis.recall_misses = (analysis.recall_misses ?? 0) + 1;
+        }
+      }
+      if (ev.output_ref && ev.output_ref.path && !seenOutputPaths.has(ev.output_ref.path)) {
+        seenOutputPaths.add(ev.output_ref.path);
+        analysis.outputs_bytes =
+          (analysis.outputs_bytes ?? 0) + Math.max(0, ev.output_ref.size_bytes);
+      }
       pendingTurn = {
         input_tokens: ev.input_tokens,
         cache_read_tokens: ev.cache_read_tokens,

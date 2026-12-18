@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import inspect
 import json
 import os
@@ -41,6 +42,14 @@ from maverick_harness.context.compaction import (
     redact_structure,
 )
 from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
+from maverick_harness.context.output_store import (
+    copy_session_outputs,
+    default_outputs_dir,
+    delete_session_outputs,
+    prune_old_output_dirs,
+    resolve_output_file,
+    session_outputs_dir,
+)
 from maverick_harness.context.skills import discover_skills
 from maverick_harness.evals.mine import (
     DuplicateEvalCaseError,
@@ -539,6 +548,7 @@ AgentBuilder = Callable[..., CodingAgent]
 def create_app(
     *,
     traces_dir: Path | None = None,
+    outputs_dir: Path | None = None,
     agent_builder: AgentBuilder | None = None,
     api_token: str | None = None,
     allowed_origins: list[str] | None = None,
@@ -645,6 +655,17 @@ def create_app(
     app.state.hydrating_locks = hydrating_locks
     app.state.mcp_config_path = mcp_config_path
     app.state.mcp_enabled = mcp_enabled
+    resolved_outputs_dir = (
+        outputs_dir.expanduser().resolve()
+        if outputs_dir is not None
+        else default_outputs_dir().resolve()
+    )
+    app.state.outputs_dir = resolved_outputs_dir
+    if trace_sessions:
+        try:
+            prune_old_output_dirs(resolved_outputs_dir)
+        except OSError:
+            pass
     # Mark any turns interrupted by an unclean shutdown/crash before this server started.
     for _crashed in store.list_sessions():
         if _crashed.status in {"running", "awaiting_approval"}:
@@ -976,6 +997,13 @@ def create_app(
 
         agent.trace_summaries = stored.trace_summaries
         agent.summarizer = default_summarizer
+        if trace_sessions:
+            agent.output_store.rebind_session_dir(
+                session_outputs_dir(
+                    "web", stored.session_id, base_dir=resolved_outputs_dir
+                ),
+                base_dir=resolved_outputs_dir,
+            )
         agent.message_history = deserialize_messages(stored.conversation_json)
         restored_status: Literal["idle", "running", "awaiting_approval", "error"] = (
             "idle"
@@ -1300,6 +1328,11 @@ def create_app(
         )
         agent.trace_summaries = effective_trace_summaries
         agent.summarizer = default_summarizer
+        if trace_sessions:
+            agent.output_store.rebind_session_dir(
+                session_outputs_dir("web", session_id, base_dir=resolved_outputs_dir),
+                base_dir=resolved_outputs_dir,
+            )
         sess = _ManagedSession(
             session_id=session_id,
             title=req.title.strip() or "New session",
@@ -1501,6 +1534,17 @@ def create_app(
         )
         agent.trace_summaries = stored.trace_summaries or default_trace_summaries
         agent.summarizer = default_summarizer
+        if trace_sessions:
+            dst_out = session_outputs_dir(
+                "web", new_session_id, base_dir=resolved_outputs_dir
+            )
+            src_tui_out = session_outputs_dir(
+                "tui", terminal_session_id, base_dir=resolved_outputs_dir
+            )
+            copy_session_outputs(src_tui_out, dst_out)
+            agent.output_store.rebind_session_dir(
+                dst_out, base_dir=resolved_outputs_dir
+            )
         stripped = restore_history_onto_agent(agent, stored)
 
         ui_events = build_ui_events_from_history(
@@ -1715,6 +1759,11 @@ def create_app(
             new_agent.compaction_target_tokens = sess.compaction_target_tokens
             new_agent.trace_summaries = bool(sess.trace_summaries)
             new_agent.summarizer = default_summarizer
+            if old_agent.output_store.is_disk_backed:
+                new_agent.output_store.rebind_session_dir(
+                    old_agent.output_store.session_dir,
+                    base_dir=old_agent.output_store.base_dir,
+                )
             sess.runner.agent = new_agent
             old_agent.close()
         _persist_session(sess)
@@ -1791,6 +1840,11 @@ def create_app(
             sess.runner.agent.close()
         hydrating_locks.pop(session_id, None)
         store.delete_session(session_id)
+        if trace_sessions:
+            delete_session_outputs(
+                session_outputs_dir("web", session_id, base_dir=resolved_outputs_dir),
+                base_dir=resolved_outputs_dir,
+            )
         resp: dict[str, str] = {"deleted": session_id}
         if wt_note:
             resp["note"] = wt_note
@@ -2027,6 +2081,7 @@ def create_app(
             stored_cp.conversation_json
         )
         sess.runner.sync_todos_from_history()
+        # Keep persisted disk outputs intact across checkpoint reverts (M7)
         sess.runner.agent.output_store.clear()
         truncated_events = [
             e for e in sess.events if int(e.get("seq", 0)) <= stored_cp.event_count
@@ -2814,6 +2869,7 @@ def create_app(
             workspace=server_workspace_root,
             traces_dir=eval_traces_dir,
             traces_root=traces_roots[0],
+            outputs_dir=resolved_outputs_dir,
             mcp_config_path=mcp_config_path,
             mcp_enabled=mcp_enabled,
             isolation=req.isolation,
@@ -2957,6 +3013,50 @@ def create_app(
         events = load_trace(target)
         analysis = analyze_trace(events)
         return {"analysis": analysis.model_dump(), "events": events}
+
+    @app.get("/api/outputs/{output_path:path}")
+    async def get_output_file(
+        output_path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> dict[str, Any]:
+        target = resolve_output_file(output_path, base_dir=resolved_outputs_dir)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Output file not found.")
+        try:
+            raw = target.read_bytes()
+        except OSError as exc:
+            raise HTTPException(
+                status_code=404, detail="Output file could not be read."
+            ) from exc
+        digest = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8", errors="replace")
+        all_lines = text.splitlines()
+        total_lines = len(all_lines)
+        max_display_chars = 2 * 1024 * 1024  # 2 MB cap per API response
+        truncated = False
+        if start_line is not None or end_line is not None:
+            s_idx = max(0, (start_line or 1) - 1)
+            e_idx = min(total_lines, max(s_idx + 1, end_line or total_lines))
+            content = "\n".join(all_lines[s_idx:e_idx])
+        else:
+            content = text
+        if len(content) > max_display_chars:
+            content = (
+                content[:max_display_chars]
+                + f"\n\n... [display truncated at {max_display_chars:,} chars; "
+                f"full file is {len(raw):,} bytes ({total_lines:,} lines)] ..."
+            )
+            truncated = True
+        rel = target.resolve().relative_to(resolved_outputs_dir.resolve()).as_posix()
+        return {
+            "path": rel,
+            "content": content,
+            "size_bytes": len(raw),
+            "line_count": total_lines,
+            "sha256": digest,
+            "truncated": truncated,
+        }
 
     ui_root = get_static_ui_dir(static_ui_dir)
     if ui_root is not None:

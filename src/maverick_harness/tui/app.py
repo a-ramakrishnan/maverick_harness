@@ -25,6 +25,11 @@ from maverick_harness.context.compaction import (
     estimate_tokens,
     extract_pinned_instructions,
 )
+from maverick_harness.context.output_store import (
+    default_outputs_dir,
+    prune_old_output_dirs,
+    session_outputs_dir,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -206,6 +211,18 @@ async def run_tui(
     active_lock: TuiSessionLock | None = session_lock
     if active_lock is None:
         active_lock = manager.acquire_lock(active_session_id)
+
+    if trace_path is not None:
+        base_out = runner.agent.output_store.base_dir or default_outputs_dir()
+        try:
+            prune_old_output_dirs(base_out)
+        except OSError:
+            pass
+        if not runner.agent.output_store.is_disk_backed:
+            runner.agent.output_store.rebind_session_dir(
+                session_outputs_dir("tui", active_session_id, base_dir=base_out),
+                base_dir=base_out,
+            )
 
     total_turns = initial_session.turns if initial_session is not None else 0
     total_in = initial_session.input_tokens if initial_session is not None else 0
@@ -519,8 +536,19 @@ async def run_tui(
                         summarizer=runner.agent.summarizer,
                         trace_summaries=runner.agent.trace_summaries,
                         mcp_session=mcp_session,
+                        output_store=runner.agent.output_store,
                     )
 
+                if runner.agent.output_store.is_disk_backed:
+                    base_out = (
+                        runner.agent.output_store.base_dir or default_outputs_dir()
+                    )
+                    runner.agent.output_store.rebind_session_dir(
+                        session_outputs_dir(
+                            "tui", target.session_id, base_dir=base_out
+                        ),
+                        base_dir=base_out,
+                    )
                 stripped = restore_history_onto_agent(runner.agent, target)
                 runner.sync_todos_from_history()
                 active_session_id = target.session_id
@@ -597,6 +625,16 @@ async def run_tui(
                 runner.reset()
                 active_session_id = manager.generate_session_id()
                 active_lock = manager.acquire_lock(active_session_id)
+                if runner.agent.output_store.is_disk_backed:
+                    base_out = (
+                        runner.agent.output_store.base_dir or default_outputs_dir()
+                    )
+                    runner.agent.output_store.rebind_session_dir(
+                        session_outputs_dir(
+                            "tui", active_session_id, base_dir=base_out
+                        ),
+                        base_dir=base_out,
+                    )
                 active_created_at = datetime.now(UTC).isoformat()
                 active_title = ""
                 already_persisted = False
@@ -702,6 +740,7 @@ async def run_tui(
                     summarizer=runner.agent.summarizer,
                     trace_summaries=runner.agent.trace_summaries,
                     mcp_session=mcp_session,
+                    output_store=runner.agent.output_store,
                 )
                 _save_current_session()
                 console.print(
@@ -845,8 +884,16 @@ async def run_tui(
                             if event.output_preview
                             else ""
                         )
+                        saved_note = ""
+                        if event.output_ref and (
+                            event.output_ref.get("truncated")
+                            or "recall_output(" in (event.output_preview or "")
+                            or "omitted from middle" in (event.output_preview or "")
+                            or int(event.output_ref.get("size_bytes", 0)) > 15_000
+                        ):
+                            saved_note = f" [dim](saved: {event.output_ref.get('path', '')})[/dim]"
                         console.print(
-                            f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]"
+                            f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]{saved_note}"
                         )
                         status_active[0] = True
                         status.start()

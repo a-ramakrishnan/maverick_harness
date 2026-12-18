@@ -61,5 +61,5 @@ def get_tools(
     return [
         *read_only_tools,
         *rw_file_tools,
-        make_bash_tool(backend),
+        make_bash_tool(backend, store=store),
     ]

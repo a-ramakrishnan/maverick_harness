@@ -1,3 +1,4 @@
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from maverick_harness.agents.catalog import (
     get_agent_spec,
 )
 from maverick_harness.context.compaction import HistorySummarizer
+from maverick_harness.context.output_store import OutputStore
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -52,6 +54,7 @@ def make_delegate_tool(
     toolsets: Sequence[AbstractToolset[Any]] | None = None,
     read_only_toolsets: Sequence[AbstractToolset[Any]] | None = None,
     parent_policy: PermissionPolicy | Callable[[], PermissionPolicy] | None = None,
+    parent_output_store: OutputStore | Callable[[], OutputStore | None] | None = None,
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
     on_decision: Callable[[PermissionDecision], None] | None = None,
@@ -141,6 +144,17 @@ def make_delegate_tool(
             sub_toolsets = read_only_toolsets
         else:
             sub_toolsets = toolsets
+        resolved_parent_store = (
+            parent_output_store()
+            if callable(parent_output_store)
+            else parent_output_store
+        )
+        sub_run_id = f"{spec.name}-{uuid.uuid4().hex[:8]}"
+        sub_output_store = (
+            resolved_parent_store.make_subagent_store(sub_run_id)
+            if resolved_parent_store is not None
+            else OutputStore()
+        )
         subagent = CodingAgent(
             model_spec=spec.model_override or resolved_default,
             read_only=spec.read_only,
@@ -161,6 +175,7 @@ def make_delegate_tool(
             trace_summaries=(
                 trace_summaries() if callable(trace_summaries) else trace_summaries
             ),
+            output_store=sub_output_store,
         )
         sub_runner = HarnessRunner(subagent, is_subagent=True)
         in_tok = out_tok = cache_tok = reqs = 0
@@ -250,6 +265,7 @@ def build_agent_from_spec(
     trace_summaries: bool = False,
     toolsets: Sequence[AbstractToolset[Any]] | None = None,
     mcp_session: McpSession | None = None,
+    output_store: OutputStore | None = None,
 ) -> CodingAgent:
     """Build a CodingAgent configured from an AgentSpec (with delegate_task if allowed)."""
     spec = get_agent_spec(agent_name, catalog=catalog)
@@ -350,6 +366,9 @@ def build_agent_from_spec(
                 parent_policy=(
                     lambda: parent_ref[0].policy if parent_ref else effective_policy
                 ),
+                parent_output_store=(
+                    lambda: parent_ref[0].output_store if parent_ref else output_store
+                ),
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
                 on_decision=_record_sub_decision,
@@ -375,6 +394,7 @@ def build_agent_from_spec(
         compaction_target_tokens=compaction_target_tokens,
         summarizer=summarizer,
         trace_summaries=trace_summaries,
+        output_store=output_store,
     )
     parent_ref.append(agent)
     agent.subagent_usage = sub_usage

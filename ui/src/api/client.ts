@@ -316,6 +316,23 @@ export interface PullRequestResult {
   output: string;
 }
 
+export interface OutputRef {
+  path: string;
+  size_bytes: number;
+  line_count: number;
+  sha256: string;
+  truncated?: boolean;
+}
+
+export interface OutputFileResponse {
+  path: string;
+  content: string;
+  size_bytes: number;
+  line_count: number;
+  sha256: string;
+  truncated: boolean;
+}
+
 /** Token fields on events are treated as the usage of that step, not running totals. */
 export type HarnessEvent =
   | {
@@ -334,6 +351,7 @@ export type HarnessEvent =
       output_preview: string;
       full_output?: string | null;
       metadata?: Record<string, unknown> | null;
+      output_ref?: OutputRef | null;
       input_tokens: number;
       output_tokens: number;
       cache_read_tokens: number;
@@ -589,6 +607,9 @@ export interface EvalTrialResult {
   completed_but_verify_failed?: boolean;
   final_todos?: TodoItem[];
   todo_timeline?: TodoTimelineEntry[];
+  recall_calls?: number;
+  recall_misses?: number;
+  outputs_bytes?: number;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -620,6 +641,9 @@ export interface EvalCaseResult {
   completed_but_verify_failed?: boolean;
   final_todos?: TodoItem[];
   todo_timeline?: TodoTimelineEntry[];
+  recall_calls?: number;
+  recall_misses?: number;
+  outputs_bytes?: number;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -700,6 +724,9 @@ export interface TraceAnalysis {
   completed_but_verify_failed?: boolean;
   final_todos?: TodoItem[];
   todo_timeline?: TodoTimelineEntry[];
+  recall_calls?: number;
+  recall_misses?: number;
+  outputs_bytes?: number;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -1417,6 +1444,9 @@ interface RawTraceAnalysis {
   completed_but_verify_failed?: boolean;
   final_todos?: TodoItem[];
   todo_timeline?: TodoTimelineEntry[];
+  recall_calls?: number;
+  recall_misses?: number;
+  outputs_bytes?: number;
   failure_kind: FailureKind;
   input_tokens: number;
   output_tokens: number;
@@ -1449,6 +1479,9 @@ export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse>
       completed_but_verify_failed: a.completed_but_verify_failed ?? false,
       final_todos: a.final_todos ?? [],
       todo_timeline: a.todo_timeline ?? [],
+      recall_calls: a.recall_calls ?? 0,
+      recall_misses: a.recall_misses ?? 0,
+      outputs_bytes: a.outputs_bytes ?? 0,
       input_tokens: a.input_tokens,
       cache_read_tokens: a.cache_read_tokens,
       output_tokens: a.output_tokens,
@@ -1458,6 +1491,12 @@ export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse>
     },
     events: raw.events,
   };
+}
+
+export async function getOutputFile(outputPath: string): Promise<OutputFileResponse> {
+  if (USE_MOCK_DATA) return mock.getOutputFile(outputPath);
+  const encodedPath = outputPath.split("/").map(encodeURIComponent).join("/");
+  return http<OutputFileResponse>(`/api/outputs/${encodedPath}`);
 }
 
 // ---- Mock-only starting data ----

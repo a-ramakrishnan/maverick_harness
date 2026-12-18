@@ -49,6 +49,11 @@ DecisionCallback = Callable[[PermissionDecision], None]
 ACTIVE_DECISION_CONTEXT: ContextVar[tuple[DecisionCallback, str] | None] = ContextVar(
     "maverick_active_decision_context", default=None
 )
+# Active tool_call_id bound while a gated tool executes so tools that self-truncate
+# (run_bash, web_fetch) can store their full output under the exact tool_call_id.
+ACTIVE_TOOL_CALL_ID: ContextVar[str] = ContextVar(
+    "maverick_active_tool_call_id", default=""
+)
 
 
 def _approver_kwarg_support(approver: Approver) -> tuple[bool, bool]:
@@ -418,22 +423,28 @@ def wrap_tool_with_permission(
                 )
                 if denied is not None:
                     return denied
-                if is_async_tool:
-                    return await tool_fn(*args, **kwargs)
-                fut = asyncio.ensure_future(asyncio.to_thread(tool_fn, *args, **kwargs))
+                call_tok = ACTIVE_TOOL_CALL_ID.set(call_id)
                 try:
-                    return await asyncio.shield(fut)
-                except asyncio.CancelledError:
-                    if tool_fn.__name__ in {"write_file", "edit_file"}:
-                        try:
-                            result = (
-                                await fut
-                            )  # the thread is already writing; let it land
-                        except Exception as e:  # noqa: BLE001
-                            result = f"Error: {e}"
-                        if on_late_result is not None:
-                            on_late_result(tool_fn.__name__, dict(kwargs), result)
-                    raise
+                    if is_async_tool:
+                        return await tool_fn(*args, **kwargs)
+                    fut = asyncio.ensure_future(
+                        asyncio.to_thread(tool_fn, *args, **kwargs)
+                    )
+                    try:
+                        return await asyncio.shield(fut)
+                    except asyncio.CancelledError:
+                        if tool_fn.__name__ in {"write_file", "edit_file"}:
+                            try:
+                                result = (
+                                    await fut
+                                )  # the thread is already writing; let it land
+                            except Exception as e:  # noqa: BLE001
+                                result = f"Error: {e}"
+                            if on_late_result is not None:
+                                on_late_result(tool_fn.__name__, dict(kwargs), result)
+                        raise
+                finally:
+                    ACTIVE_TOOL_CALL_ID.reset(call_tok)
 
             _attach_ctx_signature(gated_async_ctx_tool, tool_fn)
             return gated_async_ctx_tool
@@ -483,7 +494,11 @@ def wrap_tool_with_permission(
             )
             if denied is not None:
                 return denied
-            return tool_fn(*args, **kwargs)
+            call_tok = ACTIVE_TOOL_CALL_ID.set(call_id)
+            try:
+                return tool_fn(*args, **kwargs)
+            finally:
+                ACTIVE_TOOL_CALL_ID.reset(call_tok)
 
         _attach_ctx_signature(gated_ctx_tool, tool_fn)
         return gated_ctx_tool

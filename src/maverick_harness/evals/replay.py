@@ -109,6 +109,9 @@ class TraceAnalysis(BaseModel):
     completed_but_verify_failed: bool = False
     final_todos: list[TodoItem] = Field(default_factory=list)
     todo_timeline: list[TodoTimelineEntry] = Field(default_factory=list)
+    recall_calls: int = 0
+    recall_misses: int = 0
+    outputs_bytes: int = 0
     compaction_stages: dict[str, int] = Field(default_factory=dict)
     compaction_summaries: list[str] = Field(default_factory=list)
     requests_between_compactions: list[int] = Field(default_factory=list)
@@ -169,6 +172,10 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
     verify_command = ""
     turn_verify_failed = False
     todo_events: list[dict[str, Any]] = []
+    recall_calls = 0
+    recall_misses = 0
+    seen_output_paths: set[str] = set()
+    outputs_bytes = 0
     compaction_request_points: list[int] = []
     compaction_summaries: list[str] = []
     estimate_ratios: list[float] = []
@@ -189,7 +196,10 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
                 prompt = str(ev.get("prompt", ""))
                 agent_name = str(ev.get("agent_name", ""))
         elif et == "ToolCallStarted":
-            tool_counts[str(ev.get("tool_name", "unknown"))] += 1
+            tname = str(ev.get("tool_name", "unknown"))
+            tool_counts[tname] += 1
+            if tname == "recall_output":
+                recall_calls += 1
         elif et == "RepeatedCall":
             repeated_calls += 1
         elif et == "TodoUpdated":
@@ -236,7 +246,22 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
             turn_out = max(turn_out, int(ev.get("output_tokens", 0) or 0))
             turn_cache = max(turn_cache, int(ev.get("cache_read_tokens", 0) or 0))
             turn_reqs = max(turn_reqs, int(ev.get("requests", 0) or 0))
-            if et == "RunError":
+            if et == "ToolCallFinished":
+                if str(ev.get("tool_name", "")) == "recall_output":
+                    prev_lower = str(ev.get("output_preview", "")).lower()
+                    if (
+                        "is no longer available" in prev_lower
+                        or "output has only" in prev_lower
+                    ):
+                        recall_misses += 1
+                ref = ev.get("output_ref")
+                if isinstance(ref, dict):
+                    rpath = str(ref.get("path", "") or "")
+                    rsize = int(ref.get("size_bytes", 0) or 0)
+                    if rpath and rpath not in seen_output_paths:
+                        seen_output_paths.add(rpath)
+                        outputs_bytes += max(0, rsize)
+            elif et == "RunError":
                 errors.append(str(ev.get("message", "")))
                 error_kinds.append(str(ev.get("kind", "") or ""))
             elif et == "AssistantReply":
@@ -291,6 +316,9 @@ def analyze_trace(events: list[dict[str, Any]]) -> TraceAnalysis:
         completed_but_verify_failed=todo_metrics.completed_but_verify_failed,
         final_todos=todo_metrics.final_todos,
         todo_timeline=todo_metrics.todo_timeline,
+        recall_calls=recall_calls,
+        recall_misses=recall_misses,
+        outputs_bytes=outputs_bytes,
         compaction_stages=dict(compaction_stages),
         compaction_summaries=compaction_summaries,
         requests_between_compactions=requests_between_compactions,

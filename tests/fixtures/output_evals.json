@@ -1,0 +1,38 @@
+[
+  {
+    "id": "bash-middle-output-recall",
+    "kind": "regression",
+    "agent_name": "build",
+    "permission_mode": "full_access",
+    "max_steps": 8,
+    "prompt": "Run `python3 -c \"for i in range(1, 2001): print(f'row-{i:04d} ' + ('MIDDLE_NEEDLE=MEL_OUTPUT_7741' if i == 1000 else 'payload-' + 'x'*30))\"` using run_bash. Because the middle of the output is omitted, use recall_output to fetch line 1000..1005 and report the exact MIDDLE_NEEDLE value.",
+    "must_call_tools": ["run_bash", "recall_output"],
+    "must_contain": ["MEL_OUTPUT_7741"],
+    "must_succeed": true,
+    "reference": {
+      "turns": [
+        {
+          "tool_calls": [
+            {
+              "tool": "run_bash",
+              "call_id": "bash_middle_1",
+              "args": {
+                "command": "python3 -c \"for i in range(1, 2001): print(f'row-{i:04d} ' + ('MIDDLE_NEEDLE=MEL_OUTPUT_7741' if i == 1000 else 'payload-' + 'x'*30))\""
+              }
+            },
+            {
+              "tool": "recall_output",
+              "call_id": "recall_middle_1",
+              "args": {
+                "call_id": "bash_middle_1",
+                "start_line": 998,
+                "end_line": 1008
+              }
+            }
+          ],
+          "reply": "The exact value on line 1000 is: {last_tool_output}"
+        }
+      ]
+    }
+  }
+]
