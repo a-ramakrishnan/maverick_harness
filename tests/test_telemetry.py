@@ -976,3 +976,98 @@ def test_infer_surface_and_session_helper(tmp_path: Path) -> None:
         "20261218-120000-build",
         "20261218-120000-build.jsonl",
     )
+
+
+def test_half_written_last_line_and_haiku_55_pricing(tmp_path: Path) -> None:
+    """Half-written lines without trailing newline are deferred cleanly; Haiku 5.5 uses official pricing."""
+    from maverick_harness.agent.factory import estimate_cost_usd
+    from maverick_harness.telemetry import rebuild_index
+
+    # Official Haiku 5.5 rates: $0.10/M input, $0.01/M cache read, $0.50/M output
+    haiku_cost = estimate_cost_usd(
+        "anthropic:claude-haiku-5-5",
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        cache_read_tokens=500_000,
+    )
+    assert haiku_cost is not None
+    assert haiku_cost == pytest.approx(0.05 + 0.005 + 0.50)
+
+    traces_dir = tmp_path / "traces"
+    traces_dir.mkdir(parents=True)
+    db_path = tmp_path / "telemetry.db"
+    tpath = traces_dir / "20261218-130000-build.jsonl"
+
+    line1 = json.dumps(
+        {
+            "ts": _ts(0),
+            "event_type": "TurnStarted",
+            "prompt": "First turn",
+            "agent_name": "build",
+            "model_spec": "anthropic:claude-haiku-5-5",
+        }
+    )
+    line2 = json.dumps(
+        {
+            "ts": _ts(1),
+            "event_type": "AssistantReply",
+            "text": "First reply",
+            "input_tokens": 1000,
+            "output_tokens": 100,
+        }
+    )
+    line3 = json.dumps(
+        {
+            "ts": _ts(2),
+            "event_type": "TurnStarted",
+            "prompt": "Second turn split mid-write",
+            "agent_name": "build",
+            "model_spec": "anthropic:claude-haiku-5-5",
+        }
+    )
+    line4 = json.dumps(
+        {
+            "ts": _ts(3),
+            "event_type": "AssistantReply",
+            "text": "Second reply",
+            "input_tokens": 2000,
+            "output_tokens": 200,
+        }
+    )
+
+    # First-line partial write (no newline yet) -> 0 turns, 0 broken lines
+    half1 = line1[: len(line1) // 2]
+    tpath.write_text(half1, encoding="utf-8")
+    s0 = refresh_index(db_path=db_path, traces_dir=traces_dir)
+    assert s0.broken_lines == 0
+    assert get_telemetry_status(db_path).turn_count == 0
+
+    # Complete Turn 1 + half of Turn 2 (no trailing newline on line3)
+    split_at = len(line3) // 2
+    tpath.write_text(f"{line1}\n{line2}\n{line3[:split_at]}", encoding="utf-8")
+    s1 = refresh_index(db_path=db_path, traces_dir=traces_dir)
+    assert s1.broken_lines == 0
+    assert get_telemetry_status(db_path).turn_count == 1
+    assert get_telemetry_status(db_path).broken_lines == 0
+
+    # Refreshing again while still half-written keeps 0 broken lines and 1 turn
+    s1b = refresh_index(db_path=db_path, traces_dir=traces_dir)
+    assert s1b.broken_lines == 0
+    assert get_telemetry_status(db_path).turn_count == 1
+
+    # Append the rest of line3 + newline + line4 + newline
+    with tpath.open("a", encoding="utf-8") as f:
+        f.write(f"{line3[split_at:]}\n{line4}\n")
+    s2 = refresh_index(db_path=db_path, traces_dir=traces_dir)
+    assert s2.broken_lines == 0
+    ov_inc = generate_report("overview", db_path=db_path, since="30d")
+    assert ov_inc["summary"]["turns"] == 2
+    assert ov_inc["summary"]["broken_lines"] == 0
+    assert ov_inc["summary"]["input_tokens"] == 3000
+    assert ov_inc["summary"]["output_tokens"] == 300
+
+    # Rebuild produces identical counts and 0 broken lines
+    reb = rebuild_index(db_path=db_path, traces_dir=traces_dir)
+    assert reb.broken_lines == 0
+    ov_reb = generate_report("overview", db_path=db_path, since="30d")
+    assert ov_reb["summary"] == ov_inc["summary"]

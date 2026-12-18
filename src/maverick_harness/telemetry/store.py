@@ -574,6 +574,15 @@ def _is_recall_miss(tool_name: str, preview: str) -> bool:
     )
 
 
+def _complete_lines_slice(chunk: bytes) -> tuple[list[bytes], int]:
+    """Return `(lines, consumed_bytes)` up to the last `\\n`, leaving any half-written tail."""
+    last_nl = chunk.rfind(b"\n")
+    if last_nl < 0:
+        return [], 0
+    complete = chunk[: last_nl + 1]
+    return complete.splitlines(keepends=True), last_nl + 1
+
+
 def _parse_args_dict(args: Any) -> str:
     if isinstance(args, str):
         return redact_secrets(args)
@@ -662,8 +671,13 @@ def _index_single_file_conn(
         logger.warning("Telemetry indexer could not read %s: %s", resolved, exc)
         return False, False, 0, 0
 
-    raw_lines = chunk.splitlines(keepends=True)
-    new_offset = start_offset + len(chunk)
+    if not first_line.endswith(b"\n") and existing is None:
+        return False, False, 0, 0
+
+    raw_lines, consumed = _complete_lines_slice(chunk)
+    new_offset = start_offset + consumed
+    if not reindexed and not raw_lines and existing is not None:
+        return False, False, 0, 0
 
     def _apply() -> tuple[bool, bool, int, int]:
         conn.execute("BEGIN IMMEDIATE")
@@ -709,8 +723,10 @@ def _index_single_file_conn(
                     if start_offset != 0:
                         with resolved.open("rb") as rf:
                             full_chunk = rf.read()
-                        local_raw_lines = full_chunk.splitlines(keepends=True)
-                        local_new_offset = len(full_chunk)
+                        local_raw_lines, consumed_full = _complete_lines_slice(
+                            full_chunk
+                        )
+                        local_new_offset = consumed_full
                     conn.execute(
                         "DELETE FROM traces WHERE trace_id = ?",
                         (int(cur_existing["trace_id"]),),
@@ -723,13 +739,15 @@ def _index_single_file_conn(
                         with resolved.open("rb") as rf:
                             rf.seek(cur_offset)
                             delta_chunk = rf.read()
-                        local_raw_lines = delta_chunk.splitlines(keepends=True)
-                        local_new_offset = cur_offset + len(delta_chunk)
+                        local_raw_lines, consumed_delta = _complete_lines_slice(
+                            delta_chunk
+                        )
+                        local_new_offset = cur_offset + consumed_delta
             elif start_offset != 0:
                 with resolved.open("rb") as rf:
                     full_chunk = rf.read()
-                local_raw_lines = full_chunk.splitlines(keepends=True)
-                local_new_offset = len(full_chunk)
+                local_raw_lines, consumed_full = _complete_lines_slice(full_chunk)
+                local_new_offset = consumed_full
 
             if local_trace_id is None:
                 cur = conn.execute(
