@@ -154,9 +154,12 @@ from maverick_harness.telemetry import (
     QueryTimeoutError,
     UnsafeQueryError,
     describe_schema,
+    ensure_issues_current,
+    format_turn_issues_note,
     generate_report,
     get_telemetry_status,
-    index_trace_file_safe,
+    index_and_check_trace_safe,
+    load_checks,
     rebuild_index,
     refresh_index,
     run_readonly_query,
@@ -228,11 +231,15 @@ async def _run_headless(
                 exit_code = 1
     finally:
         if tracer is not None:
-            await asyncio.to_thread(
-                index_trace_file_safe,
+            turn_issues = await asyncio.to_thread(
+                index_and_check_trace_safe,
                 tracer.path,
                 db_path=telemetry_db_path,
+                workspace_root=runner.agent.workspace_root,
             )
+            note = format_turn_issues_note(turn_issues)
+            if note:
+                click.echo(f"[checks] {note}", err=True)
 
     return exit_code
 
@@ -454,6 +461,7 @@ async def _run_eval_cli(
     table.add_column("Todos", justify="right")
     table.add_column("Recall", justify="right")
     table.add_column("Outputs", justify="right")
+    table.add_column("Issues", justify="right")
     table.add_column("Tokens (in/out)", justify="right")
     table.add_column("Time", justify="right")
     table.add_column("Cost", justify="right")
@@ -503,6 +511,17 @@ async def _run_eval_cli(
         else:
             recall_cell = "-"
         outputs_cell = _format_bytes(r.outputs_bytes) if r.outputs_bytes > 0 else "-"
+        iss_err = r.issue_counts.get("error", 0)
+        iss_warn = r.issue_counts.get("warn", 0)
+        iss_info = r.issue_counts.get("info", 0)
+        iss_bits: list[str] = []
+        if iss_err:
+            iss_bits.append(f"[red]{iss_err}E[/red]")
+        if iss_warn:
+            iss_bits.append(f"[yellow]{iss_warn}W[/yellow]")
+        if iss_info:
+            iss_bits.append(f"[dim]{iss_info}I[/dim]")
+        issues_cell = " ".join(iss_bits) if iss_bits else "-"
         failed = ", ".join(c.name for c in r.checks if not c.passed) or "-"
         row: list[str] = [r.case_id, kind_cell, pass_cell]
         if report.trials > 1:
@@ -517,6 +536,7 @@ async def _run_eval_cli(
                 todo_cell,
                 recall_cell,
                 outputs_cell,
+                issues_cell,
                 f"{r.input_tokens:,}/{r.output_tokens:,}",
                 format_duration_seconds(r.duration_seconds),
                 format_cost_usd(r.cost_usd),
@@ -1307,6 +1327,30 @@ def _run_doctor(
             "Telemetry",
             "[dim]None[/dim]",
             f"No telemetry index yet (run a turn or `mel telemetry rebuild` — {tel_status.db_path})",
+        )
+
+    loaded_checks = load_checks(workspace_root=Path.cwd())
+    src_counts = loaded_checks.counts_by_source()
+    disabled_cnt = len(loaded_checks.checks) - len(loaded_checks.active_checks)
+    disabled_note = f", {disabled_cnt} disabled" if disabled_cnt else ""
+    skipped_cnt = len(loaded_checks.errors)
+    if skipped_cnt > 0:
+        first_err = loaded_checks.errors[0].format()
+        table.add_row(
+            "Checks",
+            "[yellow]WARN[/yellow]",
+            f"{len(loaded_checks.active_checks)} active "
+            f"({src_counts['builtin']} built-in, {src_counts['user']} user, "
+            f"{src_counts['project']} project{disabled_note}), "
+            f"{skipped_cnt} skipped — {rich_escape(first_err[:120])}",
+        )
+    else:
+        table.add_row(
+            "Checks",
+            "[green]OK[/green]",
+            f"{len(loaded_checks.active_checks)} active "
+            f"({src_counts['builtin']} built-in, {src_counts['user']} user, "
+            f"{src_counts['project']} project{disabled_note}), 0 skipped",
         )
 
     console.print(table)
@@ -3536,6 +3580,7 @@ def _run_telemetry_report_cli(
         refresh_index(
             db_path=db_path,
             extra_paths=list(extra_paths) if extra_paths else None,
+            workspace_root=Path.cwd(),
         )
         data = generate_report(
             report_name,
@@ -3743,6 +3788,72 @@ def _run_telemetry_report_cli(
             )
         console.print(tbl)
 
+    elif report_name == "issues":
+        console.print(
+            f"[bold cyan]Trace Issues[/bold cyan] [dim]({header_sub})[/dim] — "
+            f"total={summary['total_issues']} • "
+            f"[red]error={summary['error_count']}[/red] • "
+            f"[yellow]warn={summary['warn_count']}[/yellow] • "
+            f"[dim]info={summary['info_count']}[/dim] • "
+            f"traces={summary['affected_traces']}"
+        )
+        by_check = data.get("by_check", [])
+        if by_check:
+            tbl = Table(title="Issues by Check")
+            tbl.add_column("Check ID", style="bold", no_wrap=True)
+            tbl.add_column("Severity", no_wrap=True)
+            tbl.add_column("Source", no_wrap=True)
+            tbl.add_column("Count", justify="right")
+            tbl.add_column("Traces", justify="right")
+            tbl.add_column("Title")
+            for row in by_check:
+                sev = row["severity"]
+                sev_styled = (
+                    f"[bold red]{sev}[/bold red]"
+                    if sev == "error"
+                    else f"[yellow]{sev}[/yellow]"
+                    if sev == "warn"
+                    else f"[dim]{sev}[/dim]"
+                )
+                src = row.get("source", "builtin")
+                src_styled = f"[cyan]{src}[/cyan]" if src == "project" else src
+                tbl.add_row(
+                    row["check_id"],
+                    sev_styled,
+                    src_styled,
+                    str(row["count"]),
+                    str(row["traces"]),
+                    rich_escape(row["title"][:60]),
+                )
+            console.print(tbl)
+        recent = data.get("recent", [])
+        if recent:
+            rtbl = Table(title="Recent Issues")
+            rtbl.add_column("Severity", no_wrap=True)
+            rtbl.add_column("Check", style="bold", no_wrap=True)
+            rtbl.add_column("Turn", justify="right")
+            rtbl.add_column("Trace")
+            rtbl.add_column("Detail")
+            for row in recent[:25]:
+                sev = row["severity"]
+                sev_styled = (
+                    f"[red]{sev}[/red]"
+                    if sev == "error"
+                    else f"[yellow]{sev}[/yellow]"
+                    if sev == "warn"
+                    else f"[dim]{sev}[/dim]"
+                )
+                rtbl.add_row(
+                    sev_styled,
+                    row["check_id"],
+                    str(row["turn_index"]),
+                    rich_escape(row["rel_path"][-45:]),
+                    rich_escape(row["detail"][:80]),
+                )
+            console.print(rtbl)
+        elif not by_check:
+            console.print("[dim]No issues detected in this window.[/dim]")
+
 
 @main.group("telemetry")
 def telemetry_group() -> None:
@@ -3893,6 +4004,30 @@ def telemetry_cost_cmd(
     )
 
 
+@telemetry_group.command("issues")
+@_telemetry_common_options
+def telemetry_issues_cmd(
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show trace issues detected by active checks."""
+    _run_telemetry_report_cli(
+        "issues",
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        extra_paths=extra_paths,
+        db_path=db_path,
+        as_json=as_json,
+    )
+
+
 @telemetry_group.command("rebuild")
 @click.option(
     "--path",
@@ -3924,6 +4059,7 @@ def telemetry_rebuild_cmd(
     stats = rebuild_index(
         db_path=db_path,
         extra_paths=list(extra_paths) if extra_paths else None,
+        workspace_root=Path.cwd(),
     )
     if as_json:
         click.echo(
@@ -4108,6 +4244,288 @@ def telemetry_query_cmd(
         console.print(
             f"[yellow]Results truncated at {limit} row(s). Add a WHERE/LIMIT clause to narrow.[/yellow]"
         )
+
+
+@main.group("checks")
+def checks_group() -> None:
+    """List, inspect, and run data-driven trace checks (built-in, user, and project TOML)."""
+
+
+@checks_group.command("list")
+@click.option(
+    "--project",
+    "project_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace root for .maverick/checks.toml (defaults to current directory).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit loaded checks and warnings as JSON.",
+)
+def checks_list_cmd(project_dir: Path | None, as_json: bool) -> None:
+    """List all loaded trace checks (built-in, ~/.maverick/checks.toml, .maverick/checks.toml)."""
+    workspace = (project_dir or Path.cwd()).expanduser().resolve()
+    loaded = load_checks(workspace_root=workspace)
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "fingerprint": loaded.fingerprint,
+                    "loaded_files": loaded.loaded_files,
+                    "checks": [c.to_dict() for c in loaded.checks],
+                    "errors": [e.to_dict() for e in loaded.errors],
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    console = Console()
+    tbl = Table(
+        title=f"Trace Checks ({len(loaded.active_checks)} active / {len(loaded.checks)} total)"
+    )
+    tbl.add_column("ID", style="bold", no_wrap=True)
+    tbl.add_column("Severity", no_wrap=True)
+    tbl.add_column("Source", no_wrap=True)
+    tbl.add_column("Status", no_wrap=True)
+    tbl.add_column("Title")
+    for c in loaded.checks:
+        sev_styled = (
+            f"[bold red]{c.severity}[/bold red]"
+            if c.severity == "error"
+            else f"[yellow]{c.severity}[/yellow]"
+            if c.severity == "warn"
+            else f"[dim]{c.severity}[/dim]"
+        )
+        src_styled = f"[cyan]{c.source}[/cyan]" if c.source == "project" else c.source
+        status_styled = "[green]enabled[/green]" if c.enabled else "[dim]disabled[/dim]"
+        tbl.add_row(
+            c.id,
+            sev_styled,
+            src_styled,
+            status_styled,
+            rich_escape(c.title),
+        )
+    console.print(tbl)
+    if loaded.errors:
+        for err in loaded.errors:
+            console.print(
+                f"[yellow]Warning (skipped):[/yellow] {rich_escape(err.format())}"
+            )
+
+
+@checks_group.command("show")
+@click.argument("check_id", type=str)
+@click.option(
+    "--project",
+    "project_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace root for .maverick/checks.toml (defaults to current directory).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit check definition as JSON.",
+)
+def checks_show_cmd(check_id: str, project_dir: Path | None, as_json: bool) -> None:
+    """Show full details and SQL for a single trace check by ID."""
+    workspace = (project_dir or Path.cwd()).expanduser().resolve()
+    loaded = load_checks(workspace_root=workspace)
+    spec = loaded.get(check_id.strip())
+    if spec is None:
+        click.echo(f"[error] Unknown check id '{check_id}'.", err=True)
+        sys.exit(1)
+    if as_json:
+        click.echo(json.dumps(spec.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    console = Console()
+    state = "[green]enabled[/green]" if spec.enabled else "[dim]disabled[/dim]"
+    console.print(
+        f"[bold cyan]{rich_escape(spec.id)}[/bold cyan] ({spec.severity}, {spec.source}, {state})\n"
+        f"  [bold]Title:[/bold] {rich_escape(spec.title)}\n"
+        f"  [bold]Description:[/bold] {rich_escape(spec.description)}\n"
+        f"  [bold]File:[/bold] {rich_escape(spec.source_path)}\n"
+        f"  [bold]SQL:[/bold]\n{rich_escape(spec.sql)}"
+    )
+
+
+@checks_group.command("run")
+@click.option(
+    "--all",
+    "recompute_all",
+    is_flag=True,
+    default=False,
+    help="Force recomputation of all checks across every indexed trace.",
+)
+@click.option(
+    "--since",
+    type=str,
+    default="30d",
+    show_default=True,
+    help="Time range for displayed issues: e.g. 7d, 30d, 24h, YYYY-MM-DD, or all.",
+)
+@click.option(
+    "--surface",
+    type=str,
+    default=None,
+    help="Filter displayed issues by surface (tui, cli, web, zed, eval, other).",
+)
+@click.option(
+    "--model",
+    type=str,
+    default=None,
+    help="Filter displayed issues by model substring.",
+)
+@click.option(
+    "--include-evals",
+    is_flag=True,
+    default=False,
+    help="Include eval traces in the issues summary.",
+)
+@click.option(
+    "--path",
+    "extra_paths",
+    type=click.Path(path_type=Path),
+    multiple=True,
+    help="Additional trace folder to index (e.g. ./traces).",
+)
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Override telemetry SQLite database path.",
+)
+@click.option(
+    "--project",
+    "project_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace root for .maverick/checks.toml (defaults to current directory).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit check run results and issues report as JSON.",
+)
+def checks_run_cmd(
+    recompute_all: bool,
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    project_dir: Path | None,
+    as_json: bool,
+) -> None:
+    """Refresh traces, run active checks, and report detected issues."""
+    workspace = (project_dir or Path.cwd()).expanduser().resolve()
+    try:
+        stats = refresh_index(
+            db_path=db_path,
+            extra_paths=list(extra_paths) if extra_paths else None,
+            workspace_root=workspace,
+            run_checks=False,
+        )
+        run_res = ensure_issues_current(
+            db_path=stats.db_path,
+            workspace_root=workspace,
+            force_all=recompute_all or stats.schema_rebuilt,
+            trace_ids=stats.indexed_trace_ids,
+        )
+        report = generate_report(
+            "issues",
+            db_path=stats.db_path,
+            since=since,
+            surface=surface,
+            model=model,
+            include_evals=include_evals,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from None
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "run": {
+                        "traces_checked": run_res.traces_checked,
+                        "issues_written": run_res.issues_written,
+                        "full_recompute": run_res.full_recompute,
+                        "checks_run": run_res.checks_run,
+                        "checks_skipped": run_res.checks_skipped,
+                        "fingerprint": run_res.fingerprint,
+                        "warnings": run_res.warnings,
+                    },
+                    "report": report,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    console = Console()
+    mode_txt = "full recompute" if run_res.full_recompute else "incremental"
+    console.print(
+        f"[bold cyan]Checks Run[/bold cyan] ({mode_txt}): "
+        f"checked {run_res.traces_checked} trace(s), "
+        f"{run_res.checks_run} check execution(s), "
+        f"{run_res.checks_skipped} skipped."
+    )
+    for warn in run_res.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {rich_escape(warn)}")
+
+    summary = report.get("summary", {})
+    console.print(
+        f"Issues (since={since}): total={summary.get('total_issues', 0)} • "
+        f"[red]error={summary.get('error_count', 0)}[/red] • "
+        f"[yellow]warn={summary.get('warn_count', 0)}[/yellow] • "
+        f"[dim]info={summary.get('info_count', 0)}[/dim]"
+    )
+    by_check = report.get("by_check", [])
+    if by_check:
+        tbl = Table(title="Detected Issues by Check")
+        tbl.add_column("Check ID", style="bold", no_wrap=True)
+        tbl.add_column("Severity", no_wrap=True)
+        tbl.add_column("Source", no_wrap=True)
+        tbl.add_column("Count", justify="right")
+        tbl.add_column("Traces", justify="right")
+        tbl.add_column("Title")
+        for row in by_check:
+            sev = row["severity"]
+            sev_styled = (
+                f"[bold red]{sev}[/bold red]"
+                if sev == "error"
+                else f"[yellow]{sev}[/yellow]"
+                if sev == "warn"
+                else f"[dim]{sev}[/dim]"
+            )
+            src = row.get("source", "builtin")
+            src_styled = f"[cyan]{src}[/cyan]" if src == "project" else src
+            tbl.add_row(
+                row["check_id"],
+                sev_styled,
+                src_styled,
+                str(row["count"]),
+                str(row["traces"]),
+                rich_escape(row["title"][:60]),
+            )
+        console.print(tbl)
+    else:
+        console.print("[green]No issues detected in this window.[/green]")
 
 
 if __name__ == "__main__":

@@ -176,10 +176,16 @@ def _authorizer(
     return sqlite3.SQLITE_DENY
 
 
+def validate_select_sql(sql: str) -> str:
+    """Validate that `sql` is a single read-only SELECT/WITH statement."""
+    return _validate_single_select(sql)
+
+
 def run_readonly_query(
     sql: str,
     *,
     db_path: Path | None = None,
+    params: tuple[Any, ...] = (),
     limit: int = MAX_QUERY_ROWS,
     timeout_seconds: float = DEFAULT_QUERY_TIMEOUT_SECONDS,
 ) -> QueryResult:
@@ -214,7 +220,7 @@ def run_readonly_query(
 
         conn.set_progress_handler(_progress, 1_000)
         try:
-            cur = conn.execute(statement)
+            cur = conn.execute(statement, params)
             columns = [desc[0] for desc in (cur.description or [])]
             fetched = cur.fetchmany(effective_limit + 1)
         except sqlite3.OperationalError as exc:

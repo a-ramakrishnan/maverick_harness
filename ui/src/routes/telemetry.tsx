@@ -8,6 +8,7 @@ import type {
   TelemetryApprovalsReport,
   TelemetryCostReport,
   TelemetryFailuresReport,
+  TelemetryIssuesReport,
   TelemetryOverviewReport,
   TelemetryReportName,
   TelemetryShellReport,
@@ -55,6 +56,7 @@ const REPORT_TABS: { id: TelemetryReportName; label: string }[] = [
   { id: "approvals", label: "Approvals" },
   { id: "failures", label: "Failures" },
   { id: "cost", label: "Cost" },
+  { id: "issues", label: "Issues" },
 ];
 
 const SINCE_OPTIONS = [
@@ -228,6 +230,7 @@ export function TelemetryView() {
             {data.report === "approvals" && <ApprovalsPanel data={data} />}
             {data.report === "failures" && <FailuresPanel data={data} />}
             {data.report === "cost" && <CostPanel data={data} />}
+            {data.report === "issues" && <IssuesPanel data={data} />}
 
             <p className="font-mono text-[11px] text-muted-foreground">
               Index: {data.meta.indexed_traces} trace(s) · {data.meta.indexed_turns} turn(s)
@@ -740,6 +743,121 @@ function CostPanel({ data }: { data: TelemetryCostReport }) {
           </TableBody>
         </Table>
       </div>
+    </>
+  );
+}
+
+function issueTone(severity: string): "danger" | "warning" | "neutral" {
+  if (severity === "error") return "danger";
+  if (severity === "warn") return "warning";
+  return "neutral";
+}
+
+function IssuesPanel({ data }: { data: TelemetryIssuesReport }) {
+  const s = data.summary;
+  return (
+    <>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <StatCard label="Total Issues">{s.total_issues}</StatCard>
+        <StatCard label="Errors">
+          <span className={s.error_count > 0 ? "text-destructive" : "text-success"}>
+            {s.error_count}
+          </span>
+        </StatCard>
+        <StatCard label="Warnings">
+          <span className={s.warn_count > 0 ? "text-warning" : "text-muted-foreground"}>
+            {s.warn_count}
+          </span>
+        </StatCard>
+        <StatCard label="Info">{s.info_count}</StatCard>
+        <StatCard label="Affected Traces" hint={`${s.unique_checks} check(s)`}>
+          {s.affected_traces}
+        </StatCard>
+      </div>
+
+      <section className="space-y-2">
+        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+          Issues by Check
+        </h2>
+        <div className="rounded-lg border border-border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Check ID</TableHead>
+                <TableHead>Severity</TableHead>
+                <TableHead>Source</TableHead>
+                <TableHead className="text-right">Count</TableHead>
+                <TableHead className="text-right">Traces</TableHead>
+                <TableHead>Title</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {data.by_check.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={6} className="text-center text-xs text-muted-foreground">
+                    No trace issues detected in this window.
+                  </TableCell>
+                </TableRow>
+              ) : (
+                data.by_check.map((row) => (
+                  <TableRow key={`${row.check_id}:${row.severity}`}>
+                    <TableCell className="font-mono text-xs font-medium">{row.check_id}</TableCell>
+                    <TableCell>
+                      <Tag tone={issueTone(row.severity)}>{row.severity}</Tag>
+                    </TableCell>
+                    <TableCell>
+                      <Tag tone={row.source === "project" ? "info" : "neutral"}>{row.source}</Tag>
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">{row.count}</TableCell>
+                    <TableCell className="text-right font-mono text-xs">{row.traces}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{row.title}</TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      </section>
+
+      {data.recent.length > 0 && (
+        <section className="space-y-2">
+          <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+            Recent Issues
+          </h2>
+          <div className="rounded-lg border border-border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Severity</TableHead>
+                  <TableHead>Check</TableHead>
+                  <TableHead>Turn</TableHead>
+                  <TableHead>Trace</TableHead>
+                  <TableHead>Detail</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.recent.map((row) => (
+                  <TableRow key={row.id}>
+                    <TableCell>
+                      <Tag tone={issueTone(row.severity)}>{row.severity}</Tag>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {row.check_id} {row.source === "project" && <Tag tone="info">project</Tag>}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">#{row.turn_index}</TableCell>
+                    <TableCell>
+                      <TraceLink relPath={row.rel_path} />
+                    </TableCell>
+                    <TableCell className="max-w-md truncate font-mono text-[11px] text-muted-foreground">
+                      {row.detail}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </section>
+      )}
     </>
   );
 }

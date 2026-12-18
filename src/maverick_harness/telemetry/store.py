@@ -22,7 +22,7 @@ from maverick_harness.context.compaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
     "tui",
@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS turns (
     duration_ms INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL,
     tool_calls_count INTEGER NOT NULL DEFAULT 0,
+    todos_total INTEGER NOT NULL DEFAULT 0,
+    todos_completed INTEGER NOT NULL DEFAULT 0,
+    todos_open INTEGER NOT NULL DEFAULT 0,
     UNIQUE(trace_id, turn_index)
 );
 
@@ -217,6 +220,19 @@ CREATE TABLE IF NOT EXISTS shell_commands (
     raw_part TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS issues (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    check_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    source TEXT NOT NULL DEFAULT 'builtin',
+    detected_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
 CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at);
 CREATE INDEX IF NOT EXISTS idx_turns_trace ON turns(trace_id);
@@ -236,9 +252,14 @@ CREATE INDEX IF NOT EXISTS idx_errors_kind ON errors(kind);
 CREATE INDEX IF NOT EXISTS idx_compactions_trace ON compactions(trace_id);
 CREATE INDEX IF NOT EXISTS idx_verify_trace ON verify_runs(trace_id);
 CREATE INDEX IF NOT EXISTS idx_repeated_trace ON repeated_calls(trace_id);
+CREATE INDEX IF NOT EXISTS idx_issues_trace ON issues(trace_id);
+CREATE INDEX IF NOT EXISTS idx_issues_check ON issues(check_id);
+CREATE INDEX IF NOT EXISTS idx_issues_severity ON issues(severity);
+CREATE INDEX IF NOT EXISTS idx_issues_trace_turn ON issues(trace_id, turn_index);
 """
 
 _ALL_TABLES: tuple[str, ...] = (
+    "issues",
     "shell_commands",
     "repeated_calls",
     "verify_runs",
@@ -265,6 +286,7 @@ class IndexStats:
     lines_indexed: int
     broken_lines: int
     schema_rebuilt: bool = False
+    indexed_trace_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -693,14 +715,14 @@ def _index_single_file_conn(
     source_root: Path | None = None,
     *,
     force_rebuild: bool = False,
-) -> tuple[bool, bool, int, int]:
+) -> tuple[bool, bool, int, int, int | None]:
     """Incrementally index one JSONL file inside an active connection.
 
-    Returns `(was_indexed, was_reindexed, lines_added, broken_added)`.
+    Returns `(was_indexed, was_reindexed, lines_added, broken_added, trace_id)`.
     """
     resolved = trace_path.expanduser().resolve()
     if not resolved.is_file():
-        return False, False, 0, 0
+        return False, False, 0, 0, None
 
     root = (
         source_root.expanduser().resolve()
@@ -740,7 +762,7 @@ def _index_single_file_conn(
                 and existing["first_line_sha256"] == first_line_sha
                 and abs(float(existing["file_mtime"]) - file_mtime) < 1e-6
             ):
-                return False, False, 0, 0
+                return False, False, 0, 0, int(existing["trace_id"])
 
             reindexed = False
             start_offset = 0
@@ -764,17 +786,17 @@ def _index_single_file_conn(
             chunk = f.read()
     except OSError as exc:
         logger.warning("Telemetry indexer could not read %s: %s", resolved, exc)
-        return False, False, 0, 0
+        return False, False, 0, 0, None
 
     if not first_line.endswith(b"\n") and existing is None:
-        return False, False, 0, 0
+        return False, False, 0, 0, None
 
     raw_lines, consumed = _complete_lines_slice(chunk)
     new_offset = start_offset + consumed
     if not reindexed and not raw_lines and existing is not None:
-        return False, False, 0, 0
+        return False, False, 0, 0, int(existing["trace_id"])
 
-    def _apply() -> tuple[bool, bool, int, int]:
+    def _apply() -> tuple[bool, bool, int, int, int | None]:
         conn.execute("BEGIN IMMEDIATE")
         try:
             # Re-read existing row under the write lock so concurrent indexers never collide
@@ -797,7 +819,7 @@ def _index_single_file_conn(
                 and int(cur_existing["file_size"]) == file_size
             ):
                 conn.execute("COMMIT")
-                return False, False, 0, 0
+                return False, False, 0, 0, int(cur_existing["trace_id"])
 
             # If another writer advanced offset while we read, re-read the exact remaining slice
             local_reindexed = reindexed
@@ -1254,6 +1276,34 @@ def _index_single_file_conn(
                         ),
                     )
 
+                elif et == "TodoUpdated":
+                    t_idx = _ensure_turn(ts_val)
+                    raw_items = ev.get("items")
+                    if isinstance(raw_items, list):
+                        todos_total = len(raw_items)
+                        todos_completed = sum(
+                            1
+                            for item in raw_items
+                            if isinstance(item, dict)
+                            and str(item.get("status") or "").strip().lower()
+                            == "completed"
+                        )
+                        todos_open = max(0, todos_total - todos_completed)
+                        conn.execute(
+                            """
+                            UPDATE turns
+                            SET todos_total = ?, todos_completed = ?, todos_open = ?
+                            WHERE trace_id = ? AND turn_index = ?
+                            """,
+                            (
+                                todos_total,
+                                todos_completed,
+                                todos_open,
+                                trace_id,
+                                t_idx,
+                            ),
+                        )
+
                 elif et == "AssistantReply":
                     t_idx = _ensure_turn(ts_val)
                     ev_model = str(ev.get("model_spec") or "").strip()
@@ -1396,7 +1446,7 @@ def _index_single_file_conn(
                 (now_iso,),
             )
             conn.execute("COMMIT")
-            return True, local_reindexed, lines_added, broken_added
+            return True, local_reindexed, lines_added, broken_added, trace_id
         except BaseException:
             conn.execute("ROLLBACK")
             raise
@@ -1432,28 +1482,46 @@ def index_trace_file(
     *,
     db_path: Path | None = None,
     traces_root: Path | None = None,
+    workspace_root: Path | None = None,
+    run_checks: bool = True,
 ) -> IndexStats:
     """Incrementally index a single trace file into the telemetry SQLite database."""
     target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
     conn, rebuilt = _open_write_conn(target_db)
     try:
-        was_idx, was_reidx, lines, broken = _index_single_file_conn(
+        was_idx, was_reidx, lines, broken, trace_id = _index_single_file_conn(
             conn, trace_path, source_root=traces_root
         )
         _restrict_file_mode(target_db)
-        return IndexStats(
-            db_path=target_db,
-            files_scanned=1,
-            files_indexed=1 if was_idx else 0,
-            files_skipped=0 if was_idx else 1,
-            files_reindexed=1 if was_reidx else 0,
-            files_deleted=0,
-            lines_indexed=lines,
-            broken_lines=broken,
-            schema_rebuilt=rebuilt,
-        )
+        indexed_ids = (trace_id,) if (was_idx and trace_id is not None) else ()
     finally:
         conn.close()
+
+    if run_checks and indexed_ids:
+        try:
+            from maverick_harness.telemetry.checks import ensure_issues_current
+
+            ensure_issues_current(
+                target_db,
+                workspace_root=workspace_root,
+                force_all=rebuilt,
+                trace_ids=indexed_ids,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Trace checks skipped for %s: %s", trace_path, exc)
+
+    return IndexStats(
+        db_path=target_db,
+        files_scanned=1,
+        files_indexed=1 if was_idx else 0,
+        files_skipped=0 if was_idx else 1,
+        files_reindexed=1 if was_reidx else 0,
+        files_deleted=0,
+        lines_indexed=lines,
+        broken_lines=broken,
+        schema_rebuilt=rebuilt,
+        indexed_trace_ids=indexed_ids,
+    )
 
 
 def index_trace_file_safe(
@@ -1461,12 +1529,18 @@ def index_trace_file_safe(
     *,
     db_path: Path | None = None,
     traces_root: Path | None = None,
+    workspace_root: Path | None = None,
 ) -> None:
     """Non-fatal wrapper for turn-end automatic indexing; logs errors and never raises."""
     if trace_path is None:
         return
     try:
-        index_trace_file(trace_path, db_path=db_path, traces_root=traces_root)
+        index_trace_file(
+            trace_path,
+            db_path=db_path,
+            traces_root=traces_root,
+            workspace_root=workspace_root,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Telemetry indexing skipped for %s: %s", trace_path, exc)
 
@@ -1477,6 +1551,8 @@ def refresh_index(
     traces_dir: Path | None = None,
     extra_paths: list[Path] | None = None,
     force_rebuild: bool = False,
+    workspace_root: Path | None = None,
+    run_checks: bool = True,
 ) -> IndexStats:
     """Incrementally refresh the telemetry DB across traces_dir (and optional extra_paths).
 
@@ -1492,6 +1568,7 @@ def refresh_index(
             roots.append(ep_resolved)
 
     conn, rebuilt = _open_write_conn(target_db)
+    indexed_ids: list[int] = []
     try:
         root_strs = {str(r) for r in roots}
         files_deleted = 0
@@ -1552,11 +1629,13 @@ def refresh_index(
         broken_lines = 0
 
         for fpath, root in discovered:
-            was_idx, was_reidx, lines, broken = _index_single_file_conn(
+            was_idx, was_reidx, lines, broken, tid = _index_single_file_conn(
                 conn, fpath, source_root=root, force_rebuild=force_rebuild
             )
             if was_idx:
                 files_indexed += 1
+                if tid is not None:
+                    indexed_ids.append(tid)
             else:
                 files_skipped += 1
             if was_reidx:
@@ -1565,19 +1644,34 @@ def refresh_index(
             broken_lines += broken
 
         _restrict_file_mode(target_db)
-        return IndexStats(
-            db_path=target_db,
-            files_scanned=len(discovered),
-            files_indexed=files_indexed,
-            files_skipped=files_skipped,
-            files_reindexed=files_reindexed,
-            files_deleted=files_deleted,
-            lines_indexed=lines_indexed,
-            broken_lines=broken_lines,
-            schema_rebuilt=rebuilt,
-        )
     finally:
         conn.close()
+
+    if run_checks:
+        try:
+            from maverick_harness.telemetry.checks import ensure_issues_current
+
+            ensure_issues_current(
+                target_db,
+                workspace_root=workspace_root,
+                force_all=force_rebuild or rebuilt,
+                trace_ids=indexed_ids,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Trace checks skipped during refresh: %s", exc)
+
+    return IndexStats(
+        db_path=target_db,
+        files_scanned=len(discovered),
+        files_indexed=files_indexed,
+        files_skipped=files_skipped,
+        files_reindexed=files_reindexed,
+        files_deleted=files_deleted,
+        lines_indexed=lines_indexed,
+        broken_lines=broken_lines,
+        schema_rebuilt=rebuilt,
+        indexed_trace_ids=tuple(indexed_ids),
+    )
 
 
 def rebuild_index(
@@ -1585,6 +1679,8 @@ def rebuild_index(
     db_path: Path | None = None,
     traces_dir: Path | None = None,
     extra_paths: list[Path] | None = None,
+    workspace_root: Path | None = None,
+    run_checks: bool = True,
 ) -> IndexStats:
     """Drop all indexed rows and re-index every trace file from scratch."""
     return refresh_index(
@@ -1592,6 +1688,8 @@ def rebuild_index(
         traces_dir=traces_dir,
         extra_paths=extra_paths,
         force_rebuild=True,
+        workspace_root=workspace_root,
+        run_checks=run_checks,
     )
 
 

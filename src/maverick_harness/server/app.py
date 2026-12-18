@@ -124,6 +124,14 @@ from maverick_harness.store.tui_sessions import (
     restore_history_onto_agent,
     safe_restore_mode,
 )
+from maverick_harness.telemetry.checks import (
+    evaluate_checks_on_trace_file,
+    format_turn_issues_note,
+    index_and_check_trace_safe,
+    load_checks,
+    query_issues_for_trace,
+    query_trace_issue_summaries,
+)
 from maverick_harness.telemetry.reports import (
     REPORT_NAMES,
     generate_report,
@@ -131,7 +139,6 @@ from maverick_harness.telemetry.reports import (
 )
 from maverick_harness.telemetry.store import (
     default_telemetry_db_path,
-    index_trace_file_safe,
     refresh_index,
 )
 from maverick_harness.tools.files import validate_workspace_root
@@ -475,6 +482,7 @@ class _ManagedSession:
     last_saved_len: int = 0
     mcp_session: McpSession | None = None
     tracer: TraceLogger | None = None
+    checks_enabled: bool = True
 
     def queued_list(self) -> list[dict[str, str]]:
         return [q.to_dict() for q in self.queued_prompts]
@@ -2572,7 +2580,7 @@ def create_app(
             sess.turns == 0
             and sess.title == "New session"
             and stripped_prompt
-            and not stripped_prompt.startswith(("/verify", "/todos"))
+            and not stripped_prompt.startswith(("/verify", "/todos", "/checks"))
         ):
             sess.title = stripped_prompt.splitlines()[0][:80]
 
@@ -2680,6 +2688,42 @@ def create_app(
                 finally:
                     _persist_session(sess)
                 return False
+            if trimmed == "/checks" or trimmed.startswith("/checks "):
+                arg = trimmed[len("/checks") :].strip().lower()
+                try:
+                    if arg == "on":
+                        sess.checks_enabled = True
+                        reply_text = (
+                            "End-of-turn trace checks enabled for this session."
+                        )
+                    elif arg == "off":
+                        sess.checks_enabled = False
+                        reply_text = (
+                            "End-of-turn trace checks disabled for this session."
+                        )
+                    elif arg in {"", "status"}:
+                        state_txt = "on" if sess.checks_enabled else "off"
+                        reply_text = (
+                            f"Checks: {state_txt} (warn/error note at end of turn)"
+                        )
+                    else:
+                        reply_text = "Usage: /checks [on|off|status]"
+                    reply_ev = AssistantReply(
+                        text=reply_text,
+                        model_spec=sess.runner.agent.model_spec,
+                    )
+                    record = {
+                        "ts": _utc_now(),
+                        "event_type": "AssistantReply",
+                        **reply_ev.model_dump(),
+                        "context_tokens": sess.current_context_tokens(),
+                        "context_window": sess.current_context_window(),
+                    }
+                    redacted_record = _record_and_persist_event(sess, record)
+                    await queue.put(redacted_record)
+                finally:
+                    _persist_session(sess)
+                return False
             try:
                 async for event in sess.runner.run_turn(prompt_text):
                     if sess.tracer is not None:
@@ -2727,12 +2771,36 @@ def create_app(
                     await _record_checkpoint(sess, sess.turns)
                 _persist_session(sess)
                 if sess.tracer is not None:
-                    await asyncio.to_thread(
-                        index_trace_file_safe,
+                    turn_issues = await asyncio.to_thread(
+                        index_and_check_trace_safe,
                         sess.tracer.path,
                         db_path=resolved_telemetry_db_path,
                         traces_root=traces_roots[0],
+                        workspace_root=sess.workspace_root,
                     )
+                    if sess.checks_enabled:
+                        note = format_turn_issues_note(turn_issues)
+                        if note:
+                            notable = [
+                                i.to_dict()
+                                for i in turn_issues
+                                if i.severity in ("error", "warn")
+                            ]
+                            check_record = {
+                                "ts": _utc_now(),
+                                "event_type": "ChecksNote",
+                                "note": note,
+                                "severity": (
+                                    "error"
+                                    if any(i["severity"] == "error" for i in notable)
+                                    else "warn"
+                                ),
+                                "issues": notable,
+                            }
+                            redacted_check = _record_and_persist_event(
+                                sess, check_record
+                            )
+                            await queue.put(redacted_check)
             return turn_had_error
 
         async def _producer() -> None:
@@ -3018,6 +3086,19 @@ def create_app(
 
     @app.get("/api/traces")
     async def list_traces() -> list[dict[str, Any]]:
+        try:
+            await asyncio.to_thread(
+                refresh_index,
+                db_path=resolved_telemetry_db_path,
+                traces_dir=traces_roots[0],
+                extra_paths=list(traces_roots[1:]) if len(traces_roots) > 1 else None,
+                workspace_root=server_workspace_root,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warning] telemetry refresh failed: {exc}", file=sys.stderr)
+        issue_summaries = await asyncio.to_thread(
+            query_trace_issue_summaries, resolved_telemetry_db_path
+        )
         files = sorted(
             _index_traces().items(),
             key=lambda item: item[1].stat().st_mtime,
@@ -3030,6 +3111,12 @@ def create_app(
                 "modified_at": datetime.fromtimestamp(
                     p.stat().st_mtime, tz=UTC
                 ).isoformat(),
+                "issues": issue_summaries.get(
+                    str(p.resolve()),
+                    issue_summaries.get(
+                        rel_name, {"error": 0, "warn": 0, "info": 0, "total": 0}
+                    ),
+                ),
             }
             for rel_name, p in files
         ]
@@ -3043,7 +3130,29 @@ def create_app(
             )
         events = load_trace(target)
         analysis = analyze_trace(events)
-        return {"analysis": analysis.model_dump(), "events": events}
+        issues: list[dict[str, Any]] = []
+        try:
+            await asyncio.to_thread(
+                refresh_index,
+                db_path=resolved_telemetry_db_path,
+                traces_dir=traces_roots[0],
+                extra_paths=list(traces_roots[1:]) if len(traces_roots) > 1 else None,
+                workspace_root=server_workspace_root,
+            )
+            issues = await asyncio.to_thread(
+                query_issues_for_trace, resolved_telemetry_db_path, target
+            )
+            if not issues:
+                # If the trace wasn't in the primary telemetry DB, evaluate directly on the file
+                evaluated = await asyncio.to_thread(
+                    evaluate_checks_on_trace_file,
+                    target,
+                    workspace_root=server_workspace_root,
+                )
+                issues = [i.to_dict() for i in evaluated]
+        except Exception:  # noqa: BLE001
+            issues = []
+        return {"analysis": analysis.model_dump(), "events": events, "issues": issues}
 
     @app.get("/api/outputs/{output_path:path}")
     async def get_output_file(
@@ -3094,6 +3203,18 @@ def create_app(
             "truncated": truncated,
         }
 
+    @app.get("/api/checks")
+    async def list_checks_api() -> dict[str, Any]:
+        loaded = await asyncio.to_thread(
+            load_checks, workspace_root=server_workspace_root
+        )
+        return {
+            "fingerprint": loaded.fingerprint,
+            "loaded_files": loaded.loaded_files,
+            "checks": [c.to_dict() for c in loaded.checks],
+            "errors": [e.to_dict() for e in loaded.errors],
+        }
+
     @app.get("/api/telemetry/reports/{report_name}")
     async def get_telemetry_report(
         report_name: str,
@@ -3126,6 +3247,8 @@ def create_app(
                 refresh_index,
                 db_path=resolved_telemetry_db_path,
                 traces_dir=traces_roots[0],
+                extra_paths=list(traces_roots[1:]) if len(traces_roots) > 1 else None,
+                workspace_root=server_workspace_root,
             )
         except Exception as exc:  # noqa: BLE001
             print(f"[warning] telemetry refresh failed: {exc}", file=sys.stderr)

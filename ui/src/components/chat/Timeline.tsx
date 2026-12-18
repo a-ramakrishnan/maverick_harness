@@ -649,6 +649,19 @@ export function TimelineCard({
         </Pill>
       );
     }
+    case "checks_note":
+      return (
+        <Pill
+          className={
+            item.severity === "error"
+              ? "border-destructive/40 bg-destructive/10 text-destructive"
+              : "border-warning/40 bg-warning/10 text-warning"
+          }
+        >
+          <AlertOctagon className="size-3 shrink-0" />
+          <span>{item.note}</span>
+        </Pill>
+      );
     case "model_switch":
       return (
         <Pill className="border-border bg-card text-muted-foreground">

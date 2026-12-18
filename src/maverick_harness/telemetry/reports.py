@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sqlite3
@@ -24,6 +25,7 @@ REPORT_NAMES: tuple[str, ...] = (
     "approvals",
     "failures",
     "cost",
+    "issues",
 )
 
 _DURATION_RE = re.compile(r"^(\d+)([dh])$", re.IGNORECASE)
@@ -886,6 +888,126 @@ def _build_cost(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, A
     }
 
 
+def _build_issues(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, Any]:
+    iss_where, iss_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+        model_expr="COALESCE(NULLIF(tu.model_spec, ''), tr.model_spec)",
+        surface_expr="COALESCE(NULLIF(tu.surface, ''), tr.surface)",
+    )
+    sum_row = conn.execute(
+        f"""
+        SELECT COUNT(*) AS total_issues,
+               SUM(CASE WHEN i.severity = 'error' THEN 1 ELSE 0 END) AS error_count,
+               SUM(CASE WHEN i.severity = 'warn' THEN 1 ELSE 0 END) AS warn_count,
+               SUM(CASE WHEN i.severity = 'info' THEN 1 ELSE 0 END) AS info_count,
+               COUNT(DISTINCT i.trace_id) AS affected_traces,
+               COUNT(DISTINCT i.check_id) AS unique_checks
+        FROM issues i
+        JOIN traces tr ON tr.trace_id = i.trace_id
+        LEFT JOIN turns tu ON tu.trace_id = i.trace_id AND tu.turn_index = i.turn_index
+        WHERE {iss_where}
+        """,
+        iss_params,
+    ).fetchone()
+
+    by_check_rows = conn.execute(
+        f"""
+        SELECT i.check_id,
+               MAX(i.title) AS title,
+               i.severity,
+               MAX(i.source) AS source,
+               COUNT(*) AS count,
+               COUNT(DISTINCT i.trace_id) AS traces
+        FROM issues i
+        JOIN traces tr ON tr.trace_id = i.trace_id
+        LEFT JOIN turns tu ON tu.trace_id = i.trace_id AND tu.turn_index = i.turn_index
+        WHERE {iss_where}
+        GROUP BY i.check_id, i.severity
+        ORDER BY
+            CASE i.severity WHEN 'error' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END,
+            count DESC,
+            i.check_id ASC
+        """,
+        iss_params,
+    ).fetchall()
+
+    recent_rows = conn.execute(
+        f"""
+        SELECT i.id, i.check_id, i.title, i.severity, i.source,
+               i.detail, i.evidence_json, i.trace_id, i.turn_index,
+               tr.rel_path,
+               COALESCE(NULLIF(tu.surface, ''), tr.surface) AS surface,
+               COALESCE(NULLIF(tu.model_spec, ''), tr.model_spec) AS model_spec,
+               COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at) AS ts
+        FROM issues i
+        JOIN traces tr ON tr.trace_id = i.trace_id
+        LEFT JOIN turns tu ON tu.trace_id = i.trace_id AND tu.turn_index = i.turn_index
+        WHERE {iss_where}
+        ORDER BY ts DESC,
+                 CASE i.severity WHEN 'error' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END,
+                 i.id DESC
+        LIMIT 100
+        """,
+        iss_params,
+    ).fetchall()
+
+    error_cnt = int(sum_row["error_count"] or 0) if sum_row else 0
+    warn_cnt = int(sum_row["warn_count"] or 0) if sum_row else 0
+    info_cnt = int(sum_row["info_count"] or 0) if sum_row else 0
+    total_cnt = int(sum_row["total_issues"] or 0) if sum_row else 0
+
+    by_check = [
+        {
+            "check_id": str(r["check_id"]),
+            "title": str(r["title"] or ""),
+            "severity": str(r["severity"]),
+            "source": str(r["source"] or "builtin"),
+            "count": int(r["count"]),
+            "traces": int(r["traces"]),
+        }
+        for r in by_check_rows
+    ]
+
+    recent: list[dict[str, Any]] = []
+    for r in recent_rows:
+        try:
+            ev = json.loads(str(r["evidence_json"] or "{}"))
+        except ValueError:
+            ev = {}
+        recent.append(
+            {
+                "id": int(r["id"]),
+                "check_id": str(r["check_id"]),
+                "title": str(r["title"] or ""),
+                "severity": str(r["severity"]),
+                "source": str(r["source"] or "builtin"),
+                "detail": str(r["detail"] or ""),
+                "evidence": ev if isinstance(ev, dict) else {},
+                "trace_id": int(r["trace_id"]),
+                "turn_index": int(r["turn_index"]),
+                "rel_path": str(r["rel_path"] or ""),
+                "surface": str(r["surface"] or ""),
+                "model_spec": str(r["model_spec"] or ""),
+                "ts": str(r["ts"] or ""),
+            }
+        )
+
+    return {
+        "summary": {
+            "total_issues": total_cnt,
+            "error_count": error_cnt,
+            "warn_count": warn_cnt,
+            "info_count": info_cnt,
+            "affected_traces": int(sum_row["affected_traces"] or 0) if sum_row else 0,
+            "unique_checks": int(sum_row["unique_checks"] or 0) if sum_row else 0,
+        },
+        "by_severity": {"error": error_cnt, "warn": warn_cnt, "info": info_cnt},
+        "by_check": by_check,
+        "recent": recent,
+    }
+
+
 def generate_report(
     report_name: str,
     *,
@@ -896,7 +1018,7 @@ def generate_report(
     include_evals: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Generate one of the 6 telemetry reports from the SQLite index."""
+    """Generate one of the telemetry reports from the SQLite index."""
     name = (report_name or "").strip().lower()
     if name not in REPORT_NAMES:
         raise KeyError(
@@ -986,6 +1108,19 @@ def generate_report(
                 "by_model_day": [],
                 "by_model": [],
             },
+            "issues": {
+                "summary": {
+                    "total_issues": 0,
+                    "error_count": 0,
+                    "warn_count": 0,
+                    "info_count": 0,
+                    "affected_traces": 0,
+                    "unique_checks": 0,
+                },
+                "by_severity": {"error": 0, "warn": 0, "info": 0},
+                "by_check": [],
+                "recent": [],
+            },
         }
         return {"report": name, "meta": meta, **empty_builders[name]}
 
@@ -998,6 +1133,7 @@ def generate_report(
             "approvals": _build_approvals,
             "failures": _build_failures,
             "cost": _build_cost,
+            "issues": _build_issues,
         }
         payload = builders[name](conn, filters)
         return {"report": name, "meta": meta, **payload}

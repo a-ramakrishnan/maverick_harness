@@ -507,6 +507,7 @@ def test_server_evals_mine_api_saves_guards_verify_and_refuses_outside_paths(
                 assert body["case"]["source_trace"] == {
                     "trace": "evals/s1/bad-run__t1.jsonl",
                     "failure_kind": "doom_loop",
+                    "issues": ["doom_loop_stop"],
                 }
                 assert (ws / "tasks" / "mined_evals.json").is_file()
 

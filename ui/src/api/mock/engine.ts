@@ -1140,6 +1140,71 @@ export async function getTelemetryReport(
       ],
     };
   }
+  if (reportName === "issues") {
+    return {
+      report: "issues" as const,
+      meta,
+      summary: {
+        total_issues: 2,
+        error_count: 1,
+        warn_count: 1,
+        info_count: 0,
+        affected_traces: 1,
+        unique_checks: 2,
+      },
+      by_severity: { error: 1, warn: 1, info: 0 },
+      by_check: [
+        {
+          check_id: "verify_failed_at_end",
+          title: "Turn ended with verify failing",
+          severity: "error" as const,
+          source: "builtin",
+          count: 1,
+          traces: 1,
+        },
+        {
+          check_id: "changed_without_verify",
+          title: "Files changed without verify running",
+          severity: "warn" as const,
+          source: "builtin",
+          count: 1,
+          traces: 1,
+        },
+      ],
+      recent: [
+        {
+          id: 1,
+          check_id: "verify_failed_at_end",
+          title: "Turn ended with verify failing",
+          severity: "error" as const,
+          source: "builtin",
+          detail: "Turn ended with verify verify_failed",
+          evidence: { exit_code: 1, command: "pytest -q" },
+          trace_id: 1,
+          turn_index: 2,
+          rel_path: sampleTrace,
+          surface: "web",
+          model_spec: "anthropic:claude-haiku-5-5",
+          ts: "2026-12-18T08:05:00+00:00",
+        },
+        {
+          id: 2,
+          check_id: "changed_without_verify",
+          title: "Files changed without verify running",
+          severity: "warn" as const,
+          source: "builtin",
+          detail: "Files edited (1 write/edit call(s)) without verify running",
+          evidence: { edit_calls: 1 },
+          trace_id: 1,
+          turn_index: 1,
+          rel_path: sampleTrace,
+          surface: "web",
+          model_spec: "ollama:qwen3.5:9b",
+          ts: "2026-12-18T08:01:00+00:00",
+        },
+      ],
+    };
+  }
   if (reportName === "cost") {
     return {
       report: "cost" as const,

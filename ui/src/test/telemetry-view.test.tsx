@@ -80,11 +80,17 @@ describe("TelemetryView (M32 Phase 1)", () => {
     expect(await screen.findByText(/ollama:qwen3\.5:9b/)).toBeInTheDocument();
     expect(screen.getByText("–")).toBeInTheDocument();
 
+    // Switch to Issues tab (M13) -> shows checks by severity and trace link
+    fireEvent.click(screen.getByRole("tab", { name: "Issues" }));
+    expect(await screen.findByText("Issues by Check")).toBeInTheDocument();
+    expect(screen.getAllByText("verify_failed_at_end").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("changed_without_verify").length).toBeGreaterThan(0);
+
     // Toggle include evals -> passes include_evals: true
     fireEvent.click(screen.getByLabelText("Include eval traces"));
     await waitFor(() => {
       expect(spy).toHaveBeenLastCalledWith(
-        "cost",
+        "issues",
         expect.objectContaining({ include_evals: true }),
       );
     });

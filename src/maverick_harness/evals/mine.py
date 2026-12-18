@@ -17,6 +17,7 @@ from maverick_harness.evals.replay import analyze_trace, load_trace
 from maverick_harness.evals.runner import EvalCase, EvalKind, TraceSource
 from maverick_harness.evals.workspace import _validate_setup_rel_path
 from maverick_harness.harness.trace import relative_trace_name
+from maverick_harness.telemetry.checks import evaluate_checks_on_events
 
 DEFAULT_MINED_SUITE: Path = Path("tasks/mined_evals.json")
 
@@ -289,6 +290,13 @@ def mine_trace_events(
     clean_must_contain = [s for s in (must_contain or []) if s]
     clean_must_not_contain = [s for s in (must_not_contain or []) if s]
 
+    detected_issue_ids: list[str] = []
+    try:
+        detected = evaluate_checks_on_events(events, trace_label=trace_label)
+        detected_issue_ids = sorted({iss.check_id for iss in detected})
+    except Exception:  # noqa: BLE001
+        detected_issue_ids = []
+
     case = EvalCase(
         id=resolved_id,
         kind=kind,
@@ -307,6 +315,7 @@ def mine_trace_events(
         source_trace=TraceSource(
             trace=trace_label,
             failure_kind=analysis.failure_kind,
+            issues=detected_issue_ids,
         ),
         reference_skip=f"mined from {trace_label}; add a reference",
     )
@@ -409,6 +418,8 @@ def serialize_eval_case(case: EvalCase) -> dict[str, Any]:
         "min_verify_fixes",
         "verify_command",
         "verify_must_fail_before",
+        "expect_no_issues",
+        "max_issues",
         "setup_files",
         "source_trace",
         "reference",
