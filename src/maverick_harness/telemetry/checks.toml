@@ -331,3 +331,21 @@ FROM permission_decisions
 WHERE source = 'provenance'
   AND outcome IN ('approved_once', 'approved_session', 'allowed_auto')
 """
+
+[[checks]]
+id = "budget_stop"
+title = "Turn stopped by cost or token budget"
+severity = "warn"
+description = "A turn was stopped because it reached or would exceed a configured cost or token budget limit."
+sql = """
+SELECT
+    trace_id,
+    turn_index,
+    message AS detail,
+    kind,
+    input_tokens,
+    output_tokens,
+    cache_read_tokens
+FROM errors
+WHERE kind = 'budget_exceeded'
+"""

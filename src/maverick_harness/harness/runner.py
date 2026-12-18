@@ -54,13 +54,17 @@ from maverick_harness.context.compaction import (
     shorten_tool_outputs,
 )
 from maverick_harness.context.transcript import TextItem
+from maverick_harness.harness.budget import (
+    BUDGET_WARN_MODEL_NOTE,
+    BudgetBreach,
+    BudgetTracker,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     AssistantTextDelta,
+    BudgetWarning,
     ContextCompacted,
     HarnessEvent,
-    PermissionDecision,
-    ProvenanceRecorded,
     RepeatedCall,
     RulePinned,
     RunError,
@@ -138,6 +142,258 @@ def _can_stream(model: Any) -> bool:
     from pydantic_ai.models.function import FunctionModel
 
     return not (isinstance(model, FunctionModel) and model.stream_function is None)
+
+
+def _append_note_to_last_request(
+    msgs: list[ModelMessage], note: str
+) -> list[ModelMessage]:
+    """Append a harness note to the latest ModelRequest without breaking prompt caching.
+
+    Uses ``UserPromptPart`` rather than ``SystemPromptPart`` because adding the first
+    mid-conversation ``SystemPromptPart`` causes pydantic-ai's ``AnthropicModel`` to
+    prepend an extra preamble block at ``system[0]``, invalidating the entire cached
+    prefix. Returning the updated list from ``ProcessHistory`` keeps the note in the
+    saved message history so subsequent requests keep the exact same prefix.
+    """
+    for idx in range(len(msgs) - 1, -1, -1):
+        m = msgs[idx]
+        if isinstance(m, ModelRequest):
+            out = list(msgs)
+            out[idx] = ModelRequest(
+                parts=[*m.parts, UserPromptPart(content=note)],
+                instructions=m.instructions,
+                timestamp=m.timestamp,
+                run_id=m.run_id,
+                metadata=m.metadata,
+            )
+            return out
+    return [*msgs, ModelRequest(parts=[UserPromptPart(content=note)])]
+
+
+def _budget_warning_from_notice(notice: Any, model_spec: str) -> BudgetWarning:
+    return BudgetWarning(
+        scope=notice.scope,
+        dimension=notice.dimension,
+        spent=notice.spent,
+        limit=notice.limit,
+        percent=notice.percent,
+        message=notice.message,
+        model_spec=model_spec,
+    )
+
+
+def _preregister_pending_writes(prov_tracker: Any, node: Any) -> None:
+    """Pre-register same-step write_file/edit_file calls before concurrent tool dispatch."""
+    resp_parts = getattr(getattr(node, "model_response", None), "parts", ())
+    for resp_part in resp_parts:
+        if not isinstance(resp_part, ToolCallPart):
+            continue
+        if resp_part.tool_name not in {"write_file", "edit_file"}:
+            continue
+        p_args: Any = None
+        try:
+            p_args = resp_part.args_as_dict()
+        except Exception:  # noqa: BLE001
+            p_args = None
+        if not isinstance(p_args, dict):
+            continue
+        p_path = p_args.get("path")
+        if not isinstance(p_path, str) or not p_path.strip():
+            continue
+        if resp_part.tool_name == "write_file" and (
+            set(p_args.keys()) != {"path", "content"}
+            or not isinstance(p_args.get("content"), str)
+        ):
+            continue
+        if resp_part.tool_name == "edit_file" and (
+            set(p_args.keys()) != {"path", "old_text", "new_text"}
+            or not (
+                isinstance(p_args.get("old_text"), str)
+                and isinstance(p_args.get("new_text"), str)
+            )
+        ):
+            continue
+        prov_tracker.begin_pending_write(
+            p_path,
+            origin=resp_part.tool_name,
+            tool_call_id=str(getattr(resp_part, "tool_call_id", "") or ""),
+        )
+
+
+def _reconcile_cancelled_messages(
+    partial: list[ModelMessage],
+    *,
+    pre_turn_len: int,
+    pre_turn_history: list[ModelMessage],
+    completed_returns: dict[str, ToolReturnPart],
+    late: list[tuple[str, dict[str, Any], str]],
+) -> list[ModelMessage]:
+    """Repair dangling tool calls after an asyncio.CancelledError mid-turn."""
+    for m in partial[pre_turn_len:]:
+        if not isinstance(m, ModelResponse):
+            continue
+        for p in m.parts:
+            if not isinstance(p, ToolCallPart) or p.tool_call_id in completed_returns:
+                continue
+            for i, (name, kw, res) in enumerate(late):
+                if name == p.tool_name and kw == p.args_as_dict():
+                    completed_returns[p.tool_call_id] = ToolReturnPart(
+                        tool_name=name,
+                        content=(
+                            f"{res}\n"
+                            "(The turn was stopped, but this call had already finished.)"
+                        ),
+                        tool_call_id=p.tool_call_id,
+                    )
+                    del late[i]
+                    break
+    late.clear()
+    if any(isinstance(m, ModelResponse) for m in partial[pre_turn_len:]):
+        return repair_dangling_tool_calls(
+            partial,
+            completed_returns=completed_returns,
+        )
+    return pre_turn_history
+
+
+def _check_repeats_in_turn_messages(
+    messages: list[ModelMessage],
+    *,
+    repeat_tracker: RepeatTracker,
+    processed_call_ids: set[str],
+    bash_workspace_changed: dict[str, bool | None],
+    pending_repeated_calls: list[RepeatedCall],
+    mutated_paths: list[str],
+    agent_name: str,
+) -> tuple[list[ModelMessage], bool]:
+    """Scan new tool returns for repeated calls, returning (updated_messages, mutated)."""
+    mutated = False
+    call_lookup: dict[str, tuple[str, str, dict[str, Any] | None]] = {}
+    for msg in messages:
+        if isinstance(msg, ModelResponse):
+            for part in msg.parts:
+                if isinstance(part, ToolCallPart) and part.tool_call_id:
+                    try:
+                        args_dict: dict[str, Any] | None = part.args_as_dict()
+                    except Exception:  # noqa: BLE001
+                        args_dict = None
+                    call_lookup[part.tool_call_id] = (
+                        part.tool_name,
+                        part.args_as_json_str(),
+                        args_dict,
+                    )
+
+    updated_messages = list(messages)
+    for msg_idx, msg in enumerate(updated_messages):
+        if not isinstance(msg, ModelRequest):
+            continue
+        new_parts = list(msg.parts)
+        extra_system_parts: list[SystemPromptPart] = []
+        msg_modified = False
+        for part_idx, part in enumerate(new_parts):
+            if not isinstance(part, ToolReturnPart):
+                continue
+            call_id = part.tool_call_id or f"idx:{msg_idx}:{part_idx}"
+            if call_id in processed_call_ids:
+                continue
+            processed_call_ids.add(call_id)
+
+            call_info = call_lookup.get(part.tool_call_id)
+            if call_info is not None:
+                tool_name, args_json, args_dict = call_info
+            else:
+                tool_name = part.tool_name
+                args_json = "{}"
+                args_dict = None
+
+            decision = repeat_tracker.record_call(tool_name, args_json)
+            if decision.action == "note":
+                pending_repeated_calls.append(
+                    RepeatedCall(
+                        tool_name=tool_name,
+                        args_preview=_format_args_preview(args_json, args_dict),
+                        count=decision.count,
+                        action="noted",
+                        agent_name=agent_name,
+                    )
+                )
+                new_content = (
+                    part.content + decision.note
+                    if isinstance(part.content, str)
+                    else f"{part.content}{decision.note}"
+                )
+                new_parts[part_idx] = ToolReturnPart(
+                    tool_name=part.tool_name,
+                    content=new_content,
+                    tool_call_id=part.tool_call_id,
+                    timestamp=part.timestamp,
+                    metadata=part.metadata,
+                    outcome=part.outcome,
+                )
+                extra_system_parts.append(
+                    SystemPromptPart(content=decision.note.strip())
+                )
+                msg_modified = True
+            elif decision.action == "stop":
+                if msg_modified:
+                    updated_messages[msg_idx] = ModelRequest(
+                        parts=[*new_parts, *extra_system_parts],
+                        instructions=msg.instructions,
+                        timestamp=msg.timestamp,
+                        run_id=msg.run_id,
+                        metadata=msg.metadata,
+                    )
+                pending_repeated_calls.append(
+                    RepeatedCall(
+                        tool_name=tool_name,
+                        args_preview=_format_args_preview(args_json, args_dict),
+                        count=decision.count,
+                        action="stopped",
+                        agent_name=agent_name,
+                    )
+                )
+                raise _DoomLoopDetected(decision, updated_messages)
+
+            content_str = str(part.content)
+            succeeded = not is_tool_error_result(content_str)
+            ws_changed = (
+                bash_workspace_changed.pop(part.tool_call_id, None)
+                if tool_name == "run_bash"
+                else None
+            )
+            cmd = (
+                args_dict.get("command")
+                if isinstance(args_dict, dict) and tool_name == "run_bash"
+                else None
+            )
+            if succeeded and (
+                tool_name in MUTATING_FILE_TOOLS
+                or (tool_name == "run_bash" and ws_changed is True)
+            ):
+                mutated = True
+                if (
+                    tool_name in MUTATING_FILE_TOOLS
+                    and isinstance(args_dict, dict)
+                    and isinstance(args_dict.get("path"), str)
+                    and args_dict["path"].strip()
+                ):
+                    mutated_paths.append(args_dict["path"].strip())
+            repeat_tracker.record_tool_result(
+                tool_name,
+                succeeded=succeeded,
+                workspace_changed=ws_changed,
+                command=str(cmd) if cmd is not None else None,
+                args=args_json,
+            )
+        if msg_modified:
+            updated_messages[msg_idx] = ModelRequest(
+                parts=[*new_parts, *extra_system_parts],
+                instructions=msg.instructions,
+                timestamp=msg.timestamp,
+                run_id=msg.run_id,
+                metadata=msg.metadata,
+            )
+    return updated_messages, mutated
 
 
 def repair_dangling_tool_calls(
@@ -240,6 +496,21 @@ class _DoomLoopDetected(Exception):
         )
 
 
+class _BudgetExceeded(Exception):
+    """Internal signal raised when a turn or session cost/token limit is reached."""
+
+    def __init__(
+        self,
+        breach: BudgetBreach,
+        messages: list[ModelMessage] | None = None,
+    ) -> None:
+        self.breach = breach
+        self.messages = list(messages) if messages is not None else None
+        super().__init__(
+            f"Budget exceeded ({breach.scope} {breach.dimension}: {breach.spent} / {breach.limit})"
+        )
+
+
 class HarnessRunner:
     """Headless orchestrator that streams typed HarnessEvents for each turn."""
 
@@ -260,6 +531,7 @@ class HarnessRunner:
         is_subagent: bool = False,
         surface: str = "",
         session_id: str = "",
+        budget_tracker: BudgetTracker | None = None,
     ) -> None:
         self._agent = agent
         self._lock = asyncio.Lock()
@@ -273,6 +545,10 @@ class HarnessRunner:
         self.is_subagent = is_subagent
         self.surface = surface
         self.session_id = session_id
+        self.budget_tracker: BudgetTracker = (
+            budget_tracker if budget_tracker is not None else BudgetTracker()
+        )
+        self._agent.budget_tracker = self.budget_tracker
         self.last_verify_status: str = ""
         if context_window is not None:
             self._agent.context_window = context_window
@@ -281,6 +557,8 @@ class HarnessRunner:
         if compaction_target_tokens is not None:
             self._agent.compaction_target_tokens = compaction_target_tokens
         self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
         self.last_compaction_report: CompactionReport | None = None
@@ -327,9 +605,13 @@ class HarnessRunner:
     @agent.setter
     def agent(self, new_agent: CodingAgent) -> None:
         self._agent = new_agent
+        self._agent.budget_tracker = self.budget_tracker
         self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
+        self.budget_tracker.invalidate_prompt_cache()
         if (
             self.todos
             and extract_todos_from_messages(new_agent.message_history) != self.todos
@@ -366,7 +648,11 @@ class HarnessRunner:
             (run_usage.requests or 0) + sub_req + sum_req,
         )
 
-    def _wrapped_summarizer(self) -> Any:
+    def _wrapped_summarizer(
+        self,
+        *,
+        pending_budget_warnings: list[BudgetWarning] | None = None,
+    ) -> Any:
         base = self.agent.summarizer
         if base is None:
             return None
@@ -375,10 +661,34 @@ class HarnessRunner:
             res = base(step_lines, existing)
             u = getattr(base, "last_usage", None)
             if isinstance(u, tuple) and len(u) == 4:
-                self.agent.summarizer_usage[0] += int(u[0] or 0)
-                self.agent.summarizer_usage[1] += int(u[1] or 0)
-                self.agent.summarizer_usage[2] += int(u[2] or 0)
-                self.agent.summarizer_usage[3] += int(u[3] or 0)
+                s_in = int(u[0] or 0)
+                s_out = int(u[1] or 0)
+                s_cache = int(u[2] or 0)
+                s_req = int(u[3] or 0)
+                self.agent.summarizer_usage[0] += s_in
+                self.agent.summarizer_usage[1] += s_out
+                self.agent.summarizer_usage[2] += s_cache
+                self.agent.summarizer_usage[3] += s_req
+                if s_in or s_out or s_cache or s_req:
+                    sum_model = (
+                        getattr(base, "model_spec", None) or self.agent.model_spec
+                    )
+                    _, warn = self.budget_tracker.record_call(
+                        str(sum_model),
+                        s_in,
+                        s_out,
+                        s_cache,
+                        requests=s_req or 1,
+                    )
+                    if warn and pending_budget_warnings is not None:
+                        pending_budget_warnings.append(
+                            BudgetWarning(
+                                scope="model",
+                                dimension="unpriced",
+                                message=warn,
+                                model_spec=str(sum_model),
+                            )
+                        )
             return res
 
         return _call
@@ -386,12 +696,17 @@ class HarnessRunner:
     def _compact_history(
         self,
         pydantic_messages: list[ModelMessage],
+        *,
+        pending_budget_warnings: list[BudgetWarning] | None = None,
     ) -> tuple[list[ModelMessage], ContextCompacted | None]:
         """Run transcript compaction on pydantic-ai messages via the adapter."""
         transcript = from_pydantic_messages(pydantic_messages)
         if len(transcript) < self._last_request_message_count:
             self._last_request_input_tokens = 0
+            self._last_request_cache_read_tokens = 0
+            self._last_request_estimated_input = 0
             self._last_request_message_count = 0
+            self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
         limit = self._effective_max_tokens()
         target = self.agent.effective_compaction_target_tokens()
         hard_limit = self._hard_context_limit()
@@ -404,14 +719,19 @@ class HarnessRunner:
             actual_input_tokens=self._last_request_input_tokens,
             store=self.agent.output_store,
             git_changed_files=self.agent.detect_git_changed_files,
-            summarizer=self._wrapped_summarizer(),
+            summarizer=self._wrapped_summarizer(
+                pending_budget_warnings=pending_budget_warnings
+            ),
             include_summary_text=self.agent.trace_summaries,
         )
         event: ContextCompacted | None = None
         if report.did_compact:
             before_count = len(transcript)
             self._last_request_input_tokens = 0
+            self._last_request_cache_read_tokens = 0
+            self._last_request_estimated_input = 0
             self._last_request_message_count = 0
+            self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
             event = ContextCompacted(
                 before_messages=before_count,
                 after_messages=len(compacted),
@@ -435,6 +755,358 @@ class HarnessRunner:
             raise _ContextLimitExceeded(report.tokens_after, hard_limit)
         return result_msgs, event
 
+    def _collect_turn_changed_files(
+        self,
+        mutated_paths: list[str],
+        turn_start_snapshot: str | None,
+    ) -> list[str]:
+        found: list[str] = []
+        seen: set[str] = set()
+        for p in mutated_paths:
+            if p not in seen:
+                seen.add(p)
+                found.append(p)
+        if turn_start_snapshot is not None:
+            after_snap = workspace_snapshot(self.agent.workspace_root)
+            if after_snap is not None and after_snap != turn_start_snapshot:
+                for gf in self.agent.detect_git_changed_files() or []:
+                    if gf not in seen:
+                        seen.add(gf)
+                        found.append(gf)
+        return found
+
+    def _is_verify_configured_for_changes(self) -> bool:
+        try:
+            rv = resolve_verify_config(
+                self.agent.workspace_root,
+                explicit_command=self.verify_command,
+                timeout_seconds=self.verify_timeout_seconds,
+                max_fix_attempts=self.verify_max_fix_attempts,
+                store_path=self.verify_approvals_path,
+                source=("eval" if self._verify_source == "eval" else "flag"),
+            )
+            return rv.config is not None
+        except VerifyConfigError:
+            return True
+
+    async def _generate_doom_loop_summary(
+        self,
+        clean_messages: list[ModelMessage],
+    ) -> tuple[str, RunUsage]:
+        summary_text = ""
+        summary_usage = RunUsage()
+        self.agent._history_processor = None
+        try:
+            async with self.agent._agent.iter(
+                _DOOM_LOOP_SUMMARY_PROMPT,
+                message_history=clean_messages,
+                model_settings={"tool_choice": "none"},
+                usage_limits=UsageLimits(request_limit=1),
+                usage=summary_usage,
+            ) as summary_run:
+                async for node in summary_run:
+                    if Agent.is_call_tools_node(node) and any(
+                        isinstance(p, ToolCallPart) for p in node.model_response.parts
+                    ):
+                        break
+                if summary_run.result is not None:
+                    summary_text = str(summary_run.result.output or "").strip()
+        except Exception:  # noqa: BLE001
+            summary_text = ""
+        return summary_text, summary_usage
+
+    def _build_turn_error(
+        self,
+        *,
+        message: str,
+        kind: str,
+        duration_ms: int,
+        run_usage: RunUsage | None = None,
+    ) -> RunError:
+        in_t = out_t = cache_t = reqs = 0
+        if run_usage is not None:
+            in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+        return RunError(
+            message=message,
+            kind=kind,
+            input_tokens=in_t,
+            output_tokens=out_t,
+            cache_read_tokens=cache_t,
+            requests=reqs,
+            duration_ms=duration_ms,
+            cost_usd=self.budget_tracker.turn_cost_usd_or_none
+            if run_usage is not None
+            else None,
+            session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+            session_tokens=self.budget_tracker.session_tokens,
+        )
+
+    def _drain_pending_events(
+        self,
+        *,
+        pending_compactions: list[ContextCompacted] | None = None,
+        pending_repeated_calls: list[RepeatedCall] | None = None,
+        pending_budget_warnings: list[BudgetWarning] | None = None,
+        include_compactions: bool = True,
+        include_budget: bool = True,
+    ) -> list[HarnessEvent]:
+        events: list[HarnessEvent] = []
+        if include_compactions:
+            if pending_compactions is not None:
+                while pending_compactions:
+                    events.append(pending_compactions.pop(0))
+            while self.agent.subagent_compactions:
+                events.append(self.agent.subagent_compactions.pop(0))
+        while self.agent.pending_decisions:
+            dec = self.agent.pending_decisions.pop(0)
+            self.decision_counts[dec.outcome] = (
+                self.decision_counts.get(dec.outcome, 0) + 1
+            )
+            events.append(dec)
+        while self.agent.subagent_decisions:
+            dec = self.agent.subagent_decisions.pop(0)
+            self.decision_counts[dec.outcome] = (
+                self.decision_counts.get(dec.outcome, 0) + 1
+            )
+            events.append(dec)
+        while self.agent.pending_provenance:
+            events.append(self.agent.pending_provenance.pop(0))
+        if pending_repeated_calls is not None:
+            while pending_repeated_calls:
+                events.append(pending_repeated_calls.pop(0))
+        while self.agent.subagent_repeated_calls:
+            events.append(self.agent.subagent_repeated_calls.pop(0))
+        if include_budget:
+            if pending_budget_warnings is not None:
+                while pending_budget_warnings:
+                    events.append(pending_budget_warnings.pop(0))
+            while self.agent.subagent_budget_warnings:
+                events.append(self.agent.subagent_budget_warnings.pop(0))
+        return events
+
+    def _process_tool_result_event(
+        self,
+        event: FunctionToolResultEvent,
+        *,
+        prov_tracker: Any,
+        pending_repeated_calls: list[RepeatedCall],
+        bash_pre_snapshots: dict[str, str | None],
+        bash_workspace_changed: dict[str, bool | None],
+        completed_returns: dict[str, ToolReturnPart],
+        todo_call_args: dict[str, Any],
+        run_usage: RunUsage,
+        all_messages: list[ModelMessage],
+        turn_tool_calls: int,
+    ) -> tuple[list[HarnessEvent], bool]:
+        """Handle a FunctionToolResultEvent and return (events_to_yield, mutated)."""
+        out_events: list[HarnessEvent] = []
+        mutated = False
+        call_id = getattr(event.part, "tool_call_id", "") or ""
+        if prov_tracker is not None and call_id:
+            prov_tracker.end_pending_write_by_id(call_id)
+        out_events.extend(
+            self._drain_pending_events(
+                pending_repeated_calls=pending_repeated_calls,
+                include_compactions=False,
+                include_budget=False,
+            )
+        )
+        if event.part.tool_name == "run_bash" and call_id:
+            before_snap = bash_pre_snapshots.pop(call_id, None)
+            if before_snap is not None:
+                after_snap = workspace_snapshot(self.agent.workspace_root)
+                if after_snap is not None:
+                    bash_workspace_changed[call_id] = after_snap != before_snap
+        if isinstance(event.part, ToolReturnPart):
+            completed_returns[event.part.tool_call_id] = event.part
+        content = str(event.part.content)
+        if event.part.tool_name in MUTATING_FILE_TOOLS and not is_tool_error_result(
+            content
+        ):
+            mutated = True
+        web_meta: dict[str, Any] | None = None
+        if event.part.tool_name == "web_fetch":
+            parsed_web = parse_web_fetch_trace_summary(content)
+            if parsed_web is not None:
+                preview, web_meta = parsed_web
+            else:
+                preview = content[:200] + "..." if len(content) > 200 else content
+        else:
+            preview = content[:200] + "..." if len(content) > 200 else content
+        if call_id:
+            if self.agent.output_store.consume_pre_saved(call_id):
+                stored_ref = self.agent.output_store.get_ref(call_id)
+            else:
+                stored_ref = self.agent.output_store.put(call_id, content)
+        else:
+            stored_ref = None
+        in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+        self.live_messages = list(all_messages)
+        out_events.append(
+            ToolCallFinished(
+                tool_name=event.part.tool_name,
+                output_preview=preview,
+                full_output=(
+                    content if event.part.tool_name == "delegate_task" else None
+                ),
+                tool_call_id=call_id,
+                is_error=content.startswith(("Error:", "Permission denied", "Denied:")),
+                input_tokens=in_t,
+                output_tokens=out_t,
+                cache_read_tokens=cache_t,
+                requests=reqs,
+                metadata=web_meta,
+                output_ref=(stored_ref.to_dict() if stored_ref is not None else None),
+            )
+        )
+        if event.part.tool_name == "todo_write":
+            raw_todo_args = todo_call_args.pop(call_id, None)
+            if not is_tool_error_result(content) and isinstance(raw_todo_args, dict):
+                try:
+                    updated_todos = validate_todo_items(raw_todo_args.get("items"))
+                except (ValueError, TypeError):
+                    updated_todos = None
+                if updated_todos is not None:
+                    self.todos = updated_todos
+                    self._todo_step_count = reqs
+                    out_events.append(
+                        TodoUpdated(
+                            items=list(self.todos),
+                            source="model",
+                            step=reqs,
+                            tool_calls=turn_tool_calls,
+                            verify_status=self.last_verify_status,
+                        )
+                    )
+        return out_events, mutated
+
+    def _prepare_turn_input(
+        self, user_prompt: str
+    ) -> tuple[list[ModelMessage], str | None]:
+        next_history: list[ModelMessage] = list(self.agent.message_history)
+        if next_history and _is_standalone_todo_clear_request(next_history[-1]):
+            self._todo_cleared_pending = False
+            self._todo_carryover_pending = False
+            next_history[-1] = ModelRequest(
+                parts=[
+                    SystemPromptPart(content=TODO_CLEARED_NOTE),
+                    UserPromptPart(content=user_prompt),
+                ]
+            )
+            return next_history, None
+        if self._todo_cleared_pending:
+            self._todo_cleared_pending = False
+            self._todo_carryover_pending = False
+            next_history.append(
+                ModelRequest(
+                    parts=[
+                        SystemPromptPart(content=TODO_CLEARED_NOTE),
+                        UserPromptPart(content=user_prompt),
+                    ]
+                )
+            )
+            return next_history, None
+        if self._todo_carryover_pending and self.todos:
+            self._todo_carryover_pending = False
+            next_history.append(
+                ModelRequest(
+                    parts=[
+                        SystemPromptPart(
+                            content=format_todo_carryover_note(self.todos)
+                        ),
+                        UserPromptPart(content=user_prompt),
+                    ]
+                )
+            )
+            return next_history, None
+        return next_history, user_prompt
+
+    def _process_tool_call_event(
+        self,
+        event: FunctionToolCallEvent,
+        *,
+        todo_call_args: dict[str, Any],
+        bash_pre_snapshots: dict[str, str | None],
+        all_messages: list[ModelMessage],
+    ) -> ToolCallStarted:
+        self._todo_tool_call_count += 1
+        sig = (event.part.tool_name, event.part.args_as_json_str())
+        call_id = getattr(event.part, "tool_call_id", "") or ""
+        if sig[0] == "todo_write" and call_id:
+            try:
+                todo_call_args[call_id] = event.part.args_as_dict()
+            except Exception:  # noqa: BLE001
+                todo_call_args[call_id] = None
+        if sig[0] == "run_bash" and call_id:
+            bash_pre_snapshots[call_id] = workspace_snapshot(self.agent.workspace_root)
+        self.live_messages = list(all_messages)
+        return ToolCallStarted(tool_name=sig[0], args=sig[1], tool_call_id=call_id)
+
+    def _check_verify_gate(
+        self,
+        *,
+        verify_attempt: int,
+        turn_start_snapshot: str | None,
+        mutated_in_turn: bool,
+    ) -> tuple[Any | None, str, VerifyFinished | None]:
+        """Resolve verify config and gate checks. Returns (cfg_to_run, final_status, early_event)."""
+        if self.is_subagent or self.agent.read_only or not self.verify_enabled:
+            return None, "", None
+        try:
+            resolved_verify = resolve_verify_config(
+                self.agent.workspace_root,
+                explicit_command=self.verify_command,
+                timeout_seconds=self.verify_timeout_seconds,
+                max_fix_attempts=self.verify_max_fix_attempts,
+                store_path=self.verify_approvals_path,
+                source=("eval" if self._verify_source == "eval" else "flag"),
+            )
+        except VerifyConfigError as ve:
+            self.last_verify_status = "failed"
+            return (
+                None,
+                "verify_failed",
+                VerifyFinished(
+                    command=self.verify_command or "",
+                    status="failed",
+                    exit_code=None,
+                    duration_ms=0,
+                    output_preview=f"Invalid verify config: {ve}",
+                    attempt=verify_attempt + 1,
+                ),
+            )
+        if resolved_verify.config is None:
+            return None, "", None
+        cfg = resolved_verify.config
+        if verify_attempt == 0:
+            after_turn_snap = workspace_snapshot(self.agent.workspace_root)
+            if turn_start_snapshot is not None and after_turn_snap is not None:
+                files_changed = after_turn_snap != turn_start_snapshot
+            else:
+                files_changed = mutated_in_turn
+            if not files_changed:
+                self.last_verify_status = "skipped_no_changes"
+                return None, "skipped_no_changes", None
+        if not resolved_verify.is_approved:
+            self.last_verify_status = "not_approved"
+            return (
+                None,
+                "not_approved",
+                VerifyFinished(
+                    command=cfg.command,
+                    status="not_approved",
+                    exit_code=None,
+                    duration_ms=0,
+                    output_preview=(
+                        "Project .maverick/verify.toml is not approved "
+                        f"(state: {resolved_verify.approval_state or 'unknown'}). "
+                        "Run `mel verify approve` to enable."
+                    ),
+                    attempt=0,
+                ),
+            )
+        return cfg, "", None
+
     async def run_turn(self, user_prompt: str) -> AsyncIterator[HarnessEvent]:
         """Run one user turn and yield live tool & reply events."""
         async with self._lock:
@@ -446,48 +1118,60 @@ class HarnessRunner:
             limits = UsageLimits(request_limit=self.agent.max_steps)
             run_usage = RunUsage()
             prev_cumulative_input = 0
+            prev_cumulative_cache = 0
             repeat_tracker = RepeatTracker()
             pending_compactions: list[ContextCompacted] = []
             pending_repeated_calls: list[RepeatedCall] = []
+            pending_budget_warnings: list[BudgetWarning] = []
             bash_pre_snapshots: dict[str, str | None] = {}
             bash_workspace_changed: dict[str, bool | None] = {}
+            mutated_paths: list[str] = []
+            budget_synced_in = 0
+            budget_synced_out = 0
+            budget_synced_cache = 0
+            budget_synced_reqs = 0
+            inject_80_model_note_pending = False
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
             self.agent.summarizer_usage[:] = [0, 0, 0, 0]
             self.agent.subagent_compactions.clear()
             self.agent.pending_decisions.clear()
             self.agent.subagent_decisions.clear()
             self.agent.subagent_repeated_calls.clear()
+            self.agent.subagent_budget_warnings.clear()
             self.agent.late_tool_results.clear()
 
-            def _drain_decisions() -> list[PermissionDecision]:
-                drained: list[PermissionDecision] = []
-                while self.agent.pending_decisions:
-                    dec = self.agent.pending_decisions.pop(0)
-                    self.decision_counts[dec.outcome] = (
-                        self.decision_counts.get(dec.outcome, 0) + 1
+            def _sync_budget_usage() -> None:
+                nonlocal budget_synced_in, budget_synced_out
+                nonlocal budget_synced_cache, budget_synced_reqs
+                cur_in = run_usage.input_tokens or 0
+                cur_out = run_usage.output_tokens or 0
+                cur_cache = run_usage.cache_read_tokens or 0
+                cur_reqs = run_usage.requests or 0
+                d_in = max(0, cur_in - budget_synced_in)
+                d_out = max(0, cur_out - budget_synced_out)
+                d_cache = max(0, cur_cache - budget_synced_cache)
+                d_reqs = max(0, cur_reqs - budget_synced_reqs)
+                if d_in or d_out or d_cache or d_reqs:
+                    budget_synced_in = cur_in
+                    budget_synced_out = cur_out
+                    budget_synced_cache = cur_cache
+                    budget_synced_reqs = cur_reqs
+                    _, warn = self.budget_tracker.record_call(
+                        self.agent.model_spec,
+                        d_in,
+                        d_out,
+                        d_cache,
+                        requests=d_reqs or 1,
                     )
-                    drained.append(dec)
-                while self.agent.subagent_decisions:
-                    dec = self.agent.subagent_decisions.pop(0)
-                    self.decision_counts[dec.outcome] = (
-                        self.decision_counts.get(dec.outcome, 0) + 1
-                    )
-                    drained.append(dec)
-                return drained
-
-            def _drain_repeated_calls() -> list[RepeatedCall]:
-                drained: list[RepeatedCall] = []
-                while pending_repeated_calls:
-                    drained.append(pending_repeated_calls.pop(0))
-                while self.agent.subagent_repeated_calls:
-                    drained.append(self.agent.subagent_repeated_calls.pop(0))
-                return drained
-
-            def _drain_provenance() -> list[ProvenanceRecorded]:
-                drained: list[ProvenanceRecorded] = []
-                while self.agent.pending_provenance:
-                    drained.append(self.agent.pending_provenance.pop(0))
-                return drained
+                    if warn:
+                        pending_budget_warnings.append(
+                            BudgetWarning(
+                                scope="model",
+                                dimension="unpriced",
+                                message=warn,
+                                model_spec=self.agent.model_spec,
+                            )
+                        )
 
             if self.agent.policy.provenance_tracker is not None:
                 self.agent.policy.provenance_tracker.invalidate_snapshot_cache()
@@ -498,6 +1182,8 @@ class HarnessRunner:
 
             if self._last_request_model_spec != self.agent.model_spec:
                 self._last_request_input_tokens = 0
+                self._last_request_cache_read_tokens = 0
+                self._last_request_estimated_input = 0
                 self._last_request_message_count = 0
                 self._last_request_model_spec = self.agent.model_spec
 
@@ -509,6 +1195,44 @@ class HarnessRunner:
                 session_id=self.session_id,
                 workspace=str(self.agent.workspace_root.resolve()),
             )
+
+            tel_warn = self.budget_tracker.consume_telemetry_warning()
+            if tel_warn:
+                yield BudgetWarning(
+                    scope="telemetry",
+                    dimension="telemetry",
+                    message=tel_warn,
+                    model_spec=self.agent.model_spec,
+                )
+            unpriced_warn = self.budget_tracker.check_unpriced_model_warning(
+                self.agent.model_spec
+            )
+            if unpriced_warn:
+                yield BudgetWarning(
+                    scope="model",
+                    dimension="unpriced",
+                    message=unpriced_warn,
+                    model_spec=self.agent.model_spec,
+                )
+            if not self.is_subagent:
+                pre_turn_breach = self.budget_tracker.check_before_turn(
+                    self.agent.model_spec
+                )
+                if pre_turn_breach is not None:
+                    yield RunError(
+                        message=self.budget_tracker.format_breach_message(
+                            pre_turn_breach
+                        ),
+                        kind="budget_exceeded",
+                        duration_ms=_elapsed_ms(),
+                        cost_usd=0.0
+                        if self.budget_tracker.session_cost_usd_or_none is not None
+                        else None,
+                        session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+                        session_tokens=self.budget_tracker.session_tokens,
+                    )
+                    return
+                self.budget_tracker.start_turn()
 
             new_pins = extract_pins_from_text(user_prompt)
             if new_pins:
@@ -534,14 +1258,27 @@ class HarnessRunner:
             try:
                 if self.agent.message_history:
                     compacted_hist, pre_ev = self._compact_history(
-                        self.agent.message_history
+                        self.agent.message_history,
+                        pending_budget_warnings=pending_budget_warnings,
                     )
                     self.agent.message_history = compacted_hist
+                    for ev in self._drain_pending_events(
+                        pending_budget_warnings=pending_budget_warnings,
+                        include_compactions=False,
+                    ):
+                        yield ev
                     if pre_ev is not None:
                         yield pre_ev
             except _ContextLimitExceeded as e:
+                if not self.is_subagent:
+                    self.budget_tracker.finish_turn()
                 yield RunError(
-                    message=str(e), kind="max_tokens", duration_ms=_elapsed_ms()
+                    message=str(e),
+                    kind="max_tokens",
+                    duration_ms=_elapsed_ms(),
+                    cost_usd=self.budget_tracker.turn_cost_usd_or_none,
+                    session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+                    session_tokens=self.budget_tracker.session_tokens,
                 )
                 return
 
@@ -571,152 +1308,104 @@ class HarnessRunner:
                 messages: list[ModelMessage],
             ) -> list[ModelMessage]:
                 nonlocal mutated_in_turn
-                call_lookup: dict[str, tuple[str, str, dict[str, Any] | None]] = {}
-                for msg in messages:
-                    if isinstance(msg, ModelResponse):
-                        for part in msg.parts:
-                            if isinstance(part, ToolCallPart) and part.tool_call_id:
-                                try:
-                                    args_dict: dict[str, Any] | None = (
-                                        part.args_as_dict()
-                                    )
-                                except Exception:  # noqa: BLE001
-                                    args_dict = None
-                                call_lookup[part.tool_call_id] = (
-                                    part.tool_name,
-                                    part.args_as_json_str(),
-                                    args_dict,
-                                )
-
-                updated_messages = list(messages)
-                for msg_idx, msg in enumerate(updated_messages):
-                    if not isinstance(msg, ModelRequest):
-                        continue
-                    new_parts = list(msg.parts)
-                    extra_system_parts: list[SystemPromptPart] = []
-                    msg_modified = False
-                    for part_idx, part in enumerate(new_parts):
-                        if not isinstance(part, ToolReturnPart):
-                            continue
-                        call_id = part.tool_call_id or f"idx:{msg_idx}:{part_idx}"
-                        if call_id in processed_call_ids:
-                            continue
-                        processed_call_ids.add(call_id)
-
-                        call_info = call_lookup.get(part.tool_call_id)
-                        if call_info is not None:
-                            tool_name, args_json, args_dict = call_info
-                        else:
-                            tool_name = part.tool_name
-                            args_json = "{}"
-                            args_dict = None
-
-                        decision = repeat_tracker.record_call(tool_name, args_json)
-                        if decision.action == "note":
-                            pending_repeated_calls.append(
-                                RepeatedCall(
-                                    tool_name=tool_name,
-                                    args_preview=_format_args_preview(
-                                        args_json, args_dict
-                                    ),
-                                    count=decision.count,
-                                    action="noted",
-                                    agent_name=self.agent.agent_name,
-                                )
-                            )
-                            new_content = (
-                                part.content + decision.note
-                                if isinstance(part.content, str)
-                                else f"{part.content}{decision.note}"
-                            )
-                            new_parts[part_idx] = ToolReturnPart(
-                                tool_name=part.tool_name,
-                                content=new_content,
-                                tool_call_id=part.tool_call_id,
-                                timestamp=part.timestamp,
-                                metadata=part.metadata,
-                                outcome=part.outcome,
-                            )
-                            # Also send the note as a harness/system-level part in the
-                            # same request so models don't dismiss it as tool output (F40).
-                            extra_system_parts.append(
-                                SystemPromptPart(content=decision.note.strip())
-                            )
-                            msg_modified = True
-                        elif decision.action == "stop":
-                            if msg_modified:
-                                updated_messages[msg_idx] = ModelRequest(
-                                    parts=[*new_parts, *extra_system_parts],
-                                    instructions=msg.instructions,
-                                    timestamp=msg.timestamp,
-                                    run_id=msg.run_id,
-                                    metadata=msg.metadata,
-                                )
-                            pending_repeated_calls.append(
-                                RepeatedCall(
-                                    tool_name=tool_name,
-                                    args_preview=_format_args_preview(
-                                        args_json, args_dict
-                                    ),
-                                    count=decision.count,
-                                    action="stopped",
-                                    agent_name=self.agent.agent_name,
-                                )
-                            )
-                            raise _DoomLoopDetected(decision, updated_messages)
-
-                        content_str = str(part.content)
-                        succeeded = not is_tool_error_result(content_str)
-                        ws_changed = (
-                            bash_workspace_changed.pop(part.tool_call_id, None)
-                            if tool_name == "run_bash"
-                            else None
-                        )
-                        cmd = (
-                            args_dict.get("command")
-                            if isinstance(args_dict, dict) and tool_name == "run_bash"
-                            else None
-                        )
-                        if succeeded and (
-                            tool_name in MUTATING_FILE_TOOLS
-                            or (tool_name == "run_bash" and ws_changed is True)
-                        ):
-                            mutated_in_turn = True
-                        repeat_tracker.record_tool_result(
-                            tool_name,
-                            succeeded=succeeded,
-                            workspace_changed=ws_changed,
-                            command=str(cmd) if cmd is not None else None,
-                            args=args_json,
-                        )
-                    if msg_modified:
-                        updated_messages[msg_idx] = ModelRequest(
-                            parts=[*new_parts, *extra_system_parts],
-                            instructions=msg.instructions,
-                            timestamp=msg.timestamp,
-                            run_id=msg.run_id,
-                            metadata=msg.metadata,
-                        )
-                return updated_messages
+                updated, did_mutate = _check_repeats_in_turn_messages(
+                    messages,
+                    repeat_tracker=repeat_tracker,
+                    processed_call_ids=processed_call_ids,
+                    bash_workspace_changed=bash_workspace_changed,
+                    pending_repeated_calls=pending_repeated_calls,
+                    mutated_paths=mutated_paths,
+                    agent_name=self.agent.agent_name,
+                )
+                if did_mutate:
+                    mutated_in_turn = True
+                return updated
 
             def _mid_turn_processor(
                 messages: list[ModelMessage],
             ) -> list[ModelMessage]:
-                nonlocal prev_cumulative_input
+                nonlocal prev_cumulative_input, prev_cumulative_cache
+                nonlocal inject_80_model_note_pending
                 checked = _check_repeats_in_messages(messages)
                 self.live_messages = list(checked)
                 cur_cumulative = run_usage.input_tokens or 0
+                cur_cumulative_cache = run_usage.cache_read_tokens or 0
                 if cur_cumulative > prev_cumulative_input:
                     self._last_request_input_tokens = (
                         cur_cumulative - prev_cumulative_input
                     )
+                    self._last_request_cache_read_tokens = max(
+                        0, cur_cumulative_cache - prev_cumulative_cache
+                    )
                     self._last_request_model_spec = self.agent.model_spec
                     self._last_request_message_count = len(checked)
                     prev_cumulative_input = cur_cumulative
+                    prev_cumulative_cache = cur_cumulative_cache
 
-                processed, ev = self._compact_history(checked)
+                _sync_budget_usage()
+                breach, notice = self.budget_tracker.check_after_request(
+                    model_spec=self.agent.model_spec
+                )
+                if breach is not None:
+                    raise _BudgetExceeded(breach, checked)
+                if notice is not None:
+                    pending_budget_warnings.append(
+                        _budget_warning_from_notice(notice, self.agent.model_spec)
+                    )
+                    inject_80_model_note_pending = True
+
+                processed, ev = self._compact_history(
+                    checked, pending_budget_warnings=pending_budget_warnings
+                )
                 if ev is not None:
                     pending_compactions.append(ev)
+
+                # Compaction may have invoked an LLM summarizer; re-check budget.
+                breach2, notice2 = self.budget_tracker.check_after_request(
+                    model_spec=self.agent.model_spec
+                )
+                if breach2 is not None:
+                    raise _BudgetExceeded(breach2, processed)
+                if notice2 is not None:
+                    pending_budget_warnings.append(
+                        _budget_warning_from_notice(notice2, self.agent.model_spec)
+                    )
+                    inject_80_model_note_pending = True
+
+                if inject_80_model_note_pending:
+                    inject_80_model_note_pending = False
+                    processed = _append_note_to_last_request(
+                        processed, BUDGET_WARN_MODEL_NOTE
+                    )
+
+                est_in = estimate_tokens(
+                    from_pydantic_messages(processed),
+                    overhead_tokens=self._overhead_tokens(),
+                )
+                had_cache = (
+                    self._last_request_cache_read_tokens > 0
+                    or self.budget_tracker.last_call_had_cache(self.agent.model_spec)
+                )
+                prev_in = (
+                    self._last_request_estimated_input
+                    if self._last_request_estimated_input > 0
+                    else (
+                        self._last_request_input_tokens
+                        if self._last_request_input_tokens > 0
+                        else self.budget_tracker.last_call_input_tokens(
+                            self.agent.model_spec
+                        )
+                    )
+                )
+                pre_breach = self.budget_tracker.check_before_request(
+                    self.agent.model_spec,
+                    est_in,
+                    last_request_input_tokens=prev_in if had_cache else None,
+                    last_request_had_cache=had_cache,
+                )
+                if pre_breach is not None:
+                    raise _BudgetExceeded(pre_breach, processed)
+                self._last_request_estimated_input = est_in
                 return processed
 
             self.agent._history_processor = _mid_turn_processor
@@ -724,44 +1413,7 @@ class HarnessRunner:
                 (self.agent.record_decision, self.agent.agent_name)
             )
             try:
-                next_history: list[ModelMessage] = list(self.agent.message_history)
-                if next_history and _is_standalone_todo_clear_request(next_history[-1]):
-                    self._todo_cleared_pending = False
-                    self._todo_carryover_pending = False
-                    next_history[-1] = ModelRequest(
-                        parts=[
-                            SystemPromptPart(content=TODO_CLEARED_NOTE),
-                            UserPromptPart(content=user_prompt),
-                        ]
-                    )
-                    next_prompt: str | None = None
-                elif self._todo_cleared_pending:
-                    self._todo_cleared_pending = False
-                    self._todo_carryover_pending = False
-                    next_history.append(
-                        ModelRequest(
-                            parts=[
-                                SystemPromptPart(content=TODO_CLEARED_NOTE),
-                                UserPromptPart(content=user_prompt),
-                            ]
-                        )
-                    )
-                    next_prompt = None
-                elif self._todo_carryover_pending and self.todos:
-                    self._todo_carryover_pending = False
-                    next_history.append(
-                        ModelRequest(
-                            parts=[
-                                SystemPromptPart(
-                                    content=format_todo_carryover_note(self.todos)
-                                ),
-                                UserPromptPart(content=user_prompt),
-                            ]
-                        )
-                    )
-                    next_prompt = None
-                else:
-                    next_prompt = user_prompt
+                next_history, next_prompt = self._prepare_turn_input(user_prompt)
                 emitted_text = False
                 verify_attempt = 0
                 final_reply_text: str | None = None
@@ -779,17 +1431,33 @@ class HarnessRunner:
                     ) as run:
                         try:
                             async for node in run:
-                                while pending_compactions:
-                                    yield pending_compactions.pop(0)
-                                while self.agent.subagent_compactions:
-                                    yield self.agent.subagent_compactions.pop(0)
-                                for dec in _drain_decisions():
-                                    yield dec
-                                for prov in _drain_provenance():
-                                    yield prov
-                                for rep in _drain_repeated_calls():
-                                    yield rep
+                                for ev in self._drain_pending_events(
+                                    pending_compactions=pending_compactions,
+                                    pending_repeated_calls=pending_repeated_calls,
+                                    pending_budget_warnings=pending_budget_warnings,
+                                ):
+                                    yield ev
                                 if Agent.is_call_tools_node(node):
+                                    _sync_budget_usage()
+                                    for ev in self._drain_pending_events(
+                                        pending_budget_warnings=pending_budget_warnings,
+                                        include_compactions=False,
+                                    ):
+                                        yield ev
+                                    node_breach, node_notice = (
+                                        self.budget_tracker.check_after_request(
+                                            model_spec=self.agent.model_spec
+                                        )
+                                    )
+                                    if node_notice is not None:
+                                        inject_80_model_note_pending = True
+                                        yield _budget_warning_from_notice(
+                                            node_notice, self.agent.model_spec
+                                        )
+                                    if node_breach is not None:
+                                        raise _BudgetExceeded(
+                                            node_breach, list(run.all_messages())
+                                        )
                                     # M11: pre-register same-step write_file/edit_file calls BEFORE
                                     # pydantic-ai dispatches tool calls concurrently, so any same-step
                                     # run_bash waits for the writes to land and record provenance first.
@@ -798,63 +1466,7 @@ class HarnessRunner:
                                         prov_tracker is not None
                                         and not self.agent.read_only
                                     ):
-                                        resp_parts = getattr(
-                                            getattr(node, "model_response", None),
-                                            "parts",
-                                            (),
-                                        )
-                                        for resp_part in resp_parts:
-                                            if not isinstance(resp_part, ToolCallPart):
-                                                continue
-                                            if resp_part.tool_name not in {
-                                                "write_file",
-                                                "edit_file",
-                                            }:
-                                                continue
-                                            p_args: Any = None
-                                            try:
-                                                p_args = resp_part.args_as_dict()
-                                            except Exception:  # noqa: BLE001
-                                                p_args = None
-                                            if not isinstance(p_args, dict):
-                                                continue
-                                            p_path = p_args.get("path")
-                                            if (
-                                                not isinstance(p_path, str)
-                                                or not p_path.strip()
-                                            ):
-                                                continue
-                                            if resp_part.tool_name == "write_file" and (
-                                                set(p_args.keys())
-                                                != {"path", "content"}
-                                                or not isinstance(
-                                                    p_args.get("content"), str
-                                                )
-                                            ):
-                                                continue
-                                            if resp_part.tool_name == "edit_file" and (
-                                                set(p_args.keys())
-                                                != {"path", "old_text", "new_text"}
-                                                or not (
-                                                    isinstance(
-                                                        p_args.get("old_text"), str
-                                                    )
-                                                    and isinstance(
-                                                        p_args.get("new_text"), str
-                                                    )
-                                                )
-                                            ):
-                                                continue
-                                            prov_tracker.begin_pending_write(
-                                                p_path,
-                                                origin=resp_part.tool_name,
-                                                tool_call_id=str(
-                                                    getattr(
-                                                        resp_part, "tool_call_id", ""
-                                                    )
-                                                    or ""
-                                                ),
-                                            )
+                                        _preregister_pending_writes(prov_tracker, node)
                                     try:
                                         async with node.stream(run.ctx) as stream:
                                             async for event in stream:
@@ -862,220 +1474,37 @@ class HarnessRunner:
                                                     event, FunctionToolCallEvent
                                                 ):
                                                     turn_tool_calls += 1
-                                                    self._todo_tool_call_count += 1
-                                                    sig = (
-                                                        event.part.tool_name,
-                                                        event.part.args_as_json_str(),
-                                                    )
-                                                    call_id = (
-                                                        getattr(
-                                                            event.part,
-                                                            "tool_call_id",
-                                                            "",
-                                                        )
-                                                        or ""
-                                                    )
-                                                    if (
-                                                        sig[0] == "todo_write"
-                                                        and call_id
-                                                    ):
-                                                        try:
-                                                            todo_call_args[call_id] = (
-                                                                event.part.args_as_dict()
-                                                            )
-                                                        except Exception:  # noqa: BLE001
-                                                            todo_call_args[call_id] = (
-                                                                None
-                                                            )
-                                                    if sig[0] == "run_bash" and call_id:
-                                                        bash_pre_snapshots[call_id] = (
-                                                            workspace_snapshot(
-                                                                self.agent.workspace_root
-                                                            )
-                                                        )
-                                                    self.live_messages = list(
-                                                        run.all_messages()
-                                                    )
-                                                    yield ToolCallStarted(
-                                                        tool_name=sig[0],
-                                                        args=sig[1],
-                                                        tool_call_id=call_id,
+                                                    yield self._process_tool_call_event(
+                                                        event,
+                                                        todo_call_args=todo_call_args,
+                                                        bash_pre_snapshots=bash_pre_snapshots,
+                                                        all_messages=list(
+                                                            run.all_messages()
+                                                        ),
                                                     )
                                                 elif isinstance(
                                                     event, FunctionToolResultEvent
                                                 ):
-                                                    call_id = (
-                                                        getattr(
-                                                            event.part,
-                                                            "tool_call_id",
-                                                            "",
+                                                    res_events, did_mutate = (
+                                                        self._process_tool_result_event(
+                                                            event,
+                                                            prov_tracker=prov_tracker,
+                                                            pending_repeated_calls=pending_repeated_calls,
+                                                            bash_pre_snapshots=bash_pre_snapshots,
+                                                            bash_workspace_changed=bash_workspace_changed,
+                                                            completed_returns=completed_returns,
+                                                            todo_call_args=todo_call_args,
+                                                            run_usage=run_usage,
+                                                            all_messages=list(
+                                                                run.all_messages()
+                                                            ),
+                                                            turn_tool_calls=turn_tool_calls,
                                                         )
-                                                        or ""
                                                     )
-                                                    if (
-                                                        prov_tracker is not None
-                                                        and call_id
-                                                    ):
-                                                        prov_tracker.end_pending_write_by_id(
-                                                            call_id
-                                                        )
-                                                    for dec in _drain_decisions():
-                                                        yield dec
-                                                    for prov in _drain_provenance():
-                                                        yield prov
-                                                    for rep in _drain_repeated_calls():
-                                                        yield rep
-                                                    if (
-                                                        event.part.tool_name
-                                                        == "run_bash"
-                                                        and call_id
-                                                    ):
-                                                        before_snap = (
-                                                            bash_pre_snapshots.pop(
-                                                                call_id, None
-                                                            )
-                                                        )
-                                                        if before_snap is not None:
-                                                            after_snap = workspace_snapshot(
-                                                                self.agent.workspace_root
-                                                            )
-                                                            if after_snap is not None:
-                                                                bash_workspace_changed[
-                                                                    call_id
-                                                                ] = (
-                                                                    after_snap
-                                                                    != before_snap
-                                                                )
-                                                    if isinstance(
-                                                        event.part, ToolReturnPart
-                                                    ):
-                                                        completed_returns[
-                                                            event.part.tool_call_id
-                                                        ] = event.part
-                                                    content = str(event.part.content)
-                                                    if (
-                                                        event.part.tool_name
-                                                        in MUTATING_FILE_TOOLS
-                                                        and not is_tool_error_result(
-                                                            content
-                                                        )
-                                                    ):
+                                                    if did_mutate:
                                                         mutated_in_turn = True
-                                                    web_meta: dict[str, Any] | None = (
-                                                        None
-                                                    )
-                                                    if (
-                                                        event.part.tool_name
-                                                        == "web_fetch"
-                                                    ):
-                                                        parsed_web = parse_web_fetch_trace_summary(
-                                                            content
-                                                        )
-                                                        if parsed_web is not None:
-                                                            preview, web_meta = (
-                                                                parsed_web
-                                                            )
-                                                        else:
-                                                            preview = (
-                                                                content[:200] + "..."
-                                                                if len(content) > 200
-                                                                else content
-                                                            )
-                                                    else:
-                                                        preview = (
-                                                            content[:200] + "..."
-                                                            if len(content) > 200
-                                                            else content
-                                                        )
-                                                    if call_id:
-                                                        if self.agent.output_store.consume_pre_saved(
-                                                            call_id
-                                                        ):
-                                                            stored_ref = self.agent.output_store.get_ref(
-                                                                call_id
-                                                            )
-                                                        else:
-                                                            stored_ref = self.agent.output_store.put(
-                                                                call_id, content
-                                                            )
-                                                    else:
-                                                        stored_ref = None
-                                                    in_t, out_t, cache_t, reqs = (
-                                                        self._total_usage(run_usage)
-                                                    )
-                                                    self.live_messages = list(
-                                                        run.all_messages()
-                                                    )
-                                                    yield ToolCallFinished(
-                                                        tool_name=event.part.tool_name,
-                                                        output_preview=preview,
-                                                        full_output=(
-                                                            content
-                                                            if event.part.tool_name
-                                                            == "delegate_task"
-                                                            else None
-                                                        ),
-                                                        tool_call_id=call_id,
-                                                        is_error=content.startswith(
-                                                            (
-                                                                "Error:",
-                                                                "Permission denied",
-                                                                "Denied:",
-                                                            )
-                                                        ),
-                                                        input_tokens=in_t,
-                                                        output_tokens=out_t,
-                                                        cache_read_tokens=cache_t,
-                                                        requests=reqs,
-                                                        metadata=web_meta,
-                                                        output_ref=(
-                                                            stored_ref.to_dict()
-                                                            if stored_ref is not None
-                                                            else None
-                                                        ),
-                                                    )
-                                                    if (
-                                                        event.part.tool_name
-                                                        == "todo_write"
-                                                    ):
-                                                        raw_todo_args = (
-                                                            todo_call_args.pop(
-                                                                call_id, None
-                                                            )
-                                                        )
-                                                        if not is_tool_error_result(
-                                                            content
-                                                        ) and isinstance(
-                                                            raw_todo_args, dict
-                                                        ):
-                                                            try:
-                                                                updated_todos = validate_todo_items(
-                                                                    raw_todo_args.get(
-                                                                        "items"
-                                                                    )
-                                                                )
-                                                            except (
-                                                                ValueError,
-                                                                TypeError,
-                                                            ):
-                                                                updated_todos = None
-                                                            if (
-                                                                updated_todos
-                                                                is not None
-                                                            ):
-                                                                self.todos = (
-                                                                    updated_todos
-                                                                )
-                                                                self._todo_step_count = reqs
-                                                                yield TodoUpdated(
-                                                                    items=list(
-                                                                        self.todos
-                                                                    ),
-                                                                    source="model",
-                                                                    step=reqs,
-                                                                    tool_calls=turn_tool_calls,
-                                                                    verify_status=self.last_verify_status,
-                                                                )
+                                                    for ev in res_events:
+                                                        yield ev
                                     finally:
                                         if prov_tracker is not None:
                                             prov_tracker.clear_pending_writes()
@@ -1107,65 +1536,50 @@ class HarnessRunner:
                             raise
                         except asyncio.CancelledError:
                             self.agent.sandbox.cancel_running()
-                            partial = run.all_messages()
-                            late = self.agent.late_tool_results
-                            for m in partial[pre_turn_len:]:
-                                if not isinstance(m, ModelResponse):
-                                    continue
-                                for p in m.parts:
-                                    if (
-                                        not isinstance(p, ToolCallPart)
-                                        or p.tool_call_id in completed_returns
-                                    ):
-                                        continue
-                                    for i, (name, kw, res) in enumerate(late):
-                                        if (
-                                            name == p.tool_name
-                                            and kw == p.args_as_dict()
-                                        ):
-                                            completed_returns[p.tool_call_id] = (
-                                                ToolReturnPart(
-                                                    tool_name=name,
-                                                    content=(
-                                                        f"{res}\n"
-                                                        "(The turn was stopped, but this call had already finished.)"
-                                                    ),
-                                                    tool_call_id=p.tool_call_id,
-                                                )
-                                            )
-                                            del late[i]
-                                            break
-                            late.clear()
-                            if any(
-                                isinstance(m, ModelResponse)
-                                for m in partial[pre_turn_len:]
-                            ):
-                                self.agent.message_history = repair_dangling_tool_calls(
-                                    partial,
-                                    completed_returns=completed_returns,
-                                )
-                            else:
-                                self.agent.message_history = pre_turn_history
+                            self.agent.message_history = _reconcile_cancelled_messages(
+                                run.all_messages(),
+                                pre_turn_len=pre_turn_len,
+                                pre_turn_history=pre_turn_history,
+                                completed_returns=completed_returns,
+                                late=self.agent.late_tool_results,
+                            )
                             raise
 
-                    while pending_compactions:
-                        yield pending_compactions.pop(0)
-                    while self.agent.subagent_compactions:
-                        yield self.agent.subagent_compactions.pop(0)
-
                     cur_cumulative = run_usage.input_tokens or 0
+                    cur_cumulative_cache = run_usage.cache_read_tokens or 0
                     if cur_cumulative > prev_cumulative_input:
                         self._last_request_input_tokens = (
                             cur_cumulative - prev_cumulative_input
                         )
+                        self._last_request_cache_read_tokens = max(
+                            0, cur_cumulative_cache - prev_cumulative_cache
+                        )
                         self._last_request_model_spec = self.agent.model_spec
+                        prev_cumulative_input = cur_cumulative
+                        prev_cumulative_cache = cur_cumulative_cache
 
-                    for dec in _drain_decisions():
-                        yield dec
-                    for prov in _drain_provenance():
-                        yield prov
-                    for rep in _drain_repeated_calls():
-                        yield rep
+                    _sync_budget_usage()
+                    for ev in self._drain_pending_events(
+                        pending_compactions=pending_compactions,
+                        pending_repeated_calls=pending_repeated_calls,
+                        pending_budget_warnings=pending_budget_warnings,
+                    ):
+                        yield ev
+                    end_breach, end_notice = self.budget_tracker.check_after_request(
+                        model_spec=self.agent.model_spec
+                    )
+                    if end_notice is not None:
+                        inject_80_model_note_pending = True
+                        yield _budget_warning_from_notice(
+                            end_notice, self.agent.model_spec
+                        )
+                    if end_breach is not None:
+                        end_msgs = (
+                            list(run.result.all_messages())
+                            if run.result is not None
+                            else list(run.all_messages())
+                        )
+                        raise _BudgetExceeded(end_breach, end_msgs)
 
                     if run.result is None:
                         break
@@ -1177,70 +1591,16 @@ class HarnessRunner:
                     final_reply_text = str(run.result.output)
 
                     # M5: verify-before-finishing hook (editable non-subagent turns only).
-                    if (
-                        self.is_subagent
-                        or self.agent.read_only
-                        or not self.verify_enabled
-                    ):
-                        break
-
-                    try:
-                        resolved_verify = resolve_verify_config(
-                            self.agent.workspace_root,
-                            explicit_command=self.verify_command,
-                            timeout_seconds=self.verify_timeout_seconds,
-                            max_fix_attempts=self.verify_max_fix_attempts,
-                            store_path=self.verify_approvals_path,
-                            source=(
-                                "eval" if self._verify_source == "eval" else "flag"
-                            ),
-                        )
-                    except VerifyConfigError as ve:
-                        final_verify_status = "verify_failed"
-                        self.last_verify_status = "failed"
-                        yield VerifyFinished(
-                            command=self.verify_command or "",
-                            status="failed",
-                            exit_code=None,
-                            duration_ms=0,
-                            output_preview=f"Invalid verify config: {ve}",
-                            attempt=verify_attempt + 1,
-                        )
-                        break
-
-                    if resolved_verify.config is None:
-                        break
-
-                    cfg = resolved_verify.config
-                    if verify_attempt == 0:
-                        after_turn_snap = workspace_snapshot(self.agent.workspace_root)
-                        if (
-                            turn_start_snapshot is not None
-                            and after_turn_snap is not None
-                        ):
-                            files_changed = after_turn_snap != turn_start_snapshot
-                        else:
-                            files_changed = mutated_in_turn
-                        if not files_changed:
-                            final_verify_status = "skipped_no_changes"
-                            self.last_verify_status = "skipped_no_changes"
-                            break
-
-                    if not resolved_verify.is_approved:
-                        final_verify_status = "not_approved"
-                        self.last_verify_status = "not_approved"
-                        yield VerifyFinished(
-                            command=cfg.command,
-                            status="not_approved",
-                            exit_code=None,
-                            duration_ms=0,
-                            output_preview=(
-                                "Project .maverick/verify.toml is not approved "
-                                f"(state: {resolved_verify.approval_state or 'unknown'}). "
-                                "Run `mel verify approve` to enable."
-                            ),
-                            attempt=0,
-                        )
+                    cfg, gate_status, gate_event = self._check_verify_gate(
+                        verify_attempt=verify_attempt,
+                        turn_start_snapshot=turn_start_snapshot,
+                        mutated_in_turn=mutated_in_turn,
+                    )
+                    if gate_event is not None:
+                        yield gate_event
+                    if cfg is None:
+                        if gate_status:
+                            final_verify_status = gate_status
                         break
 
                     verify_attempt += 1
@@ -1304,7 +1664,15 @@ class HarnessRunner:
                     break
 
                 if final_reply_text is not None:
+                    _sync_budget_usage()
+                    for ev in self._drain_pending_events(
+                        pending_budget_warnings=pending_budget_warnings,
+                        include_compactions=False,
+                    ):
+                        yield ev
                     in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+                    if not self.is_subagent:
+                        self.budget_tracker.finish_turn()
                     yield AssistantReply(
                         text=final_reply_text,
                         model_spec=self.agent.model_spec,
@@ -1314,53 +1682,71 @@ class HarnessRunner:
                         requests=reqs,
                         duration_ms=_elapsed_ms(),
                         verify_status=final_verify_status,
+                        cost_usd=self.budget_tracker.turn_cost_usd_or_none,
+                        session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+                        session_tokens=self.budget_tracker.session_tokens,
                     )
 
+            except _BudgetExceeded as be:
+                _sync_budget_usage()
+                for ev in self._drain_pending_events(
+                    pending_compactions=pending_compactions,
+                    pending_repeated_calls=pending_repeated_calls,
+                    pending_budget_warnings=pending_budget_warnings,
+                ):
+                    yield ev
+
+                if be.messages is not None:
+                    self.agent.message_history = repair_dangling_tool_calls(
+                        be.messages,
+                        completed_returns=completed_returns,
+                        cancel_message="Stopped: budget limit reached.",
+                    )
+
+                changed_files = self._collect_turn_changed_files(
+                    mutated_paths, turn_start_snapshot
+                )
+                verify_skipped = (
+                    not self.is_subagent
+                    and not self.agent.read_only
+                    and self.verify_enabled
+                    and bool(changed_files or mutated_in_turn)
+                    and self._is_verify_configured_for_changes()
+                )
+                stop_msg = self.budget_tracker.format_breach_message(
+                    be.breach,
+                    changed_files=changed_files,
+                    verify_skipped=verify_skipped,
+                )
+                if not self.is_subagent:
+                    self.budget_tracker.finish_turn()
+                yield self._build_turn_error(
+                    message=stop_msg,
+                    kind="budget_exceeded",
+                    duration_ms=_elapsed_ms(),
+                    run_usage=run_usage,
+                )
+
             except _DoomLoopDetected as dl:
-                while pending_compactions:
-                    yield pending_compactions.pop(0)
-                while self.agent.subagent_compactions:
-                    yield self.agent.subagent_compactions.pop(0)
-                for dec in _drain_decisions():
-                    yield dec
-                for prov in _drain_provenance():
-                    yield prov
-                for rep in _drain_repeated_calls():
-                    yield rep
+                for ev in self._drain_pending_events(
+                    pending_compactions=pending_compactions,
+                    pending_repeated_calls=pending_repeated_calls,
+                    include_budget=False,
+                ):
+                    yield ev
 
                 clean_messages = repair_dangling_tool_calls(
                     dl.messages,
                     completed_returns=completed_returns,
                 )
-                summary_text = ""
-                summary_usage = RunUsage()
-                # Clear the history processor so the summary request doesn't re-enter
-                # repeat detection, while keeping the agent's normal tool definitions
-                # (required by Anthropic when history contains tool calls) and blocking
-                # tool execution via tool_choice="none".
-                self.agent._history_processor = None
-                try:
-                    async with self.agent._agent.iter(
-                        _DOOM_LOOP_SUMMARY_PROMPT,
-                        message_history=clean_messages,
-                        model_settings={"tool_choice": "none"},
-                        usage_limits=UsageLimits(request_limit=1),
-                        usage=summary_usage,
-                    ) as summary_run:
-                        async for node in summary_run:
-                            if Agent.is_call_tools_node(node) and any(
-                                isinstance(p, ToolCallPart)
-                                for p in node.model_response.parts
-                            ):
-                                # Model ignored tool_choice="none"; refuse to run tools.
-                                break
-                        if summary_run.result is not None:
-                            summary_text = str(summary_run.result.output or "").strip()
-                except Exception:  # noqa: BLE001
-                    summary_text = ""
-
+                summary_text, summary_usage = await self._generate_doom_loop_summary(
+                    clean_messages
+                )
                 run_usage.incr(summary_usage)
+                _sync_budget_usage()
                 in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+                if not self.is_subagent:
+                    self.budget_tracker.finish_turn()
 
                 if summary_text:
                     self.agent.message_history = [
@@ -1375,75 +1761,70 @@ class HarnessRunner:
                         cache_read_tokens=cache_t,
                         requests=reqs,
                         duration_ms=_elapsed_ms(),
+                        cost_usd=self.budget_tracker.turn_cost_usd_or_none,
+                        session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+                        session_tokens=self.budget_tracker.session_tokens,
                     )
-                    yield RunError(
+                    yield self._build_turn_error(
                         message=str(dl),
                         kind="doom_loop",
                         duration_ms=_elapsed_ms(),
                     )
                 else:
                     self.agent.message_history = clean_messages
-                    yield RunError(
+                    yield self._build_turn_error(
                         message=str(dl),
                         kind="doom_loop",
-                        input_tokens=in_t,
-                        output_tokens=out_t,
-                        cache_read_tokens=cache_t,
-                        requests=reqs,
                         duration_ms=_elapsed_ms(),
+                        run_usage=run_usage,
                     )
 
             except _ContextLimitExceeded as e:
-                while pending_compactions:
-                    yield pending_compactions.pop(0)
-                while self.agent.subagent_compactions:
-                    yield self.agent.subagent_compactions.pop(0)
-                for dec in _drain_decisions():
-                    yield dec
-                for prov in _drain_provenance():
-                    yield prov
-                for rep in _drain_repeated_calls():
-                    yield rep
-                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
-                yield RunError(
+                for ev in self._drain_pending_events(
+                    pending_compactions=pending_compactions,
+                    pending_repeated_calls=pending_repeated_calls,
+                    include_budget=False,
+                ):
+                    yield ev
+                _sync_budget_usage()
+                if not self.is_subagent:
+                    self.budget_tracker.finish_turn()
+                yield self._build_turn_error(
                     message=str(e),
                     kind="max_tokens",
-                    input_tokens=in_t,
-                    output_tokens=out_t,
-                    cache_read_tokens=cache_t,
-                    requests=reqs,
                     duration_ms=_elapsed_ms(),
+                    run_usage=run_usage,
                 )
             except UsageLimitExceeded:
-                for dec in _drain_decisions():
-                    yield dec
-                for prov in _drain_provenance():
-                    yield prov
-                for rep in _drain_repeated_calls():
-                    yield rep
-                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
-                yield RunError(
+                for ev in self._drain_pending_events(
+                    pending_repeated_calls=pending_repeated_calls,
+                    include_compactions=False,
+                    include_budget=False,
+                ):
+                    yield ev
+                _sync_budget_usage()
+                if not self.is_subagent:
+                    self.budget_tracker.finish_turn()
+                yield self._build_turn_error(
                     message=f"Reached max step limit ({self.agent.max_steps}).",
                     kind="max_steps",
-                    input_tokens=in_t,
-                    output_tokens=out_t,
-                    cache_read_tokens=cache_t,
-                    requests=reqs,
                     duration_ms=_elapsed_ms(),
+                    run_usage=run_usage,
                 )
             except ContentFilterError as e:
-                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
-                yield RunError(
+                _sync_budget_usage()
+                if not self.is_subagent:
+                    self.budget_tracker.finish_turn()
+                yield self._build_turn_error(
                     message=e.message,
                     kind="refusal",
-                    input_tokens=in_t,
-                    output_tokens=out_t,
-                    cache_read_tokens=cache_t,
-                    requests=reqs,
                     duration_ms=_elapsed_ms(),
+                    run_usage=run_usage,
                 )
             except Exception as e:  # noqa: BLE001
-                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+                _sync_budget_usage()
+                if not self.is_subagent:
+                    self.budget_tracker.finish_turn()
                 msg = str(e)
                 lower = msg.lower()
                 kind = (
@@ -1451,16 +1832,16 @@ class HarnessRunner:
                     if ("cyber_policy" in lower or "cybersecurity risk" in lower)
                     else ""
                 )
-                yield RunError(
+                yield self._build_turn_error(
                     message=msg,
                     kind=kind,
-                    input_tokens=in_t,
-                    output_tokens=out_t,
-                    cache_read_tokens=cache_t,
-                    requests=reqs,
                     duration_ms=_elapsed_ms(),
+                    run_usage=run_usage,
                 )
             finally:
+                if not self.is_subagent and self.budget_tracker.turn_active:
+                    _sync_budget_usage()
+                    self.budget_tracker.finish_turn()
                 if self.agent.policy.provenance_tracker is not None:
                     self.agent.policy.provenance_tracker.clear_pending_writes()
                 ACTIVE_DECISION_CONTEXT.reset(decision_ctx_token)
@@ -1673,13 +2054,19 @@ class HarnessRunner:
         )
         self.agent.message_history = to_pydantic_messages(compacted)
         self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
+        self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
         return before, after
 
     def reset(self) -> None:
         """Reset conversation history."""
         self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
+        self.budget_tracker.invalidate_prompt_cache()
         self.last_compaction_report = None
         self.todos = []
         self._todo_cleared_pending = False

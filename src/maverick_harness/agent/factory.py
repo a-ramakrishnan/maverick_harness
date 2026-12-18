@@ -16,6 +16,12 @@ from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
 
+from maverick_harness.agent.pricing import (
+    builtin_pricing_per_million,
+)
+from maverick_harness.agent.pricing import (
+    estimate_cost_usd as _estimate_cost_usd_tiered,
+)
 from maverick_harness.context.compaction import (
     context_window_for_model,
     register_model_context_window,
@@ -47,26 +53,10 @@ OPENAI_MAX_RETRIES = PROVIDER_MAX_RETRIES
 SUPPORTED_PROVIDERS = ("openai", "anthropic", "openrouter", "ollama", "lmstudio")
 
 # Approximate USD per 1M tokens: (input, cached_input, output)
-# Matched by exact normalized model name (after stripping provider: and org/).
-MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float, float]] = {
-    "gpt-6.1-terra": (2.00, 0.50, 8.00),
-    "gpt-6.2-sol": (2.50, 0.625, 10.00),
-    "gpt-6.2-astra": (1.25, 0.3125, 5.00),
-    "gpt-4o-mini": (0.15, 0.075, 0.60),
-    "gpt-4o": (2.50, 1.25, 10.00),
-    "gpt-4.1-mini": (0.40, 0.10, 1.60),
-    "gpt-4.1": (2.00, 0.50, 8.00),
-    "claude-haiku-4-5": (1.00, 0.10, 5.00),
-    "claude-haiku-5-5": (0.10, 0.01, 0.50),
-    "claude-sonnet-4": (3.00, 0.30, 15.00),
-    "claude-sonnet-4.5": (3.00, 0.30, 15.00),
-    "claude-sonnet-4-5": (3.00, 0.30, 15.00),
-    "claude-sonnet-5-5": (2.00, 0.10, 10.00),
-    "claude-opus-4": (15.00, 1.50, 75.00),
-    "claude-opus-4.5": (5.00, 0.50, 25.00),
-    "claude-opus-4-5": (5.00, 0.50, 25.00),
-    "claude-opus-5-5": (4.00, 0.20, 20.00),
-}
+# Loaded from the built-in agent/prices.toml (base tier); kept for backwards compatibility.
+MODEL_PRICING_PER_MILLION: dict[str, tuple[float, float, float]] = (
+    builtin_pricing_per_million()
+)
 
 _openrouter_windows_loaded = False
 
@@ -96,22 +86,17 @@ def estimate_cost_usd(
     input_tokens: int,
     output_tokens: int,
     cache_read_tokens: int = 0,
+    *,
+    prompt_tokens: int | None = None,
 ) -> float | None:
-    """Estimate USD cost for known cloud models (exact name match), or None for local/unknown."""
-    lower = model_spec.strip().lower()
-    if lower.startswith(("ollama:", "lmstudio:")):
-        return None
-    name = lower.split(":", 1)[-1].split("/")[-1]
-    rates = MODEL_PRICING_PER_MILLION.get(name)
-    if rates is None:
-        return None
-    in_rate, cache_rate, out_rate = rates
-    uncached_in = max(0, input_tokens - cache_read_tokens)
-    return (
-        (uncached_in * in_rate)
-        + (cache_read_tokens * cache_rate)
-        + (output_tokens * out_rate)
-    ) / 1_000_000.0
+    """Estimate USD cost for priced cloud models (reading prices.toml + overrides), or None."""
+    return _estimate_cost_usd_tiered(
+        model_spec,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        prompt_tokens=prompt_tokens,
+    )
 
 
 def load_harness_env() -> None:

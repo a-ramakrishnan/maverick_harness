@@ -13,6 +13,7 @@ from maverick_harness.agent.factory import DEFAULT_MODEL
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.context.compaction import HistorySummarizer
+from maverick_harness.harness.budget import BudgetLimits, BudgetTracker
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -70,6 +71,8 @@ class SwarmTask(BaseModel):
     auto_approve: bool | None = None
     provenance_check: ProvenanceCheckSetting | None = None
     verify: str | None = None
+    max_cost_usd: float | None = None
+    max_tokens: int | None = None
 
     @field_validator("id")
     @classmethod
@@ -128,6 +131,7 @@ class SwarmTaskResult(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cost_usd: float | None = None
     duration_seconds: float = 0.0
     trace_path: str | None = None
 
@@ -443,6 +447,12 @@ class SwarmRunner:
                 is_eval_trace = bool(
                     trace_file is not None and "evals" in trace_file.parts
                 )
+                task_budget = BudgetTracker(
+                    BudgetLimits(
+                        max_session_cost_usd=task.max_cost_usd,
+                        max_session_tokens=task.max_tokens,
+                    )
+                )
                 runner = HarnessRunner(
                     agent,
                     max_context_tokens=task.max_context_tokens,
@@ -453,6 +463,7 @@ class SwarmRunner:
                     verify_source="eval" if effective_verify is not None else "project",
                     surface="eval" if is_eval_trace else "cli",
                     session_id=task.id,
+                    budget_tracker=task_budget,
                 )
 
                 reply: AssistantReply | None = None
@@ -590,6 +601,7 @@ class SwarmRunner:
                         input_tokens=total_in,
                         output_tokens=total_out,
                         cache_read_tokens=total_cache,
+                        cost_usd=task_budget.session_cost_usd_or_none,
                         duration_seconds=elapsed,
                         trace_path=str(trace_file) if trace_file else None,
                     )
@@ -621,6 +633,7 @@ class SwarmRunner:
                     input_tokens=total_in,
                     output_tokens=total_out,
                     cache_read_tokens=total_cache,
+                    cost_usd=task_budget.session_cost_usd_or_none,
                     duration_seconds=elapsed,
                     trace_path=str(trace_file) if trace_file else None,
                 )

@@ -201,6 +201,26 @@ export interface ProjectMcpApprovalSummary {
   servers: ProjectMcpServerPromptInfo[];
 }
 
+export interface BudgetLimitsInfo {
+  max_turn_cost_usd: number | null;
+  max_session_cost_usd: number | null;
+  max_turn_tokens: number | null;
+  max_session_tokens: number | null;
+}
+
+export interface BudgetSnapshot {
+  turn_cost_usd: number | null;
+  session_cost_usd: number | null;
+  turn_tokens: number;
+  session_tokens: number;
+  limits: BudgetLimitsInfo;
+  project_limits?: BudgetLimitsInfo | null;
+  progress_ratio: number | null;
+  progress_kind: string | null;
+  progress_label: string | null;
+  warnings?: string[];
+}
+
 export interface SessionInfo {
   session_id: string;
   title: string;
@@ -228,6 +248,7 @@ export interface SessionInfo {
   verify_enabled?: boolean;
   verify_status?: string;
   todos?: TodoItem[];
+  budget?: BudgetSnapshot | null;
 }
 
 export interface CheckpointRecord {
@@ -486,6 +507,22 @@ export type HarnessEvent =
       context_window?: number;
       duration_ms?: number;
       verify_status?: string;
+      cost_usd?: number | null;
+      session_cost_usd?: number | null;
+      session_tokens?: number;
+      budget?: BudgetSnapshot | null;
+    }
+  | {
+      event_type: "BudgetWarning";
+      ts: string;
+      scope: "turn" | "session" | "model" | "telemetry";
+      dimension: "cost" | "tokens" | "unpriced" | "telemetry";
+      spent: number;
+      limit: number;
+      percent: number;
+      message: string;
+      model_spec?: string;
+      budget?: BudgetSnapshot | null;
     }
   | {
       event_type: "TurnStopped";
@@ -518,6 +555,10 @@ export type HarnessEvent =
       context_window?: number;
       duration_ms?: number;
       verify_status?: string;
+      cost_usd?: number | null;
+      session_cost_usd?: number | null;
+      session_tokens?: number;
+      budget?: BudgetSnapshot | null;
     };
 
 export type Sandbox = SessionInfo["sandbox"];
@@ -641,6 +682,7 @@ export interface EvalTrialResult {
   trial: number;
   passed: boolean;
   model_unavailable?: boolean;
+  skipped_budget?: boolean;
   score: number;
   steps: number;
   tool_calls: number;
@@ -677,6 +719,7 @@ export interface EvalCaseResult {
   kind: EvalKind;
   passed: boolean;
   model_unavailable?: boolean;
+  skipped_budget?: boolean;
   score: number;
   steps: number;
   tool_calls: number;
@@ -719,6 +762,7 @@ export interface EvalRunRequest {
   concurrency: number;
   kind?: EvalKindFilter;
   trials?: number;
+  max_suite_cost_usd?: number | null;
 }
 
 export interface EvalReport {
@@ -726,6 +770,8 @@ export interface EvalReport {
   model_spec: string;
   trials?: number;
   traces_dir?: string | null;
+  max_suite_cost_usd?: number | null;
+  suite_budget_stopped?: boolean;
   total_repeated_calls?: number;
   results: EvalCaseResult[];
 }
@@ -1501,6 +1547,7 @@ interface RawEvalTrial {
   trial: number;
   passed: boolean;
   model_unavailable?: boolean;
+  skipped_budget?: boolean;
   score: number;
   checks: { name: string; passed: boolean; detail: string }[];
   decisions?: EvalDecisionRecord[];
@@ -1552,11 +1599,14 @@ interface RawEvalReport {
   model_spec: string;
   trials?: number;
   traces_dir?: string | null;
+  max_suite_cost_usd?: number | null;
+  suite_budget_stopped?: boolean;
   results: {
     case_id: string;
     kind?: EvalKind;
     passed: boolean;
     model_unavailable?: boolean;
+    skipped_budget?: boolean;
     score: number;
     checks: { name: string; passed: boolean; detail: string }[];
     decisions?: EvalDecisionRecord[];
@@ -1661,12 +1711,16 @@ export async function runEvals(
     concurrency: req.concurrency,
     ...(req.kind && req.kind !== "all" ? { kind: req.kind } : {}),
     ...(req.trials && req.trials > 1 ? { trials: req.trials } : {}),
+    ...(req.max_suite_cost_usd && req.max_suite_cost_usd > 0
+      ? { max_suite_cost_usd: req.max_suite_cost_usd }
+      : {}),
   });
   const results: EvalCaseResult[] = raw.results.map((r) => {
     const mappedTrials: EvalTrialResult[] = (r.trials ?? []).map((t) => ({
       trial: t.trial,
       passed: t.passed,
       ...(t.model_unavailable ? { model_unavailable: true } : {}),
+      ...(t.skipped_budget ? { skipped_budget: true } : {}),
       score: t.score,
       steps: t.steps ?? t.task_result?.requests ?? 0,
       tool_calls: t.tool_calls ?? 0,
@@ -1707,6 +1761,7 @@ export async function runEvals(
       kind: r.kind ?? "capability",
       passed: r.passed,
       ...(r.model_unavailable ? { model_unavailable: true } : {}),
+      ...(r.skipped_budget ? { skipped_budget: true } : {}),
       score: r.score,
       steps: r.steps ?? r.task_result.requests,
       tool_calls: r.tool_calls ?? r.task_result.tool_calls?.length ?? 0,

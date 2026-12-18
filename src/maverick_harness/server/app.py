@@ -71,8 +71,14 @@ from maverick_harness.evals.runner import (
     load_eval_suite,
 )
 from maverick_harness.evals.workspace import EvalIsolation
+from maverick_harness.harness.budget import (
+    BudgetTracker,
+    apply_budget_slash_command,
+    load_budget_config,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
+    BudgetWarning,
     ContextCompacted,
     ProvenanceRecorded,
     RunError,
@@ -145,6 +151,7 @@ from maverick_harness.telemetry.reports import (
 )
 from maverick_harness.telemetry.store import (
     default_telemetry_db_path,
+    get_session_usage_totals,
     refresh_index,
 )
 from maverick_harness.tools.files import validate_workspace_root
@@ -402,9 +409,18 @@ class EvalRunRequest(BaseModel):
     trials: int = Field(default=DEFAULT_EVAL_TRIALS, ge=1, le=MAX_EVAL_TRIALS)
     save_traces: bool = True
     verify: str | None = None
+    max_suite_cost_usd: float | None = Field(default=None, gt=0.0)
 
     def resolved_eval_file(self) -> str:
         return self.eval_file or self.suite or "tasks/maverick_evals.json"
+
+
+class BudgetUpdateRequest(BaseModel):
+    command: str | None = None
+    max_turn_cost_usd: float | None = None
+    max_session_cost_usd: float | None = None
+    max_turn_tokens: int | None = None
+    max_session_tokens: int | None = None
 
 
 class SessionInfo(BaseModel):
@@ -435,6 +451,7 @@ class SessionInfo(BaseModel):
     verify_enabled: bool = True
     verify_status: str = ""
     todos: list[dict[str, Any]] = []
+    budget: dict[str, Any] | None = None
 
 
 @dataclass
@@ -565,6 +582,7 @@ class _ManagedSession:
                 store_path=self.runner.verify_approvals_path,
             ),
             todos=[item.model_dump() for item in self.runner.todos],
+            budget=self.runner.budget_tracker.snapshot(),
         )
 
 
@@ -599,6 +617,10 @@ def create_app(
     trace_sessions: bool = True,
     verify_command: str | None = None,
     verify_approvals_path: Path | None = None,
+    max_turn_cost: float | None = None,
+    max_session_cost: float | None = None,
+    max_turn_tokens: int | None = None,
+    max_session_tokens: int | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     sessions: dict[str, _ManagedSession] = {}
@@ -620,6 +642,40 @@ def create_app(
             workspace_root=workspace_root,
             store=provenance_store,
         )
+
+    def _make_budget_tracker(
+        workspace_root: Path,
+        *,
+        seed_surface: str | None = None,
+        seed_session_id: str | None = None,
+    ) -> BudgetTracker:
+        resolved = load_budget_config(
+            workspace_root=workspace_root,
+            cli_max_turn_cost=max_turn_cost,
+            cli_max_session_cost=max_session_cost,
+            cli_max_turn_tokens=max_turn_tokens,
+            cli_max_session_tokens=max_session_tokens,
+        )
+        tracker = BudgetTracker(
+            resolved.limits,
+            project_limits=resolved.project_limits,
+            warnings=resolved.warnings,
+        )
+        if seed_session_id:
+            s_cost, s_tok, s_priced, s_warn = get_session_usage_totals(
+                seed_surface or "web",
+                seed_session_id,
+                db_path=resolved_telemetry_db_path,
+                traces_dir=traces_roots[0],
+                refresh=True,
+            )
+            tracker.seed_session_totals(
+                cost_usd=s_cost,
+                tokens=s_tok,
+                has_priced_calls=s_priced,
+                warning=s_warn,
+            )
+        return tracker
 
     def _emit_mcp_warnings(cfg: Any) -> None:
         for warning in format_mcp_config_warnings(cfg):
@@ -1113,6 +1169,11 @@ def create_app(
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
                 session_id=stored.session_id,
+                budget_tracker=_make_budget_tracker(
+                    session_root,
+                    seed_surface="web",
+                    seed_session_id=stored.session_id,
+                ),
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1426,6 +1487,7 @@ def create_app(
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
                 session_id=session_id,
+                budget_tracker=_make_budget_tracker(session_root),
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1657,6 +1719,11 @@ def create_app(
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
                 session_id=new_session_id,
+                budget_tracker=_make_budget_tracker(
+                    session_root,
+                    seed_surface="tui",
+                    seed_session_id=terminal_session_id,
+                ),
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -2614,6 +2681,54 @@ def create_app(
             "session": sess.to_info().model_dump(),
         }
 
+    @app.post("/api/sessions/{session_id}/budget")
+    async def update_session_budget(
+        session_id: str, req: BudgetUpdateRequest
+    ) -> dict[str, Any]:
+        sess = await _get_session(session_id)
+        if req.command is not None:
+            ok, message = apply_budget_slash_command(
+                sess.runner.budget_tracker, req.command
+            )
+            if not ok:
+                raise HTTPException(status_code=400, detail=message)
+            return {
+                "message": message,
+                "budget": sess.runner.budget_tracker.snapshot(),
+                "session": sess.to_info().model_dump(),
+            }
+        lim = sess.runner.budget_tracker.limits
+        if req.max_turn_cost_usd is not None:
+            if req.max_turn_cost_usd <= 0:
+                raise HTTPException(
+                    status_code=400, detail="max_turn_cost_usd must be > 0."
+                )
+            lim.max_turn_cost_usd = float(req.max_turn_cost_usd)
+        if req.max_session_cost_usd is not None:
+            if req.max_session_cost_usd <= 0:
+                raise HTTPException(
+                    status_code=400, detail="max_session_cost_usd must be > 0."
+                )
+            lim.max_session_cost_usd = float(req.max_session_cost_usd)
+        if req.max_turn_tokens is not None:
+            if req.max_turn_tokens <= 0:
+                raise HTTPException(
+                    status_code=400, detail="max_turn_tokens must be > 0."
+                )
+            lim.max_turn_tokens = int(req.max_turn_tokens)
+        if req.max_session_tokens is not None:
+            if req.max_session_tokens <= 0:
+                raise HTTPException(
+                    status_code=400, detail="max_session_tokens must be > 0."
+                )
+            lim.max_session_tokens = int(req.max_session_tokens)
+        sess.runner.budget_tracker.last_breach = None
+        return {
+            "message": f"Budget limits: {lim.summary()}",
+            "budget": sess.runner.budget_tracker.snapshot(),
+            "session": sess.to_info().model_dump(),
+        }
+
     @app.post("/api/sessions/{session_id}/verify")
     async def verify_session_now(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
@@ -2658,7 +2773,9 @@ def create_app(
             sess.turns == 0
             and sess.title == "New session"
             and stripped_prompt
-            and not stripped_prompt.startswith(("/verify", "/todos", "/checks"))
+            and not stripped_prompt.startswith(
+                ("/verify", "/todos", "/checks", "/budget")
+            )
         ):
             sess.title = stripped_prompt.splitlines()[0][:80]
 
@@ -2672,6 +2789,32 @@ def create_app(
             turns_before = sess.turns
             ran_tool = False
             trimmed = prompt_text.strip()
+            if trimmed == "/budget" or trimmed.startswith("/budget "):
+                arg = trimmed[len("/budget") :].strip()
+                try:
+                    _, reply_text = apply_budget_slash_command(
+                        sess.runner.budget_tracker, arg
+                    )
+                    reply_ev = AssistantReply(
+                        text=reply_text,
+                        model_spec=sess.runner.agent.model_spec,
+                        cost_usd=sess.runner.budget_tracker.turn_cost_usd_or_none,
+                        session_cost_usd=sess.runner.budget_tracker.session_cost_usd_or_none,
+                        session_tokens=sess.runner.budget_tracker.session_tokens,
+                    )
+                    record = {
+                        "ts": _utc_now(),
+                        "event_type": "AssistantReply",
+                        **reply_ev.model_dump(),
+                        "context_tokens": sess.current_context_tokens(),
+                        "context_window": sess.current_context_window(),
+                        "budget": sess.runner.budget_tracker.snapshot(),
+                    }
+                    redacted_record = _record_and_persist_event(sess, record)
+                    await queue.put(redacted_record)
+                finally:
+                    _persist_session(sess)
+                return False
             if trimmed == "/todos" or trimmed.startswith("/todos "):
                 arg = trimmed[len("/todos") :].strip().lower()
                 try:
@@ -2829,9 +2972,10 @@ def create_app(
                         "event_type": type(event).__name__,
                         **event.model_dump(),
                     }
-                    if isinstance(event, (AssistantReply, RunError)):
+                    if isinstance(event, (AssistantReply, RunError, BudgetWarning)):
                         record["context_tokens"] = sess.current_context_tokens()
                         record["context_window"] = sess.current_context_window()
+                        record["budget"] = sess.runner.budget_tracker.snapshot()
                     redacted_record = _record_and_persist_event(sess, record)
                     if isinstance(event, ToolCallFinished):
                         snapshot = list(
@@ -3056,6 +3200,7 @@ def create_app(
             include_user_policy=req.include_user_policy,
             trials=req.trials,
             verify_command=req.verify,
+            max_suite_cost_usd=req.max_suite_cost_usd,
         )
         report = await runner.run(cases)
         return report.model_dump()

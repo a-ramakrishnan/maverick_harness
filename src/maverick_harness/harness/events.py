@@ -78,6 +78,9 @@ class AssistantReply(BaseModel):
     requests: int = 0
     duration_ms: int = 0
     verify_status: str = ""
+    cost_usd: float | None = None
+    session_cost_usd: float | None = None
+    session_tokens: int = 0
 
 
 class ContextCompacted(BaseModel):
@@ -171,6 +174,18 @@ class TodoUpdated(BaseModel):
     verify_status: str = ""
 
 
+class BudgetWarning(BaseModel):
+    """Emitted at 80% of a budget limit, for unpriced models, or on telemetry fallback (M10)."""
+
+    scope: Literal["turn", "session", "model", "telemetry"]
+    dimension: Literal["cost", "tokens", "unpriced", "telemetry"]
+    spent: float = 0.0
+    limit: float = 0.0
+    percent: float = 0.0
+    message: str
+    model_spec: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -179,6 +194,9 @@ class RunError(BaseModel):
     cache_read_tokens: int = 0
     requests: int = 0
     duration_ms: int = 0
+    cost_usd: float | None = None
+    session_cost_usd: float | None = None
+    session_tokens: int = 0
 
 
 HarnessEvent = (
@@ -192,6 +210,7 @@ HarnessEvent = (
     | VerifyStarted
     | VerifyFinished
     | TodoUpdated
+    | BudgetWarning
     | AssistantTextDelta
     | AssistantReply
     | ContextCompacted

@@ -121,14 +121,19 @@ export function EvalsView() {
     .map((r) => r.cost_usd)
     .filter((c): c is number => typeof c === "number");
   const totalCost = knownCosts.length > 0 ? knownCosts.reduce((a, b) => a + b, 0) : null;
-  const evaluatedVisible = visibleResults.filter((r) => !r.model_unavailable);
+  const evaluatedVisible = visibleResults.filter((r) => !r.model_unavailable && !r.skipped_budget);
   const unavailableCount = visibleResults.filter((r) => r.model_unavailable).length;
+  const skippedBudgetCount = visibleResults.filter((r) => r.skipped_budget).length;
   const passAtKCount = evaluatedVisible.filter((r) => r.pass_at_k ?? r.passed).length;
   const passAtKRate =
     evaluatedVisible.length > 0 ? Math.round((passAtKCount / evaluatedVisible.length) * 100) : 0;
-  const regCases = results.filter((r) => r.kind === "regression" && !r.model_unavailable);
+  const regCases = results.filter(
+    (r) => r.kind === "regression" && !r.model_unavailable && !r.skipped_budget,
+  );
   const regFailed = regCases.filter((r) => !r.passed);
-  const capCases = results.filter((r) => r.kind === "capability" && !r.model_unavailable);
+  const capCases = results.filter(
+    (r) => r.kind === "capability" && !r.model_unavailable && !r.skipped_budget,
+  );
   const splitHintParts: string[] = [];
   if (showTrials) {
     splitHintParts.push(`pass@k ${passAtKRate}% (${passAtKCount}/${evaluatedVisible.length})`);
@@ -141,6 +146,9 @@ export function EvalsView() {
   }
   if (unavailableCount > 0) {
     splitHintParts.push(`Unavailable ${unavailableCount}`);
+  }
+  if (skippedBudgetCount > 0) {
+    splitHintParts.push(`Not run (budget) ${skippedBudgetCount}`);
   }
   const splitHint =
     splitHintParts.length > 0
@@ -339,7 +347,11 @@ export function EvalsView() {
                 )}
                 {visibleResults.map((r) => {
                   const open = expanded.has(r.case_id);
-                  const regBroken = r.kind === "regression" && !r.passed && !r.model_unavailable;
+                  const regBroken =
+                    r.kind === "regression" &&
+                    !r.passed &&
+                    !r.model_unavailable &&
+                    !r.skipped_budget;
                   const caseTraceName = r.trace_name ?? r.trials?.[0]?.trace_name ?? null;
                   return (
                     <Fragment key={r.case_id}>
@@ -369,15 +381,23 @@ export function EvalsView() {
                         </TableCell>
                         <TableCell>
                           <Tag
-                            tone={r.model_unavailable ? "warning" : r.passed ? "success" : "danger"}
+                            tone={
+                              r.skipped_budget || r.model_unavailable
+                                ? "warning"
+                                : r.passed
+                                  ? "success"
+                                  : "danger"
+                            }
                           >
-                            {r.model_unavailable
-                              ? "MODEL UNAVAILABLE"
-                              : r.passed
-                                ? "PASS"
-                                : regBroken
-                                  ? "REGRESSION BROKEN"
-                                  : "FAIL"}
+                            {r.skipped_budget
+                              ? "not run (budget)"
+                              : r.model_unavailable
+                                ? "MODEL UNAVAILABLE"
+                                : r.passed
+                                  ? "PASS"
+                                  : regBroken
+                                    ? "REGRESSION BROKEN"
+                                    : "FAIL"}
                           </Tag>
                         </TableCell>
                         {showTrials && (

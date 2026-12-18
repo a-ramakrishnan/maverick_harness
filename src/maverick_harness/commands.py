@@ -19,6 +19,11 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ),
     ("/mode", "Switch permission mode", "/mode auto_edits"),
     (
+        "/budget",
+        "Inspect, set, raise, or turn off cost/token limits",
+        "/budget +1",
+    ),
+    (
         "/verify",
         "Toggle or run verify-before-finishing (on, off, now, status)",
         "/verify now",

@@ -463,7 +463,7 @@ export interface EvalKpis {
 }
 
 export function evalKpis(results: readonly EvalCaseResult[]): EvalKpis {
-  const evaluated = results.filter((r) => !r.model_unavailable);
+  const evaluated = results.filter((r) => !r.model_unavailable && !r.skipped_budget);
   const n = evaluated.length;
   const input = results.reduce((sum, r) => sum + r.input_tokens, 0);
   const cached = results.reduce((sum, r) => sum + r.cache_read_tokens, 0);

@@ -30,8 +30,14 @@ from maverick_harness.context.output_store import (
     prune_old_output_dirs,
     session_outputs_dir,
 )
+from maverick_harness.harness.budget import (
+    apply_budget_slash_command,
+    format_tokens,
+    format_usd,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
+    BudgetWarning,
     ContextCompacted,
     PermissionDecision,
     RepeatedCall,
@@ -83,6 +89,7 @@ from maverick_harness.telemetry.checks import (
     format_turn_issues_note,
     index_and_check_trace_safe,
 )
+from maverick_harness.telemetry.store import get_session_usage_totals
 from maverick_harness.tools.todo import format_todo_list
 
 
@@ -333,7 +340,21 @@ async def run_tui(
     total_compactions = (
         initial_session.compactions if initial_session is not None else 0
     )
-    total_cost_usd: float | None = None
+    total_cost_usd: float | None = runner.budget_tracker.session_cost_usd_or_none
+    if initial_session is not None:
+        seed_cost, seed_tok, seed_priced, seed_warn = get_session_usage_totals(
+            "tui",
+            active_session_id,
+            db_path=telemetry_db_path,
+            refresh=True,
+        )
+        runner.budget_tracker.seed_session_totals(
+            cost_usd=seed_cost,
+            tokens=seed_tok,
+            has_priced_calls=seed_priced,
+            warning=seed_warn,
+        )
+        total_cost_usd = runner.budget_tracker.session_cost_usd_or_none
     last_listed_sessions: list[StoredSession] = []
 
     def _save_current_session() -> bool:
@@ -363,9 +384,12 @@ async def run_tui(
         return True
 
     def _print_session_summary() -> None:
-        if total_requests <= 0:
+        if total_requests <= 0 and runner.budget_tracker.session_tokens <= 0:
             return
-        cost_part = f" • ~${total_cost_usd:.4f}" if total_cost_usd is not None else ""
+        sess_cost = runner.budget_tracker.session_cost_usd_or_none
+        if sess_cost is None:
+            sess_cost = total_cost_usd
+        cost_part = f" • ~{format_usd(sess_cost)}" if sess_cost is not None else ""
         console.print(
             f"[dim]Session totals: {total_requests} step(s) • "
             f"{total_in:,} in ({total_cache:,} cached) / {total_out:,} out{cost_part}[/dim]"
@@ -391,6 +415,17 @@ async def run_tui(
         if initial_session is not None
         else ""
     )
+    budget_lines = ""
+    if runner.budget_tracker.limits.has_any_limit():
+        budget_lines += f"\n[dim]Budget:[/dim] {rich_escape(runner.budget_tracker.limits.summary())}"
+    if (
+        runner.budget_tracker.project_limits is not None
+        and runner.budget_tracker.project_limits.has_any_limit()
+    ):
+        budget_lines += (
+            f"\n[dim]Project budget:[/dim] "
+            f"{rich_escape(runner.budget_tracker.project_limits.summary())} (.maverick/budget.toml)"
+        )
     console.print(
         Panel.fit(
             f"[bold cyan]Maverick Harness[/bold cyan]\n"
@@ -400,12 +435,19 @@ async def run_tui(
             f"[dim]Mode:[/dim] {mode_label}\n"
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
             f"[dim]Permissions:[/dim] {approval_label}\n"
-            f"[dim]Workspace:[/dim] {runner.agent.workspace_root}{trace_line}\n"
-            f"[dim]Commands:[/dim] /help, /status, /sessions, /resume, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
+            f"[dim]Workspace:[/dim] {runner.agent.workspace_root}{trace_line}{budget_lines}\n"
+            f"[dim]Commands:[/dim] /help, /status, /budget, /sessions, /resume, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
             f"[dim]Pin:[/dim] !PIN -> <rule>",
             border_style="cyan",
         )
     )
+    for b_warn in runner.budget_tracker.config_warnings:
+        console.print(f"[bold yellow]Warning:[/bold yellow] {rich_escape(b_warn)}")
+    tel_init_warn = runner.budget_tracker.consume_telemetry_warning()
+    if tel_init_warn:
+        console.print(
+            f"[bold yellow]Warning:[/bold yellow] {rich_escape(tel_init_warn)}"
+        )
     ctx_warning = check_ollama_context_mismatch(
         runner.agent.model_spec, context_window=runner.agent.context_window
     )
@@ -453,8 +495,17 @@ async def run_tui(
                 pct = (est / trigger * 100.0) if trigger > 0 else 0.0
                 pins = extract_pinned_instructions(transcript)
                 pins_text = ", ".join(pins) if pins else "(none)"
+                sess_cost_val = runner.budget_tracker.session_cost_usd_or_none
+                if sess_cost_val is None:
+                    sess_cost_val = total_cost_usd
                 cost_text = (
-                    f" (~${total_cost_usd:.4f})" if total_cost_usd is not None else ""
+                    f" (~{format_usd(sess_cost_val)})"
+                    if sess_cost_val is not None
+                    else ""
+                )
+                budget_line = (
+                    f"\n[dim]Budget:[/dim] {rich_escape(runner.budget_tracker.limits.summary())} "
+                    f"(session: {format_usd(sess_cost_val)}, {format_tokens(runner.budget_tracker.session_tokens)} tok)"
                 )
                 trace_text = str(trace_path) if trace_path else "disabled (--no-trace)"
                 mcp_lines = (
@@ -495,6 +546,7 @@ async def run_tui(
                         f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
                         f"[dim]Trace:[/dim] {trace_text}\n"
                         f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
+                        f"{budget_line}"
                         f"{verify_line}"
                         f"{mcp_block}"
                         f"{policy_block}"
@@ -669,10 +721,27 @@ async def run_tui(
                 total_cache = target.cache_read_tokens
                 total_requests = target.requests
                 total_compactions = target.compactions
-                total_cost_usd = None
+                seed_cost, seed_tok, seed_priced, seed_warn = get_session_usage_totals(
+                    "tui",
+                    active_session_id,
+                    db_path=telemetry_db_path,
+                    refresh=True,
+                )
+                runner.budget_tracker.seed_session_totals(
+                    cost_usd=seed_cost,
+                    tokens=seed_tok,
+                    has_priced_calls=seed_priced,
+                    warning=seed_warn,
+                )
+                total_cost_usd = runner.budget_tracker.session_cost_usd_or_none
                 already_persisted = True
 
                 extra_notes: list[str] = []
+                if seed_warn:
+                    console.print(
+                        f"[bold yellow]Warning:[/bold yellow] {rich_escape(seed_warn)}"
+                    )
+                    runner.budget_tracker.consume_telemetry_warning()
                 if stripped:
                     extra_notes.append(f"sanitized {stripped} provider part(s)")
                 if prev_mode == "full_access" and restored_mode != "full_access":
@@ -761,6 +830,7 @@ async def run_tui(
                     total_compactions
                 ) = 0
                 total_cost_usd = None
+                runner.budget_tracker.reset_session()
                 if saved_old:
                     console.print(
                         f"[yellow]Saved session '{old_id}' and started new session '{active_session_id}'.[/yellow]"
@@ -910,6 +980,12 @@ async def run_tui(
                 else:
                     console.print("[yellow]Usage: /todos [clear][/yellow]")
                 continue
+            if user_input == "/budget" or user_input.startswith("/budget "):
+                barg = user_input[7:].strip()
+                ok, bmsg = apply_budget_slash_command(runner.budget_tracker, barg)
+                style = "cyan" if ok else "yellow"
+                console.print(f"[{style}]{rich_escape(bmsg)}[/{style}]")
+                continue
             if user_input == "/verify" or user_input.startswith("/verify "):
                 vparts = user_input.split(maxsplit=1)
                 varg = vparts[1].strip().lower() if len(vparts) > 1 else "status"
@@ -1040,6 +1116,12 @@ async def run_tui(
                         )
                         status_active[0] = True
                         status.start()
+                    elif isinstance(event, BudgetWarning):
+                        console.print(
+                            f"  [bold yellow]⚠ {rich_escape(event.message)}[/bold yellow]"
+                        )
+                        status_active[0] = True
+                        status.start()
                     elif isinstance(event, AssistantReply):
                         total_turns += 1
                         total_in += event.input_tokens
@@ -1052,17 +1134,38 @@ async def run_tui(
                             else int((time.monotonic() - turn_t0) * 1000)
                         )
                         active_model = event.model_spec or runner.agent.model_spec
-                        turn_cost = estimate_cost_usd(
-                            active_model,
-                            event.input_tokens,
-                            event.output_tokens,
-                            event.cache_read_tokens,
+                        turn_cost = (
+                            event.cost_usd
+                            if event.cost_usd is not None
+                            else estimate_cost_usd(
+                                active_model,
+                                event.input_tokens,
+                                event.output_tokens,
+                                event.cache_read_tokens,
+                            )
                         )
+                        sess_cost = event.session_cost_usd
+                        if sess_cost is None and turn_cost is not None:
+                            sess_cost = (total_cost_usd or 0.0) + turn_cost
+                        if sess_cost is not None:
+                            total_cost_usd = sess_cost
                         if turn_cost is not None:
-                            total_cost_usd = (total_cost_usd or 0.0) + turn_cost
-                            cost_str = f" • ~${turn_cost:.4f}"
+                            sess_part = (
+                                f" (session {format_usd(sess_cost)})"
+                                if sess_cost is not None
+                                else ""
+                            )
+                            cost_str = f" • ~{format_usd(turn_cost)}{sess_part}"
                         elif active_model.lower().startswith(("ollama:", "lmstudio:")):
-                            cost_str = ""
+                            sess_tok = (
+                                event.session_tokens
+                                or runner.budget_tracker.session_tokens
+                            )
+                            cost_str = (
+                                f" • session {format_tokens(sess_tok)} tok"
+                                if sess_tok > 0
+                                else ""
+                            )
                         else:
                             cost_str = " • cost unknown"
                         verify_note = (
@@ -1194,12 +1297,22 @@ async def run_tui(
                             if event.duration_ms > 0
                             else int((time.monotonic() - turn_t0) * 1000)
                         )
-                        if event.input_tokens or event.output_tokens:
+                        if event.session_cost_usd is not None:
+                            total_cost_usd = event.session_cost_usd
+                        err_cost = ""
+                        if event.cost_usd is not None:
+                            sess_p = (
+                                f" (session {format_usd(event.session_cost_usd)})"
+                                if event.session_cost_usd is not None
+                                else ""
+                            )
+                            err_cost = f" • ~{format_usd(event.cost_usd)}{sess_p}"
+                        if event.input_tokens or event.output_tokens or err_cost:
                             console.print(
                                 f"[bold red]Error:[/bold red] {event.message}\n"
                                 f"  [dim]{format_duration(elapsed_ms)} • "
                                 f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
-                                f"{event.output_tokens:,} out[/dim]"
+                                f"{event.output_tokens:,} out{err_cost}[/dim]"
                             )
                         else:
                             console.print(

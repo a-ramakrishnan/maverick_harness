@@ -415,6 +415,25 @@ Even after you allow `run_bash` for the session (or run in `auto_edits`), Mel tr
   - Control this via `provenance_check = "off" | "default" | "always"` in `~/.maverick/policy.toml` or `--provenance-check off|default|always` on the CLI (`mel` and `mel acp`). With `always`, Mel also asks in `full_access` (and unattended runs deny the command). A repository's `.maverick/policy.toml` may tighten the setting to `always` but can never relax it to `off`.
   - Decisions are recorded in the audit log with `source = "provenance"`, and the built-in `ran_agent_made_file` (`info`) trace check flags runs that executed an agent-made file.
 
+#### Cost & Token Budgets
+
+Set optional USD cost and billable-token (uncached input + output) limits per turn and per session across the Terminal UI, headless CLI, Web UI, Zed, and evals (all limits are off by default):
+
+- **CLI flags:** `--max-turn-cost`, `--max-session-cost`, `--max-turn-tokens`, and `--max-session-tokens` on `mel` (interactive, `--prompt`, `--serve`) and `mel acp`, plus `--max-suite-cost` on `mel --eval-file`.
+- **Config files (`budget.toml`):** Set defaults in `~/.maverick/budget.toml` or per-repo limits in `<repo>/.maverick/budget.toml` (`max_turn_cost_usd`, `max_session_cost_usd`, `max_turn_tokens`, `max_session_tokens`). A project `budget.toml` can only lower limits (never raise user limits) and is displayed at session start.
+- **Interactive `/budget` command (TUI, Web UI, Zed):**
+  ```text
+  /budget                  # show current turn/session spend and active limits
+  /budget +1               # raise the active cost limit by $1
+  /budget +20000t          # raise the active token limit by 20,000 tokens
+  /budget turn 0.25        # set per-turn cost limit to $0.25
+  /budget session 5.00     # set per-session cost limit to $5.00
+  /budget off              # turn off budget limits for this session
+  ```
+- **Tiered pricing (`prices.toml`):** Mel ships built-in cloud model rates (including prompt-size tiers such as Claude Haiku 5.5 above 100K prompt tokens) in `agent/prices.toml`, overridden by `~/.maverick/prices.toml`. Invalid user files warn and fall back to built-in prices. Every model call in a turn (main agent, subagents on their own model, compaction summaries, and verify-fix retries) is priced at its own model's rates. Local models (`ollama:`, `lmstudio:`) use token limits only; unpriced cloud models warn once and fall back to token limits. `mel doctor` displays a **Prices** row (and any unpriced models seen in telemetry) plus a **Budget** row.
+- **80% warning & 100% stop:** Checked before every request (stopping if that request's input alone would pass the limit) and after every completed request (an in-flight request is never cut off mid-stream). At 80%, Mel emits a one-line `BudgetWarning` to the user and sends a short wrap-up note to the model once per turn. At 100%, Mel stops cleanly with `RunError(kind="budget_exceeded")` without undoing file edits, reports any overshoot, changed files, skipped verify, and how to continue (`/budget +1`, `/budget off`, or a CLI flag), refuses further turns once a session limit is reached, and exits with code **`3`** in headless mode.
+- **Session totals, evals & telemetry:** The TUI shows turn and session totals, the Web UI chat header shows turn/session cost with a live progress bar, and Zed displays an end-of-turn usage notice. Session totals are seeded from the M32 telemetry index so they survive resume (falling back to in-process totals with a warning if `telemetry.db` is unreadable). Eval cases accept `max_cost_usd` and `max_tokens` (failing with `budget_exceeded`), `--max-suite-cost` stops remaining cases as `not run (budget)` excluded from pass rates, and the built-in `budget_stop` (`warn`) trace check flags budget stops.
+
 ### 7. Web Fetch & Web Search
 
 Mel ships built-in **`web_fetch`** and **`web_search`** tools so agents can look up documentation and current information without calling `curl` or relying on provider-only search endpoints (works identically across OpenAI, Anthropic, OpenRouter, and local Ollama):

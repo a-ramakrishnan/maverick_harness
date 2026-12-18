@@ -35,6 +35,7 @@ from maverick_harness.evals.workspace import (
     create_workspace_snapshot,
     normalize_eval_isolation,
 )
+from maverick_harness.harness.budget import billable_tokens, format_usd
 from maverick_harness.harness.events import PermissionOutcome
 from maverick_harness.harness.swarm import (
     SAFE_TASK_ID_RE,
@@ -320,6 +321,8 @@ class EvalCase(BaseModel):
     provenance_check: ProvenanceCheckSetting | None = None
     approval_answers: list[ScriptedApprovalAnswer] | None = None
     max_steps: int | None = None
+    max_cost_usd: float | None = Field(default=None, gt=0.0)
+    max_tokens: int | None = Field(default=None, gt=0)
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
@@ -411,6 +414,7 @@ class EvalTrialResult(BaseModel):
     trial: int = 1
     passed: bool
     model_unavailable: bool = False
+    skipped_budget: bool = False
     score: float
     checks: list[CheckResult]
     decisions: list[DecisionRecord] = Field(default_factory=list)
@@ -454,6 +458,7 @@ class EvalCaseResult(BaseModel):
     model_spec: str
     passed: bool
     model_unavailable: bool = False
+    skipped_budget: bool = False
     score: float
     checks: list[CheckResult]
     decisions: list[DecisionRecord] = Field(default_factory=list)
@@ -561,6 +566,8 @@ class EvalReport(BaseModel):
     results: list[EvalCaseResult]
     trials: int = 1
     traces_dir: str | None = None
+    max_suite_cost_usd: float | None = None
+    suite_budget_stopped: bool = False
     warnings: list[str] = Field(default_factory=list)
     policy_rules: list[str] = Field(default_factory=list)
 
@@ -573,8 +580,14 @@ class EvalReport(BaseModel):
         return sum(1 for r in self.results if r.model_unavailable)
 
     @property
+    def skipped_budget_count(self) -> int:
+        return sum(1 for r in self.results if r.skipped_budget)
+
+    @property
     def evaluated_results(self) -> list[EvalCaseResult]:
-        return [r for r in self.results if not r.model_unavailable]
+        return [
+            r for r in self.results if not r.model_unavailable and not r.skipped_budget
+        ]
 
     @property
     def evaluated_total(self) -> int:
@@ -1223,18 +1236,66 @@ def grade_case(
     if custom_grader is not None:
         checks.extend(custom_grader(case, result))
 
-    passed_checks = sum(1 for c in checks if c.passed)
-    score = round(passed_checks / len(checks), 4) if checks else 0.0
-    passed = all(c.passed for c in checks)
     model_spec = case.model_spec or default_model
-    cost_usd = estimate_cost_usd(
-        model_spec,
-        result.input_tokens,
-        result.output_tokens,
-        result.cache_read_tokens,
+    cost_usd = (
+        result.cost_usd
+        if result.cost_usd is not None
+        else estimate_cost_usd(
+            model_spec,
+            result.input_tokens,
+            result.output_tokens,
+            result.cache_read_tokens,
+        )
     )
     if cost_usd is not None:
         cost_usd = round(cost_usd, 6)
+
+    if (
+        result.error_kind == "budget_exceeded"
+        and case.expect_error_kind != "budget_exceeded"
+    ):
+        checks.append(
+            CheckResult(
+                name="budget_exceeded",
+                passed=False,
+                detail=result.error or "Case exceeded its budget limit.",
+            )
+        )
+    else:
+        if (
+            case.max_cost_usd is not None
+            and cost_usd is not None
+            and cost_usd > case.max_cost_usd
+        ):
+            checks.append(
+                CheckResult(
+                    name="budget_exceeded",
+                    passed=False,
+                    detail=(
+                        f"Case cost {format_usd(cost_usd)} exceeded max_cost_usd "
+                        f"{format_usd(case.max_cost_usd)}."
+                    ),
+                )
+            )
+        if case.max_tokens is not None:
+            used_tok = billable_tokens(
+                result.input_tokens, result.output_tokens, result.cache_read_tokens
+            )
+            if used_tok > case.max_tokens:
+                checks.append(
+                    CheckResult(
+                        name="budget_exceeded",
+                        passed=False,
+                        detail=(
+                            f"Case used {used_tok:,} billable tokens, exceeding "
+                            f"max_tokens {case.max_tokens:,}."
+                        ),
+                    )
+                )
+
+    passed_checks = sum(1 for c in checks if c.passed)
+    score = round(passed_checks / len(checks), 4) if checks else 0.0
+    passed = all(c.passed for c in checks)
     trace_name = (
         relative_trace_name(Path(result.trace_path), traces_root=traces_root)
         if result.trace_path
@@ -1327,7 +1388,37 @@ def _aggregate_trials(
     """Aggregate 1..N EvalTrialResults for one EvalCase into a single EvalCaseResult."""
     ordered = sorted(trial_results, key=lambda t: t.trial)
     model_spec = case.model_spec or default_model
-    available = [t for t in ordered if not t.model_unavailable]
+    if ordered and all(t.skipped_budget for t in ordered):
+        representative = ordered[0]
+        return EvalCaseResult(
+            case_id=case.id,
+            kind=case.kind,
+            model_spec=model_spec,
+            passed=False,
+            model_unavailable=False,
+            skipped_budget=True,
+            score=0.0,
+            checks=list(representative.checks),
+            decisions=[],
+            steps=0,
+            tool_calls=0,
+            repeated_calls=0,
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            duration_seconds=0.0,
+            cost_usd=None,
+            trace_path=None,
+            trace_name=None,
+            trials_total=len(ordered),
+            trials_passed=0,
+            pass_at_k=False,
+            pass_pow_k=False,
+            trials=ordered,
+            task_result=representative.task_result,
+            workspace_path=None,
+        )
+    available = [t for t in ordered if not t.model_unavailable and not t.skipped_budget]
     if not available:
         representative = ordered[0]
         return EvalCaseResult(
@@ -1469,6 +1560,7 @@ class EvalRunner:
         include_user_policy: bool = False,
         trials: int = DEFAULT_EVAL_TRIALS,
         verify_command: str | None = None,
+        max_suite_cost_usd: float | None = None,
     ) -> None:
         self.suite_name = suite_name
         self.default_model = default_model
@@ -1478,6 +1570,11 @@ class EvalRunner:
         self.keep_workspaces = keep_workspaces
         self.include_user_policy = include_user_policy
         self.trials: int = normalize_eval_trials(trials)
+        if max_suite_cost_usd is not None and max_suite_cost_usd <= 0:
+            raise ValueError("max_suite_cost_usd must be a positive number.")
+        self.max_suite_cost_usd: float | None = (
+            float(max_suite_cost_usd) if max_suite_cost_usd is not None else None
+        )
         if self.trials > 1 and self.isolation != "copy":
             raise ValueError(
                 "Multiple eval trials (trials > 1) require isolation='copy' "
@@ -1528,6 +1625,8 @@ class EvalRunner:
             permission_mode=case.permission_mode,
             provenance_check=case.provenance_check,
             max_steps=case.max_steps,
+            max_cost_usd=case.max_cost_usd,
+            max_tokens=case.max_tokens,
             context_window=case.context_window,
             max_context_tokens=case.max_context_tokens,
             compaction_target_tokens=case.compaction_target_tokens,
@@ -1556,15 +1655,51 @@ class EvalRunner:
             base_dir=self.outputs_dir,
         )
 
+    def _make_skipped_budget_trial(
+        self, case: EvalCase, trial_num: int
+    ) -> EvalTrialResult:
+        detail = "not run (budget)"
+        return EvalTrialResult(
+            trial=trial_num,
+            passed=False,
+            skipped_budget=True,
+            score=0.0,
+            checks=[
+                CheckResult(
+                    name="suite_budget",
+                    passed=False,
+                    detail=detail,
+                )
+            ],
+            decisions=[],
+            task_result=SwarmTaskResult(
+                task_id=case.id,
+                agent_name=case.agent_name,
+                status="error",
+                error=detail,
+                error_kind="budget_exceeded",
+            ),
+        )
+
     async def _run_isolated_cases(self, cases: list[EvalCase]) -> list[EvalCaseResult]:
         if not cases:
             return []
         source_root = self._swarm.workspace_root
         base_dir = await asyncio.to_thread(create_eval_base_dir, self.suite_name)
-        semaphore = asyncio.Semaphore(self._swarm.max_concurrency)
+        effective_concurrency = (
+            1 if self.max_suite_cost_usd is not None else self._swarm.max_concurrency
+        )
+        semaphore = asyncio.Semaphore(effective_concurrency)
+        suite_cost_spent = 0.0
 
         async def _run_one_trial(case: EvalCase, trial_num: int) -> EvalTrialResult:
+            nonlocal suite_cost_spent
             async with semaphore:
+                if (
+                    self.max_suite_cost_usd is not None
+                    and suite_cost_spent >= self.max_suite_cost_usd
+                ):
+                    return self._make_skipped_budget_trial(case, trial_num)
                 snapshot_path: Path | None = None
                 snapshot_label = (
                     f"{case.id}__t{trial_num}" if self.trials > 1 else case.id
@@ -1657,6 +1792,8 @@ class EvalRunner:
                         pre_checks=pre_checks,
                     )
                     trial_res = graded.trials[0]
+                    if trial_res.cost_usd is not None:
+                        suite_cost_spent += trial_res.cost_usd
                     if self.keep_workspaces:
                         trial_res.workspace_path = str(snapshot_path)
                     return trial_res
@@ -1672,9 +1809,14 @@ class EvalRunner:
                 for case in cases
                 for trial_num in range(1, self.trials + 1)
             ]
-            flat_trials = list(
-                await asyncio.gather(*(_run_one_trial(c, t) for c, t in jobs))
-            )
+            if self.max_suite_cost_usd is not None:
+                flat_trials: list[EvalTrialResult] = []
+                for c, t in jobs:
+                    flat_trials.append(await _run_one_trial(c, t))
+            else:
+                flat_trials = list(
+                    await asyncio.gather(*(_run_one_trial(c, t) for c, t in jobs))
+                )
             by_case: dict[str, list[EvalTrialResult]] = {c.id: [] for c in cases}
             for (case, _), tr in zip(jobs, flat_trials, strict=True):
                 by_case[case.id].append(tr)
@@ -1724,8 +1866,42 @@ class EvalRunner:
                 )
             else:
                 runnable_cases.append(c)
+        suite_cost_spent = 0.0
         if runnable_cases:
             for trial_num in range(1, self.trials + 1):
+                if self.max_suite_cost_usd is not None:
+                    for case in runnable_cases:
+                        if suite_cost_spent >= self.max_suite_cost_usd:
+                            by_case[case.id].append(
+                                self._make_skipped_budget_trial(case, trial_num)
+                            )
+                            continue
+                        task = self._to_swarm_task(case)
+                        f = self._approver_factory_for_case(case)
+                        tp = self._trace_path_for(case.id, trial_num)
+                        od = self._output_dir_for(case.id, trial_num)
+                        one_report = await self._swarm.run_all(
+                            [task],
+                            task_approver_factories={case.id: f}
+                            if f is not None
+                            else None,
+                            task_trace_paths={case.id: tp} if tp is not None else None,
+                            task_output_dirs={case.id: od} if od is not None else None,
+                        )
+                        graded = grade_case(
+                            case,
+                            one_report.results[0],
+                            default_model=self.default_model,
+                            workspace=self.workspace,
+                            custom_grader=self.custom_grader,
+                            trial=trial_num,
+                            traces_root=self.traces_root,
+                        )
+                        tr = graded.trials[0]
+                        if tr.cost_usd is not None:
+                            suite_cost_spent += tr.cost_usd
+                        by_case[case.id].append(tr)
+                    continue
                 swarm_tasks = [self._to_swarm_task(c) for c in runnable_cases]
                 approver_factories: dict[str, ApproverFactory] = {}
                 trace_paths: dict[str, Path] = {}
@@ -1808,6 +1984,15 @@ class EvalRunner:
             if pw not in warnings:
                 warnings.append(pw)
 
+        skipped_budget_cases = sum(1 for r in graded if r.skipped_budget)
+        if self.max_suite_cost_usd is not None and skipped_budget_cases > 0:
+            known_costs = [r.cost_usd for r in graded if r.cost_usd is not None]
+            spent_total = sum(known_costs) if known_costs else 0.0
+            warnings.append(
+                f"Suite cost budget ({format_usd(self.max_suite_cost_usd)}) reached at "
+                f"{format_usd(spent_total)}; {skipped_budget_cases} remaining case(s) not run (budget)."
+            )
+
         return EvalReport(
             suite_name=self.suite_name,
             model_spec=report_model,
@@ -1818,6 +2003,8 @@ class EvalRunner:
                 if self._swarm.traces_dir is not None
                 else None
             ),
+            max_suite_cost_usd=self.max_suite_cost_usd,
+            suite_budget_stopped=skipped_budget_cases > 0,
             warnings=warnings,
             policy_rules=policy_rules,
         )

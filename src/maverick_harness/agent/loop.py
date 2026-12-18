@@ -106,6 +106,8 @@ class CodingAgent:
         self.subagent_decisions: list[Any] = []
         self.pending_provenance: list[ProvenanceRecorded] = []
         self.subagent_repeated_calls: list[Any] = []
+        self.subagent_budget_warnings: list[Any] = []
+        self.budget_tracker: Any = None
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
         if self.policy.provenance_tracker is None:
             self.policy.provenance_tracker = ProvenanceTracker(
