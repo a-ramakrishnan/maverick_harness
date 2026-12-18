@@ -53,6 +53,13 @@ MAX_TOKEN_SCALE = 3.0
 PIN_KEYWORD = "!PIN"
 MAX_PINNED_RULES = 20
 MAX_PIN_LENGTH = 300
+MEL_NOTE_PREFIX = "[Mel note:"
+
+
+def is_mel_note(text: str) -> bool:
+    """Return True if ``text`` is an internal Mel harness note stored in history."""
+    return text.lstrip().startswith(MEL_NOTE_PREFIX)
+
 
 PINNED_HEADER = "[PINNED MEMORY — NEVER COMPACT — READ BEFORE ANY ACTION]"
 SUMMARY_MARKER = "<!-- maverick:summary:v1 -->"
@@ -867,7 +874,10 @@ def extract_pinned_instructions(messages: list[TranscriptMessage]) -> list[str]:
         for part in msg.parts:
             if not isinstance(part, TextItem):
                 continue
-            for directive in extract_pins_from_text(str(part.content)):
+            part_text = str(part.content)
+            if is_mel_note(part_text):
+                continue
+            for directive in extract_pins_from_text(part_text):
                 if directive not in pinned:
                     pinned.append(directive)
     return pinned[-MAX_PINNED_RULES:]

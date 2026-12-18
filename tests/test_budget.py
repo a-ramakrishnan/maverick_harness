@@ -1355,3 +1355,127 @@ def test_eval_case_budget_exceeded_and_suite_max_cost_skips_remaining(
     cli = CliRunner()
     res = cli.invoke(cli_main, ["--max-turn-cost", "0"])
     assert res.exit_code != 0
+
+
+def test_f59_mel_notes_are_not_replayed_as_user_messages(tmp_path: Path) -> None:
+    """[Mel note: ...] parts in history are shown as dim notes, never as user prompts or titles."""
+    from acp import schema as acp_schema
+    from pydantic_ai.messages import (
+        ModelRequest,
+        ModelResponse,
+        TextPart,
+        ToolCallPart,
+        ToolReturnPart,
+        UserPromptPart,
+    )
+
+    from maverick_harness.acp.server import MelAcpAgent
+    from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
+    from maverick_harness.context.compaction import (
+        extract_pinned_instructions,
+        is_mel_note,
+    )
+    from maverick_harness.evals.mine import extract_trace_turns
+    from maverick_harness.store.tui_sessions import (
+        build_ui_events_from_history,
+        derive_title_from_history,
+    )
+
+    assert is_mel_note(BUDGET_WARN_MODEL_NOTE) is True
+    assert is_mel_note("  [Mel note: something]") is True
+    assert is_mel_note("real user prompt") is False
+
+    history = [
+        ModelRequest(parts=[UserPromptPart(content="  " + BUDGET_WARN_MODEL_NOTE)]),
+        ModelRequest(parts=[UserPromptPart(content="Fix the parser bug")]),
+        ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="read_file",
+                    args={"path": "a.py"},
+                    tool_call_id="c1",
+                )
+            ]
+        ),
+        ModelRequest(
+            parts=[
+                ToolReturnPart(
+                    tool_name="read_file", content="x = 1", tool_call_id="c1"
+                ),
+                UserPromptPart(content=BUDGET_WARN_MODEL_NOTE),
+            ]
+        ),
+        ModelResponse(parts=[TextPart(content="Done fixing the parser.")]),
+        # Also test a Mel note right after an unanswered user prompt (no stray _(stopped)_)
+        ModelRequest(parts=[UserPromptPart(content="Second prompt")]),
+        ModelRequest(
+            parts=[UserPromptPart(content="[Mel note: !PIN -> not a user pin]")]
+        ),
+        ModelResponse(parts=[TextPart(content="Second reply")]),
+    ]
+
+    # 1. Title extraction skips Mel notes and picks the real user prompt.
+    assert derive_title_from_history(history) == "Fix the parser bug"
+
+    # 2. Pin extraction ignores Mel notes.
+    assert extract_pinned_instructions(from_pydantic_messages(history)) == []
+
+    # 3. Web UI history builder emits MelNote instead of TurnStarted for Mel notes.
+    ui_events = build_ui_events_from_history(
+        history, agent_name="build", model_spec="anthropic:claude-haiku-5-5"
+    )
+    turn_prompts = [
+        ev["prompt"] for ev in ui_events if ev.get("event_type") == "TurnStarted"
+    ]
+    assert turn_prompts == ["Fix the parser bug", "Second prompt"]
+    mel_notes = [ev["message"] for ev in ui_events if ev.get("event_type") == "MelNote"]
+    assert BUDGET_WARN_MODEL_NOTE in mel_notes
+    assert len(mel_notes) == 3
+
+    # 4. evals mine skips any Mel note prompt defensively.
+    mined_turns, _ = extract_trace_turns(
+        [
+            {
+                "event_type": "TurnStarted",
+                "prompt": BUDGET_WARN_MODEL_NOTE,
+                "agent_name": "build",
+            },
+            {
+                "event_type": "TurnStarted",
+                "prompt": "Real prompt",
+                "agent_name": "build",
+            },
+        ]
+    )
+    assert mined_turns == ["Real prompt"]
+
+    # 5. Zed ACP _replay_history never replays Mel notes as UserMessageChunk or adds stray _(stopped)_.
+    ws = tmp_path / "ws_acp_f59"
+    ws.mkdir()
+    sent_updates: list[Any] = []
+    acp_agent = MelAcpAgent(default_model="ollama:qwen3.5:9b")
+
+    async def _capture_update(_session_id: str, update: Any) -> None:
+        sent_updates.append(update)
+
+    acp_agent._send_update = _capture_update  # type: ignore[method-assign]
+    asyncio.run(acp_agent._replay_history("acp-f59", history))
+
+    user_chunks = [
+        u.content.text
+        for u in sent_updates
+        if isinstance(u, acp_schema.UserMessageChunk)
+        and isinstance(u.content, acp_schema.TextContentBlock)
+    ]
+    assert user_chunks == ["Fix the parser bug", "Second prompt"]
+    agent_chunks = [
+        u.content.text
+        for u in sent_updates
+        if isinstance(u, acp_schema.AgentMessageChunk)
+        and isinstance(u.content, acp_schema.TextContentBlock)
+    ]
+    assert "_(stopped)_" not in agent_chunks
+    notices = [u for u in sent_updates if isinstance(u, acp_schema.SessionUpdateNotice)]
+    assert len(notices) == 3
+    assert all(n.severity == "info" and n.title == "Mel note" for n in notices)
+    assert any(BUDGET_WARN_MODEL_NOTE in n.description for n in notices)

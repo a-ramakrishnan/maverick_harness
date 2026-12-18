@@ -145,6 +145,12 @@ export type TimelineItem =
       dimension: string;
       percent: number;
     }
+  | {
+      kind: "mel_note";
+      id: string;
+      ts: string;
+      message: string;
+    }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
   | {
@@ -198,6 +204,10 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
     const id = String(i);
     switch (ev.event_type) {
       case "TurnStarted":
+        if (ev.prompt.trimStart().startsWith("[Mel note:")) {
+          items.push({ kind: "mel_note", id, ts: ev.ts, message: ev.prompt.trim() });
+          break;
+        }
         if (ev.model_spec) model = ev.model_spec;
         turnStartMs = parseTsMs(ev.ts);
         items.push({ kind: "user", id, ts: ev.ts, prompt: ev.prompt, agent_name: ev.agent_name });
@@ -399,6 +409,14 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           scope: ev.scope,
           dimension: ev.dimension,
           percent: ev.percent,
+        });
+        break;
+      case "MelNote":
+        items.push({
+          kind: "mel_note",
+          id,
+          ts: ev.ts,
+          message: ev.message,
         });
         break;
       case "ModelSwitched":

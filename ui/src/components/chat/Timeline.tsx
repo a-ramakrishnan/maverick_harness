@@ -669,6 +669,12 @@ export function TimelineCard({
           <span>{item.message}</span>
         </Pill>
       );
+    case "mel_note":
+      return (
+        <Pill className="border-border bg-card text-muted-foreground">
+          <span>{item.message}</span>
+        </Pill>
+      );
     case "model_switch":
       return (
         <Pill className="border-border bg-card text-muted-foreground">
