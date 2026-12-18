@@ -4,6 +4,9 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Added
+- Added `--version` / `-V` flag to the `mel` / `maverick-harness` CLI (`click.version_option`).
+
 ## [0.8.0] - 2026-12-18
 
 ### Added

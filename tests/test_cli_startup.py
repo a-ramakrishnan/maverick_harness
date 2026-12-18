@@ -853,3 +853,14 @@ def test_server_provider_settings_endpoints_mask_secrets_and_require_auth(
     assert body["openai"]["masked_key"] == "sk-l...abcd"
     assert "sk-live-secret-abcd" not in json.dumps(body)
     assert os.environ["OPENAI_API_KEY"] == "sk-live-secret-abcd"
+
+
+def test_cli_version_flag_prints_installed_version() -> None:
+    from importlib.metadata import version
+
+    expected = version("maverick-harness")
+    runner = CliRunner()
+    for flag in ("--version", "-V"):
+        res = runner.invoke(main, [flag])
+        assert res.exit_code == 0, res.output
+        assert expected in res.output
