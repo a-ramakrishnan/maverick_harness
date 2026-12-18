@@ -1440,6 +1440,7 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
 
 
 @click.group(invoke_without_command=True)
+@click.version_option(None, "--version", "-V", package_name="maverick-harness")
 @click.pass_context
 @click.option(
     "--agent",
