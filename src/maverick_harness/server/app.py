@@ -615,6 +615,7 @@ def create_app(
         session_id: str, workspace_root: Path
     ) -> ProvenanceTracker:
         return ProvenanceTracker(
+            surface="web",
             session_id=session_id,
             workspace_root=workspace_root,
             store=provenance_store,
@@ -1527,7 +1528,12 @@ def create_app(
         )
         if provenance_store is not None:
             with suppress(Exception):
-                provenance_store.copy_session(terminal_session_id, new_session_id)
+                provenance_store.copy_session(
+                    terminal_session_id,
+                    new_session_id,
+                    src_surface="tui",
+                    dst_surface="web",
+                )
         policy = build_policy(
             mode=restored_mode,
             workspace_root=session_root,
@@ -1708,7 +1714,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail=str(e)) from e
             if provenance_store is not None:
                 with suppress(Exception):
-                    provenance_store.delete_session(terminal_session_id)
+                    provenance_store.delete_session(terminal_session_id, surface="tui")
             return {"deleted": terminal_session_id}
         finally:
             mgr.close()
@@ -1927,7 +1933,7 @@ def create_app(
         store.delete_session(session_id)
         if provenance_store is not None:
             with suppress(Exception):
-                provenance_store.delete_session(session_id)
+                provenance_store.delete_session(session_id, surface="web")
         if trace_sessions:
             delete_session_outputs(
                 session_outputs_dir("web", session_id, base_dir=resolved_outputs_dir),

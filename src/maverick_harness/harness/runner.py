@@ -489,13 +489,12 @@ class HarnessRunner:
                     drained.append(self.agent.pending_provenance.pop(0))
                 return drained
 
-            if (
-                self.agent.policy.provenance_tracker is not None
-                and self.agent.policy.provenance_tracker._on_record is None
-            ):
-                self.agent.policy.provenance_tracker.set_on_record(
-                    self.agent.record_provenance
-                )
+            if self.agent.policy.provenance_tracker is not None:
+                self.agent.policy.provenance_tracker.invalidate_snapshot_cache()
+                if self.agent.policy.provenance_tracker._on_record is None:
+                    self.agent.policy.provenance_tracker.set_on_record(
+                        self.agent.record_provenance
+                    )
 
             if self._last_request_model_spec != self.agent.model_spec:
                 self._last_request_input_tokens = 0
@@ -791,6 +790,66 @@ class HarnessRunner:
                                 for rep in _drain_repeated_calls():
                                     yield rep
                                 if Agent.is_call_tools_node(node):
+                                    # M11: pre-register same-step write_file/edit_file calls BEFORE
+                                    # pydantic-ai dispatches tool calls concurrently, so any same-step
+                                    # run_bash waits for the writes to land and record provenance first.
+                                    prov_tracker = self.agent.policy.provenance_tracker
+                                    if prov_tracker is not None:
+                                        resp_parts = getattr(
+                                            getattr(node, "model_response", None),
+                                            "parts",
+                                            (),
+                                        )
+                                        for resp_part in resp_parts:
+                                            if not isinstance(resp_part, ToolCallPart):
+                                                continue
+                                            if resp_part.tool_name not in {
+                                                "write_file",
+                                                "edit_file",
+                                            }:
+                                                continue
+                                            p_args: Any = None
+                                            try:
+                                                p_args = resp_part.args_as_dict()
+                                            except Exception:  # noqa: BLE001
+                                                p_args = None
+                                            if not isinstance(p_args, dict):
+                                                continue
+                                            p_path = p_args.get("path")
+                                            if (
+                                                not isinstance(p_path, str)
+                                                or not p_path.strip()
+                                            ):
+                                                continue
+                                            if (
+                                                resp_part.tool_name == "write_file"
+                                                and not isinstance(
+                                                    p_args.get("content"), str
+                                                )
+                                            ):
+                                                continue
+                                            if (
+                                                resp_part.tool_name == "edit_file"
+                                                and not (
+                                                    isinstance(
+                                                        p_args.get("old_text"), str
+                                                    )
+                                                    and isinstance(
+                                                        p_args.get("new_text"), str
+                                                    )
+                                                )
+                                            ):
+                                                continue
+                                            prov_tracker.begin_pending_write(
+                                                p_path,
+                                                origin=resp_part.tool_name,
+                                                tool_call_id=str(
+                                                    getattr(
+                                                        resp_part, "tool_call_id", ""
+                                                    )
+                                                    or ""
+                                                ),
+                                            )
                                     async with node.stream(run.ctx) as stream:
                                         async for event in stream:
                                             if isinstance(event, FunctionToolCallEvent):
@@ -976,6 +1035,8 @@ class HarnessRunner:
                                                                 tool_calls=turn_tool_calls,
                                                                 verify_status=self.last_verify_status,
                                                             )
+                                    if prov_tracker is not None:
+                                        prov_tracker.clear_pending_writes()
                                 elif (
                                     self.stream_text
                                     and Agent.is_model_request_node(node)
@@ -1358,6 +1419,8 @@ class HarnessRunner:
                     duration_ms=_elapsed_ms(),
                 )
             finally:
+                if self.agent.policy.provenance_tracker is not None:
+                    self.agent.policy.provenance_tracker.clear_pending_writes()
                 ACTIVE_DECISION_CONTEXT.reset(decision_ctx_token)
                 self.agent._history_processor = None
                 self.live_messages = None

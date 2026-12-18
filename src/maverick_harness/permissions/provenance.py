@@ -10,7 +10,9 @@ and shows which file(s) would run along with a preview of their contents.
 
 from __future__ import annotations
 
+import asyncio
 import codecs
+import fnmatch
 import hashlib
 import logging
 import os
@@ -18,6 +20,7 @@ import re
 import sqlite3
 import stat
 import subprocess
+import threading
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -350,6 +353,7 @@ class ProvenanceRecord:
     display_path: str
     sha256: str
     origin: str
+    surface: str = ""
     tool_call_id: str = ""
     agent_name: str = ""
     size_bytes: int = 0
@@ -446,6 +450,7 @@ def format_provenance_preview_markdown(matches: Sequence[ProvenanceMatch]) -> st
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS provenance_files (
+    surface TEXT NOT NULL DEFAULT '',
     session_id TEXT NOT NULL,
     path TEXT NOT NULL,
     display_path TEXT NOT NULL,
@@ -456,20 +461,21 @@ CREATE TABLE IF NOT EXISTS provenance_files (
     size_bytes INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (session_id, path)
+    PRIMARY KEY (surface, session_id, path)
 );
 
 CREATE TABLE IF NOT EXISTS provenance_approvals (
+    surface TEXT NOT NULL DEFAULT '',
     session_id TEXT NOT NULL,
     path TEXT NOT NULL,
     approved_sha256 TEXT NOT NULL,
     approved_at TEXT NOT NULL,
-    PRIMARY KEY (session_id, path)
+    PRIMARY KEY (surface, session_id, path)
 );
 
-CREATE INDEX IF NOT EXISTS idx_prov_files_session ON provenance_files(session_id);
+CREATE INDEX IF NOT EXISTS idx_prov_files_session ON provenance_files(surface, session_id);
 CREATE INDEX IF NOT EXISTS idx_prov_files_updated ON provenance_files(updated_at);
-CREATE INDEX IF NOT EXISTS idx_prov_appr_session ON provenance_approvals(session_id);
+CREATE INDEX IF NOT EXISTS idx_prov_appr_session ON provenance_approvals(surface, session_id);
 CREATE INDEX IF NOT EXISTS idx_prov_appr_at ON provenance_approvals(approved_at);
 """
 
@@ -499,7 +505,41 @@ class ProvenanceStore:
     def _init_db(self) -> None:
         _ensure_private_file(self.db_path)
         with self._connect() as conn:
-            conn.executescript(_SCHEMA_SQL)
+            # Migrate legacy pre-surface schema if present
+            cols = [
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(provenance_files)").fetchall()
+            ]
+            if cols and "surface" not in cols:
+                conn.executescript(
+                    """
+                    ALTER TABLE provenance_files RENAME TO _legacy_provenance_files;
+                    ALTER TABLE provenance_approvals RENAME TO _legacy_provenance_approvals;
+                    """
+                )
+                conn.executescript(_SCHEMA_SQL)
+                conn.executescript(
+                    """
+                    INSERT OR REPLACE INTO provenance_files (
+                        surface, session_id, path, display_path, sha256, origin,
+                        tool_call_id, agent_name, size_bytes, created_at, updated_at
+                    )
+                    SELECT '', session_id, path, display_path, sha256, origin,
+                           tool_call_id, agent_name, size_bytes, created_at, updated_at
+                    FROM _legacy_provenance_files;
+
+                    INSERT OR REPLACE INTO provenance_approvals (
+                        surface, session_id, path, approved_sha256, approved_at
+                    )
+                    SELECT '', session_id, path, approved_sha256, approved_at
+                    FROM _legacy_provenance_approvals;
+
+                    DROP TABLE _legacy_provenance_files;
+                    DROP TABLE _legacy_provenance_approvals;
+                    """
+                )
+            else:
+                conn.executescript(_SCHEMA_SQL)
         _ensure_private_file(self.db_path)
 
     def record_file(self, record: ProvenanceRecord) -> None:
@@ -509,10 +549,10 @@ class ProvenanceStore:
             conn.execute(
                 """
                 INSERT INTO provenance_files (
-                    session_id, path, display_path, sha256, origin,
+                    surface, session_id, path, display_path, sha256, origin,
                     tool_call_id, agent_name, size_bytes, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id, path) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(surface, session_id, path) DO UPDATE SET
                     display_path = excluded.display_path,
                     sha256 = excluded.sha256,
                     origin = excluded.origin,
@@ -523,6 +563,7 @@ class ProvenanceStore:
                     updated_at = excluded.updated_at
                 """,
                 (
+                    record.surface,
                     record.session_id,
                     record.path,
                     record.display_path,
@@ -537,25 +578,28 @@ class ProvenanceStore:
             )
             # Re-writing the file with the agent invalidates any prior approval.
             conn.execute(
-                "DELETE FROM provenance_approvals WHERE session_id = ? AND path = ?",
-                (record.session_id, record.path),
+                "DELETE FROM provenance_approvals WHERE surface = ? AND session_id = ? AND path = ?",
+                (record.surface, record.session_id, record.path),
             )
         _ensure_private_file(self.db_path)
 
-    def get_records(self, session_id: str) -> dict[str, ProvenanceRecord]:
-        """Load all tracked files for ``session_id`` keyed by canonical path."""
+    def get_records(
+        self, session_id: str, *, surface: str = ""
+    ) -> dict[str, ProvenanceRecord]:
+        """Load all tracked files for ``(surface, session_id)`` keyed by canonical path."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT session_id, path, display_path, sha256, origin,
+                SELECT surface, session_id, path, display_path, sha256, origin,
                        tool_call_id, agent_name, size_bytes, created_at
                 FROM provenance_files
-                WHERE session_id = ?
+                WHERE surface = ? AND session_id = ?
                 """,
-                (session_id,),
+                (surface, session_id),
             ).fetchall()
         return {
             str(r["path"]): ProvenanceRecord(
+                surface=str(r["surface"]),
                 session_id=str(r["session_id"]),
                 path=str(r["path"]),
                 display_path=str(r["display_path"]),
@@ -569,84 +613,112 @@ class ProvenanceStore:
             for r in rows
         }
 
-    def approve_file(self, session_id: str, path: str, sha256: str) -> None:
-        """Record an 'allow until it changes' approval for ``(session_id, path, sha256)``."""
+    def approve_file(
+        self, session_id: str, path: str, sha256: str, *, surface: str = ""
+    ) -> None:
+        """Record an 'allow until it changes' approval for ``(surface, session_id, path, sha256)``."""
         now = _utc_now()
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO provenance_approvals (session_id, path, approved_sha256, approved_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(session_id, path) DO UPDATE SET
+                INSERT INTO provenance_approvals (
+                    surface, session_id, path, approved_sha256, approved_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(surface, session_id, path) DO UPDATE SET
                     approved_sha256 = excluded.approved_sha256,
                     approved_at = excluded.approved_at
                 """,
-                (session_id, path, sha256, now),
+                (surface, session_id, path, sha256, now),
             )
         _ensure_private_file(self.db_path)
 
-    def get_approvals(self, session_id: str) -> dict[str, str]:
-        """Return ``{path: approved_sha256}`` for ``session_id``."""
+    def get_approvals(self, session_id: str, *, surface: str = "") -> dict[str, str]:
+        """Return ``{path: approved_sha256}`` for ``(surface, session_id)``."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT path, approved_sha256 FROM provenance_approvals WHERE session_id = ?",
-                (session_id,),
+                "SELECT path, approved_sha256 FROM provenance_approvals WHERE surface = ? AND session_id = ?",
+                (surface, session_id),
             ).fetchall()
         return {str(r["path"]): str(r["approved_sha256"]) for r in rows}
 
-    def is_approved(self, session_id: str, path: str, sha256: str) -> bool:
-        """Return True if ``path`` is approved for ``session_id`` at the exact ``sha256``."""
+    def is_approved(
+        self, session_id: str, path: str, sha256: str, *, surface: str = ""
+    ) -> bool:
+        """Return True if ``path`` is approved for ``(surface, session_id)`` at ``sha256``."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT approved_sha256 FROM provenance_approvals WHERE session_id = ? AND path = ?",
-                (session_id, path),
+                "SELECT approved_sha256 FROM provenance_approvals WHERE surface = ? AND session_id = ? AND path = ?",
+                (surface, session_id, path),
             ).fetchone()
         return row is not None and str(row["approved_sha256"]) == sha256
 
-    def copy_session(self, src_session_id: str, dst_session_id: str) -> None:
-        """Copy all provenance records and approvals from ``src_session_id`` to ``dst_session_id``."""
-        if not src_session_id or not dst_session_id or src_session_id == dst_session_id:
+    def copy_session(
+        self,
+        src_session_id: str,
+        dst_session_id: str,
+        *,
+        src_surface: str = "",
+        dst_surface: str | None = None,
+    ) -> None:
+        """Copy all provenance records and approvals from source to destination session."""
+        target_surface = src_surface if dst_surface is None else dst_surface
+        if (
+            not src_session_id
+            or not dst_session_id
+            or (src_session_id == dst_session_id and src_surface == target_surface)
+        ):
             return
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO provenance_files (
-                    session_id, path, display_path, sha256, origin,
+                    surface, session_id, path, display_path, sha256, origin,
                     tool_call_id, agent_name, size_bytes, created_at, updated_at
                 )
-                SELECT ?, path, display_path, sha256, origin,
+                SELECT ?, ?, path, display_path, sha256, origin,
                        tool_call_id, agent_name, size_bytes, created_at, updated_at
                 FROM provenance_files
-                WHERE session_id = ?
+                WHERE surface = ? AND session_id = ?
                 """,
-                (dst_session_id, src_session_id),
+                (target_surface, dst_session_id, src_surface, src_session_id),
             )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO provenance_approvals (
-                    session_id, path, approved_sha256, approved_at
+                    surface, session_id, path, approved_sha256, approved_at
                 )
-                SELECT ?, path, approved_sha256, approved_at
+                SELECT ?, ?, path, approved_sha256, approved_at
                 FROM provenance_approvals
-                WHERE session_id = ?
+                WHERE surface = ? AND session_id = ?
                 """,
-                (dst_session_id, src_session_id),
+                (target_surface, dst_session_id, src_surface, src_session_id),
             )
         _ensure_private_file(self.db_path)
 
-    def delete_session(self, session_id: str) -> int:
-        """Remove all provenance rows and approvals for ``session_id``."""
+    def delete_session(self, session_id: str, *, surface: str | None = None) -> int:
+        """Remove provenance rows and approvals for ``session_id`` (scoped to ``surface`` when given)."""
         if not session_id:
             return 0
         with self._connect() as conn:
-            cur1 = conn.execute(
-                "DELETE FROM provenance_files WHERE session_id = ?",
-                (session_id,),
-            )
-            cur2 = conn.execute(
-                "DELETE FROM provenance_approvals WHERE session_id = ?",
-                (session_id,),
-            )
+            if surface is None:
+                cur1 = conn.execute(
+                    "DELETE FROM provenance_files WHERE session_id = ?",
+                    (session_id,),
+                )
+                cur2 = conn.execute(
+                    "DELETE FROM provenance_approvals WHERE session_id = ?",
+                    (session_id,),
+                )
+            else:
+                cur1 = conn.execute(
+                    "DELETE FROM provenance_files WHERE surface = ? AND session_id = ?",
+                    (surface, session_id),
+                )
+                cur2 = conn.execute(
+                    "DELETE FROM provenance_approvals WHERE surface = ? AND session_id = ?",
+                    (surface, session_id),
+                )
         return (cur1.rowcount or 0) + (cur2.rowcount or 0)
 
     def prune_older_than(
@@ -756,16 +828,19 @@ def snapshot_git_workspace(
 
     files: dict[str, tuple[int, int]] = {}
     untracked_dirs: set[str] = set()
+    root_str = str(root)
+    lstat = os.lstat
+    path_join = os.path.join
+    is_reg = stat.S_ISREG
     for status_xy, rel_str in raw_entries:
         if status_xy == " D" or status_xy == "D " or status_xy == "DD":
             continue
         if rel_str.endswith("/"):
             untracked_dirs.add(rel_str.rstrip("/"))
             continue
-        full = root / rel_str
         try:
-            st = full.lstat()
-            if stat.S_ISREG(st.st_mode):
+            st = lstat(path_join(root_str, rel_str))
+            if is_reg(st.st_mode):
                 files[rel_str] = (st.st_mtime_ns, st.st_size)
         except OSError:
             continue
@@ -863,9 +938,13 @@ def _extract_embedded_commands(text: str) -> list[str]:
     return found
 
 
-def _split_top_level_segments(command: str) -> list[str]:
-    """Split a shell command on ``&&``, ``||``, ``;``, ``|``, ``&``, and newlines respecting quotes and ``$()``."""
-    segments: list[str] = []
+def _split_top_level_segments(command: str) -> list[tuple[str, str]]:
+    """Split a shell command on ``&&``, ``||``, ``;``, ``|``, ``&``, and newlines.
+
+    Returns ``[(segment_text, separator_after), ...]`` while respecting quotes,
+    backslashes, parentheses, and ``$(...)``.
+    """
+    segments: list[tuple[str, str]] = []
     buf: list[str] = []
     i = 0
     n = len(command)
@@ -873,6 +952,12 @@ def _split_top_level_segments(command: str) -> list[str]:
     in_double = False
     paren_depth = 0
     in_backtick = False
+
+    def _emit(sep: str) -> None:
+        seg = "".join(buf).strip()
+        if seg:
+            segments.append((seg, sep))
+        buf.clear()
 
     while i < n:
         ch = command[i]
@@ -914,24 +999,15 @@ def _split_top_level_segments(command: str) -> list[str]:
                         i += 1
                     continue
                 if ch in {";", "\n"}:
-                    seg = "".join(buf).strip()
-                    if seg:
-                        segments.append(seg)
-                    buf = []
+                    _emit(ch)
                     i += 1
                     continue
                 if ch == "&" and i + 1 < n and command[i + 1] == "&":
-                    seg = "".join(buf).strip()
-                    if seg:
-                        segments.append(seg)
-                    buf = []
+                    _emit("&&")
                     i += 2
                     continue
                 if ch == "|" and i + 1 < n and command[i + 1] == "|":
-                    seg = "".join(buf).strip()
-                    if seg:
-                        segments.append(seg)
-                    buf = []
+                    _emit("||")
                     i += 2
                     continue
                 if ch == "|":
@@ -940,10 +1016,7 @@ def _split_top_level_segments(command: str) -> list[str]:
                         buf.append(ch)
                         i += 1
                         continue
-                    seg = "".join(buf).strip()
-                    if seg:
-                        segments.append(seg)
-                    buf = []
+                    _emit("|")
                     i += 1
                     continue
                 if ch == "&":
@@ -954,46 +1027,57 @@ def _split_top_level_segments(command: str) -> list[str]:
                         buf.append(ch)
                         i += 1
                         continue
-                    seg = "".join(buf).strip()
-                    if seg:
-                        segments.append(seg)
-                    buf = []
+                    _emit("&")
                     i += 1
                     continue
         buf.append(ch)
         i += 1
 
-    tail = "".join(buf).strip()
-    if tail:
-        segments.append(tail)
+    _emit("")
     return segments
 
 
 def _tokenize_segment(
     segment: str,
-) -> tuple[tuple[_ParsedToken, ...], tuple[tuple[str, str], ...]]:
-    """Tokenize one shell segment into words and output redirections."""
+) -> tuple[
+    tuple[_ParsedToken, ...],
+    tuple[tuple[str, str], ...],
+    tuple[tuple[str, str], ...],
+]:
+    """Tokenize one shell segment into ``(words, output_redirections, input_redirections)``."""
     raw_words: list[_ParsedToken] = []
     i = 0
     n = len(segment)
 
-    def _is_redir_start(pos: int) -> tuple[str, int] | None:
-        # Match optional fd prefix (e.g. `1>`, `2>`, `&>`, `>>`, `>|`, `>`)
+    def _is_redir_start(pos: int) -> tuple[str, str, int] | None:
+        # Returns (direction: 'out'|'in', operator, next_pos)
         if pos >= n:
             return None
         ch = segment[pos]
         if ch in {"1", "2"} and pos + 1 < n and segment[pos + 1] == ">":
             if pos + 2 < n and segment[pos + 2] in {">", "|", "&"}:
-                return segment[pos : pos + 3], pos + 3
-            return segment[pos : pos + 2], pos + 2
+                return "out", segment[pos : pos + 3], pos + 3
+            return "out", segment[pos : pos + 2], pos + 2
         if ch == "&" and pos + 1 < n and segment[pos + 1] == ">":
             if pos + 2 < n and segment[pos + 2] == ">":
-                return segment[pos : pos + 3], pos + 3
-            return segment[pos : pos + 2], pos + 2
+                return "out", segment[pos : pos + 3], pos + 3
+            return "out", segment[pos : pos + 2], pos + 2
         if ch == ">":
             if pos + 1 < n and segment[pos + 1] in {">", "|", "&"}:
-                return segment[pos : pos + 2], pos + 2
-            return ">", pos + 1
+                return "out", segment[pos : pos + 2], pos + 2
+            return "out", ">", pos + 1
+        if ch == "0" and pos + 1 < n and segment[pos + 1] == "<":
+            if pos + 2 < n and segment[pos + 2] in {"<", "&"}:
+                return "in", segment[pos : pos + 3], pos + 3
+            return "in", "0<", pos + 2
+        if ch == "<":
+            if pos + 1 < n and segment[pos + 1] == "<":
+                if pos + 2 < n and segment[pos + 2] == "<":
+                    return "in", "<<<", pos + 3
+                return "in", "<<", pos + 2
+            if pos + 1 < n and segment[pos + 1] in {"&", ">"}:
+                return "in", segment[pos : pos + 2], pos + 2
+            return "in", "<", pos + 1
         return None
 
     def _read_word(pos: int) -> tuple[_ParsedToken, int]:
@@ -1051,13 +1135,16 @@ def _tokenize_segment(
                 continue
             if ch.isspace():
                 break
-            if ch == ">" or (ch == "&" and pos + 1 < n and segment[pos + 1] == ">"):
+            if ch in {">", "<"} or (
+                ch == "&" and pos + 1 < n and segment[pos + 1] == ">"
+            ):
                 break
             out.append(ch)
             pos += 1
         return _ParsedToken("".join(out), quoted=quoted), pos
 
-    redirs: list[tuple[str, str]] = []
+    out_redirs: list[tuple[str, str]] = []
+    in_redirs: list[tuple[str, str]] = []
     while i < n:
         while i < n and segment[i].isspace():
             i += 1
@@ -1065,20 +1152,24 @@ def _tokenize_segment(
             break
         redir = _is_redir_start(i)
         if redir is not None:
-            op, next_i = redir
+            direction, op, next_i = redir
             i = next_i
             while i < n and segment[i].isspace():
                 i += 1
             if i < n:
                 target_tok, i = _read_word(i)
-                if not op.endswith("&") and target_tok.text:
-                    redirs.append((op, target_tok.text))
+                if direction == "out":
+                    if not op.endswith("&") and target_tok.text:
+                        out_redirs.append((op, target_tok.text))
+                else:
+                    if op in {"<", "0<", "<>"} and target_tok.text:
+                        in_redirs.append((op, target_tok.text))
             continue
         tok, i = _read_word(i)
         if tok.text or tok.quoted:
             raw_words.append(tok)
 
-    return tuple(raw_words), tuple(redirs)
+    return tuple(raw_words), tuple(out_redirs), tuple(in_redirs)
 
 
 def _strip_subshell_parens(seg: str) -> tuple[str, bool]:
@@ -1294,14 +1385,14 @@ def extract_bash_output_paths(
 
     def _walk_command(cmd_text: str, start_dir: Path) -> Path:
         cwd = start_dir
-        for raw_seg in _split_top_level_segments(cmd_text):
+        for raw_seg, _sep in _split_top_level_segments(cmd_text):
             inner, is_sub = _strip_subshell_parens(raw_seg)
             if is_sub:
                 _walk_command(inner, cwd)
                 continue
             for embedded in _extract_embedded_commands(raw_seg):
                 _walk_command(embedded, cwd)
-            toks_parsed, redirs = _tokenize_segment(raw_seg)
+            toks_parsed, redirs, _in_redirs = _tokenize_segment(raw_seg)
             for _op, target in redirs:
                 _add_file(_resolve_shell_path(target, cwd), "bash_redirect")
             words = _strip_leading_wrappers([t.text for t in toks_parsed])
@@ -1312,7 +1403,7 @@ def extract_bash_output_paths(
                 cwd = next_cwd
                 continue
 
-            prog = Path(words[0]).name.lower()
+            prog = "." if words[0] == "." else Path(words[0]).name.lower()
             rest = words[1:]
 
             if prog == "tee":
@@ -1631,13 +1722,297 @@ def detect_executed_candidates(
             seen.add(path)
             candidates.append((path, via_tool))
 
-    def _analyze_words(words: list[str], cwd: Path) -> None:
+    def _is_interpreter_prog(prog_name: str) -> bool:
+        return bool(
+            _PYTHON_PROG_RE.match(prog_name)
+            or prog_name in _SHELL_PROGS
+            or prog_name
+            in {"node", "nodejs", "bun", "deno", "ruby", "perl", "php", "source", "."}
+        )
+
+    def _match_tracked_in_roots(
+        roots: Sequence[Path], *, name_patterns: Sequence[str] = ()
+    ) -> list[Path]:
+        if not tracked_paths:
+            return []
+        matched: list[Path] = []
+        for raw_p in tracked_paths:
+            p = Path(raw_p)
+            if name_patterns and not any(
+                fnmatch.fnmatch(p.name, pat)
+                or fnmatch.fnmatch(p.name.lower(), pat.lower())
+                for pat in name_patterns
+            ):
+                continue
+            for root_dir in roots:
+                try:
+                    if p == root_dir or p.is_relative_to(root_dir):
+                        matched.append(p)
+                        break
+                except ValueError:
+                    continue
+        return matched
+
+    def _extract_pipe_producer_info(
+        words: list[str],
+        cwd: Path,
+        in_redirs: Sequence[tuple[str, str]],
+        upstream_files: Sequence[Path],
+    ) -> tuple[list[Path], list[Path], list[str], bool]:
+        """Extract ``(emitted_files, find_roots, find_name_patterns, is_path_emitter)`` for ``|``."""
+        stripped = _strip_leading_wrappers(words)
+        in_paths = [
+            p
+            for _, tgt in in_redirs
+            if (p := _resolve_shell_path(tgt, cwd)) is not None
+        ]
+        if not stripped:
+            return list(in_paths), [], [], False
+        prog = "." if stripped[0] == "." else Path(stripped[0]).name.lower()
+        rest = stripped[1:]
+
+        # Reader / filter commands whose stdout contains file contents
+        if prog in {"cat", "head", "tail", "tac", "nl", "tee", "bat"}:
+            val_flags = (
+                {"-n", "-c", "--lines", "--bytes"}
+                if prog in {"head", "tail"}
+                else set()
+            )
+            out_files: list[Path] = list(in_paths)
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok == "--":
+                    for rem in rest[i + 1 :]:
+                        if (p := _resolve_shell_path(rem, cwd)) is not None:
+                            out_files.append(p)
+                    break
+                if tok in val_flags:
+                    i += 2
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+                if (p := _resolve_shell_path(tok, cwd)) is not None:
+                    out_files.append(p)
+                i += 1
+            if not out_files and upstream_files:
+                out_files = list(upstream_files)
+            return out_files, [], [], False
+
+        if prog in {
+            "sed",
+            "tr",
+            "cut",
+            "sort",
+            "uniq",
+            "awk",
+            "grep",
+            "egrep",
+            "fgrep",
+        }:
+            # Pass-through filters propagate upstream piped files (e.g. `cat a.sh | tr -d '\r' | sh`)
+            return list(upstream_files) or list(in_paths), [], [], False
+
+        # Path emitters feeding `xargs` (e.g. `echo x.py | xargs python`, `find . -name '*.py' | xargs python`)
+        if prog in {"echo", "printf"}:
+            cand_paths: list[Path] = []
+            start_idx = 1 if prog == "printf" else 0
+            for tok in rest[start_idx:]:
+                if tok.startswith("-"):
+                    continue
+                for part in tok.split():
+                    if (p := _resolve_shell_path(part, cwd)) is not None:
+                        cand_paths.append(p)
+            return cand_paths, [], [], True
+
+        if prog == "find":
+            roots: list[Path] = []
+            patterns: list[str] = []
+            i = 0
+            while i < len(rest) and not rest[i].startswith(("-", "(", "!")):
+                if (p := _resolve_shell_path(rest[i], cwd)) is not None:
+                    roots.append(p)
+                i += 1
+            if not roots:
+                roots = [cwd]
+            while i < len(rest):
+                if rest[i] in {"-name", "-iname"} and i + 1 < len(rest):
+                    patterns.append(rest[i + 1])
+                    i += 2
+                    continue
+                i += 1
+            return [], roots, patterns, True
+
+        if prog == "ls":
+            roots = []
+            for tok in rest:
+                if tok.startswith("-"):
+                    continue
+                if (p := _resolve_shell_path(tok, cwd)) is not None:
+                    roots.append(p)
+            if not roots:
+                roots = [cwd]
+            return [], roots, [], True
+
+        return list(in_paths), [], [], False
+
+    def _analyze_words(
+        words: list[str],
+        cwd: Path,
+        *,
+        in_redirs: Sequence[tuple[str, str]] = (),
+        piped_files: Sequence[Path] = (),
+        piped_find_roots: Sequence[Path] = (),
+        piped_find_patterns: Sequence[str] = (),
+        piped_is_path_emitter: bool = False,
+    ) -> None:
         words = _strip_leading_wrappers(words)
         if not words:
             return
         cmd_raw = words[0]
         rest = words[1:]
-        prog = Path(cmd_raw).name.lower()
+        prog = "." if cmd_raw == "." else Path(cmd_raw).name.lower()
+
+        stdin_paths: list[Path] = [
+            p
+            for _, tgt in in_redirs
+            if (p := _resolve_shell_path(tgt, cwd)) is not None
+        ]
+        if piped_files and not piped_is_path_emitter:
+            stdin_paths.extend(piped_files)
+
+        # 0. Meta-executors: `eval`, `watch`, `find -exec`, `xargs` (F56)
+        if prog == "eval":
+            if rest:
+                _walk_command(" ".join(rest), cwd)
+            return
+
+        if prog == "watch":
+            watch_val_flags = {"-n", "--interval"}
+            i = 0
+            while i < len(rest) and rest[i].startswith("-"):
+                flag = rest[i]
+                if flag == "--":
+                    i += 1
+                    break
+                if flag in watch_val_flags:
+                    i += 2
+                    continue
+                i += 1
+            rem = rest[i:]
+            if len(rem) == 1:
+                _walk_command(rem[0], cwd)
+            elif rem:
+                _analyze_words(rem, cwd)
+                _walk_command(" ".join(rem), cwd)
+            return
+
+        if prog == "find":
+            roots: list[Path] = []
+            patterns: list[str] = []
+            i = 0
+            while i < len(rest) and not rest[i].startswith(("-", "(", "!")):
+                if (p := _resolve_shell_path(rest[i], cwd)) is not None:
+                    roots.append(p)
+                i += 1
+            if not roots:
+                roots = [cwd]
+            j = i
+            while j < len(rest):
+                if rest[j] in {"-name", "-iname"} and j + 1 < len(rest):
+                    patterns.append(rest[j + 1])
+                    j += 2
+                    continue
+                if rest[j] in {"-exec", "-execdir"}:
+                    j += 1
+                    exec_words: list[str] = []
+                    while j < len(rest) and rest[j] not in {";", "+"}:
+                        exec_words.append(rest[j])
+                        j += 1
+                    if exec_words:
+                        _analyze_words(exec_words, cwd)
+                        has_placeholder = any("{}" in w for w in exec_words)
+                        exec_stripped = _strip_leading_wrappers(exec_words)
+                        exec_prog = (
+                            ""
+                            if not exec_stripped
+                            else (
+                                "."
+                                if exec_stripped[0] == "."
+                                else Path(exec_stripped[0]).name.lower()
+                            )
+                        )
+                        if has_placeholder and (
+                            "{}" in exec_stripped[0]
+                            or _is_interpreter_prog(exec_prog)
+                            or exec_prog == "uv"
+                        ):
+                            for mp in _match_tracked_in_roots(
+                                roots, name_patterns=patterns
+                            ):
+                                _add(mp, "find")
+                    j += 1
+                    continue
+                j += 1
+            return
+
+        if prog == "xargs":
+            xargs_val_flags = {
+                "-I",
+                "-J",
+                "-L",
+                "-l",
+                "-n",
+                "-P",
+                "-s",
+                "-d",
+                "-E",
+                "-e",
+                "-a",
+                "--arg-file",
+                "--delimiter",
+                "--eof",
+                "--max-args",
+                "--max-lines",
+                "--max-procs",
+                "--max-chars",
+                "--replace",
+            }
+            i = 0
+            while i < len(rest) and rest[i].startswith("-"):
+                flag = rest[i]
+                if flag == "--":
+                    i += 1
+                    break
+                if flag in xargs_val_flags:
+                    i += 2
+                    continue
+                i += 1
+            xargs_words = rest[i:]
+            if not xargs_words:
+                return
+            _analyze_words(xargs_words, cwd)
+            x_stripped = _strip_leading_wrappers(xargs_words)
+            if not x_stripped:
+                return
+            x_prog = "." if x_stripped[0] == "." else Path(x_stripped[0]).name.lower()
+            if _is_interpreter_prog(x_prog) or x_prog == "uv":
+                if piped_files:
+                    for p in piped_files:
+                        _add(p, "xargs")
+                elif piped_find_roots:
+                    for mp in _match_tracked_in_roots(
+                        piped_find_roots, name_patterns=piped_find_patterns
+                    ):
+                        _add(mp, "xargs")
+                elif stdin_paths:
+                    for p in stdin_paths:
+                        _add(p, "xargs")
+                else:
+                    for mp in _match_tracked_in_roots([cwd]):
+                        _add(mp, "xargs")
+            return
 
         # 1. Direct path execution: `./x`, `path/x`, `/tmp/x.sh`, `~/x.sh`
         if "/" in cmd_raw or cmd_raw.startswith("~"):
@@ -1701,7 +2076,15 @@ def detect_executed_candidates(
                     ):
                         _add(target_path, "")
                     else:
-                        _analyze_words(rest[idx:], eff_dir)
+                        _analyze_words(
+                            rest[idx:],
+                            eff_dir,
+                            in_redirs=in_redirs,
+                            piped_files=piped_files,
+                            piped_find_roots=piped_find_roots,
+                            piped_find_patterns=piped_find_patterns,
+                            piped_is_path_emitter=piped_is_path_emitter,
+                        )
                 return
             if idx < len(rest) and rest[idx] == "pip":
                 _analyze_words(["pip", *rest[idx + 1 :]], eff_dir)
@@ -1714,6 +2097,8 @@ def detect_executed_candidates(
             while i < len(rest):
                 tok = rest[i]
                 if tok == "-":
+                    for sp in stdin_paths:
+                        _add(sp, "")
                     return
                 if tok == "-c" or tok.startswith("-c"):
                     return
@@ -1745,6 +2130,9 @@ def detect_executed_candidates(
                     continue
                 _add(_resolve_shell_path(tok, cwd), "")
                 return
+            # No script arg: python reads code from stdin (`python < x.py` or `cat x.py | python`)
+            for sp in stdin_paths:
+                _add(sp, "")
             return
 
         # 4. Node (`node`, `nodejs`)
@@ -1769,6 +2157,8 @@ def detect_executed_candidates(
                 for suffix in ("", ".js", ".mjs", ".cjs"):
                     _add(_resolve_shell_path(f"{tok}{suffix}", cwd), "")
                 return
+            for sp in stdin_paths:
+                _add(sp, "")
             return
 
         # 5. Bun (`bun run <script>`, `bun <script>`)
@@ -1782,6 +2172,8 @@ def detect_executed_candidates(
                     continue
                 i += 1
             if i >= len(rest):
+                for sp in stdin_paths:
+                    _add(sp, "")
                 return
             sub = rest[i]
             if sub == "run" and i + 1 < len(rest):
@@ -1813,7 +2205,11 @@ def detect_executed_candidates(
                     continue
                 i += 1
             if i < len(rest):
-                _add(_resolve_shell_path(rest[i], cwd), "")
+                if rest[i] == "-":
+                    for sp in stdin_paths:
+                        _add(sp, "")
+                else:
+                    _add(_resolve_shell_path(rest[i], cwd), "")
             return
 
         # 7. Ruby
@@ -1831,6 +2227,8 @@ def detect_executed_candidates(
                     continue
                 _add(_resolve_shell_path(tok, cwd), "")
                 return
+            for sp in stdin_paths:
+                _add(sp, "")
             return
 
         # 8. Perl
@@ -1848,6 +2246,8 @@ def detect_executed_candidates(
                     continue
                 _add(_resolve_shell_path(tok, cwd), "")
                 return
+            for sp in stdin_paths:
+                _add(sp, "")
             return
 
         # 9. PHP
@@ -1868,6 +2268,8 @@ def detect_executed_candidates(
                     continue
                 _add(_resolve_shell_path(tok, cwd), "")
                 return
+            for sp in stdin_paths:
+                _add(sp, "")
             return
 
         # 10. Shells (`bash`, `sh`, `zsh`, ...)
@@ -1876,6 +2278,8 @@ def detect_executed_candidates(
             while i < len(rest):
                 tok = rest[i]
                 if tok == "-s":
+                    for sp in stdin_paths:
+                        _add(sp, "")
                     return
                 if tok == "-c":
                     if i + 1 < len(rest):
@@ -1893,6 +2297,9 @@ def detect_executed_candidates(
                     continue
                 _add(_resolve_shell_path(tok, cwd), "")
                 return
+            # No script arg: shell reads commands from stdin (`bash < a.sh` or `cat a.sh | sh`)
+            for sp in stdin_paths:
+                _add(sp, "")
             return
 
         # 11. `source` / `.`
@@ -2146,11 +2553,20 @@ def detect_executed_candidates(
         nonlocal total_segments, had_embedded
         cwd = start_dir
         segs = _split_top_level_segments(cmd_text)
-        for raw_seg in segs:
+        piped_files: list[Path] = []
+        piped_find_roots: list[Path] = []
+        piped_find_patterns: list[str] = []
+        piped_is_path_emitter = False
+
+        for raw_seg, sep_after in segs:
             inner, is_sub = _strip_subshell_parens(raw_seg)
             if is_sub:
                 had_embedded = True
                 _walk_command(inner, cwd)
+                piped_files = []
+                piped_find_roots = []
+                piped_find_patterns = []
+                piped_is_path_emitter = False
                 continue
             total_segments += 1
             embedded_list = _extract_embedded_commands(raw_seg)
@@ -2158,16 +2574,44 @@ def detect_executed_candidates(
                 had_embedded = True
                 for embedded in embedded_list:
                     _walk_command(embedded, cwd)
-            toks_parsed, _redirs = _tokenize_segment(raw_seg)
+            toks_parsed, _out_redirs, in_redirs = _tokenize_segment(raw_seg)
             words = [t.text for t in toks_parsed]
             if not words:
+                piped_files = []
+                piped_find_roots = []
+                piped_find_patterns = []
+                piped_is_path_emitter = False
                 continue
             stripped = _strip_leading_wrappers(words)
             next_cwd = _update_cwd_if_cd(stripped, cwd)
             if next_cwd is not None:
                 cwd = next_cwd
+                piped_files = []
+                piped_find_roots = []
+                piped_find_patterns = []
+                piped_is_path_emitter = False
                 continue
-            _analyze_words(words, cwd)
+            _analyze_words(
+                words,
+                cwd,
+                in_redirs=in_redirs,
+                piped_files=piped_files,
+                piped_find_roots=piped_find_roots,
+                piped_find_patterns=piped_find_patterns,
+                piped_is_path_emitter=piped_is_path_emitter,
+            )
+            if sep_after == "|":
+                (
+                    piped_files,
+                    piped_find_roots,
+                    piped_find_patterns,
+                    piped_is_path_emitter,
+                ) = _extract_pipe_producer_info(words, cwd, in_redirs, piped_files)
+            else:
+                piped_files = []
+                piped_find_roots = []
+                piped_find_patterns = []
+                piped_is_path_emitter = False
         return cwd
 
     _walk_command(command, base_dir)
@@ -2184,6 +2628,16 @@ ProvenanceRecordCallback = Callable[[ProvenanceRecord], None]
 ProvenanceWarningCallback = Callable[[str], None]
 
 
+@dataclass
+class _PendingWriteEntry:
+    path: str
+    origin: str
+    tool_call_id: str
+    thread_event: threading.Event
+    async_event: asyncio.Event | None
+    loop: asyncio.AbstractEventLoop | None
+
+
 class ProvenanceTracker:
     """Tracks agent-written/downloaded files for a session and checks ``run_bash`` commands."""
 
@@ -2192,11 +2646,13 @@ class ProvenanceTracker:
         *,
         session_id: str,
         workspace_root: Path,
+        surface: str = "",
         store: ProvenanceStore | None = None,
         on_record: ProvenanceRecordCallback | None = None,
         on_warning: ProvenanceWarningCallback | None = None,
         max_git_files: int = PROVENANCE_MAX_GIT_FILES,
     ) -> None:
+        self.surface: str = surface
         self.session_id: str = session_id
         self.workspace_root: Path = workspace_root.resolve()
         self.store: ProvenanceStore | None = store
@@ -2204,6 +2660,9 @@ class ProvenanceTracker:
         self._on_warning: ProvenanceWarningCallback | None = on_warning
         self.max_git_files: int = max_git_files
         self._snapshot_warned: bool = False
+        self._last_git_snapshot: GitSnapshot | None = None
+        self._pending_lock = threading.Lock()
+        self._pending_writes: list[_PendingWriteEntry] = []
         self.warnings: list[str] = []
         self._records: dict[str, ProvenanceRecord] = {}
         self._approvals: dict[str, str] = {}
@@ -2215,11 +2674,18 @@ class ProvenanceTracker:
             self._approvals = {}
             return
         try:
-            self._records = self.store.get_records(self.session_id)
-            self._approvals = self.store.get_approvals(self.session_id)
+            self._records = self.store.get_records(
+                self.session_id, surface=self.surface
+            )
+            self._approvals = self.store.get_approvals(
+                self.session_id, surface=self.surface
+            )
         except sqlite3.Error as exc:
             logger.warning(
-                "Failed to load provenance for '%s': %s", self.session_id, exc
+                "Failed to load provenance for '%s:%s': %s",
+                self.surface,
+                self.session_id,
+                exc,
             )
             self._records = {}
             self._approvals = {}
@@ -2228,14 +2694,114 @@ class ProvenanceTracker:
         self,
         session_id: str,
         *,
+        surface: str | None = None,
         workspace_root: Path | None = None,
     ) -> None:
         """Switch the tracker to another session id (e.g. TUI ``/resume`` or ``/clear``)."""
+        if surface is not None:
+            self.surface = surface
         self.session_id = session_id
         if workspace_root is not None:
             self.workspace_root = workspace_root.resolve()
         self._snapshot_warned = False
+        self._last_git_snapshot = None
         self._reload_from_store()
+
+    def invalidate_snapshot_cache(self) -> None:
+        """Clear the cached git snapshot (called at the start of each new user turn)."""
+        self._last_git_snapshot = None
+
+    def _resolve_pending_path(self, raw_path: Path | str | None) -> str:
+        if raw_path is None or not str(raw_path).strip():
+            return ""
+        try:
+            p = Path(raw_path).expanduser()
+            resolved = (
+                p.resolve() if p.is_absolute() else (self.workspace_root / p).resolve()
+            )
+            return str(resolved)
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _signal_pending_entry(entry: _PendingWriteEntry) -> None:
+        entry.thread_event.set()
+        if entry.async_event is not None and entry.loop is not None:
+            try:
+                entry.loop.call_soon_threadsafe(entry.async_event.set)
+            except RuntimeError:
+                pass
+
+    def begin_pending_write(
+        self,
+        raw_path: Path | str | None,
+        *,
+        origin: str,
+        tool_call_id: str = "",
+    ) -> _PendingWriteEntry:
+        """Register an in-flight write/edit so same-step ``run_bash`` calls wait for it."""
+        resolved_str = self._resolve_pending_path(raw_path)
+        with self._pending_lock:
+            if tool_call_id:
+                for existing in self._pending_writes:
+                    if existing.tool_call_id == tool_call_id:
+                        return existing
+            loop: asyncio.AbstractEventLoop | None = None
+            async_ev: asyncio.Event | None = None
+            try:
+                loop = asyncio.get_running_loop()
+                async_ev = asyncio.Event()
+            except RuntimeError:
+                loop = None
+                async_ev = None
+            entry = _PendingWriteEntry(
+                path=resolved_str,
+                origin=origin,
+                tool_call_id=tool_call_id,
+                thread_event=threading.Event(),
+                async_event=async_ev,
+                loop=loop,
+            )
+            self._pending_writes.append(entry)
+            return entry
+
+    def end_pending_write(self, entry: _PendingWriteEntry) -> None:
+        """Mark an in-flight write/edit complete and wake any waiting ``run_bash`` calls."""
+        with self._pending_lock:
+            if entry in self._pending_writes:
+                self._pending_writes.remove(entry)
+        self._signal_pending_entry(entry)
+
+    def clear_pending_writes(self) -> None:
+        """Release all remaining pending write entries at the end of a tool-call step."""
+        with self._pending_lock:
+            entries = list(self._pending_writes)
+            self._pending_writes.clear()
+        for entry in entries:
+            self._signal_pending_entry(entry)
+
+    def wait_for_pending_writes_sync(self) -> None:
+        """Block a worker-thread ``run_bash`` until same-step ``write_file``/``edit_file`` calls finish."""
+        while True:
+            with self._pending_lock:
+                events = [e.thread_event for e in self._pending_writes]
+            if not events:
+                return
+            for ev in events:
+                ev.wait()
+
+    async def wait_for_pending_writes(self) -> None:
+        """Await any in-flight same-step ``write_file``/``edit_file`` calls before checking ``run_bash``."""
+        while True:
+            with self._pending_lock:
+                entries = list(self._pending_writes)
+            if not entries:
+                return
+            for entry in entries:
+                if entry.async_event is not None:
+                    await entry.async_event.wait()
+                else:
+                    await asyncio.to_thread(entry.thread_event.wait)
 
     def set_on_record(self, callback: ProvenanceRecordCallback | None) -> None:
         """Attach or update the trace callback invoked whenever a file is recorded."""
@@ -2250,6 +2816,20 @@ class ProvenanceTracker:
     def approvals(self) -> dict[str, str]:
         """Shallow copy of hash-scoped approvals keyed by canonical path."""
         return dict(self._approvals)
+
+    def _update_cached_snapshot_for_path(self, resolved: Path) -> None:
+        """Keep ``_last_git_snapshot`` synchronized after a single write/edit (~1 lstat)."""
+        if self._last_git_snapshot is None:
+            return
+        try:
+            if not resolved.is_relative_to(self.workspace_root):
+                return
+            rel = resolved.relative_to(self.workspace_root).as_posix()
+            st = resolved.lstat()
+            if stat.S_ISREG(st.st_mode):
+                self._last_git_snapshot.files[rel] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
 
     def record_path(
         self,
@@ -2273,6 +2853,7 @@ class ProvenanceTracker:
         digest, size_bytes = hashed
         display, _in_ws, _rel = _display_path_for(resolved, self.workspace_root)
         record = ProvenanceRecord(
+            surface=self.surface,
             session_id=self.session_id,
             path=str(resolved),
             display_path=display,
@@ -2285,6 +2866,7 @@ class ProvenanceTracker:
         )
         self._records[record.path] = record
         self._approvals.pop(record.path, None)
+        self._update_cached_snapshot_for_path(resolved)
         if self.store is not None:
             try:
                 self.store.record_file(record)
@@ -2329,8 +2911,7 @@ class ProvenanceTracker:
             pass
         return recorded
 
-    def snapshot_for_bash(self) -> GitSnapshot | None:
-        """Capture a pre-command git snapshot (no-op outside git repos)."""
+    def _capture_git_snapshot(self) -> GitSnapshot | None:
         snap, warning = snapshot_git_workspace(
             self.workspace_root, max_files=self.max_git_files
         )
@@ -2343,6 +2924,14 @@ class ProvenanceTracker:
                     self._on_warning(warning)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Provenance on_warning callback failed: %s", exc)
+        return snap
+
+    def snapshot_for_bash(self) -> GitSnapshot | None:
+        """Return the pre-command git snapshot, reusing the previous post-command snapshot when cached."""
+        if self._last_git_snapshot is not None:
+            return self._last_git_snapshot
+        snap = self._capture_git_snapshot()
+        self._last_git_snapshot = snap
         return snap
 
     def record_bash_effects(
@@ -2385,9 +2974,10 @@ class ProvenanceTracker:
                         recorded_paths.add(rec.path)
                         recorded.append(rec)
 
-        # 2. Git snapshot diff (git repos only)
+        # 2. Git snapshot diff (git repos only); cache post_snapshot for the next run_bash call
         if pre_snapshot is not None:
-            post_snapshot = self.snapshot_for_bash()
+            post_snapshot = self._capture_git_snapshot()
+            self._last_git_snapshot = post_snapshot
             if post_snapshot is not None:
                 for rel, stat_pair in post_snapshot.files.items():
                     if pre_snapshot.files.get(rel) != stat_pair:
@@ -2418,7 +3008,10 @@ class ProvenanceTracker:
             if self.store is not None:
                 try:
                     self.store.approve_file(
-                        self.session_id, m.record.path, m.current_sha256
+                        self.session_id,
+                        m.record.path,
+                        m.current_sha256,
+                        surface=self.surface,
                     )
                 except sqlite3.Error as exc:
                     logger.warning("Failed to persist provenance approval: %s", exc)
@@ -2436,14 +3029,18 @@ class ProvenanceTracker:
         Files whose contents changed since the agent wrote them count as user-edited
         and are neither flagged nor blocked.
         """
-        if not self._records:
+        pending_by_path: dict[str, _PendingWriteEntry] = {
+            e.path: e for e in self._pending_writes if e.path
+        }
+        if not self._records and not pending_by_path:
             return [], [], False
 
+        all_tracked_keys = set(self._records.keys()) | set(pending_by_path.keys())
         candidates, is_single_simple = detect_executed_candidates(
             command,
             workspace_root=self.workspace_root,
             workdir=workdir,
-            tracked_paths=self._records.keys(),
+            tracked_paths=all_tracked_keys,
         )
         if not candidates:
             return [], [], is_single_simple
@@ -2452,9 +3049,44 @@ class ProvenanceTracker:
         approved_names: list[str] = []
         for cand_path, via_tool in candidates:
             key = str(cand_path)
+            pending = pending_by_path.get(key)
             record = self._records.get(key)
-            if record is None:
+            if record is None and pending is None:
                 continue
+            if pending is not None and record is None:
+                display, in_ws, rel_path = _display_path_for(
+                    cand_path, self.workspace_root
+                )
+                now_iso = (now or datetime.now(UTC)).isoformat()
+                pend_rec = ProvenanceRecord(
+                    surface=self.surface,
+                    session_id=self.session_id,
+                    path=key,
+                    display_path=display,
+                    sha256="",
+                    origin=pending.origin,
+                    created_at=now_iso,
+                )
+                note = format_provenance_note(
+                    display, pending.origin, now_iso, via_tool=via_tool, now=now
+                )
+                unreviewed.append(
+                    ProvenanceMatch(
+                        record=pend_rec,
+                        current_sha256="",
+                        size_bytes=0,
+                        is_binary=False,
+                        preview_lines=(),
+                        total_lines=0,
+                        truncated=False,
+                        reason_note=note,
+                        in_workspace=in_ws,
+                        rel_path=rel_path,
+                        via_tool=via_tool,
+                    )
+                )
+                continue
+            assert record is not None
             hashed = hash_file_sha256(cand_path)
             if hashed is None:
                 continue

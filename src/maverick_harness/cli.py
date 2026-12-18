@@ -2231,6 +2231,7 @@ def main(
             prov_store = ProvenanceStore()
             prov_store.prune_older_than()
             prov_tracker = ProvenanceTracker(
+                surface="tui",
                 session_id=resumed_session.session_id,
                 workspace_root=cwd_resolved,
                 store=prov_store,
@@ -2894,7 +2895,7 @@ def sessions_delete_cmd(session_ref: str) -> None:
         delete_session_outputs(session_outputs_dir("tui", target.session_id))
         if default_provenance_db_path().exists():
             with suppress(Exception):
-                ProvenanceStore().delete_session(target.session_id)
+                ProvenanceStore().delete_session(target.session_id, surface="tui")
         click.echo(f"Deleted terminal session: {target.session_id}")
     finally:
         mgr.close()

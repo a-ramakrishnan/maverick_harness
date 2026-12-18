@@ -757,6 +757,7 @@ class MelAcpAgent:
         sandbox = self._make_sandbox(workspace_root)
         # Always enforce auto_approve=False in ACP mode so the client's permission mode decides.
         tracker = ProvenanceTracker(
+            surface="zed",
             session_id=session_id,
             workspace_root=workspace_root,
             store=self._provenance_store,
@@ -979,6 +980,18 @@ class MelAcpAgent:
             else self._agent_name
         )
         resume_trace_path = "" if from_terminal else stored.trace_path
+        if from_terminal and self._provenance_store is not None:
+            try:
+                self._provenance_store.copy_session(
+                    session_id,
+                    session_id,
+                    src_surface="tui",
+                    dst_surface="zed",
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.debug(
+                    "Failed to copy terminal provenance for %s: %s", session_id, e
+                )
         try:
             sess = await self._open_session(
                 session_id,
@@ -1253,7 +1266,7 @@ class MelAcpAgent:
         if self._provenance_store is not None:
             try:
                 await asyncio.to_thread(
-                    self._provenance_store.delete_session, session_id
+                    self._provenance_store.delete_session, session_id, surface="zed"
                 )
             except Exception as e:  # noqa: BLE001
                 logger.debug("Failed to delete provenance for %s: %s", session_id, e)

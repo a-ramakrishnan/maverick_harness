@@ -316,6 +316,7 @@ async def run_tui(
     except Exception:  # noqa: BLE001
         prov_store = None
     runner.agent.policy.provenance_tracker = ProvenanceTracker(
+        surface="tui",
         session_id=active_session_id,
         workspace_root=runner.agent.workspace_root,
         store=prov_store,

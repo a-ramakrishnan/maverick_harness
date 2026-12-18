@@ -248,6 +248,7 @@ class SwarmRunner:
             else self.workspace_root
         )
         tracker = ProvenanceTracker(
+            surface="eval",
             session_id=f"swarm-{task.id}",
             workspace_root=effective_root,
             store=None,

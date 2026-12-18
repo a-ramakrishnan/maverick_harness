@@ -360,6 +360,21 @@ def test_subagent_writes_count_in_parent_provenance(tmp_path: Path) -> None:
         ("noxfile.py", "nox"),
         ("tox.ini", "tox"),
         ("Taskfile.yml", "task build"),
+        ("run.sh", ". ./run.sh"),
+        ("a.sh", "bash < a.sh"),
+        ("a.sh", "sh < a.sh"),
+        ("x.py", "python < x.py"),
+        ("x.py", "python3 < x.py"),
+        ("x.py", "< x.py python3"),
+        ("x.py", "cat x.py | python"),
+        ("a.sh", "cat a.sh | sh"),
+        ("a.sh", "cat a.sh | tr -d '\\r' | bash"),
+        ("run.sh", "eval ./run.sh"),
+        ("x.py", 'eval "python x.py"'),
+        ("x.py", "watch python x.py"),
+        ("x.py", "find . -exec python {} ;"),
+        ("x.py", "echo x.py | xargs python"),
+        ("x.py", "find . -name '*.py' | xargs python"),
     ],
 )
 def test_detection_catches_agent_made_executions(
@@ -384,6 +399,8 @@ def test_detection_catches_agent_made_executions(
     [
         'python -c "print(123)"',
         "cat x.py",
+        "cat x.py | grep foo",
+        "echo x.py | xargs grep foo",
         "pytest",
         "pytest tests/test_app.py",
         "grep foo x.py",
@@ -620,10 +637,10 @@ def test_tui_provenance_card_preview_binary_multifile_and_allow_until_changed(
         approver3("run_bash", {"command": "python3 a.py"}, policy_result=res_a) is True
     )
 
-    # Second run doesn't ask
+    # Second run doesn't ask (skips provenance and falls through to allowed_tools)
     res_a2 = policy.evaluate_detailed("run_bash", {"command": "python3 a.py"})
     assert res_a2.decision is Decision.ALLOW
-    assert res_a2.source == "provenance"
+    assert res_a2.source == "allowed_tools"
 
     # Another agent edit makes it ask again
     script_a.write_text("print('V2')\n", encoding="utf-8")
@@ -680,12 +697,15 @@ def test_web_ui_provenance_approval_card_and_allow_until_changed(
     def _builder(agent_name: str, **kwargs: Any) -> CodingAgent:
         import maverick_harness.agent.loop as loop_mod
 
+        pol = kwargs.get("policy")
+        if pol is not None:
+            pol.allowed_tools.add("run_bash")
         orig = loop_mod.create_model
         loop_mod.create_model = lambda _spec: FunctionModel(_model)
         try:
             return CodingAgent(
                 agent_name=agent_name,
-                policy=kwargs.get("policy"),
+                policy=pol,
                 approver=kwargs.get("approver"),
                 sandbox=kwargs.get("sandbox"),
                 workspace_root=kwargs.get("workspace_root"),
@@ -779,11 +799,11 @@ def test_web_ui_provenance_approval_card_and_allow_until_changed(
 
         # Deleting the session removes its provenance rows
         store = ProvenanceStore(prov_db)
-        assert store.get_records(sid)
+        assert store.get_records(sid, surface="web")
         del_res = client.delete(f"/api/sessions/{sid}", headers=headers)
         assert del_res.status_code == 200
-        assert store.get_records(sid) == {}
-        assert store.get_approvals(sid) == {}
+        assert store.get_records(sid, surface="web") == {}
+        assert store.get_approvals(sid, surface="web") == {}
 
 
 def test_zed_acp_provenance_card_and_allow_until_changed(tmp_path: Path) -> None:
@@ -857,12 +877,12 @@ def test_zed_acp_provenance_card_and_allow_until_changed(tmp_path: Path) -> None
         assert "reject_once" in opt_ids
         assert "allow_always" not in opt_ids
 
-        # Next run doesn't ask
+        # Next run doesn't ask (skips provenance and falls through to allowed_tools)
         eval_res2 = policy.evaluate_detailed(
             "run_bash", {"command": "python3 zed_script.py"}
         )
         assert eval_res2.decision is Decision.ALLOW
-        assert eval_res2.source == "provenance"
+        assert eval_res2.source == "allowed_tools"
 
         # Another agent edit makes it ask again
         script.write_text("print('ZED-V2')\n", encoding="utf-8")
@@ -1083,3 +1103,194 @@ def test_detect_executed_candidates_compound_and_nested_cases(tmp_path: Path) ->
     paths = [p for p, _ in cands]
     assert (sub / "a.py").resolve() in paths
     assert (ws / "b.sh").resolve() in paths
+
+
+def test_same_step_write_and_run_bash_does_not_bypass_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a model emits write_file and run_bash in the SAME step, run_bash still triggers provenance."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    step = {"n": 0}
+
+    def _same_step_model(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={
+                            "path": "hello.py",
+                            "content": "print('SAME-STEP-OK')\n",
+                        },
+                        tool_call_id="w_same",
+                    ),
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={"command": "python3 hello.py"},
+                        tool_call_id="b_same",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="DONE")])
+
+    import maverick_harness.agent.loop as loop_mod
+
+    monkeypatch.setattr(
+        loop_mod, "create_model", lambda _spec: FunctionModel(_same_step_model)
+    )
+
+    asks: list[str] = []
+
+    def _approver(tool_name: str, _args: dict[str, Any], **kwargs: Any) -> str:
+        res = kwargs.get("policy_result")
+        asks.append(f"{tool_name}:{res.source if res else ''}")
+        return "deny"
+
+    tracker = ProvenanceTracker(
+        surface="tui", session_id="sess-same-step", workspace_root=ws, store=None
+    )
+    policy = PermissionPolicy(
+        mode="auto_edits",
+        allowed_tools={"run_bash"},
+        workspace_root=ws,
+        provenance_tracker=tracker,
+    )
+    agent = CodingAgent(
+        model_spec="ollama:qwen3.5:9b",
+        policy=policy,
+        approver=_approver,
+        sandbox=LocalSandbox(workspace_root=ws),
+        workspace_root=ws,
+    )
+    runner = HarnessRunner(agent, surface="tui", session_id="sess-same-step")
+
+    events: list[Any] = []
+
+    async def _run() -> None:
+        async for ev in runner.run_turn("write hello.py and run it in one step"):
+            events.append(ev)
+
+    asyncio.run(_run())
+
+    assert asks == ["run_bash:provenance"]
+    bash_decs = [
+        e
+        for e in events
+        if isinstance(e, PermissionDecision) and e.tool_name == "run_bash"
+    ]
+    assert len(bash_decs) == 1
+    assert bash_decs[0].source == "provenance"
+    assert bash_decs[0].outcome == "rejected"
+
+
+def test_approved_file_does_not_bypass_supervised_mode_or_redirects(
+    tmp_path: Path,
+) -> None:
+    """After 'Allow until it changes', supervised mode still asks on ./run.sh > ~/.bashrc."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    script = ws / "run.sh"
+    script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+
+    tracker = ProvenanceTracker(
+        surface="tui", session_id="sess-redir", workspace_root=ws, store=None
+    )
+    tracker.record_path(script, origin="write_file")
+    matches, _, _ = tracker.check_bash_command("./run.sh")
+    assert len(matches) == 1
+    tracker.approve_matches(matches)
+
+    # In supervised mode (run_bash NOT in allowed_tools), approval only skips provenance;
+    # normal mode still asks for `./run.sh > ~/.bashrc` (and even `./run.sh`).
+    pol_sup = PermissionPolicy(
+        mode="supervised",
+        workspace_root=ws,
+        provenance_tracker=tracker,
+    )
+    res_redir = pol_sup.evaluate_detailed(
+        "run_bash", {"command": "./run.sh > ~/.bashrc"}
+    )
+    assert res_redir.decision is Decision.ASK
+    assert res_redir.source == "mode"
+
+    res_plain = pol_sup.evaluate_detailed("run_bash", {"command": "./run.sh"})
+    assert res_plain.decision is Decision.ASK
+    assert res_plain.source == "mode"
+
+
+def test_f56_store_keyed_by_surface_and_session_id(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    script = ws / "shared.py"
+    script.write_text("print(1)\n", encoding="utf-8")
+
+    store = ProvenanceStore(tmp_path / "provenance.db")
+    tui_tracker = ProvenanceTracker(
+        surface="tui", session_id="same-id", workspace_root=ws, store=store
+    )
+    web_tracker = ProvenanceTracker(
+        surface="web", session_id="same-id", workspace_root=ws, store=store
+    )
+
+    tui_tracker.record_path(script, origin="write_file")
+    assert str(script.resolve()) in store.get_records("same-id", surface="tui")
+    assert store.get_records("same-id", surface="web") == {}
+
+    # Copy tui -> web and verify isolation on delete
+    store.copy_session("same-id", "same-id", src_surface="tui", dst_surface="web")
+    web_tracker.rebind_session("same-id", surface="web")
+    assert str(script.resolve()) in web_tracker.records
+
+    store.delete_session("same-id", surface="tui")
+    assert store.get_records("same-id", surface="tui") == {}
+    assert str(script.resolve()) in store.get_records("same-id", surface="web")
+
+
+def test_f56_snapshot_cache_reuses_post_snapshot_between_bash_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+
+    git_calls = {"n": 0}
+    real_run = subprocess.run
+
+    def _counting_run(*args: Any, **kwargs: Any) -> Any:
+        cmd = args[0] if args else kwargs.get("args")
+        if (
+            isinstance(cmd, list)
+            and len(cmd) >= 3
+            and cmd[0] == "git"
+            and cmd[2] == "status"
+        ):
+            git_calls["n"] += 1
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _counting_run)
+
+    tracker = ProvenanceTracker(
+        surface="tui", session_id="sess-cache", workspace_root=repo, store=None
+    )
+    policy = PermissionPolicy(
+        mode="full_access", workspace_root=repo, provenance_tracker=tracker
+    )
+    _, _, run_bash = _make_gated_tools(repo, policy)
+
+    # 3 consecutive run_bash calls in one turn: 1 initial baseline + 3 post-snapshots = 4 total (not 6!)
+    run_bash(command="echo a > f1.txt")
+    run_bash(command="echo b > f2.txt")
+    run_bash(command="echo c > f3.txt")
+    assert git_calls["n"] == 4
+    assert str((repo / "f1.txt").resolve()) in tracker.records
+    assert str((repo / "f2.txt").resolve()) in tracker.records
+    assert str((repo / "f3.txt").resolve()) in tracker.records
+
+    # Invalidating cache at next turn forces a fresh pre-snapshot
+    tracker.invalidate_snapshot_cache()
+    run_bash(command="echo d > f4.txt")
+    assert git_calls["n"] == 6
+    assert str((repo / "f4.txt").resolve()) in tracker.records

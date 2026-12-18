@@ -500,6 +500,8 @@ class PermissionPolicy:
 
         # 2b. Provenance guard (M11): ask before executing unreviewed agent-written files,
         # running AFTER hard floors and BEFORE session allowances / mode table.
+        # Approved files only skip the provenance question; normal mode / allowed_tools
+        # rules still govern the rest of the command (including redirections).
         if (
             tool_name == "run_bash"
             and self.provenance_tracker is not None
@@ -507,7 +509,7 @@ class PermissionPolicy:
         ):
             command = str(args.get("command", ""))
             workdir = str(args.get("workdir", "."))
-            unreviewed, approved_names, is_single_simple = (
+            unreviewed, _approved_names, _is_single_simple = (
                 self.provenance_tracker.check_bash_command(command, workdir=workdir)
             )
             if unreviewed:
@@ -518,17 +520,6 @@ class PermissionPolicy:
                     source="provenance",
                     once_only=True,
                     provenance_matches=tuple(unreviewed),
-                )
-            if approved_names and is_single_simple:
-                return PolicyResult(
-                    decision=Decision.ALLOW,
-                    reason=(
-                        f"Approved agent-made file(s) unchanged: "
-                        f"{', '.join(approved_names)}"
-                    ),
-                    risk_class=risk,
-                    source="provenance",
-                    once_only=False,
                 )
 
         # 3. Allow read-class tools
