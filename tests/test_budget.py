@@ -1023,23 +1023,24 @@ def test_eval_case_budget_exceeded_and_suite_max_cost_skips_remaining(
 
     ran_cases: list[str] = []
 
+    import maverick_harness.agent.loop as loop_mod
+
+    def _model(_msgs: Any, _info: Any) -> ModelResponse:
+        # Each case spends $0.0030 on claude-haiku-5-5 (20k in + 2k out)
+        return ModelResponse(
+            parts=[TextPart(content="ANSWER_OK")],
+            usage=RequestUsage(input_tokens=20_000, output_tokens=2_000),
+        )
+
+    monkeypatch.setattr(loop_mod, "create_model", lambda _spec: FunctionModel(_model))
+
     def _factory(task: SwarmTask, *, workspace_root: Path | None = None) -> CodingAgent:
         ran_cases.append(task.id)
-
-        def _model(_msgs: Any, _info: Any) -> ModelResponse:
-            # Each case spends $0.0030 on claude-haiku-5-5 (20k in + 2k out)
-            return ModelResponse(
-                parts=[TextPart(content="ANSWER_OK")],
-                usage=RequestUsage(input_tokens=20_000, output_tokens=2_000),
-            )
-
-        ag = CodingAgent(
+        return CodingAgent(
             model_spec="anthropic:claude-haiku-5-5",
             policy=PermissionPolicy(mode="full_access", workspace_root=workspace_root),
             workspace_root=workspace_root,
         )
-        ag._agent.model = FunctionModel(_model)
-        return ag
 
     # 1. Single case over max_cost_usd fails with budget_exceeded
     case_over = EvalCase(
