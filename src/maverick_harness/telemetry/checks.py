@@ -1099,13 +1099,11 @@ def evaluate_checks_on_events(
     per_check_timeout: float = DEFAULT_CHECK_TIMEOUT_SECONDS,
 ) -> list[IssueRecord]:
     """Evaluate active checks directly on a sequence of trace event dicts."""
+    _ = trace_label  # reserved metadata; temp filename is always constant
     if not events:
         return []
     with tempfile.TemporaryDirectory(prefix="mel_checks_ev_") as tmp:
-        fname = Path(trace_label).name or "trace.jsonl"
-        if not fname.endswith(".jsonl"):
-            fname += ".jsonl"
-        tmp_trace = Path(tmp) / fname
+        tmp_trace = Path(tmp) / "trace.jsonl"
         lines = [json.dumps(ev, ensure_ascii=False) for ev in events]
         tmp_trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return evaluate_checks_on_trace_file(
