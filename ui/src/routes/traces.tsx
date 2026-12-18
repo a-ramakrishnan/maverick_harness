@@ -97,6 +97,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   AssistantReply: "pinned",
   TurnStopped: "warning",
   QueueUpdated: "neutral",
+  ChecksNote: "warning",
   RunError: "danger",
 };
 
@@ -147,6 +148,8 @@ function summarize(ev: HarnessEvent): string {
           : "Turn stopped";
     case "QueueUpdated":
       return `${ev.queued.length} queued message(s)`;
+    case "ChecksNote":
+      return ev.note;
     case "RunError":
       return ev.message;
   }
@@ -572,6 +575,10 @@ function TracesView() {
   const [viewingOutput, setViewingOutput] = useState<api.OutputRef | null>(null);
 
   const saved = useQuery({ queryKey: ["traces"], queryFn: api.listTraces });
+  const savedByName = useMemo(
+    () => new Map((saved.data ?? []).map((t) => [t.name, t])),
+    [saved.data],
+  );
   const baseNames = [...uploads.map((u) => u.name), ...(saved.data ?? []).map((t) => t.name)];
   const names =
     search.trace && !baseNames.includes(search.trace) ? [search.trace, ...baseNames] : baseNames;
@@ -587,10 +594,12 @@ function TracesView() {
   const data = useMemo(
     () =>
       upload
-        ? { analysis: analyzeTrace(upload.name, upload.events), events: upload.events }
+        ? { analysis: analyzeTrace(upload.name, upload.events), events: upload.events, issues: [] }
         : remote.data,
     [upload, remote.data],
   );
+  const issues = data?.issues ?? [];
+  const selectedSummary = savedByName.get(selected)?.issues;
 
   const select = (trace: string) =>
     void navigate({ to: ".", search: (prev) => ({ ...prev, trace }) });
@@ -623,11 +632,42 @@ function TracesView() {
         <MonoSelect
           label="Trace"
           value={selected}
-          options={names.map((value) => ({ value }))}
+          options={names.map((value) => {
+            const iss = savedByName.get(value)?.issues;
+            if (!iss || iss.total === 0) return { value };
+            const bits: string[] = [];
+            if (iss.error > 0) bits.push(`${iss.error}E`);
+            if (iss.warn > 0) bits.push(`${iss.warn}W`);
+            if (iss.info > 0) bits.push(`${iss.info}I`);
+            return { value, label: `${value} [${bits.join(" ")}]` };
+          })}
           onChange={select}
           placeholder={saved.isPending ? "Loading traces…" : "No traces"}
           className="w-80 max-w-full"
         />
+        {(issues.length > 0 || (selectedSummary && selectedSummary.total > 0)) && (
+          <div className="flex items-center gap-1" aria-label="Trace issue badges">
+            {(issues.filter((i) => i.severity === "error").length || selectedSummary?.error || 0) >
+              0 && (
+              <Tag tone="danger">
+                {issues.filter((i) => i.severity === "error").length || selectedSummary?.error}{" "}
+                error
+              </Tag>
+            )}
+            {(issues.filter((i) => i.severity === "warn").length || selectedSummary?.warn || 0) >
+              0 && (
+              <Tag tone="warning">
+                {issues.filter((i) => i.severity === "warn").length || selectedSummary?.warn} warn
+              </Tag>
+            )}
+            {(issues.filter((i) => i.severity === "info").length || selectedSummary?.info || 0) >
+              0 && (
+              <Tag tone="neutral">
+                {issues.filter((i) => i.severity === "info").length || selectedSummary?.info} info
+              </Tag>
+            )}
+          </div>
+        )}
         <Button
           size="sm"
           variant="outline"
@@ -716,6 +756,48 @@ function TracesView() {
                 aria-labelledby="freq-heading"
                 className="self-start space-y-5 rounded-lg border border-border/80 bg-card p-5 shadow-panel"
               >
+                {issues.length > 0 && (
+                  <div className="border-b border-border/70 pb-4">
+                    <h2
+                      id="trace-issues-heading"
+                      className="mb-2.5 text-xs font-medium tracking-wide text-muted-foreground uppercase"
+                    >
+                      Detected Issues ({issues.length})
+                    </h2>
+                    <ul className="space-y-1.5" aria-label="Detected trace issues">
+                      {issues.map((iss, idx) => (
+                        <li
+                          key={`${iss.check_id}-${iss.turn_index}-${idx}`}
+                          className="rounded border border-border/60 bg-background/60 px-2.5 py-1.5 font-mono text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Tag
+                              tone={
+                                iss.severity === "error"
+                                  ? "danger"
+                                  : iss.severity === "warn"
+                                    ? "warning"
+                                    : "neutral"
+                              }
+                            >
+                              {iss.severity}
+                            </Tag>
+                            <span className="font-semibold text-foreground">{iss.check_id}</span>
+                            {iss.source === "project" && <Tag tone="info">project</Tag>}
+                            <span className="ml-auto text-[10px] text-muted-foreground">
+                              t{iss.turn_index}
+                            </span>
+                          </div>
+                          {iss.detail && (
+                            <p className="mt-1 break-words text-[10.5px] text-muted-foreground">
+                              {iss.detail}
+                            </p>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 <div>
                   <h2
                     id="freq-heading"

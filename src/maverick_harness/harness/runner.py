@@ -493,6 +493,7 @@ class HarnessRunner:
                 model_spec=self.agent.model_spec,
                 surface=self.surface,
                 session_id=self.session_id,
+                workspace=str(self.agent.workspace_root.resolve()),
             )
 
             new_pins = extract_pins_from_text(user_prompt)

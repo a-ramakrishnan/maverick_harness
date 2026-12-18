@@ -152,7 +152,7 @@ export function EvalsView() {
       if (!next.delete(id)) next.add(id);
       return next;
     });
-  const colSpanTotal = showTrials ? 16 : 15;
+  const colSpanTotal = showTrials ? 17 : 16;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -315,6 +315,7 @@ export function EvalsView() {
                   <TableHead className="text-right">Todos</TableHead>
                   <TableHead className="text-right">Recall</TableHead>
                   <TableHead className="text-right">Outputs</TableHead>
+                  <TableHead className="text-right">Issues</TableHead>
                   <TableHead className="text-right">Tokens</TableHead>
                   <TableHead className="text-right">Time</TableHead>
                   <TableHead className="text-right">Cost</TableHead>
@@ -455,6 +456,23 @@ export function EvalsView() {
                           )}
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
+                          {(() => {
+                            const errs = r.issue_counts?.["error"] ?? 0;
+                            const warns = r.issue_counts?.["warn"] ?? 0;
+                            const infos = r.issue_counts?.["info"] ?? 0;
+                            if (errs + warns + infos === 0) {
+                              return <span className="text-muted-foreground">-</span>;
+                            }
+                            return (
+                              <span className="inline-flex items-center justify-end gap-1">
+                                {errs > 0 && <Tag tone="danger">{errs}E</Tag>}
+                                {warns > 0 && <Tag tone="warning">{warns}W</Tag>}
+                                {infos > 0 && <Tag tone="neutral">{infos}I</Tag>}
+                              </span>
+                            );
+                          })()}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
                           {formatTokens(r.input_tokens + r.output_tokens)}
                         </TableCell>
                         <TableCell className="text-right tabular-nums">
@@ -483,6 +501,18 @@ export function EvalsView() {
                         <TableRow className="bg-background hover:bg-background">
                           <TableCell />
                           <TableCell colSpan={colSpanTotal} className="space-y-3 py-3">
+                            {r.issue_ids && r.issue_ids.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 border-b border-border/60 pb-2 font-mono text-[11px]">
+                                <span className="font-medium text-muted-foreground uppercase">
+                                  Issues:
+                                </span>
+                                {r.issue_ids.map((cid) => (
+                                  <Tag key={cid} tone="warning">
+                                    {cid}
+                                  </Tag>
+                                ))}
+                              </div>
+                            )}
                             {r.trials && r.trials.length > 1 && (
                               <div className="border-b border-border/60 pb-2">
                                 <p className="mb-1.5 font-mono text-[11px] font-medium text-muted-foreground uppercase">

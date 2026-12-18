@@ -333,6 +333,27 @@ export interface OutputFileResponse {
   truncated: boolean;
 }
 
+export interface TraceIssueSummary {
+  error: number;
+  warn: number;
+  info: number;
+  total: number;
+}
+
+export interface TraceIssue {
+  id?: number;
+  check_id: string;
+  title: string;
+  severity: "info" | "warn" | "error";
+  source: "builtin" | "user" | "project" | string;
+  turn_index: number;
+  detail: string;
+  evidence?: Record<string, unknown>;
+  trace_id?: number;
+  rel_path?: string;
+  detected_at?: string;
+}
+
 /** Token fields on events are treated as the usage of that step, not running totals. */
 export type HarnessEvent =
   | {
@@ -459,6 +480,13 @@ export type HarnessEvent =
       queued: QueuedPrompt[];
     }
   | {
+      event_type: "ChecksNote";
+      ts: string;
+      note: string;
+      severity: "warn" | "error";
+      issues?: TraceIssue[];
+    }
+  | {
       event_type: "RunError";
       ts: string;
       message: string;
@@ -557,6 +585,8 @@ export type EvalCheckKind =
   | "verify_status"
   | "min_verify_fixes"
   | "expect_todos_done"
+  | "expect_no_issue"
+  | "max_issues"
   | "model_unavailable";
 
 export interface EvalDecisionRecord {
@@ -610,6 +640,8 @@ export interface EvalTrialResult {
   recall_calls?: number;
   recall_misses?: number;
   outputs_bytes?: number;
+  issue_counts?: Record<string, number>;
+  issue_ids?: string[];
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -644,6 +676,8 @@ export interface EvalCaseResult {
   recall_calls?: number;
   recall_misses?: number;
   outputs_bytes?: number;
+  issue_counts?: Record<string, number>;
+  issue_ids?: string[];
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -704,6 +738,7 @@ export interface EvalMineResponse {
 export interface TraceFile {
   name: string;
   size_bytes: number;
+  issues?: TraceIssueSummary;
 }
 
 export interface TraceAnalysis {
@@ -727,6 +762,8 @@ export interface TraceAnalysis {
   recall_calls?: number;
   recall_misses?: number;
   outputs_bytes?: number;
+  issue_counts?: Record<string, number>;
+  issue_ids?: string[];
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -736,6 +773,7 @@ export interface TraceAnalysis {
 export interface TraceAnalysisResponse {
   analysis: TraceAnalysis;
   events: HarnessEvent[];
+  issues?: TraceIssue[];
 }
 
 export interface WorkspaceContext {
@@ -761,9 +799,9 @@ export interface TerminalSessionInfo {
   in_use: boolean;
 }
 
-// ---- Telemetry (M32) ----
+// ---- Telemetry (M32 & M13) ----
 export type TelemetryReportName =
-  "overview" | "tools" | "shell" | "approvals" | "failures" | "cost";
+  "overview" | "tools" | "shell" | "approvals" | "failures" | "cost" | "issues";
 
 export interface TelemetryFilters {
   since?: string;
@@ -964,13 +1002,55 @@ export interface TelemetryCostReport {
   }[];
 }
 
+export interface TelemetryIssuesReport {
+  report: "issues";
+  meta: TelemetryReportMeta;
+  summary: {
+    total_issues: number;
+    error_count: number;
+    warn_count: number;
+    info_count: number;
+    affected_traces: number;
+    unique_checks: number;
+  };
+  by_severity: {
+    error: number;
+    warn: number;
+    info: number;
+  };
+  by_check: {
+    check_id: string;
+    title: string;
+    severity: "info" | "warn" | "error";
+    source: string;
+    count: number;
+    traces: number;
+  }[];
+  recent: {
+    id: number;
+    check_id: string;
+    title: string;
+    severity: "info" | "warn" | "error";
+    source: string;
+    detail: string;
+    evidence: Record<string, unknown>;
+    trace_id: number;
+    turn_index: number;
+    rel_path: string;
+    surface: string;
+    model_spec: string;
+    ts: string;
+  }[];
+}
+
 export type TelemetryReportResponse =
   | TelemetryOverviewReport
   | TelemetryToolsReport
   | TelemetryShellReport
   | TelemetryApprovalsReport
   | TelemetryFailuresReport
-  | TelemetryCostReport;
+  | TelemetryCostReport
+  | TelemetryIssuesReport;
 
 // ---- HTTP helpers ----
 function authHeaders(extra?: HeadersInit): Record<string, string> {
@@ -1422,6 +1502,11 @@ interface RawEvalTrial {
   input_tokens?: number;
   output_tokens?: number;
   cache_read_tokens?: number;
+  recall_calls?: number;
+  recall_misses?: number;
+  outputs_bytes?: number;
+  issue_counts?: Record<string, number>;
+  issue_ids?: string[];
   duration_seconds?: number;
   cost_usd?: number | null;
   trace_path?: string | null;
@@ -1470,6 +1555,11 @@ interface RawEvalReport {
     completed_but_verify_failed?: boolean;
     final_todos?: TodoItem[];
     todo_timeline?: TodoTimelineEntry[];
+    recall_calls?: number;
+    recall_misses?: number;
+    outputs_bytes?: number;
+    issue_counts?: Record<string, number>;
+    issue_ids?: string[];
     input_tokens?: number;
     output_tokens?: number;
     cache_read_tokens?: number;
@@ -1524,6 +1614,8 @@ function mapCheckKind(name: string): EvalCheckKind {
     prefix === "verify_status" ||
     prefix === "min_verify_fixes" ||
     prefix === "expect_todos_done" ||
+    prefix === "expect_no_issue" ||
+    prefix === "max_issues" ||
     prefix === "model_unavailable"
   ) {
     return prefix;
@@ -1572,6 +1664,15 @@ export async function runEvals(
         t.completed_but_verify_failed ?? t.task_result?.completed_but_verify_failed ?? false,
       final_todos: t.final_todos ?? t.task_result?.final_todos ?? [],
       todo_timeline: t.todo_timeline ?? t.task_result?.todo_timeline ?? [],
+      recall_calls: t.recall_calls ?? 0,
+      recall_misses: t.recall_misses ?? 0,
+      outputs_bytes: t.outputs_bytes ?? 0,
+      issue_counts: (t as { issue_counts?: Record<string, number> }).issue_counts ?? {
+        error: 0,
+        warn: 0,
+        info: 0,
+      },
+      issue_ids: (t as { issue_ids?: string[] }).issue_ids ?? [],
       input_tokens: t.input_tokens ?? t.task_result?.input_tokens ?? 0,
       cache_read_tokens: t.cache_read_tokens ?? t.task_result?.cache_read_tokens ?? 0,
       output_tokens: t.output_tokens ?? t.task_result?.output_tokens ?? 0,
@@ -1603,6 +1704,15 @@ export async function runEvals(
         r.completed_but_verify_failed ?? r.task_result.completed_but_verify_failed ?? false,
       final_todos: r.final_todos ?? r.task_result.final_todos ?? [],
       todo_timeline: r.todo_timeline ?? r.task_result.todo_timeline ?? [],
+      recall_calls: (r as { recall_calls?: number }).recall_calls ?? 0,
+      recall_misses: (r as { recall_misses?: number }).recall_misses ?? 0,
+      outputs_bytes: (r as { outputs_bytes?: number }).outputs_bytes ?? 0,
+      issue_counts: (r as { issue_counts?: Record<string, number> }).issue_counts ?? {
+        error: 0,
+        warn: 0,
+        info: 0,
+      },
+      issue_ids: (r as { issue_ids?: string[] }).issue_ids ?? [],
       input_tokens: r.input_tokens ?? r.task_result.input_tokens,
       cache_read_tokens: r.cache_read_tokens ?? r.task_result.cache_read_tokens ?? 0,
       output_tokens: r.output_tokens ?? r.task_result.output_tokens,
@@ -1667,9 +1777,11 @@ interface RawTraceAnalysis {
 export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse> {
   if (USE_MOCK_DATA) return mock.analyzeTraceFile(name);
   const encodedPath = name.split("/").map(encodeURIComponent).join("/");
-  const raw = await http<{ analysis: RawTraceAnalysis; events: HarnessEvent[] }>(
-    `/api/traces/${encodedPath}/analyze`,
-  );
+  const raw = await http<{
+    analysis: RawTraceAnalysis;
+    events: HarnessEvent[];
+    issues?: TraceIssue[];
+  }>(`/api/traces/${encodedPath}/analyze`);
   const a = raw.analysis;
   return {
     analysis: {
@@ -1701,6 +1813,7 @@ export async function analyzeTrace(name: string): Promise<TraceAnalysisResponse>
         .sort((x, y) => y.count - x.count),
     },
     events: raw.events,
+    issues: raw.issues ?? [],
   };
 }
 

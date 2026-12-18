@@ -54,6 +54,12 @@ from maverick_harness.permissions.policy import (
     build_policy,
 )
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE
+from maverick_harness.telemetry.checks import (
+    CheckSeverity,
+    IssueRecord,
+    evaluate_checks_on_trace_file,
+    summarize_issue_counts,
+)
 from maverick_harness.tools.todo import TodoItem, TodoTimelineEntry
 
 EvalKind = Literal["capability", "regression"]
@@ -272,6 +278,7 @@ class TraceSource(BaseModel):
 
     trace: str
     failure_kind: str
+    issues: list[str] = Field(default_factory=list)
 
 
 class EvalCase(BaseModel):
@@ -313,6 +320,8 @@ class EvalCase(BaseModel):
     min_verify_fixes: int | None = None
     verify_command: str | None = None
     verify_must_fail_before: bool = False
+    expect_no_issues: list[str] = Field(default_factory=list)
+    max_issues: dict[CheckSeverity, int] = Field(default_factory=dict)
     setup_files: dict[str, str] = Field(default_factory=dict)
     source_trace: TraceSource | str | None = None
     reference: EvalReference | None = None
@@ -341,6 +350,18 @@ class EvalCase(BaseModel):
             except re.error as e:
                 raise ValueError(f"Invalid regex '{pattern}': {e}") from e
         return patterns
+
+    @field_validator("max_issues")
+    @classmethod
+    def _validate_max_issues(
+        cls, value: dict[CheckSeverity, int]
+    ) -> dict[CheckSeverity, int]:
+        for sev, limit in value.items():
+            if isinstance(limit, bool) or limit < 0:
+                raise ValueError(
+                    f"max_issues['{sev}'] must be a non-negative integer, got {limit}."
+                )
+        return value
 
     @model_validator(mode="after")
     def _validate_verify_precheck(self) -> "EvalCase":
@@ -387,6 +408,10 @@ class EvalTrialResult(BaseModel):
     recall_calls: int = 0
     recall_misses: int = 0
     outputs_bytes: int = 0
+    issue_counts: dict[str, int] = Field(
+        default_factory=lambda: {"error": 0, "warn": 0, "info": 0}
+    )
+    issue_ids: list[str] = Field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -426,6 +451,10 @@ class EvalCaseResult(BaseModel):
     recall_calls: int = 0
     recall_misses: int = 0
     outputs_bytes: int = 0
+    issue_counts: dict[str, int] = Field(
+        default_factory=lambda: {"error": 0, "warn": 0, "info": 0}
+    )
+    issue_ids: list[str] = Field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -1126,6 +1155,48 @@ def grade_case(
             detail = ""
         checks.append(CheckResult(name="expect_todos_done", passed=ok, detail=detail))
 
+    trial_issues: list[IssueRecord] = []
+    if result.trace_path:
+        try:
+            trial_issues = evaluate_checks_on_trace_file(
+                Path(result.trace_path), workspace_root=workspace
+            )
+        except Exception:  # noqa: BLE001
+            trial_issues = []
+    issue_counts = summarize_issue_counts(trial_issues)
+    issue_ids = sorted({iss.check_id for iss in trial_issues})
+
+    for forbidden_id in case.expect_no_issues:
+        matched_issues = [iss for iss in trial_issues if iss.check_id == forbidden_id]
+        ok = not matched_issues
+        detail = (
+            ""
+            if ok
+            else f"Issue '{forbidden_id}' fired ({len(matched_issues)}x): {matched_issues[0].detail[:120]}"
+        )
+        checks.append(
+            CheckResult(
+                name=f"expect_no_issue:{forbidden_id}",
+                passed=ok,
+                detail=detail,
+            )
+        )
+
+    for sev, max_allowed in case.max_issues.items():
+        actual = issue_counts.get(sev, 0)
+        ok = actual <= max_allowed
+        checks.append(
+            CheckResult(
+                name=f"max_issues:{sev}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else f"Expected at most {max_allowed} {sev} issue(s), got {actual}"
+                ),
+            )
+        )
+
     if custom_grader is not None:
         checks.extend(custom_grader(case, result))
 
@@ -1169,6 +1240,8 @@ def grade_case(
         recall_calls=result.recall_calls,
         recall_misses=result.recall_misses,
         outputs_bytes=result.outputs_bytes,
+        issue_counts=issue_counts,
+        issue_ids=issue_ids,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         cache_read_tokens=result.cache_read_tokens,
@@ -1204,6 +1277,8 @@ def grade_case(
         recall_calls=trial_res.recall_calls,
         recall_misses=trial_res.recall_misses,
         outputs_bytes=trial_res.outputs_bytes,
+        issue_counts=dict(trial_res.issue_counts),
+        issue_ids=list(trial_res.issue_ids),
         input_tokens=trial_res.input_tokens,
         output_tokens=trial_res.output_tokens,
         cache_read_tokens=trial_res.cache_read_tokens,
@@ -1300,6 +1375,11 @@ def _aggregate_trials(
         recall_calls=sum(t.recall_calls for t in ordered),
         recall_misses=sum(t.recall_misses for t in ordered),
         outputs_bytes=sum(t.outputs_bytes for t in ordered),
+        issue_counts={
+            sev: sum(t.issue_counts.get(sev, 0) for t in ordered)
+            for sev in ("error", "warn", "info")
+        },
+        issue_ids=sorted({cid for t in ordered for cid in t.issue_ids}),
         input_tokens=sum(t.input_tokens for t in ordered),
         output_tokens=sum(t.output_tokens for t in ordered),
         cache_read_tokens=sum(t.cache_read_tokens for t in ordered),

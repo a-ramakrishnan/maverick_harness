@@ -129,6 +129,13 @@ export type TimelineItem =
       source: "model" | "user";
       step: number;
     }
+  | {
+      kind: "checks_note";
+      id: string;
+      ts: string;
+      note: string;
+      severity: "warn" | "error";
+    }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
   | {
@@ -363,6 +370,15 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           items: ev.items,
           source: ev.source,
           step: ev.step,
+        });
+        break;
+      case "ChecksNote":
+        items.push({
+          kind: "checks_note",
+          id,
+          ts: ev.ts,
+          note: ev.note,
+          severity: ev.severity,
         });
         break;
       case "ModelSwitched":

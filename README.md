@@ -562,7 +562,52 @@ Mel incrementally indexes every secret-redacted JSONL trace under `~/.maverick/t
     ORDER BY errors DESC, calls DESC
   " --csv
   ```
-- **Web UI & diagnostics:** Open the **Telemetry** page in `--serve` (`GET /api/telemetry/reports/{name}`, Bearer-protected, no SQL endpoint in Phase 1) to browse all 6 reports with direct links to the trace viewer, and run `mel doctor` to check the index path, size, last update time, and trace/turn counts.
+- **Web UI & diagnostics:** Open the **Telemetry** page in `--serve` (`GET /api/telemetry/reports/{name}`, Bearer-protected, no SQL endpoint in Phase 1) to browse all 7 reports (including **Issues**) with direct links to the trace viewer, and run `mel doctor` to check the index path, size, last update time, and trace/turn counts.
+
+### 14. Trace Checks ("Issues") Defined as Data (`mel checks`)
+
+Mel automatically flags problems from recorded traces using declarative TOML checks — no code changes required. Checks run through the M32 read-only SQLite query sandbox (`mode=ro`, `PRAGMA query_only = ON`, strict authorizer, 2s per-check timeout, 500ms total turn-end budget) and never block, alter, or inject prompts into a turn.
+
+- **Precedence and overrides:**
+  1. Built-in checks shipped with Mel (`src/maverick_harness/telemetry/checks.toml`) — 14 checks covering `repeated_step`, `doom_loop_stop`, `max_steps_hit`, `context_still_full`, `many_compactions`, `tool_error_burst`, `bad_tool_call`, `recall_miss`, `verify_failed_at_end`, `todos_done_but_verify_failed`, `changed_without_verify`, `user_rejected_action`, `denied_unattended`, and `expensive_turn`.
+  2. User checks: `~/.maverick/checks.toml`.
+  3. Project checks: `<repo>/.maverick/checks.toml` (read-only, local, no network — allowed without approval and labeled `project`).
+  - A later file replaces a check with the same `id`, and `enabled = false` turns a check off. Changing any active check updates the stored fingerprint in `telemetry.db` and recomputes issues automatically.
+- **Writing or overriding a check** (`~/.maverick/checks.toml` or `.maverick/checks.toml`):
+  ```toml
+  # Disable a built-in check
+  [[checks]]
+  id = "expensive_turn"
+  enabled = false
+
+  # Add a custom project check (must return trace_id, turn_index, detail; extra columns become JSON evidence)
+  [[checks]]
+  id = "slow_shell_command"
+  title = "Slow shell command (>10s)"
+  severity = "warn"   # info | warn | error
+  description = "Flags run_bash calls that took more than 10 seconds."
+  sql = """
+  SELECT
+      trace_id,
+      turn_index,
+      shell_key || ' took ' || duration_ms || 'ms' AS detail,
+      shell_key,
+      duration_ms
+  FROM tool_calls
+  WHERE tool_name = 'run_bash' AND duration_ms >= 10000
+  """
+  ```
+- **CLI, UIs, turn notes, and evals:**
+  ```bash
+  mel checks list                  # list loaded checks across built-in, user, and project files
+  mel checks show <id>             # inspect a check's metadata and SQL
+  mel checks run [--all] [--since] # refresh traces, evaluate checks, and summarize issues
+  mel telemetry issues             # issues report (also in Web UI Telemetry → Issues tab)
+  ```
+  - **End-of-turn notes:** TUI, Web UI chat, and Zed print a compact one-line note at the end of a turn when `warn` or `error` issues fire (`info` issues stay quiet). Toggle per session with `/checks on|off|status` (on by default).
+  - **Web UI Traces:** `GET /api/traces` and `GET /api/traces/{name}/analyze` surface per-trace issue badges and detected issue details (with `project` labels).
+  - **Evals & mining:** Eval scorecards and the Web UI **Evals** tab include an **Issues** column; cases can assert `expect_no_issues: ["changed_without_verify", ...]` and `max_issues: {"error": 0, "warn": 1}`; `mel evals mine` records triggering issue IDs in `source_trace.issues`.
+  - **Diagnostics:** `mel doctor` displays a **Checks** row with active check counts by source and any skipped/broken entries.
 
 ---
 

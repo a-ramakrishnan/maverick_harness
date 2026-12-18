@@ -74,7 +74,10 @@ from maverick_harness.store.tui_sessions import (
     safe_restore_mode,
     snapshot_agent_session,
 )
-from maverick_harness.telemetry.store import index_trace_file_safe
+from maverick_harness.telemetry.checks import (
+    format_turn_issues_note,
+    index_and_check_trace_safe,
+)
 from maverick_harness.tools.todo import format_todo_list
 
 
@@ -282,6 +285,7 @@ async def run_tui(
         return iso_ts.replace("T", " ")[:19]
 
     mode_label = "read-only" if read_only else "full (read/write/bash)"
+    checks_enabled = True
     trace_line = f"\n[dim]Trace:[/dim] {trace_path}" if trace_path else ""
     perm_mode = runner.agent.policy.mode
     if perm_mode == "full_access":
@@ -860,6 +864,27 @@ async def run_tui(
                 else:
                     console.print("[yellow]Usage: /verify [on|off|now|status][/yellow]")
                 continue
+            if user_input == "/checks" or user_input.startswith("/checks "):
+                cparts = user_input.split(maxsplit=1)
+                carg = cparts[1].strip().lower() if len(cparts) > 1 else "status"
+                if carg == "on":
+                    checks_enabled = True
+                    console.print(
+                        "[cyan]End-of-turn trace checks enabled for this session.[/cyan]"
+                    )
+                elif carg == "off":
+                    checks_enabled = False
+                    console.print(
+                        "[yellow]End-of-turn trace checks disabled for this session.[/yellow]"
+                    )
+                elif carg == "status":
+                    state_txt = "on" if checks_enabled else "off"
+                    console.print(
+                        f"[cyan]Checks:[/cyan] {state_txt} (warn/error note at end of turn)"
+                    )
+                else:
+                    console.print("[yellow]Usage: /checks [on|off|status][/yellow]")
+                continue
 
             if not active_title:
                 active_title = redact_session_title(user_input)
@@ -1078,11 +1103,18 @@ async def run_tui(
                 status.stop()
                 _save_current_session()
                 if tracer is not None:
-                    await asyncio.to_thread(
-                        index_trace_file_safe,
+                    turn_issues = await asyncio.to_thread(
+                        index_and_check_trace_safe,
                         tracer.path,
                         db_path=telemetry_db_path,
+                        workspace_root=runner.agent.workspace_root,
                     )
+                    if checks_enabled:
+                        note = format_turn_issues_note(turn_issues)
+                        if note:
+                            has_err = any(i.severity == "error" for i in turn_issues)
+                            style = "bold red" if has_err else "yellow"
+                            console.print(f"  [{style}]⚑ {rich_escape(note)}[/{style}]")
     finally:
         with suppress(Exception):
             _save_current_session()

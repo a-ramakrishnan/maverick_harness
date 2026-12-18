@@ -24,6 +24,11 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
         "/verify now",
     ),
     (
+        "/checks",
+        "Toggle end-of-turn trace issue notes (on, off, status)",
+        "/checks off",
+    ),
+    (
         "/todos",
         "Show or clear the session todo list (/todos, /todos clear)",
         "/todos",

@@ -31,6 +31,7 @@ class TurnStarted(BaseModel):
     model_spec: str = ""
     surface: str = ""
     session_id: str = ""
+    workspace: str = ""
 
 
 class RulePinned(BaseModel):

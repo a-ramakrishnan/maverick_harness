@@ -99,7 +99,10 @@ from maverick_harness.store.tui_sessions import (
     load_session_history,
     restore_history_onto_agent,
 )
-from maverick_harness.telemetry.store import index_trace_file_safe
+from maverick_harness.telemetry.checks import (
+    format_turn_issues_note,
+    index_and_check_trace_safe,
+)
 from maverick_harness.tools.files import _is_secret_path, validate_workspace_root
 from maverick_harness.tools.todo import format_todo_list
 
@@ -344,6 +347,7 @@ class _AcpSession:
     runner: HarnessRunner
     mcp_session: McpSession | None = None
     tracer: TraceLogger | None = None
+    checks_enabled: bool = True
     project_mcp_prompted: bool = False
     title: str = ""
     turns: int = 0
@@ -1276,6 +1280,7 @@ class MelAcpAgent:
         usage: s.Usage | None = None
         call_counter = 0
         streamed = False
+        trace_indexed = False
         if not sess.title and prompt_text.strip():
             sess.title = prompt_text.strip().splitlines()[0][:60]
 
@@ -1498,15 +1503,37 @@ class MelAcpAgent:
                         )
                     stop_reason = mapped_reason
 
-            return s.PromptResponse(stop_reason=stop_reason, usage=usage)
-        finally:
-            await self._persist_session(sess)
             if sess.tracer is not None:
-                await asyncio.to_thread(
-                    index_trace_file_safe,
+                trace_indexed = True
+                turn_issues = await asyncio.to_thread(
+                    index_and_check_trace_safe,
                     sess.tracer.path,
                     db_path=self._telemetry_db_path,
                     traces_root=self._traces_root,
+                    workspace_root=sess.workspace_root,
+                )
+                if sess.checks_enabled:
+                    note = format_turn_issues_note(turn_issues)
+                    if note:
+                        has_err = any(i.severity == "error" for i in turn_issues)
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="error" if has_err else "warning",
+                                title="Trace checks",
+                                description=note,
+                            ),
+                        )
+            return s.PromptResponse(stop_reason=stop_reason, usage=usage)
+        finally:
+            await self._persist_session(sess)
+            if sess.tracer is not None and not trace_indexed:
+                await asyncio.to_thread(
+                    index_and_check_trace_safe,
+                    sess.tracer.path,
+                    db_path=self._telemetry_db_path,
+                    traces_root=self._traces_root,
+                    workspace_root=sess.workspace_root,
                 )
 
     async def _maybe_handle_slash_command(
@@ -1605,6 +1632,19 @@ class MelAcpAgent:
                 )
             else:
                 reply = "Usage: /verify [on|off|now|status]"
+        elif cmd == "/checks":
+            sub = arg.strip().lower() or "status"
+            if sub == "on":
+                sess.checks_enabled = True
+                reply = "End-of-turn trace checks enabled for this session."
+            elif sub == "off":
+                sess.checks_enabled = False
+                reply = "End-of-turn trace checks disabled for this session."
+            elif sub == "status":
+                state_txt = "on" if sess.checks_enabled else "off"
+                reply = f"Checks: {state_txt} (warn/error note at end of turn)"
+            else:
+                reply = "Usage: /checks [on|off|status]"
         elif cmd == "/mcp":
             mcp_statuses = sess.mcp_session.status() if sess.mcp_session else []
             mcp_lines = format_mcp_status(
