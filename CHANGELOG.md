@@ -4,6 +4,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
 ### Added
 - **Disk-Backed Tool Outputs & Recall (M7):**
   - Upgraded `context/output_store.py` (stdlib-only) to persist secret-redacted tool outputs atomically (`0700` folders, `0600` files, traversal-safe `call_id` mapping) under `~/.maverick/outputs/<surface>/<session-id>/<call_id>.txt` (`tui`/`web`/`zed`/`cli`/`eval`) and isolated `<session>/sub/<run-id>/` subfolders for subagents, with a 20 MB per-output head+tail cap, 200 MB per-session oldest-first eviction, 8 MB in-memory LRU cache, and automatic 30-day startup pruning (`--no-trace` stays in-memory).
@@ -26,6 +28,12 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
   - Wired repeat tracking into `HarnessRunner`'s history processor (removing the legacy 3-in-a-row check): appends a one-time `[Mel note: ...]` to both the 3rd tool return and a harness-level `SystemPromptPart` in the same request without mutating earlier messages (preserving prompt caching), and on the 4th identical call stops tool execution, runs one final model request with `tool_choice="none"` (preserving tool definitions for providers like Anthropic while blocking tool calls) for a concise summary kept in conversation history, and emits `RunError(kind="doom_loop")` without double-counting turn tokens (falling back cleanly to `RunError` if the summary request fails or attempts a tool call). Delegated subagents return their doom-loop summary back to the parent agent.
   - Added the secret-redacted `RepeatedCall` event (`harness/events.py`), rendered across the Terminal UI, Web UI chat timeline & Traces view, Zed ACP (with clean `max_turn_requests` stop reason and non-streamed summary delivery), and JSONL traces.
   - Added `repeated_calls` metrics across `TraceAnalysis`, `SwarmTaskResult`, `EvalTrialResult`, `EvalCaseResult`, and `EvalReport.total_repeated_calls`, added a **Repeats** column to the CLI eval scorecard and Web UI **Evals** tab, updated `analyze_trace` to prefer `RunError.kind` before text fallback (keeping legacy M14 traces compatible), marked 0-step model load/reachability errors (including Ollama memory/load errors) as `MODEL UNAVAILABLE` excluded from pass rates and regression status, and added the 4-case offline regression fixture suite (`tests/fixtures/loop_evals.json`) with CI-verified scripted references.
+
+### Fixed
+- **Session traces (F38):** Enabled secret-redacted `0600` session traces by default for Web UI (`traces/web/`) and Zed ACP (`traces/zed/`) with full session IDs in filenames (preventing prefix collisions), automatic resume/append, and `--no-trace` opt-out.
+- **Loop detection & evals (F39–F41):** Moved `loop_evals.json` to `tests/fixtures/` (F39), delivered repeat-call warnings via a harness-level `SystemPromptPart` alongside tool returns (F40), and recognized Ollama load/memory errors as `MODEL UNAVAILABLE` excluded from pass rates and regression status (F41).
+- **Container-mode verify (F42):** Anchored persistent-shell verify commands to `workspace_root` so prior `cd` calls cannot shift where verify runs.
+- **Todo compaction & metrics (F43–F47):** Added a snapshot note under `## Todo list` in compaction summaries so models prefer their latest `todo_write` state (F43), matched positional open-item renames using `SequenceMatcher(..., autojunk=False)` similarity ≥ 0.6 instead of counting edits as drops/rewrites (F44, F46, F47), and wrote `/todos clear` notices into history immediately so cleared lists stay cleared across resume (F45).
 
 ## [0.6.0] - 2026-12-17
 

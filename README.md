@@ -575,6 +575,7 @@ npm run build
 - [x] **Track 1a (`v0.4.0`):** MCP client (user/project/Zed servers, project approvals, `mel mcp`).
 - [x] **Track 1b (`v0.5.0`):** Risk-based permission policy (risk classes, hard floors, policy evaluators and `policy.toml` rules, MCP risk, risk and "why" shown in every UI).
 - [x] **Track 0b (`v0.6.0`):** Daily-driver + evals: `web_fetch`/`web_search`, terminal session resume, approval audit log with secret redaction, permission evals with `kind` tags and reference runs, per-case eval metrics with `pass@k`/`pass^k`, mining failed traces into eval cases.
+- [x] **Bucket A (`v0.7.0`):** Agent quality: loop detection, verify before finishing, todo tool that survives compaction, tool outputs saved on disk with recall.
 - [ ] **Track 1 (OpenWorker):** Declarative worker profiles (`.maverick/workers/*.toml`).
 - [ ] **Track 3:** Domain-specific harness extensions built cleanly on top of the domain-agnostic core.
 
