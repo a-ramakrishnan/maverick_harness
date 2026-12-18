@@ -4,6 +4,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
 ### Added
 - **Data-Driven Trace Checks ("Issues") (M13):**
   - Added `telemetry/checks.toml` (14 built-in checks: `repeated_step`, `doom_loop_stop`, `max_steps_hit`, `context_still_full`, `many_compactions`, `tool_error_burst`, `bad_tool_call`, `recall_miss`, `verify_failed_at_end`, `todos_done_but_verify_failed`, `changed_without_verify`, `user_rejected_action`, `denied_unattended`, `expensive_turn`) and `telemetry/checks.py` loading and validating layered TOML checks (`builtin` → `~/.maverick/checks.toml` → `<repo>/.maverick/checks.toml`) with override-by-`id`, `enabled = false` disable support, and clear per-file/per-check validation warnings.
@@ -20,6 +22,7 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ### Fixed
 - **Disk output store & API hardening (F48–F50):** `OutputStore.put()` now overwrites reused `call_id`s across turns by default (while preserving uncut `run_bash`/`web_fetch` pre-saves within the same tool call and passing `overwrite=False` during compaction) (F48); `resolve_output_file()` resolves `<surface>/<session>/[sub/<run>/]<file>.txt` step-by-step via single-level `iterdir()` without full-tree `rglob` scanning, and `GET /api/outputs/{output_path:path}` validates `start_line >= 1`, `end_line >= 1`, and `end_line >= start_line` with HTTP 422 (F49); `OutputStore._load_entry()` and `GET /api/outputs` preserve `truncated=True` across reloads for outputs cut by the per-output cap (F50).
+- **Telemetry & trace check hardening (F51–F54):** Added `SQLITE_LIMIT_LENGTH` (10 MB) on read-only SQL queries (F51); split compound `run_bash` commands across `&&`/`||`/`;`/`|` into normalized `shell_commands` rows while respecting quotes, `$(...)`, and backticks and skipping standalone `cd`/`export` segments (F52–F53); fixed Haiku 5.5 pricing to `$0.10 / $0.01 / $0.50` per 1M tokens and left half-written trailing trace lines unconsumed until `\n` arrives; validated check SQL against blocked read-only functions and required columns at load time and skipped timed-out checks until their file changes (F54); judged `expensive_turn` by cost when known and uncached tokens only when local, and scoped project checks strictly per trace workspace.
 
 ## [0.7.0] - 2026-12-18
 
