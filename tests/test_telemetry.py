@@ -1092,6 +1092,17 @@ def test_f51_query_string_length_limit_and_f52_compound_shell_commands(
         ("grep", "grep 'a && b' app.log"),
         ("wc", "wc -l"),
     ]
+    # F53: command substitutions ($(...) and backticks) are not split; standalone cd/export ignored
+    assert extract_shell_command_parts("echo $(ls; pwd)") == [
+        ("echo", "echo $(ls; pwd)")
+    ]
+    assert extract_shell_command_parts("echo `ls; pwd`") == [("echo", "echo `ls; pwd`")]
+    assert extract_shell_command_parts("echo $(ls && pwd) && wc -l app.log") == [
+        ("echo", "echo $(ls && pwd)"),
+        ("wc", "wc -l app.log"),
+    ]
+    assert extract_shell_command_parts("cd foo") == []
+    assert extract_shell_command_parts("cd foo && export FOO=1") == []
 
     traces_dir = tmp_path / "traces"
     db_path = tmp_path / "telemetry.db"

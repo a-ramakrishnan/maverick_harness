@@ -469,11 +469,13 @@ def extract_shell_command(args_str: str) -> str:
 
 
 def _split_shell_segments(raw: str) -> list[str]:
-    """Split a shell command on unquoted &&, ||, ;, |, or newlines."""
+    """Split a shell command on top-level &&, ||, ;, |, or newlines (respecting quotes, $(...), and backticks)."""
     segments: list[str] = []
     buf: list[str] = []
     in_single = False
     in_double = False
+    in_backtick = False
+    paren_depth = 0
     i = 0
     n = len(raw)
     while i < n:
@@ -483,17 +485,36 @@ def _split_shell_segments(raw: str) -> list[str]:
             buf.append(raw[i + 1])
             i += 2
             continue
-        if ch == "'" and not in_double:
+        if ch == "'" and not in_double and not in_backtick and paren_depth == 0:
             in_single = not in_single
             buf.append(ch)
             i += 1
             continue
-        if ch == '"' and not in_single:
+        if ch == '"' and not in_single and not in_backtick and paren_depth == 0:
             in_double = not in_double
             buf.append(ch)
             i += 1
             continue
-        if not in_single and not in_double:
+        if ch == "`" and not in_single:
+            in_backtick = not in_backtick
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_backtick:
+            if raw[i : i + 2] == "$(":
+                paren_depth += 1
+                buf.append("$(")
+                i += 2
+                continue
+            if paren_depth > 0:
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+        if not in_single and not in_double and not in_backtick and paren_depth == 0:
             if raw[i : i + 2] in ("&&", "||"):
                 seg = "".join(buf).strip()
                 if seg:
@@ -584,7 +605,11 @@ def _extract_segment_command_key(segment: str) -> str:
 
 
 def extract_shell_command_parts(command: str) -> list[tuple[str, str]]:
-    """Return `(command_key, raw_segment)` for every meaningful part of a compound command."""
+    """Return `(command_key, raw_segment)` for every meaningful part of a compound command.
+
+    Skips pure shell navigation/env setup segments (`cd`, `export`) so standalone
+    `cd foo` calls are never reported as tool candidates (F53).
+    """
     raw = (command or "").strip()
     if not raw:
         return []
@@ -596,10 +621,6 @@ def extract_shell_command_parts(command: str) -> list[tuple[str, str]]:
         key = _extract_segment_command_key(seg)
         if key:
             parts.append((key, seg))
-    if not parts and segments:
-        fallback_key = _extract_segment_command_key(segments[0])
-        if fallback_key:
-            parts.append((fallback_key, segments[0]))
     return parts
 
 
