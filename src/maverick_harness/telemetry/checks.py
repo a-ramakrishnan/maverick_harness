@@ -8,6 +8,7 @@ import logging
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 import tomllib
 from collections.abc import Sequence
@@ -26,6 +27,8 @@ from maverick_harness.telemetry.query import (
     validate_select_sql,
 )
 from maverick_harness.telemetry.store import (
+    _SCHEMA_SQL,
+    _normalize_workspace_str,
     _open_write_conn,
     _restrict_file_mode,
     _run_with_lock_retry,
@@ -48,6 +51,10 @@ MAX_ISSUES_PER_CHECK = 10_000
 
 _SAFE_CHECK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _REPORTED_BROKEN_WARNINGS: set[str] = set()
+_TIMED_OUT_CHECKS: dict[tuple[str, str], str] = {}
+_TIMED_OUT_LOCK = threading.Lock()
+_SCHEMA_PROBE_LOCK = threading.Lock()
+_SCHEMA_PROBE_CONN: sqlite3.Connection | None = None
 
 
 class InvalidCheckQueryError(ValueError):
@@ -112,6 +119,7 @@ class LoadedChecks:
     active_checks: list[CheckSpec]
     errors: list[CheckLoadError]
     fingerprint: str
+    shared_fingerprint: str = ""
     loaded_files: list[str] = field(default_factory=list)
 
     @property
@@ -206,6 +214,131 @@ def _compute_checks_fingerprint(active_checks: Sequence[CheckSpec]) -> str:
     ]
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _file_content_sha256(path_str: str) -> str:
+    if not path_str:
+        return ""
+    try:
+        data = Path(path_str).read_bytes()
+    except OSError:
+        return ""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _get_schema_probe_conn() -> sqlite3.Connection:
+    global _SCHEMA_PROBE_CONN
+    if _SCHEMA_PROBE_CONN is None:
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        conn.executescript(_SCHEMA_SQL)
+        conn.execute("PRAGMA query_only = ON")
+        conn.set_authorizer(_authorizer)
+        _SCHEMA_PROBE_CONN = conn
+    return _SCHEMA_PROBE_CONN
+
+
+def _validate_check_sql_at_load(check_id: str, sql: str) -> str:
+    """Validate syntax, read-only authorizer rules (blocked functions), and required columns."""
+    stmt = validate_select_sql(sql)
+    with _SCHEMA_PROBE_LOCK:
+        conn = _get_schema_probe_conn()
+        try:
+            cur = conn.execute(f"SELECT * FROM ({stmt}) AS _chk LIMIT 0")
+            columns = [desc[0] for desc in (cur.description or [])]
+        except sqlite3.OperationalError as exc:
+            if "not authorized" in str(exc).lower():
+                raise UnsafeQueryError(f"blocked by read-only policy: {exc}") from exc
+            raise InvalidCheckQueryError(f"SQL error: {exc}") from exc
+        except sqlite3.DatabaseError as exc:
+            if "not authorized" in str(exc).lower():
+                raise UnsafeQueryError(f"blocked by read-only policy: {exc}") from exc
+            raise InvalidCheckQueryError(f"SQL error: {exc}") from exc
+
+    col_lower = {c.lower() for c in columns}
+    missing = [req for req in REQUIRED_RESULT_COLUMNS if req not in col_lower]
+    if missing:
+        raise InvalidCheckQueryError(
+            f"missing required column(s): {', '.join(missing)} "
+            f"(got columns: {', '.join(columns) or 'none'})"
+        )
+    return stmt
+
+
+def _load_timed_out_map(db_path: Path) -> dict[tuple[str, str], str]:
+    result: dict[tuple[str, str], str] = {}
+    with _TIMED_OUT_LOCK:
+        result.update(_TIMED_OUT_CHECKS)
+    if not db_path.is_file():
+        return result
+    try:
+        uri = f"file:{quote(str(db_path))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'timed_out_checks'"
+            ).fetchone()
+            if row is not None and row[0]:
+                parsed = json.loads(str(row[0]))
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        if isinstance(k, str) and "::" in k and isinstance(v, str):
+                            src_path, cid = k.rsplit("::", 1)
+                            result[(src_path, cid)] = v
+        finally:
+            conn.close()
+    except (sqlite3.Error, ValueError):
+        pass
+    return result
+
+
+def _save_timed_out_entries(
+    db_path: Path,
+    updates: dict[tuple[str, str], str],
+    removals: set[tuple[str, str]],
+) -> None:
+    if not updates and not removals:
+        return
+    with _TIMED_OUT_LOCK:
+        for key in removals:
+            _TIMED_OUT_CHECKS.pop(key, None)
+        _TIMED_OUT_CHECKS.update(updates)
+
+    try:
+        conn, _rebuilt = _open_write_conn(db_path)
+        try:
+
+            def _persist() -> None:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT value FROM meta WHERE key = 'timed_out_checks'"
+                    ).fetchone()
+                    existing: dict[str, str] = {}
+                    if row is not None and row[0]:
+                        try:
+                            parsed = json.loads(str(row[0]))
+                            if isinstance(parsed, dict):
+                                existing = {str(k): str(v) for k, v in parsed.items()}
+                        except ValueError:
+                            existing = {}
+                    for src_path, cid in removals:
+                        existing.pop(f"{src_path}::{cid}", None)
+                    for (src_path, cid), sha in updates.items():
+                        existing[f"{src_path}::{cid}"] = sha
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('timed_out_checks', ?)",
+                        (json.dumps(existing, sort_keys=True),),
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+
+            _run_with_lock_retry(_persist)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
 
 
 def _parse_checks_file(
@@ -330,7 +463,6 @@ def _parse_checks_file(
         existing = merged.get(cid)
         is_disable_override = (not raw_enabled) and (existing is not None)
 
-        # Validate optional/required fields depending on whether this is a shorthand disable override
         title_val = entry.get("title")
         if title_val is None and is_disable_override and existing is not None:
             title = existing.title
@@ -394,8 +526,8 @@ def _parse_checks_file(
             sql_stmt = existing.sql
         elif isinstance(sql_val, str) and sql_val.strip():
             try:
-                sql_stmt = validate_select_sql(sql_val)
-            except UnsafeQueryError as exc:
+                sql_stmt = _validate_check_sql_at_load(cid, sql_val)
+            except (UnsafeQueryError, InvalidCheckQueryError) as exc:
                 err = CheckLoadError(
                     file_path=file_label,
                     check_id=cid,
@@ -453,6 +585,10 @@ def load_checks(
             loaded_files.append(str(u_path))
             _parse_checks_file(u_path, "user", merged, errors)
 
+    # Shared fingerprint covers built-in + user checks ONLY (excludes project checks
+    # so switching folders never triggers a full recompute across other repos).
+    shared_fp = _compute_checks_fingerprint([c for c in merged.values() if c.enabled])
+
     if include_project:
         p_path = (
             project_path
@@ -471,6 +607,7 @@ def load_checks(
         active_checks=active,
         errors=errors,
         fingerprint=fp,
+        shared_fingerprint=shared_fp,
         loaded_files=loaded_files,
     )
 
@@ -480,6 +617,7 @@ def _execute_check_sql(
     check: CheckSpec,
     *,
     trace_id: int | None = None,
+    trace_ids: Sequence[int] | None = None,
     timeout_seconds: float = DEFAULT_CHECK_TIMEOUT_SECONDS,
     max_rows: int = MAX_ISSUES_PER_CHECK,
 ) -> list[IssueRecord]:
@@ -509,8 +647,6 @@ def _execute_check_sql(
         conn.set_progress_handler(_progress, 1_000)
 
         try:
-            # First inspect output columns via LIMIT 0 so missing required columns are caught
-            # immediately even when a check matches 0 rows or filters by trace_id.
             probe_cur = conn.execute(f"SELECT * FROM ({stmt}) AS _chk LIMIT 0")
             columns = [desc[0] for desc in (probe_cur.description or [])]
         except sqlite3.OperationalError as exc:
@@ -552,6 +688,15 @@ def _execute_check_sql(
                 cur = conn.execute(
                     f"SELECT * FROM ({stmt}) AS _chk WHERE _chk.{safe_trace_col} = ?",
                     (int(trace_id),),
+                )
+            elif trace_ids is not None:
+                uniq_ids = [int(t) for t in dict.fromkeys(trace_ids)]
+                if not uniq_ids:
+                    return []
+                placeholders = ", ".join("?" for _ in uniq_ids)
+                cur = conn.execute(
+                    f"SELECT * FROM ({stmt}) AS _chk WHERE _chk.{safe_trace_col} IN ({placeholders})",
+                    tuple(uniq_ids),
                 )
             else:
                 cur = conn.execute(stmt)
@@ -636,31 +781,69 @@ def _serialize_evidence(evidence: dict[str, Any]) -> str:
         return "{}"
 
 
-def evaluate_checks_for_trace(
-    db_path: Path,
-    trace_id: int,
+def _lookup_trace_workspace(db_path: Path, trace_id: int) -> str:
+    if not db_path.is_file():
+        return ""
+    uri = f"file:{quote(str(db_path))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    try:
+        row = conn.execute(
+            "SELECT workspace FROM traces WHERE trace_id = ?", (int(trace_id),)
+        ).fetchone()
+        return _normalize_workspace_str(row[0]) if row and row[0] else ""
+    except sqlite3.Error:
+        return ""
+    finally:
+        conn.close()
+
+
+def _project_fp_meta_key(workspace: str) -> str:
+    return f"project_checks_fp:{workspace}"
+
+
+def _run_bundle_for_trace_ids(
+    target_db: Path,
+    checks_bundle: LoadedChecks,
+    target_trace_ids: Sequence[int],
     *,
-    workspace_root: Path | None = None,
-    loaded: LoadedChecks | None = None,
     per_check_timeout: float = DEFAULT_CHECK_TIMEOUT_SECONDS,
     total_budget_seconds: float | None = None,
-) -> CheckRunResult:
-    """Recompute issues strictly for a single `trace_id` without modifying other traces."""
-    target_db = db_path.expanduser().resolve()
-    checks_bundle = loaded or load_checks(workspace_root=workspace_root)
+    skip_timed_out: bool = True,
+) -> tuple[list[IssueRecord], int, int, list[str], bool]:
+    """Execute `checks_bundle` over `target_trace_ids` with timeouts and F54 timeout-skip cache."""
     warnings: list[str] = list(checks_bundle.warnings)
     detected: list[IssueRecord] = []
     checks_run = 0
     checks_skipped = len(checks_bundle.errors)
     budget_exceeded = False
 
+    timed_out_map = _load_timed_out_map(target_db) if skip_timed_out else {}
+    timed_out_updates: dict[tuple[str, str], str] = {}
+    timed_out_removals: set[tuple[str, str]] = set()
+
     deadline = (
         (time.monotonic() + total_budget_seconds)
         if total_budget_seconds is not None
         else None
     )
+    single_tid = target_trace_ids[0] if len(target_trace_ids) == 1 else None
+    batch_tids = None if single_tid is not None else list(target_trace_ids)
 
     for chk in checks_bundle.active_checks:
+        cache_key = (chk.source_path, chk.id)
+        if skip_timed_out and chk.source_path and cache_key in timed_out_map:
+            current_sha = _file_content_sha256(chk.source_path)
+            if current_sha and current_sha == timed_out_map[cache_key]:
+                checks_skipped += 1
+                msg = (
+                    f"{chk.source_path}: check '{chk.id}' previously timed out; "
+                    "skipping until the checks file changes."
+                )
+                warnings.append(msg)
+                _log_warning_once(msg)
+                continue
+            timed_out_removals.add(cache_key)
+
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0.005:
@@ -681,27 +864,70 @@ def evaluate_checks_for_trace(
             rows = _execute_check_sql(
                 target_db,
                 chk,
-                trace_id=trace_id,
+                trace_id=single_tid,
+                trace_ids=batch_tids,
                 timeout_seconds=effective_timeout,
             )
             checks_run += 1
             detected.extend(rows)
-        except (QueryTimeoutError, UnsafeQueryError, InvalidCheckQueryError) as exc:
+        except QueryTimeoutError as exc:
             checks_skipped += 1
             msg = f"{chk.source_path or chk.source}: {exc}"
             warnings.append(msg)
             _log_warning_once(msg)
-            if (
-                isinstance(exc, QueryTimeoutError)
-                and deadline is not None
-                and time.monotonic() >= deadline
-            ):
+            if chk.source_path:
+                cur_sha = _file_content_sha256(chk.source_path)
+                if cur_sha:
+                    timed_out_updates[cache_key] = cur_sha
+                    timed_out_removals.discard(cache_key)
+            if deadline is not None and time.monotonic() >= deadline:
                 budget_exceeded = True
+        except (UnsafeQueryError, InvalidCheckQueryError) as exc:
+            checks_skipped += 1
+            msg = f"{chk.source_path or chk.source}: {exc}"
+            warnings.append(msg)
+            _log_warning_once(msg)
         except Exception as exc:  # noqa: BLE001
             checks_skipped += 1
             msg = f"{chk.source_path or chk.source}: check '{chk.id}' failed: {exc}"
             warnings.append(msg)
             _log_warning_once(msg)
+
+    _save_timed_out_entries(target_db, timed_out_updates, timed_out_removals)
+    return detected, checks_run, checks_skipped, warnings, budget_exceeded
+
+
+def evaluate_checks_for_trace(
+    db_path: Path,
+    trace_id: int,
+    *,
+    workspace_root: Path | None = None,
+    loaded: LoadedChecks | None = None,
+    per_check_timeout: float = DEFAULT_CHECK_TIMEOUT_SECONDS,
+    total_budget_seconds: float | None = None,
+    skip_timed_out: bool = True,
+) -> CheckRunResult:
+    """Recompute issues strictly for a single `trace_id` using its own workspace's project checks."""
+    target_db = db_path.expanduser().resolve()
+    trace_ws = _lookup_trace_workspace(target_db, trace_id)
+    if loaded is not None:
+        checks_bundle = loaded
+    elif trace_ws:
+        checks_bundle = load_checks(workspace_root=Path(trace_ws), include_project=True)
+    else:
+        # Legacy trace without a recorded workspace: never leak another repo's project checks
+        checks_bundle = load_checks(include_project=False)
+
+    detected, checks_run, checks_skipped, warnings, budget_exceeded = (
+        _run_bundle_for_trace_ids(
+            target_db,
+            checks_bundle,
+            [int(trace_id)],
+            per_check_timeout=per_check_timeout,
+            total_budget_seconds=total_budget_seconds,
+            skip_timed_out=skip_timed_out,
+        )
+    )
 
     # Atomically replace only this trace's issues
     conn, _rebuilt = _open_write_conn(target_db)
@@ -769,46 +995,160 @@ def recompute_all_issues(
     workspace_root: Path | None = None,
     loaded: LoadedChecks | None = None,
     per_check_timeout: float = DEFAULT_CHECK_TIMEOUT_SECONDS,
+    skip_timed_out: bool = False,
 ) -> CheckRunResult:
-    """Recompute issues across every trace in `telemetry.db` and record the active fingerprint."""
+    """Recompute issues across every trace in `telemetry.db`, scoping project checks per workspace."""
     target_db = db_path.expanduser().resolve()
-    checks_bundle = loaded or load_checks(workspace_root=workspace_root)
-    warnings: list[str] = list(checks_bundle.warnings)
-    detected: list[IssueRecord] = []
-    checks_run = 0
-    checks_skipped = len(checks_bundle.errors)
+    shared_bundle = loaded if loaded is not None else load_checks(include_project=False)
+    shared_fp = shared_bundle.shared_fingerprint or shared_bundle.fingerprint
 
-    # Ensure schema exists before querying read-only
+    # Ensure schema exists and group traces by recorded workspace
     init_conn, _rebuilt = _open_write_conn(target_db)
     try:
-        valid_trace_ids = {
-            int(r["trace_id"])
-            for r in init_conn.execute("SELECT trace_id FROM traces").fetchall()
-        }
+        trace_rows = init_conn.execute(
+            "SELECT trace_id, workspace FROM traces"
+        ).fetchall()
     finally:
         init_conn.close()
 
-    if valid_trace_ids:
-        for chk in checks_bundle.active_checks:
-            try:
-                rows = _execute_check_sql(
+    valid_trace_ids = {int(r["trace_id"]) for r in trace_rows}
+    traces_by_ws: dict[str, list[int]] = {}
+    for r in trace_rows:
+        ws_str = _normalize_workspace_str(r["workspace"])
+        traces_by_ws.setdefault(ws_str, []).append(int(r["trace_id"]))
+
+    warnings: list[str] = list(shared_bundle.warnings)
+    detected: list[IssueRecord] = []
+    checks_run = 0
+    checks_skipped = len(shared_bundle.errors)
+    project_fp_updates: dict[str, str] = {}
+
+    if loaded is not None:
+        # Caller supplied an explicit bundle (e.g. isolated single-file eval or custom test bundle):
+        # run it on all traces in the DB, keeping project checks scoped if workspace_root is given
+        # and traces belong to distinct workspaces.
+        norm_ws = _normalize_workspace_str(workspace_root)
+        if (
+            norm_ws
+            and any(ws and ws != norm_ws for ws in traces_by_ws)
+            and any(c.source == "project" for c in loaded.active_checks)
+        ):
+            own_ids = traces_by_ws.get(norm_ws, [])
+            other_ids = [
+                tid
+                for ws, tids in traces_by_ws.items()
+                if ws != norm_ws
+                for tid in tids
+            ]
+            if own_ids:
+                d_own, r_own, s_own, w_own, _ = _run_bundle_for_trace_ids(
                     target_db,
-                    chk,
-                    trace_id=None,
-                    timeout_seconds=per_check_timeout,
+                    loaded,
+                    own_ids,
+                    per_check_timeout=per_check_timeout,
+                    skip_timed_out=skip_timed_out,
                 )
-                checks_run += 1
-                detected.extend(r for r in rows if r.trace_id in valid_trace_ids)
-            except (QueryTimeoutError, UnsafeQueryError, InvalidCheckQueryError) as exc:
-                checks_skipped += 1
-                msg = f"{chk.source_path or chk.source}: {exc}"
-                warnings.append(msg)
-                _log_warning_once(msg)
-            except Exception as exc:  # noqa: BLE001
-                checks_skipped += 1
-                msg = f"{chk.source_path or chk.source}: check '{chk.id}' failed: {exc}"
-                warnings.append(msg)
-                _log_warning_once(msg)
+                detected.extend(i for i in d_own if i.trace_id in valid_trace_ids)
+                checks_run += r_own
+                checks_skipped = max(checks_skipped, s_own)
+                for w in w_own:
+                    if w not in warnings:
+                        warnings.append(w)
+                project_fp_updates[norm_ws] = loaded.fingerprint
+            if other_ids:
+                no_proj_bundle = LoadedChecks(
+                    checks=[c for c in loaded.checks if c.source != "project"],
+                    active_checks=[
+                        c for c in loaded.active_checks if c.source != "project"
+                    ],
+                    errors=[],
+                    fingerprint=shared_fp,
+                    shared_fingerprint=shared_fp,
+                )
+                d_oth, r_oth, s_oth, w_oth, _ = _run_bundle_for_trace_ids(
+                    target_db,
+                    no_proj_bundle,
+                    other_ids,
+                    per_check_timeout=per_check_timeout,
+                    skip_timed_out=skip_timed_out,
+                )
+                detected.extend(i for i in d_oth if i.trace_id in valid_trace_ids)
+                checks_run += r_oth
+                checks_skipped += s_oth
+                for w in w_oth:
+                    if w not in warnings:
+                        warnings.append(w)
+        elif valid_trace_ids:
+            d_all, r_all, s_all, w_all, _ = _run_bundle_for_trace_ids(
+                target_db,
+                loaded,
+                list(valid_trace_ids),
+                per_check_timeout=per_check_timeout,
+                skip_timed_out=skip_timed_out,
+            )
+            detected.extend(i for i in d_all if i.trace_id in valid_trace_ids)
+            checks_run += r_all
+            checks_skipped = s_all
+            warnings = w_all
+            if norm_ws:
+                project_fp_updates[norm_ws] = loaded.fingerprint
+    elif valid_trace_ids:
+        # Group traces into:
+        #   - traces with no workspace or a workspace without .maverick/checks.toml -> shared_bundle
+        #   - each workspace with its own .maverick/checks.toml -> scoped load_checks(workspace_root=ws)
+        shared_only_ids: list[int] = []
+        ws_with_project_checks: dict[str, list[int]] = {}
+        for ws_str, tids in traces_by_ws.items():
+            if ws_str:
+                pfile = project_checks_path(Path(ws_str))
+                if pfile is not None and pfile.is_file():
+                    ws_with_project_checks[ws_str] = tids
+                    continue
+            shared_only_ids.extend(tids)
+
+        if shared_only_ids:
+            d_sh, r_sh, s_sh, w_sh, _ = _run_bundle_for_trace_ids(
+                target_db,
+                shared_bundle,
+                shared_only_ids,
+                per_check_timeout=per_check_timeout,
+                skip_timed_out=skip_timed_out,
+            )
+            detected.extend(i for i in d_sh if i.trace_id in valid_trace_ids)
+            checks_run += r_sh
+            checks_skipped = max(checks_skipped, s_sh)
+            for w in w_sh:
+                if w not in warnings:
+                    warnings.append(w)
+
+        for ws_str, tids in ws_with_project_checks.items():
+            ws_bundle = load_checks(workspace_root=Path(ws_str), include_project=True)
+            d_ws, r_ws, s_ws, w_ws, _ = _run_bundle_for_trace_ids(
+                target_db,
+                ws_bundle,
+                tids,
+                per_check_timeout=per_check_timeout,
+                skip_timed_out=skip_timed_out,
+            )
+            detected.extend(i for i in d_ws if i.trace_id in valid_trace_ids)
+            checks_run += r_ws
+            checks_skipped += max(0, s_ws - len(shared_bundle.errors))
+            for w in w_ws:
+                if w not in warnings:
+                    warnings.append(w)
+            project_fp_updates[ws_str] = ws_bundle.fingerprint
+
+        # Also record fingerprint for the caller's workspace_root so subsequent
+        # calls from the same folder know it is already up to date.
+        norm_caller_ws = _normalize_workspace_str(workspace_root)
+        if norm_caller_ws and norm_caller_ws not in project_fp_updates:
+            caller_bundle = load_checks(
+                workspace_root=Path(norm_caller_ws), include_project=True
+            )
+            project_fp_updates[norm_caller_ws] = caller_bundle.fingerprint
+            for w in caller_bundle.warnings:
+                if w not in warnings:
+                    warnings.append(w)
 
     conn, _rebuilt = _open_write_conn(target_db)
     try:
@@ -847,8 +1187,13 @@ def recompute_all_issues(
                     inserted += 1
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES ('checks_fingerprint', ?)",
-                    (checks_bundle.fingerprint,),
+                    (shared_fp,),
                 )
+                for ws_str, p_fp in project_fp_updates.items():
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        (_project_fp_meta_key(ws_str), p_fp),
+                    )
                 conn.execute("COMMIT")
                 return inserted, len(current_ids)
             except BaseException:
@@ -864,7 +1209,7 @@ def recompute_all_issues(
         issues_written=written,
         traces_checked=total_traces,
         full_recompute=True,
-        fingerprint=checks_bundle.fingerprint,
+        fingerprint=shared_fp,
         checks_run=checks_run,
         checks_skipped=checks_skipped,
         warnings=warnings,
@@ -882,58 +1227,106 @@ def ensure_issues_current(
     trace_ids: Sequence[int] | None = None,
     per_check_timeout: float = DEFAULT_CHECK_TIMEOUT_SECONDS,
 ) -> CheckRunResult:
-    """Keep stored issues in sync with both trace updates and check definition changes.
+    """Keep stored issues in sync with trace updates, shared checks, and per-repo project checks.
 
-    - If `force_all` is True or the stored `checks_fingerprint` differs from active checks,
-      recomputes every trace in the database.
-    - Otherwise, if `trace_ids` are provided, recomputes only those traces.
-    - Otherwise, does nothing (already up to date).
+    - Shared fingerprint (`meta['checks_fingerprint']`) hashes ONLY built-in + user checks,
+      so switching directories never triggers a full recompute or wipes another repo's issues.
+    - Each repo's project checks are tracked under `meta['project_checks_fp:<workspace>']`
+      and applied strictly to traces recorded from that workspace.
     """
     target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
-    checks_bundle = loaded or load_checks(workspace_root=workspace_root)
+    shared_bundle = loaded if loaded is not None else load_checks(include_project=False)
+    shared_fp = shared_bundle.shared_fingerprint or shared_bundle.fingerprint
 
     conn, _rebuilt = _open_write_conn(target_db)
     try:
         fp_row = conn.execute(
             "SELECT value FROM meta WHERE key = 'checks_fingerprint'"
         ).fetchone()
-        stored_fp = str(fp_row["value"]) if fp_row is not None else ""
+        stored_shared_fp = str(fp_row["value"]) if fp_row is not None else ""
     finally:
         conn.close()
 
-    if force_all or stored_fp != checks_bundle.fingerprint:
+    if force_all or stored_shared_fp != shared_fp:
         return recompute_all_issues(
             target_db,
             workspace_root=workspace_root,
-            loaded=checks_bundle,
+            loaded=loaded,
             per_check_timeout=per_check_timeout,
         )
 
-    if not trace_ids:
+    # Shared (builtin + user) checks are unchanged. Check if the current workspace's
+    # project checks changed; if so, recompute ONLY traces belonging to that workspace.
+    pending_tids: list[int] = list(dict.fromkeys(int(t) for t in (trace_ids or ())))
+    all_warnings: list[str] = list(shared_bundle.warnings)
+    checks_skipped = len(shared_bundle.errors)
+    proj_fp_to_save: tuple[str, str] | None = None
+
+    norm_ws = _normalize_workspace_str(workspace_root)
+    if norm_ws:
+        ws_bundle = (
+            loaded
+            if loaded is not None
+            else load_checks(workspace_root=Path(norm_ws), include_project=True)
+        )
+        for w in ws_bundle.warnings:
+            if w not in all_warnings:
+                all_warnings.append(w)
+        checks_skipped = max(checks_skipped, len(ws_bundle.errors))
+
+        conn_ws, _ = _open_write_conn(target_db)
+        try:
+            pf_row = conn_ws.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (_project_fp_meta_key(norm_ws),),
+            ).fetchone()
+            stored_ws_fp = str(pf_row["value"]) if pf_row is not None else ""
+            if stored_ws_fp != ws_bundle.fingerprint:
+                ws_trace_rows = conn_ws.execute(
+                    "SELECT trace_id FROM traces WHERE workspace = ?", (norm_ws,)
+                ).fetchall()
+                for tr in ws_trace_rows:
+                    tid = int(tr["trace_id"])
+                    if tid not in pending_tids:
+                        pending_tids.append(tid)
+                proj_fp_to_save = (_project_fp_meta_key(norm_ws), ws_bundle.fingerprint)
+        finally:
+            conn_ws.close()
+
+    if not pending_tids:
+        if proj_fp_to_save is not None:
+            conn_m, _ = _open_write_conn(target_db)
+            try:
+                conn_m.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                    proj_fp_to_save,
+                )
+                conn_m.commit()
+            finally:
+                conn_m.close()
         return CheckRunResult(
             issues_written=0,
             traces_checked=0,
             full_recompute=False,
-            fingerprint=checks_bundle.fingerprint,
+            fingerprint=shared_fp,
             checks_run=0,
-            checks_skipped=len(checks_bundle.errors),
-            warnings=list(checks_bundle.warnings),
+            checks_skipped=checks_skipped,
+            warnings=all_warnings,
             budget_exceeded=False,
             issues=[],
         )
 
     all_issues: list[IssueRecord] = []
     total_written = 0
-    all_warnings: list[str] = list(checks_bundle.warnings)
     checks_run = 0
-    checks_skipped = len(checks_bundle.errors)
-    for tid in dict.fromkeys(int(t) for t in trace_ids):
+    for tid in pending_tids:
         res = evaluate_checks_for_trace(
             target_db,
             tid,
             workspace_root=workspace_root,
-            loaded=checks_bundle,
+            loaded=loaded,
             per_check_timeout=per_check_timeout,
+            skip_timed_out=False,
         )
         total_written += res.issues_written
         checks_run += res.checks_run
@@ -943,11 +1336,22 @@ def ensure_issues_current(
                 all_warnings.append(w)
         all_issues.extend(res.issues)
 
+    if proj_fp_to_save is not None:
+        conn_m, _ = _open_write_conn(target_db)
+        try:
+            conn_m.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                proj_fp_to_save,
+            )
+            conn_m.commit()
+        finally:
+            conn_m.close()
+
     return CheckRunResult(
         issues_written=total_written,
-        traces_checked=len(set(trace_ids)),
+        traces_checked=len(pending_tids),
         full_recompute=False,
-        fingerprint=checks_bundle.fingerprint,
+        fingerprint=shared_fp,
         checks_run=checks_run,
         checks_skipped=checks_skipped,
         warnings=all_warnings,
@@ -1000,7 +1404,11 @@ def index_and_check_trace_safe(
     target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
     try:
         index_trace_file(
-            trace_path, db_path=target_db, traces_root=traces_root, run_checks=False
+            trace_path,
+            db_path=target_db,
+            traces_root=traces_root,
+            run_checks=False,
+            default_workspace=workspace_root,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Telemetry indexing skipped for %s: %s", trace_path, exc)
@@ -1015,6 +1423,7 @@ def index_and_check_trace_safe(
             trace_id,
             workspace_root=workspace_root,
             total_budget_seconds=budget_seconds,
+            skip_timed_out=True,
         )
         if latest_turn > 0:
             turn_issues = [i for i in res.issues if i.turn_index == latest_turn]
@@ -1075,7 +1484,11 @@ def evaluate_checks_on_trace_file(
     with tempfile.TemporaryDirectory(prefix="mel_checks_") as tmp:
         tmp_db = Path(tmp) / "telemetry.db"
         index_trace_file(
-            resolved, db_path=tmp_db, traces_root=resolved.parent, run_checks=False
+            resolved,
+            db_path=tmp_db,
+            traces_root=resolved.parent,
+            run_checks=False,
+            default_workspace=workspace_root,
         )
         res = recompute_all_issues(
             tmp_db,

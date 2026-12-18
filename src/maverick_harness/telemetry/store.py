@@ -22,7 +22,7 @@ from maverick_harness.context.compaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
     "tui",
@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS traces (
     source_root TEXT NOT NULL,
     surface TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
     agent_name TEXT NOT NULL DEFAULT '',
     model_spec TEXT NOT NULL DEFAULT '',
     started_at TEXT NOT NULL DEFAULT '',
@@ -100,6 +101,7 @@ CREATE TABLE IF NOT EXISTS turns (
     ts_end TEXT NOT NULL DEFAULT '',
     surface TEXT NOT NULL,
     session_id TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
     agent_name TEXT NOT NULL DEFAULT '',
     model_spec TEXT NOT NULL DEFAULT '',
     prompt TEXT NOT NULL DEFAULT '',
@@ -235,6 +237,7 @@ CREATE TABLE IF NOT EXISTS issues (
 
 CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
 CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at);
+CREATE INDEX IF NOT EXISTS idx_traces_workspace ON traces(workspace);
 CREATE INDEX IF NOT EXISTS idx_turns_trace ON turns(trace_id);
 CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts_start);
 CREATE INDEX IF NOT EXISTS idx_turns_surface_model ON turns(surface, model_spec);
@@ -709,12 +712,25 @@ def _parse_args_dict(args: Any) -> str:
         return redact_secrets(str(args))
 
 
+def _normalize_workspace_str(raw: str | Path | None) -> str:
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    try:
+        return str(Path(text).expanduser().resolve())
+    except OSError:
+        return text
+
+
 def _index_single_file_conn(
     conn: sqlite3.Connection,
     trace_path: Path,
     source_root: Path | None = None,
     *,
     force_rebuild: bool = False,
+    default_workspace: Path | None = None,
 ) -> tuple[bool, bool, int, int, int | None]:
     """Incrementally index one JSONL file inside an active connection.
 
@@ -746,7 +762,7 @@ def _index_single_file_conn(
             existing = conn.execute(
                 """
                 SELECT trace_id, byte_offset, file_size, file_mtime, first_line_sha256,
-                       surface, session_id, agent_name, model_spec, started_at, ended_at,
+                       surface, session_id, workspace, agent_name, model_spec, started_at, ended_at,
                        line_count, broken_lines
                 FROM traces
                 WHERE file_path = ?
@@ -803,7 +819,7 @@ def _index_single_file_conn(
             cur_existing = conn.execute(
                 """
                 SELECT trace_id, byte_offset, file_size, file_mtime, first_line_sha256,
-                       surface, session_id, agent_name, model_spec, started_at, ended_at,
+                       surface, session_id, workspace, agent_name, model_spec, started_at, ended_at,
                        line_count, broken_lines
                 FROM traces
                 WHERE file_path = ?
@@ -892,6 +908,7 @@ def _index_single_file_conn(
                 local_trace_id = int(cur.lastrowid)
                 surface = inferred_surface
                 session_id = inferred_session
+                workspace = _normalize_workspace_str(default_workspace)
                 agent_name = ""
                 model_spec = ""
                 started_at = ""
@@ -905,6 +922,9 @@ def _index_single_file_conn(
                 assert cur_existing is not None
                 surface = str(cur_existing["surface"])
                 session_id = str(cur_existing["session_id"])
+                workspace = str(
+                    cur_existing["workspace"] or ""
+                ) or _normalize_workspace_str(default_workspace)
                 agent_name = str(cur_existing["agent_name"])
                 model_spec = str(cur_existing["model_spec"])
                 started_at = str(cur_existing["started_at"])
@@ -991,6 +1011,7 @@ def _index_single_file_conn(
                 if et == "TurnStarted":
                     ev_surface = str(ev.get("surface") or "").strip().lower()
                     ev_session = str(ev.get("session_id") or "").strip()
+                    ev_workspace = _normalize_workspace_str(ev.get("workspace"))
                     ev_agent = str(ev.get("agent_name") or "").strip()
                     ev_model = str(ev.get("model_spec") or "").strip()
                     # Eval folder always keeps surface="eval"
@@ -1003,6 +1024,8 @@ def _index_single_file_conn(
                         turn_surface = surface
                     if ev_session:
                         session_id = ev_session
+                    if ev_workspace:
+                        workspace = ev_workspace
                     if ev_agent:
                         agent_name = ev_agent
                     if ev_model:
@@ -1415,7 +1438,7 @@ def _index_single_file_conn(
             conn.execute(
                 """
                 UPDATE traces
-                SET rel_path = ?, surface = ?, session_id = ?,
+                SET rel_path = ?, surface = ?, session_id = ?, workspace = ?,
                     agent_name = ?, model_spec = ?,
                     started_at = ?, ended_at = ?,
                     file_size = ?, file_mtime = ?, byte_offset = ?,
@@ -1427,6 +1450,7 @@ def _index_single_file_conn(
                     rel_path,
                     surface,
                     session_id,
+                    workspace,
                     agent_name,
                     model_spec,
                     started_at,
@@ -1484,13 +1508,17 @@ def index_trace_file(
     traces_root: Path | None = None,
     workspace_root: Path | None = None,
     run_checks: bool = True,
+    default_workspace: Path | None = None,
 ) -> IndexStats:
     """Incrementally index a single trace file into the telemetry SQLite database."""
     target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
     conn, rebuilt = _open_write_conn(target_db)
     try:
         was_idx, was_reidx, lines, broken, trace_id = _index_single_file_conn(
-            conn, trace_path, source_root=traces_root
+            conn,
+            trace_path,
+            source_root=traces_root,
+            default_workspace=default_workspace,
         )
         _restrict_file_mode(target_db)
         indexed_ids = (trace_id,) if (was_idx and trace_id is not None) else ()

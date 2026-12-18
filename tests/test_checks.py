@@ -599,6 +599,7 @@ def test_engine_per_trace_fingerprint_timeout_columns_and_cascade(
                 "model_spec": "ollama:qwen3.5:9b",
                 "surface": "tui",
                 "session_id": "s1",
+                "workspace": str(proj_dir),
             },
             {
                 "ts": _ts(1),
@@ -620,6 +621,7 @@ def test_engine_per_trace_fingerprint_timeout_columns_and_cascade(
                 "model_spec": "ollama:qwen3.5:9b",
                 "surface": "tui",
                 "session_id": "s2",
+                "workspace": str(proj_dir),
             },
             {
                 "ts": _ts(11),
@@ -651,7 +653,8 @@ def test_engine_per_trace_fingerprint_timeout_columns_and_cascade(
     assert t2_row_after is not None
     assert int(t2_row_after["id"]) == orig_issue_id_t2
 
-    # Edit project checks.toml -> fingerprint changes -> ensure_issues_current recomputes everything
+    # Edit project checks.toml -> project fingerprint changes -> ensure_issues_current recomputes
+    # ONLY traces belonging to proj_dir (not a full recompute across unrelated repos)
     proj_checks = proj_dir / ".maverick" / "checks.toml"
     proj_checks.parent.mkdir(parents=True, exist_ok=True)
     proj_checks.write_text(
@@ -660,13 +663,13 @@ def test_engine_per_trace_fingerprint_timeout_columns_and_cascade(
 id = "custom_all_turns"
 title = "Flag every turn"
 severity = "info"
-description = "Test full recompute"
+description = "Test project recompute"
 sql = "SELECT trace_id, turn_index, 'flagged' AS detail FROM turns"
 """,
         encoding="utf-8",
     )
     recomp = ensure_issues_current(db_path, workspace_root=proj_dir)
-    assert recomp.full_recompute is True
+    assert recomp.full_recompute is False
     assert recomp.traces_checked == 2
     custom_rows = conn.execute(
         "SELECT trace_id, source FROM issues WHERE check_id = 'custom_all_turns'"
@@ -1295,3 +1298,380 @@ def test_evals_expect_no_issues_max_issues_and_mined_issues(
     assert draft.case.source_trace is not None
     assert not isinstance(draft.case.source_trace, str)
     assert "changed_without_verify" in draft.case.source_trace.issues
+
+
+# ---------------------------------------------------------------------------
+# 7. expensive_turn cost/cached-token rules, project workspace isolation, & F54
+# ---------------------------------------------------------------------------
+
+
+def test_expensive_turn_uses_cost_when_known_and_uncached_tokens_when_local(
+    tmp_path: Path,
+) -> None:
+    """Priced turns judge by cost only; local/unpriced turns count uncached tokens only."""
+    loaded = load_checks(include_user=False, include_project=False)
+
+    # 1. Normal 12-step Haiku 5.5 turn: 218k input (210k cached), 2k output -> ~$0.004 -> NO warning
+    haiku_normal = _write_jsonl(
+        tmp_path / "haiku_normal.jsonl",
+        [
+            {
+                "ts": _ts(0),
+                "event_type": "TurnStarted",
+                "prompt": "Normal coding turn",
+                "agent_name": "explore",
+                "model_spec": "anthropic:claude-haiku-5-5",
+            },
+            {
+                "ts": _ts(1),
+                "event_type": "AssistantReply",
+                "text": "Done",
+                "model_spec": "anthropic:claude-haiku-5-5",
+                "input_tokens": 218_000,
+                "cache_read_tokens": 210_000,
+                "output_tokens": 2_000,
+                "requests": 12,
+                "verify_status": "",
+            },
+        ],
+    )
+    assert evaluate_checks_on_trace_file(haiku_normal, loaded=loaded) == []
+
+    # 2. Truly expensive priced turn: cost >= $0.50 -> fires expensive_turn
+    haiku_expensive = _write_jsonl(
+        tmp_path / "haiku_expensive.jsonl",
+        [
+            {
+                "ts": _ts(0),
+                "event_type": "TurnStarted",
+                "prompt": "Huge turn",
+                "agent_name": "explore",
+                "model_spec": "anthropic:claude-haiku-5-5",
+            },
+            {
+                "ts": _ts(1),
+                "event_type": "AssistantReply",
+                "text": "Done",
+                "model_spec": "anthropic:claude-haiku-5-5",
+                "input_tokens": 200_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 1_200_000,
+                "requests": 20,
+                "verify_status": "",
+            },
+        ],
+    )
+    exp_fired = evaluate_checks_on_trace_file(haiku_expensive, loaded=loaded)
+    assert [i.check_id for i in exp_fired] == ["expensive_turn"]
+    assert "$" in exp_fired[0].detail
+
+    # 3. Local model with mostly cached tokens (120k input, 100k cached, 5k out -> 25k uncached) -> NO warning
+    ollama_cached = _write_jsonl(
+        tmp_path / "ollama_cached.jsonl",
+        [
+            {
+                "ts": _ts(0),
+                "event_type": "TurnStarted",
+                "prompt": "Cached local turn",
+                "agent_name": "explore",
+                "model_spec": "ollama:qwen3.5:9b",
+            },
+            {
+                "ts": _ts(1),
+                "event_type": "AssistantReply",
+                "text": "Done",
+                "model_spec": "ollama:qwen3.5:9b",
+                "input_tokens": 120_000,
+                "cache_read_tokens": 100_000,
+                "output_tokens": 5_000,
+                "requests": 10,
+                "verify_status": "",
+            },
+        ],
+    )
+    assert evaluate_checks_on_trace_file(ollama_cached, loaded=loaded) == []
+
+    # 4. Local model with >= 100k uncached tokens -> fires expensive_turn
+    ollama_heavy = _write_jsonl(
+        tmp_path / "ollama_heavy.jsonl",
+        [
+            {
+                "ts": _ts(0),
+                "event_type": "TurnStarted",
+                "prompt": "Heavy local turn",
+                "agent_name": "explore",
+                "model_spec": "ollama:qwen3.5:9b",
+            },
+            {
+                "ts": _ts(1),
+                "event_type": "AssistantReply",
+                "text": "Done",
+                "model_spec": "ollama:qwen3.5:9b",
+                "input_tokens": 110_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 5_000,
+                "requests": 10,
+                "verify_status": "",
+            },
+        ],
+    )
+    heavy_fired = evaluate_checks_on_trace_file(ollama_heavy, loaded=loaded)
+    assert [i.check_id for i in heavy_fired] == ["expensive_turn"]
+    assert "uncached" in heavy_fired[0].detail
+
+
+def test_project_checks_do_not_leak_across_repos_or_wipe_on_folder_change(
+    tmp_path: Path,
+) -> None:
+    """Project checks apply only to traces from their own workspace and survive refreshes from other dirs."""
+    traces_dir = tmp_path / "traces"
+    db_path = tmp_path / "telemetry.db"
+    repo_a = (tmp_path / "repo_a").resolve()
+    repo_b = (tmp_path / "repo_b").resolve()
+    repo_c = (tmp_path / "repo_c").resolve()
+    for d in (repo_a, repo_b, repo_c):
+        d.mkdir()
+
+    # Repo A defines project check `only_in_a`
+    (repo_a / ".maverick").mkdir()
+    (repo_a / ".maverick" / "checks.toml").write_text(
+        """
+[[checks]]
+id = "only_in_a"
+title = "Repo A check"
+severity = "warn"
+description = "Must only fire for Repo A traces"
+sql = "SELECT trace_id, turn_index, 'from repo A' AS detail FROM turns"
+""",
+        encoding="utf-8",
+    )
+
+    # Repo B defines project check `only_in_b`
+    (repo_b / ".maverick").mkdir()
+    (repo_b / ".maverick" / "checks.toml").write_text(
+        """
+[[checks]]
+id = "only_in_b"
+title = "Repo B check"
+severity = "info"
+description = "Must only fire for Repo B traces"
+sql = "SELECT trace_id, turn_index, 'from repo B' AS detail FROM turns"
+""",
+        encoding="utf-8",
+    )
+
+    # One trace from Repo A and one trace from Repo B in the shared traces folder
+    _write_jsonl(
+        traces_dir / "20261218-130000-explore-a.jsonl",
+        [
+            {
+                "ts": _ts(0),
+                "event_type": "TurnStarted",
+                "prompt": "In repo A",
+                "agent_name": "explore",
+                "model_spec": "ollama:qwen3.5:9b",
+                "workspace": str(repo_a),
+            },
+            {
+                "ts": _ts(1),
+                "event_type": "AssistantReply",
+                "text": "ok A",
+                "model_spec": "ollama:qwen3.5:9b",
+            },
+        ],
+    )
+    _write_jsonl(
+        traces_dir / "20261218-130100-explore-b.jsonl",
+        [
+            {
+                "ts": _ts(2),
+                "event_type": "TurnStarted",
+                "prompt": "In repo B",
+                "agent_name": "explore",
+                "model_spec": "ollama:qwen3.5:9b",
+                "workspace": str(repo_b),
+            },
+            {
+                "ts": _ts(3),
+                "event_type": "AssistantReply",
+                "text": "ok B",
+                "model_spec": "ollama:qwen3.5:9b",
+            },
+        ],
+    )
+
+    # Run `mel checks run` from Repo A
+    runner = CliRunner()
+    r_a = runner.invoke(
+        cli_main,
+        [
+            "checks",
+            "run",
+            "--path",
+            str(traces_dir),
+            "--db",
+            str(db_path),
+            "--project",
+            str(repo_a),
+            "--json",
+        ],
+    )
+    assert r_a.exit_code == 0, r_a.output
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    rows_a = conn.execute(
+        """
+        SELECT tr.workspace, i.check_id, i.source
+        FROM issues i JOIN traces tr ON tr.trace_id = i.trace_id
+        ORDER BY tr.workspace, i.check_id
+        """
+    ).fetchall()
+    by_ws = {(str(r["workspace"]), str(r["check_id"])) for r in rows_a}
+    assert (str(repo_a), "only_in_a") in by_ws
+    assert (str(repo_b), "only_in_a") not in by_ws
+    assert (str(repo_b), "only_in_b") in by_ws
+    assert (str(repo_a), "only_in_b") not in by_ws
+
+    # Refresh from a completely different folder (repo_c, no checks.toml):
+    # - must NOT trigger a full recompute (shared fingerprint unchanged)
+    # - must NOT delete repo_a's or repo_b's project issues!
+    res_c = ensure_issues_current(db_path, workspace_root=repo_c)
+    assert res_c.full_recompute is False
+    assert res_c.traces_checked == 0
+
+    rows_after_c = conn.execute(
+        """
+        SELECT tr.workspace, i.check_id
+        FROM issues i JOIN traces tr ON tr.trace_id = i.trace_id
+        """
+    ).fetchall()
+    by_ws_after_c = {(str(r["workspace"]), str(r["check_id"])) for r in rows_after_c}
+    assert (str(repo_a), "only_in_a") in by_ws_after_c
+    assert (str(repo_b), "only_in_b") in by_ws_after_c
+    conn.close()
+
+
+def test_f54_load_time_blocked_function_and_timeout_skip_until_file_changes(
+    tmp_path: Path,
+) -> None:
+    """F54: blocked functions fail at load time; timed-out checks skip until checks.toml changes."""
+    repo = (tmp_path / "repo_f54").resolve()
+    repo.mkdir()
+    proj_toml = repo / ".maverick" / "checks.toml"
+    proj_toml.parent.mkdir(parents=True, exist_ok=True)
+
+    # Part 1: load_extension() is rejected at LOAD TIME, not just runtime
+    proj_toml.write_text(
+        """
+[[checks]]
+id = "blocked_fn"
+title = "Blocked function"
+severity = "error"
+description = "Calls load_extension"
+sql = "SELECT 1 AS trace_id, 1 AS turn_index, load_extension('evil') AS detail"
+""",
+        encoding="utf-8",
+    )
+    loaded_blocked = load_checks(include_user=False, workspace_root=repo)
+    assert any(
+        e.check_id == "blocked_fn" and str(proj_toml) in e.format()
+        for e in loaded_blocked.errors
+    )
+    assert "blocked_fn" not in {c.id for c in loaded_blocked.active_checks}
+
+    # Part 2: slow check times out on Turn 1, is skipped immediately on Turn 2 so later checks
+    # still run within the 0.5s budget, and retries once checks.toml is edited!
+    proj_toml.write_text(
+        """
+[[checks]]
+id = "slow_proj_check"
+title = "Slow recursive project check"
+severity = "warn"
+description = "Loops forever"
+sql = '''
+WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000)
+SELECT 1 AS trace_id, 1 AS turn_index, CAST(MAX(x) AS TEXT) AS detail FROM cnt
+'''
+
+[[checks]]
+id = "fast_after_slow"
+title = "Fast check after slow one"
+severity = "warn"
+description = "Must not be starved on subsequent turns"
+sql = "SELECT trace_id, turn_index, 'fast ok' AS detail FROM turns"
+""",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "telemetry_f54.db"
+    traces_dir = tmp_path / "traces_f54"
+    t_path = _write_jsonl(
+        traces_dir / "20261218-131000-build-f54.jsonl",
+        [
+            {
+                "ts": _ts(0),
+                "event_type": "TurnStarted",
+                "prompt": "Turn 1",
+                "agent_name": "build",
+                "model_spec": "ollama:qwen3.5:9b",
+                "workspace": str(repo),
+            },
+            {
+                "ts": _ts(1),
+                "event_type": "AssistantReply",
+                "text": "ok",
+                "model_spec": "ollama:qwen3.5:9b",
+            },
+        ],
+    )
+
+    # Turn 1: slow_proj_check times out and exhausts the small budget (0.12s) -> fast_after_slow skipped
+    issues_t1 = index_and_check_trace_safe(
+        t_path,
+        db_path=db_path,
+        traces_root=traces_dir,
+        workspace_root=repo,
+        budget_seconds=0.12,
+    )
+    assert "slow_proj_check" not in {i.check_id for i in issues_t1}
+
+    # Turn 2 (checks.toml unchanged): slow_proj_check is skipped in 0ms -> fast_after_slow runs!
+    issues_t2 = index_and_check_trace_safe(
+        t_path,
+        db_path=db_path,
+        traces_root=traces_dir,
+        workspace_root=repo,
+        budget_seconds=0.12,
+    )
+    assert "fast_after_slow" in {i.check_id for i in issues_t2}
+    assert "slow_proj_check" not in {i.check_id for i in issues_t2}
+
+    # Edit checks.toml so slow_proj_check is now fast -> Turn 3 retries it and both fire!
+    proj_toml.write_text(
+        """
+[[checks]]
+id = "slow_proj_check"
+title = "Fixed fast project check"
+severity = "warn"
+description = "Now instant"
+sql = "SELECT trace_id, turn_index, 'now fast' AS detail FROM turns"
+
+[[checks]]
+id = "fast_after_slow"
+title = "Fast check after slow one"
+severity = "warn"
+description = "Still fast"
+sql = "SELECT trace_id, turn_index, 'fast ok' AS detail FROM turns"
+""",
+        encoding="utf-8",
+    )
+    issues_t3 = index_and_check_trace_safe(
+        t_path,
+        db_path=db_path,
+        traces_root=traces_dir,
+        workspace_root=repo,
+        budget_seconds=0.5,
+    )
+    ids_t3 = {i.check_id for i in issues_t3}
+    assert "slow_proj_check" in ids_t3
+    assert "fast_after_slow" in ids_t3
