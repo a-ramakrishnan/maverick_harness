@@ -1181,12 +1181,16 @@ def test_f51_query_string_length_limit_and_f52_compound_shell_commands(
     assert by_cmd["wc"]["tool_candidate"] is True
 
     # F51: SQLITE_LIMIT_LENGTH (10 MB) prevents building huge strings:
-    # - printf('%.*c', 300000000, 'x') returns NULL instead of allocating 300 MB
-    # - replace() expanding past 10 MB raises sqlite3.DataError ("string or blob too big")
-    res_printf = run_readonly_query(
-        "SELECT printf('%.*c', 300000000, 'x')", db_path=db_path
-    )
-    assert res_printf.rows == [[None]]
+    # - printf('%.*c', 300000000, 'x') either returns NULL or raises sqlite3.DataError
+    #   depending on the libsqlite3 build (never allocates 300 MB)
+    # - replace() expanding past 10 MB always raises sqlite3.DataError
+    try:
+        res_printf = run_readonly_query(
+            "SELECT printf('%.*c', 300000000, 'x')", db_path=db_path
+        )
+        assert res_printf.rows == [[None]]
+    except sqlite3.DataError:
+        pass
 
     with pytest.raises(sqlite3.DataError):
         run_readonly_query(
