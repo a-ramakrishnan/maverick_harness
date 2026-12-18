@@ -21,6 +21,7 @@ from maverick_harness.agent.pricing import (
     estimate_input_cost_usd,
     is_local_model,
     load_price_table,
+    normalize_model_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -450,6 +451,8 @@ class BudgetTracker:
         # One-time warnings per session
         self._unpriced_warned: set[str] = set()
         self._telemetry_warning_emitted: bool = False
+        # Last call per model: normalized_name -> (input_tokens, cache_read_tokens)
+        self._last_call_by_model: dict[str, tuple[int, int]] = {}
 
     def _price_table(self) -> PriceTable:
         return self._explicit_price_table or load_price_table()
@@ -546,6 +549,24 @@ class BudgetTracker:
         self.turn_active = False
         self.last_breach = None
         self._unpriced_warned.clear()
+        self._last_call_by_model.clear()
+
+    def invalidate_prompt_cache(self, model_spec: str | None = None) -> None:
+        """Clear remembered prompt-cache state (e.g. after compaction or reset)."""
+        if model_spec:
+            self._last_call_by_model.pop(normalize_model_name(model_spec), None)
+        else:
+            self._last_call_by_model.clear()
+
+    def last_call_had_cache(self, model_spec: str) -> bool:
+        """Return True if the last recorded call for ``model_spec`` had cache reads."""
+        entry = self._last_call_by_model.get(normalize_model_name(model_spec))
+        return bool(entry is not None and entry[1] > 0)
+
+    def last_call_input_tokens(self, model_spec: str) -> int:
+        """Return the last recorded call's input token count for ``model_spec``."""
+        entry = self._last_call_by_model.get(normalize_model_name(model_spec))
+        return entry[0] if entry is not None else 0
 
     def check_unpriced_model_warning(self, model_spec: str) -> str | None:
         """Return a one-time warning when a cost limit is set for an unpriced cloud model."""
@@ -588,10 +609,11 @@ class BudgetTracker:
         billable = billable_tokens(in_t, out_t, cache_t)
 
         table = self._price_table()
+        total_prompt = max(in_t, cache_t)
         inferred_prompt = (
             max(0, int(prompt_tokens))
             if prompt_tokens is not None
-            else (in_t // reqs if reqs > 1 else in_t)
+            else (total_prompt // reqs if reqs > 1 else total_prompt)
         )
         call_cost = estimate_cost_usd(
             model_spec,
@@ -601,6 +623,11 @@ class BudgetTracker:
             prompt_tokens=inferred_prompt,
             price_table=table,
         )
+        norm_model = normalize_model_name(model_spec)
+        if norm_model and (in_t > 0 or cache_t > 0):
+            per_req_in = total_prompt // reqs if reqs > 1 else total_prompt
+            per_req_cache = cache_t // reqs if reqs > 1 else cache_t
+            self._last_call_by_model[norm_model] = (per_req_in, per_req_cache)
         warn = (
             self.check_unpriced_model_warning(model_spec) if call_cost is None else None
         )
@@ -675,15 +702,44 @@ class BudgetTracker:
         self,
         model_spec: str,
         estimated_input_tokens: int,
+        *,
+        last_request_input_tokens: int | None = None,
+        last_request_had_cache: bool | None = None,
     ) -> BudgetBreach | None:
-        """Stop before sending a request if its input alone would pass a limit."""
+        """Stop before sending a request if its incremental input alone would pass a limit.
+
+        When the previous request for this model had cache reads, only newly added
+        tokens (``estimated_input_tokens - last_request_input_tokens``) count toward
+        billable token limits and are priced at the input rate, while the remaining
+        prefix is priced at the ``cache_read`` rate (with prompt-size tiers still
+        selected by total ``estimated_input_tokens``). When no caching has been seen,
+        the full ``estimated_input_tokens`` is treated as new uncached input.
+        """
         est_in = max(0, int(estimated_input_tokens))
         if est_in <= 0:
             return None
 
-        # Token limits (always apply, including local & unpriced models)
-        if self.limits.max_turn_tokens is not None:
-            projected_t = self.turn_tokens + est_in
+        if last_request_had_cache is None:
+            had_cache = self.last_call_had_cache(model_spec)
+        else:
+            had_cache = bool(last_request_had_cache)
+
+        if had_cache:
+            prev_in = (
+                max(0, int(last_request_input_tokens))
+                if last_request_input_tokens is not None
+                else self.last_call_input_tokens(model_spec)
+            )
+            new_tokens = max(0, est_in - prev_in)
+            cached_tokens = max(0, est_in - new_tokens)
+        else:
+            new_tokens = est_in
+            cached_tokens = 0
+
+        # Token limits (always apply, including local & unpriced models; cached tokens
+        # are excluded from billable tokens).
+        if new_tokens > 0 and self.limits.max_turn_tokens is not None:
+            projected_t = self.turn_tokens + new_tokens
             if projected_t > self.limits.max_turn_tokens:
                 breach = BudgetBreach(
                     scope="turn",
@@ -696,8 +752,8 @@ class BudgetTracker:
                 )
                 self.last_breach = breach
                 return breach
-        if self.limits.max_session_tokens is not None:
-            projected_st = self.session_tokens + est_in
+        if new_tokens > 0 and self.limits.max_session_tokens is not None:
+            projected_st = self.session_tokens + new_tokens
             if projected_st > self.limits.max_session_tokens:
                 breach = BudgetBreach(
                     scope="session",
@@ -714,7 +770,10 @@ class BudgetTracker:
         # Cost limits (priced cloud models only)
         if self.limits.has_cost_limit() and not is_local_model(model_spec):
             est_cost = estimate_input_cost_usd(
-                model_spec, est_in, price_table=self._price_table()
+                model_spec,
+                est_in,
+                cached_input_tokens=cached_tokens,
+                price_table=self._price_table(),
             )
             if est_cost is not None:
                 if self.limits.max_turn_cost_usd is not None:

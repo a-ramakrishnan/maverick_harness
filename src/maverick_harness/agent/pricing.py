@@ -346,14 +346,22 @@ def estimate_input_cost_usd(
     model_spec: str,
     estimated_input_tokens: int,
     *,
+    cached_input_tokens: int = 0,
     price_table: PriceTable | None = None,
 ) -> float | None:
-    """Conservatively estimate input-only USD cost for a single upcoming request."""
+    """Estimate input-only USD cost for a single upcoming request.
+
+    ``estimated_input_tokens`` is the total prompt size (used for prompt-size
+    tier selection, including cache reads); ``cached_input_tokens`` is the
+    prefix expected to hit prompt cache and be billed at ``cache_read``.
+    """
+    total_in = max(0, int(estimated_input_tokens))
+    cached = max(0, min(total_in, int(cached_input_tokens)))
     return estimate_cost_usd(
         model_spec,
-        max(0, estimated_input_tokens),
+        total_in,
         0,
-        0,
-        prompt_tokens=max(0, estimated_input_tokens),
+        cached,
+        prompt_tokens=total_in,
         price_table=price_table,
     )

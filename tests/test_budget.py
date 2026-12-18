@@ -89,7 +89,7 @@ def test_shipped_prices_valid_user_override_tiers_and_bad_file_fallback(
 
     # Tier switches above 100K prompt tokens on claude-haiku-5-5 (per-request prompt_tokens)
     # Base: input $0.10/M, cache $0.01/M, output $0.50/M
-    # >100K tier: input $0.20/M, cache $0.02/M, output $1.00/M
+    # >100K tier: input $0.50/M, cache $0.05/M, output $2.50/M
     c_at_100k = estimate_cost_usd(
         "anthropic:claude-haiku-5-5", 100_000, 1_000, 0, prompt_tokens=100_000
     )
@@ -97,9 +97,21 @@ def test_shipped_prices_valid_user_override_tiers_and_bad_file_fallback(
         "anthropic:claude-haiku-5-5", 100_001, 1_000, 0, prompt_tokens=100_001
     )
     assert c_at_100k == pytest.approx((100_000 * 0.10 + 1_000 * 0.50) / 1_000_000.0)
-    assert c_over_100k == pytest.approx((100_001 * 0.20 + 1_000 * 1.00) / 1_000_000.0)
+    assert c_over_100k == pytest.approx((100_001 * 0.50 + 1_000 * 2.50) / 1_000_000.0)
     assert c_over_100k is not None and c_at_100k is not None
-    assert c_over_100k > c_at_100k * 1.9
+    assert c_over_100k > c_at_100k * 4.5
+    # 100K threshold counts the whole prompt including cache reads, and the whole
+    # request is then charged at the higher tier ($0.50 / $0.05 / $2.50).
+    c_over_with_cache = estimate_cost_usd(
+        "anthropic:claude-haiku-5-5",
+        input_tokens=120_000,
+        output_tokens=1_000,
+        cache_read_tokens=90_000,
+        prompt_tokens=120_000,
+    )
+    assert c_over_with_cache == pytest.approx(
+        (30_000 * 0.50 + 90_000 * 0.05 + 1_000 * 2.50) / 1_000_000.0
+    )
     # Cumulative call without prompt_tokens stays at base rates
     c_cum = estimate_cost_usd(
         "anthropic:claude-haiku-5-5", 1_000_000, 1_000_000, 500_000
@@ -626,6 +638,118 @@ def test_before_request_check_stops_oversized_request_without_calling_model(
     assert len(errs) == 1
     assert errs[0].kind == "budget_exceeded"
     assert "before next request" in errs[0].message
+
+
+def test_before_request_check_accounts_for_prompt_caching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cached prefix counts at cache-read rate (and 0 billable tokens); uncached uses full input."""
+    clear_price_table_cache()
+
+    # 1. Unit-level token limit: 40,000-token cached context with 30,000-token turn limit
+    #    must NOT block when only 1,000 new tokens are added.
+    tok_tracker = BudgetTracker(BudgetLimits(max_turn_tokens=30_000))
+    tok_tracker.start_turn()
+    # Before any caching is seen, 40k > 30k DOES stop.
+    assert (
+        tok_tracker.check_before_request("anthropic:claude-haiku-5-5", 40_000)
+        is not None
+    )
+    # After a previous request had cache reads (40k total, 38k cache read -> 2k billable):
+    tok_tracker.record_call(
+        "anthropic:claude-haiku-5-5", 40_000, 100, cache_read_tokens=38_000
+    )
+    tok_tracker.finish_turn()
+    tok_tracker.start_turn()
+    # Next turn step 1 adds 1,000 new tokens on top of the 40,000-token cached context:
+    assert (
+        tok_tracker.check_before_request("anthropic:claude-haiku-5-5", 41_000) is None
+    )
+    # Adding 35,000 brand-new tokens in one request DOES exceed the 30,000-token limit:
+    breach_big = tok_tracker.check_before_request("anthropic:claude-haiku-5-5", 75_000)
+    assert breach_big is not None
+    assert breach_big.dimension == "tokens"
+    assert breach_big.projected_spent == pytest.approx(35_000.0)
+
+    # 2. Unit-level cost limit: with $0.0047 spent of $0.01 on Haiku 5.5 ($0.10/M in, $0.01/M cache),
+    #    a 60,000-token cached context + 1,000 new tokens costs ~$0.0007 (not $0.0061), so it passes.
+    cost_tracker = BudgetTracker(BudgetLimits(max_turn_cost_usd=0.0100))
+    cost_tracker.start_turn()
+    cost_tracker.record_call(
+        "anthropic:claude-haiku-5-5", 60_000, 100, cache_read_tokens=58_000
+    )
+    # Simulate $0.0047 already spent in this turn
+    cost_tracker.turn_cost_usd = 0.0047
+    # Cached request (60k cached @ $0.01/M = $0.0006 + 1k new @ $0.10/M = $0.0001 -> total $0.0054 <= $0.01)
+    assert (
+        cost_tracker.check_before_request("anthropic:claude-haiku-5-5", 61_000) is None
+    )
+    # After cache invalidation (e.g. compaction), full 61k is priced at input rate ($0.0061 + $0.0047 > $0.01)
+    cost_tracker.invalidate_prompt_cache("anthropic:claude-haiku-5-5")
+    breach_uncached = cost_tracker.check_before_request(
+        "anthropic:claude-haiku-5-5", 61_000
+    )
+    assert breach_uncached is not None
+    assert breach_uncached.dimension == "cost"
+
+    # 3. End-to-end HarnessRunner cached loop: 40,000-token context, 30,000-token turn limit.
+    ws = tmp_path / "ws_cached_loop"
+    ws.mkdir()
+    calls = {"n": 0}
+
+    def _cached_model(_msgs: Any, _info: Any) -> ModelResponse:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ModelResponse(
+                parts=[TextPart(content="turn 1 ok")],
+                usage=RequestUsage(
+                    input_tokens=40_000,
+                    output_tokens=200,
+                    cache_read_tokens=38_000,
+                ),
+            )
+        return ModelResponse(
+            parts=[TextPart(content="turn 2 ok")],
+            usage=RequestUsage(
+                input_tokens=40_200,
+                output_tokens=200,
+                cache_read_tokens=39_800,
+            ),
+        )
+
+    import maverick_harness.agent.loop as loop_mod
+
+    monkeypatch.setattr(
+        loop_mod, "create_model", lambda _spec: FunctionModel(_cached_model)
+    )
+    agent = CodingAgent(
+        model_spec="anthropic:claude-haiku-5-5",
+        policy=PermissionPolicy(mode="full_access", workspace_root=ws),
+        sandbox=LocalSandbox(workspace_root=ws),
+        workspace_root=ws,
+    )
+    tracker = BudgetTracker(BudgetLimits(max_turn_tokens=None))
+    runner = HarnessRunner(agent, budget_tracker=tracker)
+
+    async def _run_turns() -> tuple[list[Any], list[Any]]:
+        # Turn 1 builds a ~40,000-token cached context (160,000 chars ≈ 40,000 tokens)
+        t1: list[Any] = []
+        async for ev in runner.run_turn("A" * 160_000):
+            t1.append(ev)
+        # Turn 2 sets a 30,000-token turn limit smaller than the 40,000-token context
+        tracker.limits.max_turn_tokens = 30_000
+        t2: list[Any] = []
+        async for ev in runner.run_turn("short follow-up question"):
+            t2.append(ev)
+        return t1, t2
+
+    t1_events, t2_events = asyncio.run(_run_turns())
+    assert any(isinstance(e, AssistantReply) for e in t1_events)
+    assert not any(isinstance(e, RunError) for e in t2_events)
+    assert any(
+        isinstance(e, AssistantReply) and "turn 2 ok" in e.text for e in t2_events
+    )
+    assert calls["n"] == 2
 
 
 def test_session_limit_refuses_next_turn_until_raised_with_budget_slash_cmd(

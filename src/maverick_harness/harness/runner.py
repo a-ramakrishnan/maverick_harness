@@ -549,6 +549,8 @@ class HarnessRunner:
         if compaction_target_tokens is not None:
             self._agent.compaction_target_tokens = compaction_target_tokens
         self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
         self.last_compaction_report: CompactionReport | None = None
@@ -597,8 +599,11 @@ class HarnessRunner:
         self._agent = new_agent
         self._agent.budget_tracker = self.budget_tracker
         self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
+        self.budget_tracker.invalidate_prompt_cache()
         if (
             self.todos
             and extract_todos_from_messages(new_agent.message_history) != self.todos
@@ -690,7 +695,10 @@ class HarnessRunner:
         transcript = from_pydantic_messages(pydantic_messages)
         if len(transcript) < self._last_request_message_count:
             self._last_request_input_tokens = 0
+            self._last_request_cache_read_tokens = 0
+            self._last_request_estimated_input = 0
             self._last_request_message_count = 0
+            self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
         limit = self._effective_max_tokens()
         target = self.agent.effective_compaction_target_tokens()
         hard_limit = self._hard_context_limit()
@@ -712,7 +720,10 @@ class HarnessRunner:
         if report.did_compact:
             before_count = len(transcript)
             self._last_request_input_tokens = 0
+            self._last_request_cache_read_tokens = 0
+            self._last_request_estimated_input = 0
             self._last_request_message_count = 0
+            self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
             event = ContextCompacted(
                 before_messages=before_count,
                 after_messages=len(compacted),
@@ -1099,6 +1110,7 @@ class HarnessRunner:
             limits = UsageLimits(request_limit=self.agent.max_steps)
             run_usage = RunUsage()
             prev_cumulative_input = 0
+            prev_cumulative_cache = 0
             repeat_tracker = RepeatTracker()
             pending_compactions: list[ContextCompacted] = []
             pending_repeated_calls: list[RepeatedCall] = []
@@ -1162,6 +1174,8 @@ class HarnessRunner:
 
             if self._last_request_model_spec != self.agent.model_spec:
                 self._last_request_input_tokens = 0
+                self._last_request_cache_read_tokens = 0
+                self._last_request_estimated_input = 0
                 self._last_request_message_count = 0
                 self._last_request_model_spec = self.agent.model_spec
 
@@ -1302,17 +1316,23 @@ class HarnessRunner:
             def _mid_turn_processor(
                 messages: list[ModelMessage],
             ) -> list[ModelMessage]:
-                nonlocal prev_cumulative_input, inject_80_model_note_pending
+                nonlocal prev_cumulative_input, prev_cumulative_cache
+                nonlocal inject_80_model_note_pending
                 checked = _check_repeats_in_messages(messages)
                 self.live_messages = list(checked)
                 cur_cumulative = run_usage.input_tokens or 0
+                cur_cumulative_cache = run_usage.cache_read_tokens or 0
                 if cur_cumulative > prev_cumulative_input:
                     self._last_request_input_tokens = (
                         cur_cumulative - prev_cumulative_input
                     )
+                    self._last_request_cache_read_tokens = max(
+                        0, cur_cumulative_cache - prev_cumulative_cache
+                    )
                     self._last_request_model_spec = self.agent.model_spec
                     self._last_request_message_count = len(checked)
                     prev_cumulative_input = cur_cumulative
+                    prev_cumulative_cache = cur_cumulative_cache
 
                 _sync_budget_usage()
                 breach, notice = self.budget_tracker.check_after_request(
@@ -1354,11 +1374,30 @@ class HarnessRunner:
                     from_pydantic_messages(processed),
                     overhead_tokens=self._overhead_tokens(),
                 )
+                had_cache = (
+                    self._last_request_cache_read_tokens > 0
+                    or self.budget_tracker.last_call_had_cache(self.agent.model_spec)
+                )
+                prev_in = (
+                    self._last_request_estimated_input
+                    if self._last_request_estimated_input > 0
+                    else (
+                        self._last_request_input_tokens
+                        if self._last_request_input_tokens > 0
+                        else self.budget_tracker.last_call_input_tokens(
+                            self.agent.model_spec
+                        )
+                    )
+                )
                 pre_breach = self.budget_tracker.check_before_request(
-                    self.agent.model_spec, est_in
+                    self.agent.model_spec,
+                    est_in,
+                    last_request_input_tokens=prev_in if had_cache else None,
+                    last_request_had_cache=had_cache,
                 )
                 if pre_breach is not None:
                     raise _BudgetExceeded(pre_breach, processed)
+                self._last_request_estimated_input = est_in
                 return processed
 
             self.agent._history_processor = _mid_turn_processor
@@ -1499,11 +1538,17 @@ class HarnessRunner:
                             raise
 
                     cur_cumulative = run_usage.input_tokens or 0
+                    cur_cumulative_cache = run_usage.cache_read_tokens or 0
                     if cur_cumulative > prev_cumulative_input:
                         self._last_request_input_tokens = (
                             cur_cumulative - prev_cumulative_input
                         )
+                        self._last_request_cache_read_tokens = max(
+                            0, cur_cumulative_cache - prev_cumulative_cache
+                        )
                         self._last_request_model_spec = self.agent.model_spec
+                        prev_cumulative_input = cur_cumulative
+                        prev_cumulative_cache = cur_cumulative_cache
 
                     _sync_budget_usage()
                     for ev in self._drain_pending_events(
@@ -2001,13 +2046,19 @@ class HarnessRunner:
         )
         self.agent.message_history = to_pydantic_messages(compacted)
         self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
+        self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
         return before, after
 
     def reset(self) -> None:
         """Reset conversation history."""
         self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
+        self.budget_tracker.invalidate_prompt_cache()
         self.last_compaction_report = None
         self.todos = []
         self._todo_cleared_pending = False

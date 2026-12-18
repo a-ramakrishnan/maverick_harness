@@ -55,9 +55,9 @@ output = 0.50
 
 [[models."claude-haiku-5-5".tiers]]
 above_prompt_tokens = 100000
-input = 0.20
-cache_read = 0.02
-output = 1.00
+input = 0.50
+cache_read = 0.05
+output = 2.50
 
 [models."claude-sonnet-4"]
 input = 3.00
