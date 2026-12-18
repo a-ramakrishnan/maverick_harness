@@ -761,6 +761,217 @@ export interface TerminalSessionInfo {
   in_use: boolean;
 }
 
+// ---- Telemetry (M32) ----
+export type TelemetryReportName =
+  "overview" | "tools" | "shell" | "approvals" | "failures" | "cost";
+
+export interface TelemetryFilters {
+  since?: string;
+  surface?: string;
+  model?: string;
+  include_evals?: boolean;
+}
+
+export interface TelemetryReportMeta {
+  since: string;
+  surface: string | null;
+  model: string | null;
+  include_evals: boolean;
+  db_path: string;
+  last_updated_at: string;
+  indexed_traces: number;
+  indexed_turns: number;
+  broken_lines: number;
+}
+
+export interface TelemetryOverviewReport {
+  report: "overview";
+  meta: TelemetryReportMeta;
+  summary: {
+    runs: number;
+    sessions: number;
+    turns: number;
+    tool_calls: number;
+    errors: number;
+    compactions: number;
+    verify_runs: number;
+    repeated_calls: number;
+    input_tokens: number;
+    cache_read_tokens: number;
+    output_tokens: number;
+    cost_usd: number | null;
+    broken_lines: number;
+  };
+  by_day: {
+    day: string;
+    runs: number;
+    turns: number;
+    tool_calls: number;
+    errors: number;
+    input_tokens: number;
+    cache_read_tokens: number;
+    output_tokens: number;
+    cost_usd: number | null;
+  }[];
+  recent_traces: {
+    rel_path: string;
+    surface: string;
+    session_id: string;
+    agent_name: string;
+    model_spec: string;
+    started_at: string;
+    turns: number;
+    tool_calls: number;
+    errors: number;
+  }[];
+}
+
+export interface TelemetryToolsReport {
+  report: "tools";
+  meta: TelemetryReportMeta;
+  summary: {
+    unique_tools: number;
+    total_calls: number;
+    total_errors: number;
+    error_rate: number;
+  };
+  tools: {
+    tool_name: string;
+    calls: number;
+    errors: number;
+    error_rate: number;
+    p50_duration_ms: number | null;
+    p95_duration_ms: number | null;
+    total_output_bytes: number;
+    sample_trace: string;
+  }[];
+}
+
+export interface TelemetryShellReport {
+  report: "shell";
+  meta: TelemetryReportMeta;
+  summary: {
+    total_shell_calls: number;
+    unique_commands: number;
+    tool_candidates: number;
+  };
+  commands: {
+    command_key: string;
+    uses: number;
+    sessions: number;
+    errors: number;
+    tool_candidate: boolean;
+    example_command: string;
+    sample_trace: string;
+  }[];
+}
+
+export interface TelemetryApprovalsReport {
+  report: "approvals";
+  meta: TelemetryReportMeta;
+  summary: {
+    total: number;
+    allowed_auto: number;
+    asked: number;
+    approved_once: number;
+    approved_session: number;
+    rejected: number;
+    denied_rule: number;
+    denied_unattended: number;
+  };
+  by_tool_risk: {
+    tool_name: string;
+    risk_class: string;
+    total: number;
+    allowed_auto: number;
+    asked: number;
+    approved: number;
+    rejected: number;
+    denied_rule: number;
+    denied_unattended: number;
+    sample_trace: string;
+  }[];
+  by_source: {
+    source: string;
+    count: number;
+    denied_or_rejected: number;
+  }[];
+}
+
+export interface TelemetryFailuresReport {
+  report: "failures";
+  meta: TelemetryReportMeta;
+  summary: {
+    total_errors: number;
+    verify_failures: number;
+    recall_misses: number;
+  };
+  error_kinds: {
+    kind: string;
+    count: number;
+    sample_message: string;
+    sample_trace: string;
+  }[];
+  verify_failures: {
+    command: string;
+    status: string;
+    count: number;
+    sample_trace: string;
+  }[];
+  recall_miss_traces: {
+    rel_path: string;
+    misses: number;
+  }[];
+  recent_errors: {
+    ts: string;
+    kind: string;
+    message: string;
+    surface: string;
+    model_spec: string;
+    rel_path: string;
+  }[];
+}
+
+export interface TelemetryCostReport {
+  report: "cost";
+  meta: TelemetryReportMeta;
+  summary: {
+    input_tokens: number;
+    cache_read_tokens: number;
+    output_tokens: number;
+    cost_usd: number | null;
+    priced_turns: number;
+    local_or_unpriced_turns: number;
+  };
+  by_model_day: {
+    day: string;
+    model_spec: string;
+    turns: number;
+    input_tokens: number;
+    cache_read_tokens: number;
+    output_tokens: number;
+    cost_usd: number | null;
+    is_local: boolean;
+  }[];
+  by_model: {
+    model_spec: string;
+    turns: number;
+    input_tokens: number;
+    cache_read_tokens: number;
+    output_tokens: number;
+    cost_usd: number | null;
+    is_local: boolean;
+  }[];
+}
+
+export type TelemetryReportResponse =
+  | TelemetryOverviewReport
+  | TelemetryToolsReport
+  | TelemetryShellReport
+  | TelemetryApprovalsReport
+  | TelemetryFailuresReport
+  | TelemetryCostReport;
+
 // ---- HTTP helpers ----
 function authHeaders(extra?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -1497,6 +1708,19 @@ export async function getOutputFile(outputPath: string): Promise<OutputFileRespo
   if (USE_MOCK_DATA) return mock.getOutputFile(outputPath);
   const encodedPath = outputPath.split("/").map(encodeURIComponent).join("/");
   return http<OutputFileResponse>(`/api/outputs/${encodedPath}`);
+}
+
+export async function getTelemetryReport<
+  T extends TelemetryReportResponse = TelemetryReportResponse,
+>(reportName: TelemetryReportName, filters: TelemetryFilters = {}): Promise<T> {
+  if (USE_MOCK_DATA) return mock.getTelemetryReport(reportName, filters) as Promise<T>;
+  const qs = new URLSearchParams();
+  if (filters.since) qs.set("since", filters.since);
+  if (filters.surface && filters.surface !== "all") qs.set("surface", filters.surface);
+  if (filters.model?.trim()) qs.set("model", filters.model.trim());
+  if (filters.include_evals) qs.set("include_evals", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return http<T>(`/api/telemetry/reports/${encodeURIComponent(reportName)}${suffix}`);
 }
 
 // ---- Mock-only starting data ----

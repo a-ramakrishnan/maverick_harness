@@ -526,6 +526,44 @@ Every tool output the model receives — `run_bash`, file tools, `grep_search`, 
   - `ToolCallFinished` trace events include `output_ref` (`path`, `size_bytes`, `line_count`, `sha256`). TUI and Zed print the saved path for cut outputs, and the Web UI **Traces** page provides an **Open full output** button backed by `GET /api/outputs/{path}` (which serves only indexed `.txt` files inside `~/.maverick/outputs`).
   - Eval scorecards and the Web UI **Evals** tab report **Recall** (`recall_calls`, `recall_misses`) and **Outputs** (`outputs_bytes`), alongside the offline fixture `tests/fixtures/output_evals.json`.
 
+### 13. Local Telemetry Index, Reports & Read-Only SQL (`mel telemetry`)
+
+Mel incrementally indexes every secret-redacted JSONL trace under `~/.maverick/traces/**` (TUI, headless CLI, Web UI under `web/`, Zed under `zed/`, and evals under `evals/`) into a private SQLite database at `~/.maverick/telemetry.db` (`0600`, WAL mode + busy timeout). Indexing runs off the event loop at the end of every turn (non-fatal if the database cannot be written) and refreshes automatically before any report or query. Full tool outputs are never copied into SQLite — only previews, sizes, line counts, error flags, and M7 `output_ref` paths.
+
+- **Built-in reports** (common options: `--since 30d|7d|24h|YYYY-MM-DD|all`, `--surface tui|cli|web|zed|eval`, `--model <substr>`, `--include-evals`, `--path ./traces`, `--json`):
+  ```bash
+  mel telemetry overview     # runs, turns, tool calls, errors, tokens, and cost per day
+  mel telemetry tools        # per-tool calls, error rate, and p50/p95 durations
+  mel telemetry shell        # repeated run_bash commands; 3+ uses across 2+ sessions = tool candidate
+  mel telemetry approvals    # asked and denied permission decisions by tool and risk class
+  mel telemetry failures     # RunError kinds (doom_loop, max_steps_exceeded, ...), verify failures, recall misses
+  mel telemetry cost         # token usage and estimated USD cost per model and day (local models show tokens only)
+  mel telemetry rebuild      # re-index all trace files from scratch
+  mel telemetry schema       # list all tables and columns in telemetry.db
+  ```
+- **Read-only SQL queries** (`SELECT` / `WITH` only, capped at 1,000 rows and 10 seconds, `--json` or `--csv`):
+  ```bash
+  # What do I keep running in run_bash that should become a dedicated tool?
+  mel telemetry query "
+    SELECT tc.shell_key, COUNT(*) AS uses, COUNT(DISTINCT tr.session_id) AS sessions
+    FROM tool_calls tc
+    JOIN traces tr ON tr.trace_id = tc.trace_id
+    WHERE tc.tool_name = 'run_bash' AND tr.surface != 'eval' AND tc.shell_key != ''
+    GROUP BY tc.shell_key
+    HAVING uses >= 3 AND sessions >= 2
+    ORDER BY uses DESC
+  "
+
+  # Which tools fail most often?
+  mel telemetry query "
+    SELECT tool_name, COUNT(*) AS calls, SUM(is_error) AS errors
+    FROM tool_calls
+    GROUP BY tool_name
+    ORDER BY errors DESC, calls DESC
+  " --csv
+  ```
+- **Web UI & diagnostics:** Open the **Telemetry** page in `--serve` (`GET /api/telemetry/reports/{name}`, Bearer-protected, no SQL endpoint in Phase 1) to browse all 6 reports with direct links to the trace viewer, and run `mel doctor` to check the index path, size, last update time, and trace/turn counts.
+
 ---
 
 ## Troubleshooting

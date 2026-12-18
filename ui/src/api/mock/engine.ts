@@ -988,4 +988,259 @@ export async function mineEvalCase(req: EvalMineRequest): Promise<EvalMineRespon
   };
 }
 
+export async function getTelemetryReport(
+  reportName: string,
+  filters: { since?: string; surface?: string; model?: string; include_evals?: boolean } = {},
+) {
+  await sleep(120);
+  const meta = {
+    since: filters.since ?? "30d",
+    surface: filters.surface && filters.surface !== "all" ? filters.surface : null,
+    model: filters.model?.trim() || null,
+    include_evals: Boolean(filters.include_evals),
+    db_path: "~/.maverick/telemetry.db",
+    last_updated_at: "2026-12-18T08:30:00+00:00",
+    indexed_traces: 4,
+    indexed_turns: 9,
+    broken_lines: 0,
+  };
+  const sampleTrace = SEED_TRACES[0]?.name ?? "20261218-080000-build.jsonl";
+
+  if (reportName === "tools") {
+    return {
+      report: "tools" as const,
+      meta,
+      summary: { unique_tools: 3, total_calls: 14, total_errors: 1, error_rate: 0.0714 },
+      tools: [
+        {
+          tool_name: "run_bash",
+          calls: 6,
+          errors: 1,
+          error_rate: 0.1667,
+          p50_duration_ms: 420,
+          p95_duration_ms: 1850,
+          total_output_bytes: 28400,
+          sample_trace: sampleTrace,
+        },
+        {
+          tool_name: "read_file",
+          calls: 5,
+          errors: 0,
+          error_rate: 0,
+          p50_duration_ms: 18,
+          p95_duration_ms: 42,
+          total_output_bytes: 12100,
+          sample_trace: sampleTrace,
+        },
+        {
+          tool_name: "edit_file",
+          calls: 3,
+          errors: 0,
+          error_rate: 0,
+          p50_duration_ms: 25,
+          p95_duration_ms: 49,
+          total_output_bytes: 960,
+          sample_trace: sampleTrace,
+        },
+      ],
+    };
+  }
+  if (reportName === "shell") {
+    return {
+      report: "shell" as const,
+      meta,
+      summary: { total_shell_calls: 6, unique_commands: 2, tool_candidates: 1 },
+      commands: [
+        {
+          command_key: "git status",
+          uses: 4,
+          sessions: 3,
+          errors: 0,
+          tool_candidate: true,
+          example_command: "git status --short",
+          sample_trace: sampleTrace,
+        },
+        {
+          command_key: "uv run pytest",
+          uses: 2,
+          sessions: 1,
+          errors: 1,
+          tool_candidate: false,
+          example_command: "uv run pytest -q tests/test_disk_outputs.py",
+          sample_trace: sampleTrace,
+        },
+      ],
+    };
+  }
+  if (reportName === "approvals") {
+    return {
+      report: "approvals" as const,
+      meta,
+      summary: {
+        total: 14,
+        allowed_auto: 10,
+        asked: 4,
+        approved_once: 2,
+        approved_session: 1,
+        rejected: 1,
+        denied_rule: 0,
+        denied_unattended: 0,
+      },
+      by_tool_risk: [
+        {
+          tool_name: "run_bash",
+          risk_class: "exec",
+          total: 6,
+          allowed_auto: 2,
+          asked: 4,
+          approved: 3,
+          rejected: 1,
+          denied_rule: 0,
+          denied_unattended: 0,
+          sample_trace: sampleTrace,
+        },
+      ],
+      by_source: [
+        { source: "read", count: 8, denied_or_rejected: 0 },
+        { source: "mode:supervised", count: 4, denied_or_rejected: 1 },
+      ],
+    };
+  }
+  if (reportName === "failures") {
+    return {
+      report: "failures" as const,
+      meta,
+      summary: { total_errors: 1, verify_failures: 1, recall_misses: 0 },
+      error_kinds: [
+        {
+          kind: "doom_loop",
+          count: 1,
+          sample_message: "Doom-loop detected: 'read_file' called 4 times with identical args.",
+          sample_trace: sampleTrace,
+        },
+      ],
+      verify_failures: [
+        {
+          command: "uv run pytest -q",
+          status: "failed",
+          count: 1,
+          sample_trace: sampleTrace,
+        },
+      ],
+      recall_miss_traces: [],
+      recent_errors: [
+        {
+          ts: "2026-12-18T08:12:00+00:00",
+          kind: "doom_loop",
+          message: "Doom-loop detected: 'read_file' called 4 times with identical args.",
+          surface: "web",
+          model_spec: "anthropic:claude-haiku-5-5",
+          rel_path: sampleTrace,
+        },
+      ],
+    };
+  }
+  if (reportName === "cost") {
+    return {
+      report: "cost" as const,
+      meta,
+      summary: {
+        input_tokens: 48200,
+        cache_read_tokens: 19000,
+        output_tokens: 6100,
+        cost_usd: 0.0428,
+        priced_turns: 5,
+        local_or_unpriced_turns: 4,
+      },
+      by_model_day: [
+        {
+          day: "2026-12-18",
+          model_spec: "anthropic:claude-haiku-5-5",
+          turns: 5,
+          input_tokens: 28200,
+          cache_read_tokens: 19000,
+          output_tokens: 3900,
+          cost_usd: 0.0428,
+          is_local: false,
+        },
+        {
+          day: "2026-12-18",
+          model_spec: "ollama:qwen3.5:9b",
+          turns: 4,
+          input_tokens: 20000,
+          cache_read_tokens: 0,
+          output_tokens: 2200,
+          cost_usd: null,
+          is_local: true,
+        },
+      ],
+      by_model: [
+        {
+          model_spec: "anthropic:claude-haiku-5-5",
+          turns: 5,
+          input_tokens: 28200,
+          cache_read_tokens: 19000,
+          output_tokens: 3900,
+          cost_usd: 0.0428,
+          is_local: false,
+        },
+        {
+          model_spec: "ollama:qwen3.5:9b",
+          turns: 4,
+          input_tokens: 20000,
+          cache_read_tokens: 0,
+          output_tokens: 2200,
+          cost_usd: null,
+          is_local: true,
+        },
+      ],
+    };
+  }
+  return {
+    report: "overview" as const,
+    meta,
+    summary: {
+      runs: 4,
+      sessions: 3,
+      turns: 9,
+      tool_calls: 14,
+      errors: 1,
+      compactions: 1,
+      verify_runs: 2,
+      repeated_calls: 1,
+      input_tokens: 48200,
+      cache_read_tokens: 19000,
+      output_tokens: 6100,
+      cost_usd: 0.0428,
+      broken_lines: 0,
+    },
+    by_day: [
+      {
+        day: "2026-12-18",
+        runs: 4,
+        turns: 9,
+        tool_calls: 14,
+        errors: 1,
+        input_tokens: 48200,
+        cache_read_tokens: 19000,
+        output_tokens: 6100,
+        cost_usd: 0.0428,
+      },
+    ],
+    recent_traces: [
+      {
+        rel_path: sampleTrace,
+        surface: "web",
+        session_id: "sess-mock-1",
+        agent_name: "build",
+        model_spec: "anthropic:claude-haiku-5-5",
+        started_at: "2026-12-18T08:00:00+00:00",
+        turns: 3,
+        tool_calls: 6,
+        errors: 0,
+      },
+    ],
+  };
+}
+
 export const SEED_SESSION_INFOS: SessionInfo[] = SEED_SESSIONS.map((s) => s.info);

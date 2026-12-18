@@ -1,4 +1,6 @@
 import asyncio
+import csv
+import io
 import json
 import os
 import shutil
@@ -146,6 +148,19 @@ from maverick_harness.store.tui_sessions import (
     safe_restore_mode,
     snapshot_agent_session,
 )
+from maverick_harness.telemetry import (
+    DEFAULT_QUERY_TIMEOUT_SECONDS,
+    MAX_QUERY_ROWS,
+    QueryTimeoutError,
+    UnsafeQueryError,
+    describe_schema,
+    generate_report,
+    get_telemetry_status,
+    index_trace_file_safe,
+    rebuild_index,
+    refresh_index,
+    run_readonly_query,
+)
 from maverick_harness.tools.web import detect_web_search_backend
 from maverick_harness.tui.app import make_terminal_approver, run_tui
 
@@ -156,55 +171,68 @@ async def _run_headless(
     trace_path: Path | None = None,
     *,
     stats: dict[str, int] | None = None,
+    telemetry_db_path: Path | None = None,
 ) -> int:
     """Execute one non-interactive turn (ideal for benchmarks & CI). Returns exit code."""
     tracer = TraceLogger(trace_path) if trace_path else None
+    if not runner.surface:
+        runner.surface = "cli"
+    if not runner.session_id and trace_path is not None:
+        runner.session_id = trace_path.stem
     exit_code = 0
 
-    async for event in runner.run_turn(prompt):
-        if tracer:
-            tracer.log_event(event)
+    try:
+        async for event in runner.run_turn(prompt):
+            if tracer:
+                tracer.log_event(event)
 
-        if isinstance(event, ToolCallStarted):
-            click.echo(f"[tool] {event.tool_name} {event.args}", err=True)
-        elif isinstance(event, VerifyStarted):
-            click.echo(
-                f"[verify] running (attempt {event.attempt}): {event.command}",
-                err=True,
-            )
-        elif isinstance(event, VerifyFinished):
-            click.echo(
-                f"[verify] {event.status} (exit={event.exit_code}, {event.duration_ms}ms)",
-                err=True,
-            )
-        elif isinstance(event, ContextCompacted):
-            if stats is not None:
-                stats["compactions"] = stats.get("compactions", 0) + 1
-        elif isinstance(event, AssistantReply):
-            if stats is not None:
-                stats["turns"] = stats.get("turns", 0) + 1
-                stats["input_tokens"] = (
-                    stats.get("input_tokens", 0) + event.input_tokens
+            if isinstance(event, ToolCallStarted):
+                click.echo(f"[tool] {event.tool_name} {event.args}", err=True)
+            elif isinstance(event, VerifyStarted):
+                click.echo(
+                    f"[verify] running (attempt {event.attempt}): {event.command}",
+                    err=True,
                 )
-                stats["output_tokens"] = (
-                    stats.get("output_tokens", 0) + event.output_tokens
+            elif isinstance(event, VerifyFinished):
+                click.echo(
+                    f"[verify] {event.status} (exit={event.exit_code}, {event.duration_ms}ms)",
+                    err=True,
                 )
-                stats["cache_read_tokens"] = (
-                    stats.get("cache_read_tokens", 0) + event.cache_read_tokens
+            elif isinstance(event, ContextCompacted):
+                if stats is not None:
+                    stats["compactions"] = stats.get("compactions", 0) + 1
+            elif isinstance(event, AssistantReply):
+                if stats is not None:
+                    stats["turns"] = stats.get("turns", 0) + 1
+                    stats["input_tokens"] = (
+                        stats.get("input_tokens", 0) + event.input_tokens
+                    )
+                    stats["output_tokens"] = (
+                        stats.get("output_tokens", 0) + event.output_tokens
+                    )
+                    stats["cache_read_tokens"] = (
+                        stats.get("cache_read_tokens", 0) + event.cache_read_tokens
+                    )
+                    stats["requests"] = stats.get("requests", 0) + event.requests
+                click.echo(event.text)
+                verify_note = (
+                    f" verify={event.verify_status}" if event.verify_status else ""
                 )
-                stats["requests"] = stats.get("requests", 0) + event.requests
-            click.echo(event.text)
-            verify_note = (
-                f" verify={event.verify_status}" if event.verify_status else ""
+                click.echo(
+                    f"[usage] steps={event.requests} "
+                    f"in={event.input_tokens} out={event.output_tokens}{verify_note}",
+                    err=True,
+                )
+            elif isinstance(event, RunError):
+                click.echo(f"[error] {event.message}", err=True)
+                exit_code = 1
+    finally:
+        if tracer is not None:
+            await asyncio.to_thread(
+                index_trace_file_safe,
+                tracer.path,
+                db_path=telemetry_db_path,
             )
-            click.echo(
-                f"[usage] steps={event.requests} "
-                f"in={event.input_tokens} out={event.output_tokens}{verify_note}",
-                err=True,
-            )
-        elif isinstance(event, RunError):
-            click.echo(f"[error] {event.message}", err=True)
-            exit_code = 1
 
     return exit_code
 
@@ -1253,6 +1281,32 @@ def _run_doctor(
             "Tool outputs",
             "[dim]None[/dim]",
             f"No saved tool outputs yet ({out_summary.base_dir})",
+        )
+
+    tel_status = get_telemetry_status()
+    if tel_status.exists:
+        updated_str = (
+            tel_status.last_updated_at[:19].replace("T", " ") + " UTC"
+            if tel_status.last_updated_at
+            else "never"
+        )
+        broken_note = (
+            f", {tel_status.broken_lines} broken line(s)"
+            if tel_status.broken_lines
+            else ""
+        )
+        table.add_row(
+            "Telemetry",
+            "[green]OK[/green]",
+            f"{tel_status.trace_count} trace(s), {tel_status.turn_count} turn(s), "
+            f"{_format_bytes(tel_status.size_bytes)}, updated {updated_str}{broken_note} "
+            f"— {tel_status.db_path}",
+        )
+    else:
+        table.add_row(
+            "Telemetry",
+            "[dim]None[/dim]",
+            f"No telemetry index yet (run a turn or `mel telemetry rebuild` — {tel_status.db_path})",
         )
 
     console.print(table)
@@ -3401,6 +3455,659 @@ def outputs_prune_cmd(
     )
     for rel in report.removed_paths:
         click.echo(f"  - {rel}")
+
+
+def _telemetry_common_options(fn):
+    """Attach common filter options to each `mel telemetry <report>` subcommand."""
+    options = [
+        click.option(
+            "--since",
+            default="30d",
+            show_default=True,
+            help="Time window (e.g. 7d, 30d, 24h, YYYY-MM-DD, or all).",
+        ),
+        click.option(
+            "--surface",
+            default=None,
+            help="Filter by surface (tui, cli, web, zed, eval, all).",
+        ),
+        click.option(
+            "--model",
+            default=None,
+            help="Filter by model spec substring (e.g. qwen3.5, claude-haiku).",
+        ),
+        click.option(
+            "--include-evals",
+            is_flag=True,
+            default=False,
+            help="Include eval traces (excluded from reports by default).",
+        ),
+        click.option(
+            "--path",
+            "extra_paths",
+            type=click.Path(path_type=Path),
+            multiple=True,
+            help="Additional trace folder to index (e.g. ./traces).",
+        ),
+        click.option(
+            "--db",
+            "db_path",
+            type=click.Path(path_type=Path),
+            default=None,
+            help="Override telemetry SQLite database path.",
+        ),
+        click.option(
+            "--json",
+            "as_json",
+            is_flag=True,
+            default=False,
+            help="Emit report as JSON.",
+        ),
+    ]
+    for opt in reversed(options):
+        fn = opt(fn)
+    return fn
+
+
+def _fmt_cost(val: float | None) -> str:
+    return f"${val:.4f}" if val is not None else "–"
+
+
+def _fmt_ms(val: int | None) -> str:
+    if val is None:
+        return "–"
+    if val >= 1000:
+        return f"{val / 1000:.2f}s"
+    return f"{val}ms"
+
+
+def _run_telemetry_report_cli(
+    report_name: str,
+    *,
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    try:
+        refresh_index(
+            db_path=db_path,
+            extra_paths=list(extra_paths) if extra_paths else None,
+        )
+        data = generate_report(
+            report_name,
+            db_path=db_path,
+            since=since,
+            surface=surface,
+            model=model,
+            include_evals=include_evals,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from None
+
+    if as_json:
+        click.echo(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+
+    console = Console()
+    summary = data.get("summary", {})
+    meta = data.get("meta", {})
+    filter_bits = [f"since={meta.get('since', since)}"]
+    if meta.get("surface"):
+        filter_bits.append(f"surface={meta['surface']}")
+    if meta.get("model"):
+        filter_bits.append(f"model={meta['model']}")
+    if meta.get("include_evals"):
+        filter_bits.append("evals=included")
+    header_sub = " • ".join(filter_bits)
+
+    if report_name == "overview":
+        console.print(
+            f"[bold cyan]Telemetry Overview[/bold cyan] [dim]({header_sub})[/dim]\n"
+            f"  runs={summary['runs']} • sessions={summary['sessions']} • "
+            f"turns={summary['turns']} • tools={summary['tool_calls']} • "
+            f"errors={summary['errors']} • compactions={summary['compactions']} • "
+            f"verify={summary['verify_runs']} • repeats={summary['repeated_calls']}\n"
+            f"  tokens={summary['input_tokens']:,} in ({summary['cache_read_tokens']:,} cached) "
+            f"/ {summary['output_tokens']:,} out • cost={_fmt_cost(summary['cost_usd'])}"
+        )
+        by_day = data.get("by_day", [])
+        if by_day:
+            tbl = Table(title="Activity by Day")
+            tbl.add_column("Day", style="bold", no_wrap=True)
+            tbl.add_column("Runs", justify="right")
+            tbl.add_column("Turns", justify="right")
+            tbl.add_column("Tools", justify="right")
+            tbl.add_column("Errors", justify="right")
+            tbl.add_column("Tokens (in/out)", justify="right")
+            tbl.add_column("Cost", justify="right")
+            for row in by_day:
+                tbl.add_row(
+                    row["day"],
+                    str(row["runs"]),
+                    str(row["turns"]),
+                    str(row["tool_calls"]),
+                    str(row["errors"]),
+                    f"{row['input_tokens']:,} / {row['output_tokens']:,}",
+                    _fmt_cost(row["cost_usd"]),
+                )
+            console.print(tbl)
+        else:
+            console.print("[dim]No matching traces in this window.[/dim]")
+
+    elif report_name == "tools":
+        tbl = Table(title=f"Tool Usage ({header_sub})")
+        tbl.add_column("Tool", style="bold", no_wrap=True)
+        tbl.add_column("Calls", justify="right")
+        tbl.add_column("Errors", justify="right")
+        tbl.add_column("Error %", justify="right")
+        tbl.add_column("p50", justify="right")
+        tbl.add_column("p95", justify="right")
+        tbl.add_column("Outputs", justify="right")
+        for row in data.get("tools", []):
+            tbl.add_row(
+                row["tool_name"],
+                str(row["calls"]),
+                str(row["errors"]),
+                f"{row['error_rate'] * 100:.1f}%",
+                _fmt_ms(row["p50_duration_ms"]),
+                _fmt_ms(row["p95_duration_ms"]),
+                _format_bytes(row["total_output_bytes"]),
+            )
+        console.print(tbl)
+
+    elif report_name == "shell":
+        console.print(
+            f"[bold cyan]Shell Commands[/bold cyan] [dim]({header_sub})[/dim] — "
+            f"{summary['total_shell_calls']} call(s), {summary['unique_commands']} unique, "
+            f"[yellow]{summary['tool_candidates']} tool candidate(s)[/yellow]"
+        )
+        tbl = Table(title="Repeated run_bash Commands")
+        tbl.add_column("Command", style="bold", no_wrap=True)
+        tbl.add_column("Uses", justify="right")
+        tbl.add_column("Sessions", justify="right")
+        tbl.add_column("Errors", justify="right")
+        tbl.add_column("Candidate", no_wrap=True)
+        tbl.add_column("Example")
+        for row in data.get("commands", []):
+            cand = (
+                "[bold yellow]TOOL CANDIDATE[/bold yellow]"
+                if row["tool_candidate"]
+                else "[dim]-[/dim]"
+            )
+            tbl.add_row(
+                row["command_key"],
+                str(row["uses"]),
+                str(row["sessions"]),
+                str(row["errors"]),
+                cand,
+                rich_escape(row["example_command"][:70]),
+            )
+        console.print(tbl)
+
+    elif report_name == "approvals":
+        console.print(
+            f"[bold cyan]Approvals & Denials[/bold cyan] [dim]({header_sub})[/dim] — "
+            f"total={summary['total']} • auto={summary['allowed_auto']} • "
+            f"asked={summary['asked']} • rejected={summary['rejected']} • "
+            f"denied_rule={summary['denied_rule']} • denied_unattended={summary['denied_unattended']}"
+        )
+        tbl = Table(title="Decisions by Tool & Risk Class")
+        tbl.add_column("Tool", style="bold", no_wrap=True)
+        tbl.add_column("Risk", no_wrap=True)
+        tbl.add_column("Total", justify="right")
+        tbl.add_column("Auto", justify="right")
+        tbl.add_column("Asked", justify="right")
+        tbl.add_column("Approved", justify="right")
+        tbl.add_column("Rejected", justify="right")
+        tbl.add_column("Denied", justify="right")
+        for row in data.get("by_tool_risk", []):
+            denied = row["denied_rule"] + row["denied_unattended"]
+            tbl.add_row(
+                row["tool_name"],
+                row["risk_class"],
+                str(row["total"]),
+                str(row["allowed_auto"]),
+                str(row["asked"]),
+                str(row["approved"]),
+                str(row["rejected"]),
+                str(denied),
+            )
+        console.print(tbl)
+
+    elif report_name == "failures":
+        console.print(
+            f"[bold cyan]Failures[/bold cyan] [dim]({header_sub})[/dim] — "
+            f"errors={summary['total_errors']} • verify_failures={summary['verify_failures']} • "
+            f"recall_misses={summary['recall_misses']}"
+        )
+        err_kinds = data.get("error_kinds", [])
+        if err_kinds:
+            tbl = Table(title="RunError Kinds")
+            tbl.add_column("Kind", style="bold red", no_wrap=True)
+            tbl.add_column("Count", justify="right")
+            tbl.add_column("Sample Message")
+            for row in err_kinds:
+                tbl.add_row(
+                    row["kind"],
+                    str(row["count"]),
+                    rich_escape(row["sample_message"][:90]),
+                )
+            console.print(tbl)
+        vf = data.get("verify_failures", [])
+        if vf:
+            vtbl = Table(title="Verify Failures")
+            vtbl.add_column("Command", style="bold")
+            vtbl.add_column("Status", style="red", no_wrap=True)
+            vtbl.add_column("Count", justify="right")
+            for row in vf:
+                vtbl.add_row(
+                    rich_escape(row["command"][:80]), row["status"], str(row["count"])
+                )
+            console.print(vtbl)
+        misses = data.get("recall_miss_traces", [])
+        if misses:
+            mtbl = Table(title="Recall Misses")
+            mtbl.add_column("Trace")
+            mtbl.add_column("Misses", justify="right")
+            for row in misses:
+                mtbl.add_row(rich_escape(row["rel_path"]), str(row["misses"]))
+            console.print(mtbl)
+
+    elif report_name == "cost":
+        console.print(
+            f"[bold cyan]Token Usage & Cost[/bold cyan] [dim]({header_sub})[/dim] — "
+            f"tokens={summary['input_tokens']:,} in ({summary['cache_read_tokens']:,} cached) "
+            f"/ {summary['output_tokens']:,} out • cost={_fmt_cost(summary['cost_usd'])}"
+        )
+        tbl = Table(title="Cost by Model & Day")
+        tbl.add_column("Day", style="bold", no_wrap=True)
+        tbl.add_column("Model", no_wrap=True)
+        tbl.add_column("Turns", justify="right")
+        tbl.add_column("Input", justify="right")
+        tbl.add_column("Cached", justify="right")
+        tbl.add_column("Output", justify="right")
+        tbl.add_column("Cost", justify="right")
+        for row in data.get("by_model_day", []):
+            tbl.add_row(
+                row["day"],
+                row["model_spec"],
+                str(row["turns"]),
+                f"{row['input_tokens']:,}",
+                f"{row['cache_read_tokens']:,}",
+                f"{row['output_tokens']:,}",
+                _fmt_cost(row["cost_usd"]),
+            )
+        console.print(tbl)
+
+
+@main.group("telemetry")
+def telemetry_group() -> None:
+    """Query and report over the local SQLite trace telemetry index (~/.maverick/telemetry.db)."""
+
+
+@telemetry_group.command("overview")
+@_telemetry_common_options
+def telemetry_overview_cmd(
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show runs, turns, tool calls, errors, tokens, and cost per day."""
+    _run_telemetry_report_cli(
+        "overview",
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        extra_paths=extra_paths,
+        db_path=db_path,
+        as_json=as_json,
+    )
+
+
+@telemetry_group.command("tools")
+@_telemetry_common_options
+def telemetry_tools_cmd(
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show per-tool call counts, error rates, and p50/p95 durations."""
+    _run_telemetry_report_cli(
+        "tools",
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        extra_paths=extra_paths,
+        db_path=db_path,
+        as_json=as_json,
+    )
+
+
+@telemetry_group.command("shell")
+@_telemetry_common_options
+def telemetry_shell_cmd(
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show repeated run_bash commands and flag tool candidates (3+ uses across 2+ sessions)."""
+    _run_telemetry_report_cli(
+        "shell",
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        extra_paths=extra_paths,
+        db_path=db_path,
+        as_json=as_json,
+    )
+
+
+@telemetry_group.command("approvals")
+@_telemetry_common_options
+def telemetry_approvals_cmd(
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show asked and denied permission decisions by tool and risk class."""
+    _run_telemetry_report_cli(
+        "approvals",
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        extra_paths=extra_paths,
+        db_path=db_path,
+        as_json=as_json,
+    )
+
+
+@telemetry_group.command("failures")
+@_telemetry_common_options
+def telemetry_failures_cmd(
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show RunError kinds, verify failures, and recall misses."""
+    _run_telemetry_report_cli(
+        "failures",
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        extra_paths=extra_paths,
+        db_path=db_path,
+        as_json=as_json,
+    )
+
+
+@telemetry_group.command("cost")
+@_telemetry_common_options
+def telemetry_cost_cmd(
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show token usage and estimated USD cost per model and day."""
+    _run_telemetry_report_cli(
+        "cost",
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        extra_paths=extra_paths,
+        db_path=db_path,
+        as_json=as_json,
+    )
+
+
+@telemetry_group.command("rebuild")
+@click.option(
+    "--path",
+    "extra_paths",
+    type=click.Path(path_type=Path),
+    multiple=True,
+    help="Additional trace folder to include (e.g. ./traces).",
+)
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Override telemetry SQLite database path.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit rebuild stats as JSON.",
+)
+def telemetry_rebuild_cmd(
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Rebuild the entire telemetry index from all trace files."""
+    stats = rebuild_index(
+        db_path=db_path,
+        extra_paths=list(extra_paths) if extra_paths else None,
+    )
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "db_path": str(stats.db_path),
+                    "files_scanned": stats.files_scanned,
+                    "files_indexed": stats.files_indexed,
+                    "lines_indexed": stats.lines_indexed,
+                    "broken_lines": stats.broken_lines,
+                },
+                indent=2,
+            )
+        )
+        return
+    click.echo(
+        f"Rebuilt telemetry index at {stats.db_path}: "
+        f"{stats.files_indexed} file(s), {stats.lines_indexed} line(s), "
+        f"{stats.broken_lines} broken line(s)."
+    )
+
+
+@telemetry_group.command("schema")
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Override telemetry SQLite database path.",
+)
+@click.option(
+    "--path",
+    "extra_paths",
+    type=click.Path(path_type=Path),
+    multiple=True,
+    help="Additional trace folder to index before inspecting schema.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit schema as JSON.",
+)
+def telemetry_schema_cmd(
+    db_path: Path | None,
+    extra_paths: tuple[Path, ...],
+    as_json: bool,
+) -> None:
+    """List all telemetry tables and columns."""
+    refresh_index(
+        db_path=db_path,
+        extra_paths=list(extra_paths) if extra_paths else None,
+    )
+    schema = describe_schema(db_path=db_path)
+    if as_json:
+        click.echo(json.dumps(schema, indent=2))
+        return
+    console = Console()
+    for entry in schema:
+        cols_str = ", ".join(f"{c['name']} ({c['type']})" for c in entry["columns"])
+        console.print(
+            f"[bold cyan]{entry['table']}[/bold cyan] "
+            f"[dim]({entry['row_count']} rows)[/dim]\n  {cols_str}"
+        )
+
+
+@telemetry_group.command("query")
+@click.argument("sql")
+@click.option(
+    "--limit",
+    type=int,
+    default=MAX_QUERY_ROWS,
+    show_default=True,
+    help=f"Maximum rows to return (capped at {MAX_QUERY_ROWS}).",
+)
+@click.option(
+    "--timeout",
+    "timeout_seconds",
+    type=float,
+    default=DEFAULT_QUERY_TIMEOUT_SECONDS,
+    show_default=True,
+    help="Maximum query execution time in seconds.",
+)
+@click.option(
+    "--path",
+    "extra_paths",
+    type=click.Path(path_type=Path),
+    multiple=True,
+    help="Additional trace folder to index before running the query.",
+)
+@click.option(
+    "--db",
+    "db_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Override telemetry SQLite database path.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit query results as JSON.",
+)
+@click.option(
+    "--csv",
+    "as_csv",
+    is_flag=True,
+    default=False,
+    help="Emit query results as CSV.",
+)
+def telemetry_query_cmd(
+    sql: str,
+    limit: int,
+    timeout_seconds: float,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+    as_csv: bool,
+) -> None:
+    """Run a read-only SQL SELECT query against the telemetry index."""
+    if as_json and as_csv:
+        raise click.UsageError("Cannot combine --json and --csv.")
+    if limit < 1 or limit > MAX_QUERY_ROWS:
+        raise click.UsageError(f"--limit must be between 1 and {MAX_QUERY_ROWS}.")
+    if timeout_seconds <= 0:
+        raise click.UsageError("--timeout must be greater than 0.")
+
+    refresh_index(
+        db_path=db_path,
+        extra_paths=list(extra_paths) if extra_paths else None,
+    )
+    try:
+        res = run_readonly_query(
+            sql,
+            db_path=db_path,
+            limit=limit,
+            timeout_seconds=timeout_seconds,
+        )
+    except (UnsafeQueryError, QueryTimeoutError, FileNotFoundError) as exc:
+        click.echo(f"[error] {exc}", err=True)
+        sys.exit(1)
+    except Exception as exc:  # noqa: BLE001
+        click.echo(f"[error] SQL query failed: {exc}", err=True)
+        sys.exit(1)
+
+    if as_json:
+        records = [dict(zip(res.columns, row, strict=False)) for row in res.rows]
+        click.echo(
+            json.dumps(
+                {
+                    "columns": res.columns,
+                    "rows": records,
+                    "row_count": len(res.rows),
+                    "truncated": res.truncated,
+                    "elapsed_ms": res.elapsed_ms,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    if as_csv:
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(res.columns)
+        for row in res.rows:
+            writer.writerow(["" if v is None else v for v in row])
+        click.echo(buf.getvalue(), nl=False)
+        return
+
+    console = Console()
+    tbl = Table(title=f"Telemetry Query ({len(res.rows)} row(s), {res.elapsed_ms}ms)")
+    for col in res.columns:
+        tbl.add_column(col)
+    for row in res.rows:
+        tbl.add_row(*["" if v is None else rich_escape(str(v)) for v in row])
+    console.print(tbl)
+    if res.truncated:
+        console.print(
+            f"[yellow]Results truncated at {limit} row(s). Add a WHERE/LIMIT clause to narrow.[/yellow]"
+        )
 
 
 if __name__ == "__main__":

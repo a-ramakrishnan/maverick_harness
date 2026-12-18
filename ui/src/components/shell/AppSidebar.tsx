@@ -1,6 +1,7 @@
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   Activity,
+  BarChart3,
   ExternalLink,
   FlaskConical,
   GitBranch,
@@ -39,6 +40,7 @@ const VIEWS = [
   { to: "/swarm", label: "Swarm", icon: Network },
   { to: "/evals", label: "Evals", icon: FlaskConical },
   { to: "/traces", label: "Traces", icon: Activity },
+  { to: "/telemetry", label: "Telemetry", icon: BarChart3 },
 ] as const;
 
 function enginePortLabel(): string {
