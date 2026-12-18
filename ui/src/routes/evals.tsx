@@ -76,6 +76,12 @@ function decisionTone(outcome: string): "success" | "warning" | "danger" | "info
   return "neutral";
 }
 
+function formatBytesCompact(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function EvalsView() {
   const harness = useHarnessState();
   const seed = api.initialEvalReport;
@@ -146,7 +152,7 @@ export function EvalsView() {
       if (!next.delete(id)) next.add(id);
       return next;
     });
-  const colSpanTotal = showTrials ? 14 : 13;
+  const colSpanTotal = showTrials ? 16 : 15;
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -307,6 +313,8 @@ export function EvalsView() {
                   <TableHead className="text-right">Repeats</TableHead>
                   <TableHead>Verify</TableHead>
                   <TableHead className="text-right">Todos</TableHead>
+                  <TableHead className="text-right">Recall</TableHead>
+                  <TableHead className="text-right">Outputs</TableHead>
                   <TableHead className="text-right">Tokens</TableHead>
                   <TableHead className="text-right">Time</TableHead>
                   <TableHead className="text-right">Cost</TableHead>
@@ -425,6 +433,23 @@ export function EvalsView() {
                                   ? ` (${r.todos_open_at_end} open)`
                                   : ""}
                             </Tag>
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {(r.recall_calls ?? 0) > 0 ? (
+                            <Tag tone={(r.recall_misses ?? 0) > 0 ? "danger" : "success"}>
+                              {r.recall_calls}
+                              {(r.recall_misses ?? 0) > 0 ? ` (${r.recall_misses} miss)` : ""}
+                            </Tag>
+                          ) : (
+                            <span className="text-muted-foreground">-</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {(r.outputs_bytes ?? 0) > 0 ? (
+                            formatBytesCompact(r.outputs_bytes ?? 0)
                           ) : (
                             <span className="text-muted-foreground">-</span>
                           )}

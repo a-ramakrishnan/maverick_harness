@@ -1,5 +1,8 @@
+import uuid
 from collections.abc import Callable
 
+from maverick_harness.context.output_store import OutputStore
+from maverick_harness.permissions.gate import ACTIVE_TOOL_CALL_ID
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 
@@ -10,11 +13,29 @@ MIN_TIMEOUT_SECONDS = 1
 MAX_TIMEOUT_SECONDS = 120
 
 
-def _truncate_head_tail(text: str) -> str:
-    """Keep the beginning and end of long command output so tracebacks aren't lost."""
+def _truncate_head_tail(
+    text: str,
+    *,
+    store: OutputStore | None = None,
+    call_id: str | None = None,
+) -> str:
+    """Keep the beginning and end of long command output; store full output for recall."""
     if len(text) <= MAX_OUTPUT_CHARS:
         return text
     omitted = len(text) - MAX_OUTPUT_CHARS
+    total_lines = len(text.splitlines())
+    if store is not None:
+        ref_id = (call_id or "").strip() or f"bash_{uuid.uuid4().hex[:10]}"
+        store.put(ref_id, text)
+        if ref_id in store:
+            stored_lines = store.line_count(ref_id) or total_lines
+            return (
+                text[:HEAD_CHARS]
+                + f"\n\n... [{omitted:,} chars omitted from middle ({stored_lines:,} total lines); "
+                f"full output stored as '{ref_id}'; use "
+                f"recall_output('{ref_id}', start_line=1, end_line=200) to read any range] ...\n\n"
+                + text[-TAIL_CHARS:]
+            )
     return (
         text[:HEAD_CHARS]
         + f"\n\n... [{omitted:,} chars omitted from middle] ...\n\n"
@@ -22,8 +43,12 @@ def _truncate_head_tail(text: str) -> str:
     )
 
 
-def make_bash_tool(sandbox: SandboxBackend) -> Callable[..., str]:
-    """Create a `run_bash` tool bound to the given SandboxBackend."""
+def make_bash_tool(
+    sandbox: SandboxBackend,
+    *,
+    store: OutputStore | None = None,
+) -> Callable[..., str]:
+    """Create a `run_bash` tool bound to the given SandboxBackend (and optional OutputStore)."""
 
     def run_bash(
         command: str,
@@ -45,7 +70,9 @@ def make_bash_tool(sandbox: SandboxBackend) -> Callable[..., str]:
             parts.append(f"--- stdout ---\n{res.stdout}")
         if res.stderr:
             parts.append(f"--- stderr ---\n{res.stderr}")
-        return _truncate_head_tail("\n".join(parts))
+        full_text = "\n".join(parts)
+        active_id = ACTIVE_TOOL_CALL_ID.get() or None
+        return _truncate_head_tail(full_text, store=store, call_id=active_id)
 
     return run_bash
 

@@ -21,7 +21,10 @@ def _is_similar_todo_rename(old_text: str, new_text: str) -> bool:
     b = " ".join(new_text.lower().split())
     if not a or not b:
         return False
-    return SequenceMatcher(None, a, b).ratio() >= TODO_RENAME_MIN_SIMILARITY
+    return (
+        SequenceMatcher(None, a, b, autojunk=False).ratio()
+        >= TODO_RENAME_MIN_SIMILARITY
+    )
 
 
 VALID_TODO_STATUSES: tuple[TodoStatus, ...] = ("pending", "in_progress", "completed")

@@ -114,6 +114,9 @@ class SwarmTaskResult(BaseModel):
     completed_but_verify_failed: bool = False
     final_todos: list[TodoItem] = Field(default_factory=list)
     todo_timeline: list[TodoTimelineEntry] = Field(default_factory=list)
+    recall_calls: int = 0
+    recall_misses: int = 0
+    outputs_bytes: int = 0
     tool_calls: list[str] = Field(default_factory=list)
     decisions: list[DecisionRecord] = Field(default_factory=list)
     input_tokens: int = 0
@@ -189,6 +192,7 @@ class SwarmRunner:
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         workspace_root: Path | None = None,
         traces_dir: Path | None = None,
+        outputs_dir: Path | None = None,
         agent_factory: AgentFactory | None = None,
         mcp_config_path: Path | None = None,
         mcp_enabled: bool = True,
@@ -211,6 +215,9 @@ class SwarmRunner:
         self.docker_image = docker_image
         self.workspace_root = (workspace_root or Path.cwd()).resolve()
         self.traces_dir = traces_dir
+        self.outputs_dir = (
+            outputs_dir.expanduser().resolve() if outputs_dir is not None else None
+        )
         self.mcp_config_path = mcp_config_path
         self.mcp_enabled = mcp_enabled
         self.mcp_client_overrides = dict(mcp_client_overrides or {})
@@ -311,6 +318,7 @@ class SwarmRunner:
         workspace_root: Path | None = None,
         approver_factory: ApproverFactory | None = None,
         trace_path: Path | None = None,
+        output_session_dir: Path | None = None,
     ) -> SwarmTaskResult:
         async with semaphore:
             start = time.monotonic()
@@ -391,6 +399,10 @@ class SwarmRunner:
                     mcp_session.set_policy(agent.policy)
                 if self.summarizer_override is not None and agent.summarizer is None:
                     agent.summarizer = self.summarizer_override
+                if output_session_dir is not None:
+                    agent.output_store.rebind_session_dir(
+                        output_session_dir, base_dir=self.outputs_dir
+                    )
                 if task.trace_summaries or self.trace_summaries_override:
                     agent.trace_summaries = True
                 effective_window = (
@@ -425,6 +437,10 @@ class SwarmRunner:
                 verify_fixes = 0
                 verify_status = ""
                 todo_events: list[dict[str, Any]] = []
+                recall_calls = 0
+                recall_misses = 0
+                seen_output_paths: set[str] = set()
+                outputs_bytes = 0
                 tool_calls: list[str] = []
                 decisions: list[DecisionRecord] = []
                 total_in = total_out = total_cache = total_req = 0
@@ -439,6 +455,8 @@ class SwarmRunner:
                             tracer.log_event(event)
                         if isinstance(event, ToolCallStarted):
                             tool_calls.append(event.tool_name)
+                            if event.tool_name == "recall_output":
+                                recall_calls += 1
                         elif isinstance(event, RepeatedCall):
                             repeated_calls += 1
                         elif isinstance(event, TodoUpdated):
@@ -470,6 +488,19 @@ class SwarmRunner:
                             ):
                                 compactions += 1
                         elif isinstance(event, ToolCallFinished):
+                            if event.tool_name == "recall_output":
+                                prev_lower = (event.output_preview or "").lower()
+                                if (
+                                    "is no longer available" in prev_lower
+                                    or "output has only" in prev_lower
+                                ):
+                                    recall_misses += 1
+                            if isinstance(event.output_ref, dict):
+                                rpath = str(event.output_ref.get("path", "") or "")
+                                rsize = int(event.output_ref.get("size_bytes", 0) or 0)
+                                if rpath and rpath not in seen_output_paths:
+                                    seen_output_paths.add(rpath)
+                                    outputs_bytes += max(0, rsize)
                             turn_in = max(turn_in, event.input_tokens)
                             turn_out = max(turn_out, event.output_tokens)
                             turn_cache = max(turn_cache, event.cache_read_tokens)
@@ -524,6 +555,9 @@ class SwarmRunner:
                         completed_but_verify_failed=todo_metrics.completed_but_verify_failed,
                         final_todos=todo_metrics.final_todos,
                         todo_timeline=todo_metrics.todo_timeline,
+                        recall_calls=recall_calls,
+                        recall_misses=recall_misses,
+                        outputs_bytes=outputs_bytes,
                         tool_calls=tool_calls,
                         decisions=decisions,
                         input_tokens=total_in,
@@ -552,6 +586,9 @@ class SwarmRunner:
                     completed_but_verify_failed=todo_metrics.completed_but_verify_failed,
                     final_todos=todo_metrics.final_todos,
                     todo_timeline=todo_metrics.todo_timeline,
+                    recall_calls=recall_calls,
+                    recall_misses=recall_misses,
+                    outputs_bytes=outputs_bytes,
                     tool_calls=tool_calls,
                     decisions=decisions,
                     input_tokens=total_in,
@@ -583,6 +620,7 @@ class SwarmRunner:
         task_workspaces: Mapping[str, Path] | None = None,
         task_approver_factories: Mapping[str, ApproverFactory] | None = None,
         task_trace_paths: Mapping[str, Path] | None = None,
+        task_output_dirs: Mapping[str, Path] | None = None,
     ) -> SwarmReport:
         """Execute all tasks concurrently (up to max_concurrency) and return a SwarmReport."""
         _ensure_unique_ids(tasks)
@@ -605,6 +643,11 @@ class SwarmRunner:
                     trace_path=(
                         task_trace_paths.get(task.id)
                         if task_trace_paths is not None
+                        else None
+                    ),
+                    output_session_dir=(
+                        task_output_dirs.get(task.id)
+                        if task_output_dirs is not None
                         else None
                     ),
                 )

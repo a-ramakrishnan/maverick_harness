@@ -3,6 +3,7 @@ import json
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +24,10 @@ from maverick_harness.agent.factory import (
     estimate_cost_usd,
 )
 from maverick_harness.context.compaction import HistorySummarizer
+from maverick_harness.context.output_store import (
+    default_outputs_dir,
+    session_outputs_dir,
+)
 from maverick_harness.evals.workspace import (
     EvalIsolation,
     cleanup_workspace_snapshot,
@@ -379,6 +384,9 @@ class EvalTrialResult(BaseModel):
     completed_but_verify_failed: bool = False
     final_todos: list[TodoItem] = Field(default_factory=list)
     todo_timeline: list[TodoTimelineEntry] = Field(default_factory=list)
+    recall_calls: int = 0
+    recall_misses: int = 0
+    outputs_bytes: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -415,6 +423,9 @@ class EvalCaseResult(BaseModel):
     completed_but_verify_failed: bool = False
     final_todos: list[TodoItem] = Field(default_factory=list)
     todo_timeline: list[TodoTimelineEntry] = Field(default_factory=list)
+    recall_calls: int = 0
+    recall_misses: int = 0
+    outputs_bytes: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -467,6 +478,12 @@ class EvalCaseResult(BaseModel):
                 self.final_todos = list(self.task_result.final_todos)
             if not self.todo_timeline and self.task_result.todo_timeline:
                 self.todo_timeline = list(self.task_result.todo_timeline)
+            if self.recall_calls == 0 and self.task_result.recall_calls:
+                self.recall_calls = self.task_result.recall_calls
+            if self.recall_misses == 0 and self.task_result.recall_misses:
+                self.recall_misses = self.task_result.recall_misses
+            if self.outputs_bytes == 0 and self.task_result.outputs_bytes:
+                self.outputs_bytes = self.task_result.outputs_bytes
             if self.input_tokens == 0 and self.task_result.input_tokens:
                 self.input_tokens = self.task_result.input_tokens
             if self.output_tokens == 0 and self.task_result.output_tokens:
@@ -664,6 +681,18 @@ class EvalReport(BaseModel):
     @property
     def total_todo_dropped(self) -> int:
         return sum(r.todo_dropped for r in self.results)
+
+    @property
+    def total_recall_calls(self) -> int:
+        return sum(r.recall_calls for r in self.results)
+
+    @property
+    def total_recall_misses(self) -> int:
+        return sum(r.recall_misses for r in self.results)
+
+    @property
+    def total_outputs_bytes(self) -> int:
+        return sum(r.outputs_bytes for r in self.results)
 
     @property
     def total_input_tokens(self) -> int:
@@ -1137,6 +1166,9 @@ def grade_case(
         completed_but_verify_failed=result.completed_but_verify_failed,
         final_todos=list(result.final_todos),
         todo_timeline=list(result.todo_timeline),
+        recall_calls=result.recall_calls,
+        recall_misses=result.recall_misses,
+        outputs_bytes=result.outputs_bytes,
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         cache_read_tokens=result.cache_read_tokens,
@@ -1169,6 +1201,9 @@ def grade_case(
         completed_but_verify_failed=trial_res.completed_but_verify_failed,
         final_todos=list(trial_res.final_todos),
         todo_timeline=list(trial_res.todo_timeline),
+        recall_calls=trial_res.recall_calls,
+        recall_misses=trial_res.recall_misses,
+        outputs_bytes=trial_res.outputs_bytes,
         input_tokens=trial_res.input_tokens,
         output_tokens=trial_res.output_tokens,
         cache_read_tokens=trial_res.cache_read_tokens,
@@ -1262,6 +1297,9 @@ def _aggregate_trials(
         completed_but_verify_failed=any(t.completed_but_verify_failed for t in ordered),
         final_todos=list(representative.final_todos),
         todo_timeline=list(representative.todo_timeline),
+        recall_calls=sum(t.recall_calls for t in ordered),
+        recall_misses=sum(t.recall_misses for t in ordered),
+        outputs_bytes=sum(t.outputs_bytes for t in ordered),
         input_tokens=sum(t.input_tokens for t in ordered),
         output_tokens=sum(t.output_tokens for t in ordered),
         cache_read_tokens=sum(t.cache_read_tokens for t in ordered),
@@ -1316,6 +1354,7 @@ class EvalRunner:
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         traces_dir: Path | None = None,
         traces_root: Path | None = None,
+        outputs_dir: Path | None = None,
         workspace: Path | None = None,
         agent_factory: AgentFactory | None = None,
         custom_grader: CustomGrader | None = None,
@@ -1342,6 +1381,14 @@ class EvalRunner:
                 "so each trial runs in a clean workspace."
             )
         self.traces_root = traces_root
+        self.outputs_dir = (
+            outputs_dir.expanduser().resolve()
+            if outputs_dir is not None
+            else default_outputs_dir().resolve()
+        )
+        self._eval_run_tag = (
+            f"{suite_name}-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}"
+        )
         self._swarm = SwarmRunner(
             default_model=default_model,
             max_concurrency=max_concurrency,
@@ -1357,6 +1404,7 @@ class EvalRunner:
             docker_image=docker_image,
             workspace_root=workspace,
             traces_dir=traces_dir,
+            outputs_dir=self.outputs_dir if traces_dir is not None else None,
             agent_factory=agent_factory,
             mcp_config_path=mcp_config_path,
             mcp_enabled=mcp_enabled,
@@ -1394,6 +1442,15 @@ class EvalRunner:
         if self._swarm.traces_dir is None:
             return None
         return self._swarm.traces_dir / f"{case_id}__t{trial_num}.jsonl"
+
+    def _output_dir_for(self, case_id: str, trial_num: int) -> Path | None:
+        if self._swarm.traces_dir is None:
+            return None
+        return session_outputs_dir(
+            "eval",
+            f"{self._eval_run_tag}-{case_id}-t{trial_num}",
+            base_dir=self.outputs_dir,
+        )
 
     async def _run_isolated_cases(self, cases: list[EvalCase]) -> list[EvalCaseResult]:
         if not cases:
@@ -1469,6 +1526,7 @@ class EvalRunner:
                     task = self._to_swarm_task(case)
                     app_factory = self._approver_factory_for_case(case)
                     t_path = self._trace_path_for(case.id, trial_num)
+                    out_dir = self._output_dir_for(case.id, trial_num)
                     one_report = await self._swarm.run_all(
                         [task],
                         task_workspaces={task.id: snapshot_path},
@@ -1477,6 +1535,9 @@ class EvalRunner:
                         ),
                         task_trace_paths=(
                             {task.id: t_path} if t_path is not None else None
+                        ),
+                        task_output_dirs=(
+                            {task.id: out_dir} if out_dir is not None else None
                         ),
                     )
                     task_res = one_report.results[0]
@@ -1564,6 +1625,7 @@ class EvalRunner:
                 swarm_tasks = [self._to_swarm_task(c) for c in runnable_cases]
                 approver_factories: dict[str, ApproverFactory] = {}
                 trace_paths: dict[str, Path] = {}
+                output_dirs: dict[str, Path] = {}
                 for c in runnable_cases:
                     f = self._approver_factory_for_case(c)
                     if f is not None:
@@ -1571,10 +1633,14 @@ class EvalRunner:
                     tp = self._trace_path_for(c.id, trial_num)
                     if tp is not None:
                         trace_paths[c.id] = tp
+                    od = self._output_dir_for(c.id, trial_num)
+                    if od is not None:
+                        output_dirs[c.id] = od
                 swarm_report = await self._swarm.run_all(
                     swarm_tasks,
                     task_approver_factories=approver_factories or None,
                     task_trace_paths=trace_paths or None,
+                    task_output_dirs=output_dirs or None,
                 )
                 for case, task_res in zip(
                     runnable_cases, swarm_report.results, strict=True

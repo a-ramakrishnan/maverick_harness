@@ -11,7 +11,7 @@ import {
   Save,
   Upload,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import * as api from "@/api/client";
 import type { FailureKind, HarnessEvent } from "@/api/client";
@@ -152,34 +152,122 @@ function summarize(ev: HarnessEvent): string {
   }
 }
 
-function EventRow({ ev }: { ev: HarnessEvent }) {
+export function EventRow({
+  ev,
+  onOpenOutput,
+}: {
+  ev: HarnessEvent;
+  onOpenOutput?: (ref: api.OutputRef) => void;
+}) {
   const [open, setOpen] = useState(false);
+  const outputRef = ev.event_type === "ToolCallFinished" ? (ev.output_ref ?? null) : null;
   return (
     <li className="border-b border-border last:border-b-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left transition-colors hover:bg-accent/50"
-      >
-        <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-          {formatTime(ev.ts)}
-        </span>
-        <Tag tone={isError(ev) ? "danger" : EVENT_TONES[ev.event_type]}>{ev.event_type}</Tag>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{summarize(ev)}</span>
-        <ChevronRight
-          className={cn(
-            "size-3.5 shrink-0 text-muted-foreground transition-transform",
-            open && "rotate-90",
-          )}
-        />
-      </button>
+      <div className="flex w-full items-center gap-2 pr-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+          className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-1.5 text-left transition-colors hover:bg-accent/50"
+        >
+          <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+            {formatTime(ev.ts)}
+          </span>
+          <Tag tone={isError(ev) ? "danger" : EVENT_TONES[ev.event_type]}>{ev.event_type}</Tag>
+          <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{summarize(ev)}</span>
+          <ChevronRight
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              open && "rotate-90",
+            )}
+          />
+        </button>
+        {outputRef && onOpenOutput && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => onOpenOutput(outputRef)}
+            className="h-6 shrink-0 px-2 font-mono text-[10.5px]"
+          >
+            Open full output
+          </Button>
+        )}
+      </div>
       {open && (
         <pre className="overflow-x-auto border-t border-border bg-background px-3 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap">
           {JSON.stringify(ev, null, 2)}
         </pre>
       )}
     </li>
+  );
+}
+
+export function FullOutputDialog({
+  outputRef,
+  onClose,
+}: {
+  outputRef: api.OutputRef;
+  onClose: () => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<api.OutputFileResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    void api
+      .getOutputFile(outputRef.path)
+      .then((res) => {
+        if (active) setData(res);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : "Could not load full output.");
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [outputRef.path]);
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-h-[90vh] max-w-4xl overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle className="font-mono text-sm">Full tool output</DialogTitle>
+          <DialogDescription className="font-mono text-xs">
+            {outputRef.path} · {outputRef.size_bytes.toLocaleString()} bytes ·{" "}
+            {outputRef.line_count.toLocaleString()} line(s) · sha256 {outputRef.sha256.slice(0, 12)}
+          </DialogDescription>
+        </DialogHeader>
+        {loading ? (
+          <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
+            <Loader2 className="size-4 animate-spin" />
+            Loading saved output…
+          </div>
+        ) : error ? (
+          <p
+            role="alert"
+            className="rounded border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+          >
+            {error}
+          </p>
+        ) : (
+          <pre
+            aria-label="Full output content"
+            className="max-h-[65vh] overflow-auto rounded-md border border-border bg-background p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap"
+          >
+            {data?.content ?? ""}
+          </pre>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -481,6 +569,7 @@ function TracesView() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [promoting, setPromoting] = useState(false);
+  const [viewingOutput, setViewingOutput] = useState<api.OutputRef | null>(null);
 
   const saved = useQuery({ queryKey: ["traces"], queryFn: api.listTraces });
   const baseNames = [...uploads.map((u) => u.name), ...(saved.data ?? []).map((t) => t.name)];
@@ -735,7 +824,11 @@ function TracesView() {
                     </li>
                   ) : (
                     visible.map((ev) => (
-                      <EventRow key={`${selected}-${data.events.indexOf(ev)}`} ev={ev} />
+                      <EventRow
+                        key={`${selected}-${data.events.indexOf(ev)}`}
+                        ev={ev}
+                        onOpenOutput={setViewingOutput}
+                      />
                     ))
                   )}
                 </ul>
@@ -753,6 +846,9 @@ function TracesView() {
           isUploaded={Boolean(upload)}
           onClose={() => setPromoting(false)}
         />
+      )}
+      {viewingOutput && (
+        <FullOutputDialog outputRef={viewingOutput} onClose={() => setViewingOutput(null)} />
       )}
     </div>
   );

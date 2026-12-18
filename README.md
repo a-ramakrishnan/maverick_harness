@@ -507,6 +507,25 @@ For multi-step work, all main agents (`build`, `plan`, `explore`, `reviewer`, in
   - `analyze_trace`, eval scorecards (**Todos** column), and the Web UI **Traces** page (**Todo Timeline**) compute `todos_created`, `todos_completed`, `todos_open_at_end`, `todo_dropped`, `todo_rewrites`, `completed_but_verify_failed`, and per-item `created_step` / `started_step` / `completed_step` / `dropped` timelines.
   - Set `"expect_todos_done": true` on an `EvalCase` to fail a run if any todo remains open at the end or if all todos were marked completed while verify failed. `mel evals mine` turns this check on automatically when mining a trace with unfinished todos.
 
+### 12. Disk-Backed Tool Outputs & Recall
+
+Every tool output the model receives — `run_bash`, file tools, `grep_search`, `web_fetch`/`web_search`, and MCP tools — is redacted and saved atomically to disk under `~/.maverick/outputs/<surface>/<session-id>/<call_id>.txt` (`0700` directories, `0600` files), where `<surface>` is `tui`, `web`, `zed`, `cli`, or `eval`. Delegated subagents store their outputs in isolated subfolders under `<session-id>/sub/<run-id>/` so each subagent can only recall its own outputs.
+
+- **Full `run_bash` middle recall:** When `run_bash` trims long output (>15,000 chars) to head + tail, it saves the complete uncut output first and puts the recall ID in the cut note (`recall_output('<id>', start_line=..., end_line=...)`), so the omitted middle is never lost.
+- **Survives compaction, resume, restart, and checkpoint revert:** `recall_output` reads from disk with a small in-memory LRU cache, so saved outputs remain available after context compaction, TUI `--continue`/`--resume`, Web UI hydration, Zed `load_session`, and checkpoint rollback.
+- **Privacy, caps, and cleanup:**
+  - Secrets are redacted with `redact_secrets()` before writing to disk and when recalled.
+  - Per-output cap: **20 MB** (head + tail kept above 20 MB); per-session cap: **200 MB** (oldest files removed first); automatic startup pruning removes session folders older than **30 days**.
+  - Deleting a session in the Web UI, Zed, or `mel sessions delete` removes its outputs folder.
+  - Passing `--no-trace` disables disk saving and keeps the legacy in-memory `OutputStore` behaviour.
+- **CLI, traces, Web UI, and evals:**
+  ```bash
+  mel outputs show [--surface tui|web|zed|cli|eval] [--json]  # inspect saved output folders and disk usage
+  mel outputs prune [--days 30 | --all] [--dry-run]           # prune old output folders manually
+  ```
+  - `ToolCallFinished` trace events include `output_ref` (`path`, `size_bytes`, `line_count`, `sha256`). TUI and Zed print the saved path for cut outputs, and the Web UI **Traces** page provides an **Open full output** button backed by `GET /api/outputs/{path}` (which serves only indexed `.txt` files inside `~/.maverick/outputs`).
+  - Eval scorecards and the Web UI **Evals** tab report **Recall** (`recall_calls`, `recall_misses`) and **Outputs** (`outputs_bytes`), alongside the offline fixture `tests/fixtures/output_evals.json`.
+
 ---
 
 ## Troubleshooting

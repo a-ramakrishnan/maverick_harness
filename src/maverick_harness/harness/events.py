@@ -55,6 +55,7 @@ class ToolCallFinished(BaseModel):
     cache_read_tokens: int = 0
     requests: int = 0
     metadata: dict[str, Any] | None = None
+    output_ref: dict[str, Any] | None = None
 
 
 class AssistantTextDelta(BaseModel):

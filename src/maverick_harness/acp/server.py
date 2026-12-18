@@ -37,6 +37,13 @@ from maverick_harness.context.compaction import (
     estimate_tokens,
     extract_pinned_instructions,
 )
+from maverick_harness.context.output_store import (
+    copy_session_outputs,
+    default_outputs_dir,
+    delete_session_outputs,
+    prune_old_output_dirs,
+    session_outputs_dir,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     AssistantTextDelta,
@@ -370,6 +377,7 @@ class MelAcpAgent:
         mcp_enabled: bool = True,
         mcp_client_overrides: Mapping[str, Any] | None = None,
         traces_dir: Path | None = None,
+        outputs_dir: Path | None = None,
         trace_sessions: bool = True,
         verify_command: str | None = None,
     ) -> None:
@@ -386,8 +394,18 @@ class MelAcpAgent:
         self._mcp_enabled = mcp_enabled
         self._mcp_client_overrides = dict(mcp_client_overrides or {})
         self._traces_root = traces_dir.resolve() if traces_dir is not None else None
+        self._outputs_root = (
+            outputs_dir.expanduser().resolve()
+            if outputs_dir is not None
+            else default_outputs_dir().resolve()
+        )
         self._trace_sessions = trace_sessions
         self._verify_command = verify_command
+        if self._trace_sessions:
+            try:
+                prune_old_output_dirs(self._outputs_root)
+            except OSError:
+                pass
         self._mcp_warnings_shown: set[str] = set()
         self._store = SessionStore(
             db_path=acp_db_path or default_acp_sessions_db_path(),
@@ -715,6 +733,12 @@ class MelAcpAgent:
             sandbox.close()
             raise acp.RequestError.internal_error({"message": str(e)}) from e
 
+        if self._trace_sessions:
+            agent.output_store.rebind_session_dir(
+                session_outputs_dir("zed", session_id, base_dir=self._outputs_root),
+                base_dir=self._outputs_root,
+            )
+
         runner = HarnessRunner(
             agent,
             context_window=self._context_window,
@@ -896,6 +920,16 @@ class MelAcpAgent:
                 raise
 
         if from_terminal:
+            if (
+                self._trace_sessions
+                and sess.runner.agent.output_store.session_dir is not None
+            ):
+                tui_out = session_outputs_dir(
+                    "tui", session_id, base_dir=self._outputs_root
+                )
+                copy_session_outputs(
+                    tui_out, sess.runner.agent.output_store.session_dir
+                )
             restore_history_onto_agent(sess.runner.agent, stored)
             history = list(sess.runner.agent.message_history)
         else:
@@ -1134,6 +1168,11 @@ class MelAcpAgent:
                 await sess.mcp_session.aclose()
             sess.runner.agent.close()
         await asyncio.to_thread(self._store.delete_session, session_id)
+        if self._trace_sessions:
+            delete_session_outputs(
+                session_outputs_dir("zed", session_id, base_dir=self._outputs_root),
+                base_dir=self._outputs_root,
+            )
         return s.DeleteSessionResponse()
 
     async def set_config_option(
@@ -1186,6 +1225,11 @@ class MelAcpAgent:
             if sess.mcp_session is not None:
                 sess.mcp_session.set_policy(new_policy)
                 sess.mcp_session.set_approver(new_approver)
+            if old_agent.output_store.is_disk_backed:
+                new_agent.output_store.rebind_session_dir(
+                    old_agent.output_store.session_dir,
+                    base_dir=old_agent.output_store.base_dir,
+                )
             sess.runner.agent = new_agent
             old_agent.close()
         else:
@@ -1276,6 +1320,19 @@ class MelAcpAgent:
                         call_id = f"{sess.session_id}-tc-{call_counter}"
 
                     output_text = event.full_output or event.output_preview
+                    if event.output_ref and (
+                        event.output_ref.get("truncated")
+                        or "recall_output(" in output_text
+                        or "omitted from middle" in output_text
+                        or int(event.output_ref.get("size_bytes", 0)) > 15_000
+                    ):
+                        saved_path = event.output_ref.get("path", "")
+                        if saved_path:
+                            output_text = (
+                                f"{output_text}\n[saved: {saved_path}]"
+                                if output_text
+                                else f"[saved: {saved_path}]"
+                            )
                     is_err = event.is_error or output_text.startswith(
                         ("Error:", "Permission denied", "Denied:")
                     )

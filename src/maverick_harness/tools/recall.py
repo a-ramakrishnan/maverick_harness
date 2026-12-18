@@ -20,7 +20,10 @@ def make_recall_tool(store: OutputStore) -> Callable[..., str]:
         """
         result = store.get_lines(call_id, start_line=start_line, end_line=end_line)
         if result is None:
-            return f"Output for {call_id} is no longer available."
+            return (
+                f"Output for {call_id} is no longer available "
+                "(it may have been pruned or deleted)."
+            )
         return result
 
     return recall_output

@@ -67,6 +67,7 @@ class CodingAgent:
         summarizer: HistorySummarizer | None = None,
         trace_summaries: bool = False,
         include_todo: bool = True,
+        output_store: OutputStore | None = None,
     ) -> None:
         provider_name, model_name = parse_model_spec(model_spec)
         self.agent_name = (
@@ -102,7 +103,7 @@ class CodingAgent:
         self.subagent_decisions: list[Any] = []
         self.subagent_repeated_calls: list[Any] = []
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
-        self.output_store = OutputStore()
+        self.output_store = output_store if output_store is not None else OutputStore()
         self.sandbox: SandboxBackend = sandbox or LocalSandbox(
             workspace_root=self.workspace_root,
             allow_outside_workspace=self.policy.container_mode,

@@ -871,6 +871,13 @@ class HarnessRunner:
                                                         if len(content) > 200
                                                         else content
                                                     )
+                                                stored_ref = (
+                                                    self.agent.output_store.put(
+                                                        call_id, content
+                                                    )
+                                                    if call_id
+                                                    else None
+                                                )
                                                 in_t, out_t, cache_t, reqs = (
                                                     self._total_usage(run_usage)
                                                 )
@@ -899,6 +906,11 @@ class HarnessRunner:
                                                     cache_read_tokens=cache_t,
                                                     requests=reqs,
                                                     metadata=web_meta,
+                                                    output_ref=(
+                                                        stored_ref.to_dict()
+                                                        if stored_ref is not None
+                                                        else None
+                                                    ),
                                                 )
                                                 if event.part.tool_name == "todo_write":
                                                     raw_todo_args = todo_call_args.pop(

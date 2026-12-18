@@ -39,6 +39,15 @@ from maverick_harness.context.compaction import (
     make_tiktoken_counter,
     set_token_counter,
 )
+from maverick_harness.context.output_store import (
+    DEFAULT_RETENTION_DAYS,
+    VALID_SURFACES,
+    default_outputs_dir,
+    delete_session_outputs,
+    prune_old_output_dirs,
+    session_outputs_dir,
+    summarize_outputs,
+)
 from maverick_harness.evals.mine import (
     DEFAULT_MINED_SUITE,
     DuplicateEvalCaseError,
@@ -404,9 +413,9 @@ async def _run_eval_cli(
     report = await runner.run(cases)
 
     table = Table(title=f"Eval Scorecard — {report.suite_name}")
-    table.add_column("Case ID", style="bold")
+    table.add_column("Case ID", style="bold", no_wrap=True)
     table.add_column("Kind")
-    table.add_column("Pass")
+    table.add_column("Pass", no_wrap=True)
     if report.trials > 1:
         table.add_column("Trials", justify="right")
     table.add_column("Score", justify="right")
@@ -415,6 +424,8 @@ async def _run_eval_cli(
     table.add_column("Repeats", justify="right")
     table.add_column("Verify")
     table.add_column("Todos", justify="right")
+    table.add_column("Recall", justify="right")
+    table.add_column("Outputs", justify="right")
     table.add_column("Tokens (in/out)", justify="right")
     table.add_column("Time", justify="right")
     table.add_column("Cost", justify="right")
@@ -456,6 +467,14 @@ async def _run_eval_cli(
                 )
         else:
             todo_cell = "-"
+        if r.recall_calls > 0:
+            if r.recall_misses > 0:
+                recall_cell = f"[red]{r.recall_calls} ({r.recall_misses} miss)[/red]"
+            else:
+                recall_cell = f"[green]{r.recall_calls}[/green]"
+        else:
+            recall_cell = "-"
+        outputs_cell = _format_bytes(r.outputs_bytes) if r.outputs_bytes > 0 else "-"
         failed = ", ".join(c.name for c in r.checks if not c.passed) or "-"
         row: list[str] = [r.case_id, kind_cell, pass_cell]
         if report.trials > 1:
@@ -468,6 +487,8 @@ async def _run_eval_cli(
                 str(r.repeated_calls),
                 verify_cell,
                 todo_cell,
+                recall_cell,
+                outputs_cell,
                 f"{r.input_tokens:,}/{r.output_tokens:,}",
                 format_duration_seconds(r.duration_seconds),
                 format_cost_usd(r.cost_usd),
@@ -544,12 +565,22 @@ async def _run_eval_cli(
         if report.total_todos_created > 0
         else ""
     )
+    recall_summary = (
+        f" • recalls={report.total_recall_calls} (misses={report.total_recall_misses})"
+        if report.total_recall_calls > 0
+        else ""
+    )
+    outputs_summary = (
+        f" • outputs={_format_bytes(report.total_outputs_bytes)}"
+        if report.total_outputs_bytes > 0
+        else ""
+    )
     console.print(
         f"{headline}{split_line} • "
         f"[bold]Mean score:[/bold] {report.mean_score:.2f} • "
         f"[bold]Time:[/bold] {format_duration_seconds(report.total_duration_seconds)} • "
         f"[bold]Cost:[/bold] {format_cost_usd(report.total_cost_usd)} • "
-        f"[dim]tools={report.total_tool_calls} • repeats={report.total_repeated_calls}{verify_summary}{todo_summary} • tokens={report.total_input_tokens:,} in "
+        f"[dim]tools={report.total_tool_calls} • repeats={report.total_repeated_calls}{verify_summary}{todo_summary}{recall_summary}{outputs_summary} • tokens={report.total_input_tokens:,} in "
         f"({report.total_cache_read_tokens:,} cached) / "
         f"{report.total_output_tokens:,} out[/dim]"
     )
@@ -1207,6 +1238,21 @@ def _run_doctor(
             "Terminal sessions",
             "[dim]None[/dim]",
             f"No saved terminal sessions yet ({tui_db})",
+        )
+
+    out_summary = summarize_outputs()
+    if out_summary.sessions:
+        table.add_row(
+            "Tool outputs",
+            "[green]OK[/green]",
+            f"{len(out_summary.sessions)} session(s), {out_summary.total_files} file(s), "
+            f"{_format_bytes(out_summary.total_bytes)} — {out_summary.base_dir}",
+        )
+    else:
+        table.add_row(
+            "Tool outputs",
+            "[dim]None[/dim]",
+            f"No saved tool outputs yet ({out_summary.base_dir})",
         )
 
     console.print(table)
@@ -2114,6 +2160,23 @@ def main(
                     trace_summaries=trace_summaries,
                     mcp_session=mcp_session,
                 )
+                if effective_trace is not None:
+                    base_out = default_outputs_dir()
+                    try:
+                        prune_old_output_dirs(base_out)
+                    except OSError:
+                        pass
+                    if resumed_session is not None:
+                        out_dir = session_outputs_dir(
+                            "tui", resumed_session.session_id, base_dir=base_out
+                        )
+                    else:
+                        import uuid as _uuid
+
+                        out_dir = session_outputs_dir(
+                            "cli", f"cli-{_uuid.uuid4().hex[:8]}", base_dir=base_out
+                        )
+                    agent.output_store.rebind_session_dir(out_dir, base_dir=base_out)
                 if resumed_session is not None:
                     restore_history_onto_agent(agent, resumed_session)
                 runner = HarnessRunner(agent, verify_command=verify_command)
@@ -2685,6 +2748,7 @@ def sessions_delete_cmd(session_ref: str) -> None:
         except SessionInUseError as e:
             click.echo(f"[error] {e}", err=True)
             sys.exit(1)
+        delete_session_outputs(session_outputs_dir("tui", target.session_id))
         click.echo(f"Deleted terminal session: {target.session_id}")
     finally:
         mgr.close()
@@ -3185,6 +3249,158 @@ def verify_show_cmd(workspace: Path | None, approvals_file: Path | None) -> None
     click.echo(f"Approval:         {res.approval_state}")
     if not res.is_approved:
         click.echo("Run 'mel verify approve' to enable automatic verify.")
+
+
+def _format_bytes(num_bytes: int) -> str:
+    """Format byte counts concisely for CLI tables and reports."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+@main.group("outputs", invoke_without_command=True)
+@click.pass_context
+def outputs_group(ctx: click.Context) -> None:
+    """Inspect and prune saved tool output folders (~/.maverick/outputs)."""
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(outputs_show_cmd)
+
+
+@outputs_group.command("show")
+@click.option(
+    "--surface",
+    type=click.Choice(list(VALID_SURFACES)),
+    default=None,
+    help="Filter by surface (tui, web, zed, cli, eval).",
+)
+@click.option(
+    "--outputs-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    hidden=True,
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Output summary as JSON.",
+)
+def outputs_show_cmd(
+    surface: str | None = None,
+    outputs_dir: Path | None = None,
+    as_json: bool = False,
+) -> None:
+    """Show stored tool output folders and disk usage."""
+    from datetime import UTC, datetime
+
+    summary = summarize_outputs(outputs_dir, surface=surface)
+    if as_json:
+        payload = {
+            "base_dir": str(summary.base_dir),
+            "total_files": summary.total_files,
+            "total_bytes": summary.total_bytes,
+            "sessions": [
+                {
+                    "surface": s.surface,
+                    "session_id": s.session_id,
+                    "file_count": s.file_count,
+                    "total_bytes": s.total_bytes,
+                    "updated_at": datetime.fromtimestamp(
+                        s.latest_mtime, tz=UTC
+                    ).isoformat()
+                    if s.latest_mtime > 0
+                    else "",
+                }
+                for s in summary.sessions
+            ],
+        }
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    console = Console()
+    if not summary.sessions:
+        console.print(f"[dim]No saved tool outputs under {summary.base_dir}[/dim]")
+        return
+
+    tbl = Table(title=f"Saved Tool Outputs — {summary.base_dir}")
+    tbl.add_column("Surface", style="cyan")
+    tbl.add_column("Session", style="bold")
+    tbl.add_column("Files", justify="right")
+    tbl.add_column("Size", justify="right")
+    tbl.add_column("Last Modified")
+    for s in summary.sessions:
+        ts_str = (
+            datetime.fromtimestamp(s.latest_mtime, tz=UTC).strftime("%Y-%m-%d %H:%M")
+            if s.latest_mtime > 0
+            else "-"
+        )
+        tbl.add_row(
+            s.surface,
+            rich_escape(s.session_id),
+            str(s.file_count),
+            _format_bytes(s.total_bytes),
+            ts_str,
+        )
+    console.print(tbl)
+    console.print(
+        f"[dim]Total: {len(summary.sessions)} session(s), "
+        f"{summary.total_files} file(s), {_format_bytes(summary.total_bytes)}[/dim]"
+    )
+
+
+@outputs_group.command("prune")
+@click.option(
+    "--days",
+    type=int,
+    default=DEFAULT_RETENTION_DAYS,
+    show_default=True,
+    help="Delete session output folders older than this many days.",
+)
+@click.option(
+    "--all",
+    "prune_all",
+    is_flag=True,
+    default=False,
+    help="Delete all saved tool output folders regardless of age.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Show what would be deleted without removing anything.",
+)
+@click.option(
+    "--outputs-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    hidden=True,
+)
+def outputs_prune_cmd(
+    days: int,
+    prune_all: bool,
+    dry_run: bool,
+    outputs_dir: Path | None,
+) -> None:
+    """Prune old saved tool output folders."""
+    if not prune_all and days < 1:
+        raise click.UsageError("--days must be at least 1 (or pass --all).")
+    report = prune_old_output_dirs(
+        outputs_dir,
+        older_than_days=0 if prune_all else days,
+        dry_run=dry_run,
+    )
+    prefix = "[dry-run] Would remove" if dry_run else "Removed"
+    click.echo(
+        f"{prefix} {report.removed_sessions} session folder(s), "
+        f"freeing {_format_bytes(report.freed_bytes)} under {report.base_dir}."
+    )
+    for rel in report.removed_paths:
+        click.echo(f"  - {rel}")
 
 
 if __name__ == "__main__":

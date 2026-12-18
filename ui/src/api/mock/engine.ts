@@ -926,6 +926,29 @@ export async function analyzeTraceFile(name: string): Promise<TraceAnalysisRespo
   return { analysis: analyzeTrace(name, trace.events), events: trace.events };
 }
 
+export async function getOutputFile(outputPath: string): Promise<{
+  path: string;
+  content: string;
+  size_bytes: number;
+  line_count: number;
+  sha256: string;
+  truncated: boolean;
+}> {
+  if (!outputPath || outputPath.includes("..")) {
+    throw new Error("Output file not found.");
+  }
+  await sleep(120);
+  const content = `[mock saved output for ${outputPath}]\nline 1: ok\nline 2: done`;
+  return {
+    path: outputPath,
+    content,
+    size_bytes: content.length,
+    line_count: content.split("\n").length,
+    sha256: "0".repeat(64),
+    truncated: false,
+  };
+}
+
 export async function mineEvalCase(req: EvalMineRequest): Promise<EvalMineResponse> {
   const trace = SEED_TRACES.find((t) => t.name === req.trace_name);
   const events = req.events ?? trace?.events ?? [];
