@@ -27,6 +27,8 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
         context_tokens: ev.tokens_after,
         compactions: (info.compactions ?? 0) + 1,
       };
+    case "BudgetWarning":
+      return ev.budget !== undefined ? { ...info, budget: ev.budget } : info;
     case "ToolCallFinished":
       // ToolCallFinished carries intermediate running totals; wait for the turn's final event.
       return info;
@@ -48,6 +50,7 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
           ev.context_tokens !== undefined ? ev.context_tokens : (info.context_tokens ?? 0),
         context_window:
           ev.context_window !== undefined ? ev.context_window : (info.context_window ?? 0),
+        ...(ev.budget !== undefined ? { budget: ev.budget } : {}),
       };
     default:
       return info;

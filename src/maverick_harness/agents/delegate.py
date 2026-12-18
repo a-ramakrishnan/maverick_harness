@@ -15,8 +15,10 @@ from maverick_harness.agents.catalog import (
 )
 from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.context.output_store import OutputStore
+from maverick_harness.harness.budget import BudgetTracker
 from maverick_harness.harness.events import (
     AssistantReply,
+    BudgetWarning,
     ContextCompacted,
     PermissionDecision,
     RepeatedCall,
@@ -55,10 +57,14 @@ def make_delegate_tool(
     read_only_toolsets: Sequence[AbstractToolset[Any]] | None = None,
     parent_policy: PermissionPolicy | Callable[[], PermissionPolicy] | None = None,
     parent_output_store: OutputStore | Callable[[], OutputStore | None] | None = None,
+    parent_budget_tracker: (
+        BudgetTracker | Callable[[], BudgetTracker | None] | None
+    ) = None,
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
     on_decision: Callable[[PermissionDecision], None] | None = None,
     on_repeated_call: Callable[[RepeatedCall], None] | None = None,
+    on_budget_warning: Callable[[BudgetWarning], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
     """Create an async `delegate_task(agent_name, task)` tool bound to a catalog & runtime config."""
 
@@ -181,7 +187,16 @@ def make_delegate_tool(
             ),
             output_store=sub_output_store,
         )
-        sub_runner = HarnessRunner(subagent, is_subagent=True)
+        resolved_parent_budget = (
+            parent_budget_tracker()
+            if callable(parent_budget_tracker)
+            else parent_budget_tracker
+        )
+        sub_runner = HarnessRunner(
+            subagent,
+            is_subagent=True,
+            budget_tracker=resolved_parent_budget,
+        )
         in_tok = out_tok = cache_tok = reqs = 0
         reply_text: str | None = None
         error_msg: str | None = None
@@ -197,6 +212,9 @@ def make_delegate_tool(
                 elif isinstance(event, RepeatedCall):
                     if on_repeated_call is not None:
                         on_repeated_call(event)
+                elif isinstance(event, BudgetWarning):
+                    if on_budget_warning is not None:
+                        on_budget_warning(event)
                 elif isinstance(event, ToolCallFinished):
                     in_tok = max(in_tok, event.input_tokens)
                     out_tok = max(out_tok, event.output_tokens)
@@ -299,6 +317,7 @@ def build_agent_from_spec(
     sub_compactions: list[ContextCompacted] = []
     sub_decisions: list[PermissionDecision] = []
     sub_repeated_calls: list[RepeatedCall] = []
+    sub_budget_warnings: list[BudgetWarning] = []
     parent_ref: list[CodingAgent] = []
 
     def _record_sub_usage(in_tok: int, out_tok: int, cache_tok: int, reqs: int) -> None:
@@ -315,6 +334,9 @@ def build_agent_from_spec(
 
     def _record_sub_repeated_call(ev: RepeatedCall) -> None:
         sub_repeated_calls.append(ev)
+
+    def _record_sub_budget_warning(ev: BudgetWarning) -> None:
+        sub_budget_warnings.append(ev)
 
     def _current_parent_model() -> str:
         return parent_ref[0].model_spec if parent_ref else effective_model
@@ -373,10 +395,14 @@ def build_agent_from_spec(
                 parent_output_store=(
                     lambda: parent_ref[0].output_store if parent_ref else output_store
                 ),
+                parent_budget_tracker=(
+                    lambda: parent_ref[0].budget_tracker if parent_ref else None
+                ),
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
                 on_decision=_record_sub_decision,
                 on_repeated_call=_record_sub_repeated_call,
+                on_budget_warning=_record_sub_budget_warning,
             )
         )
 
@@ -405,4 +431,5 @@ def build_agent_from_spec(
     agent.subagent_compactions = sub_compactions
     agent.subagent_decisions = sub_decisions
     agent.subagent_repeated_calls = sub_repeated_calls
+    agent.subagent_budget_warnings = sub_budget_warnings
     return agent

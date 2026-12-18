@@ -1,0 +1,130 @@
+# Built-in cloud model pricing (USD per 1M tokens) with optional prompt-token tiers.
+# Override or add models in ~/.maverick/prices.toml.
+#
+# Keys under [models."<normalized-name>"]:
+#   input       - USD per 1M uncached input tokens
+#   cache_read  - USD per 1M cached input tokens
+#   output      - USD per 1M output tokens
+# Optional [[models."<normalized-name>".tiers]] entries apply whenever a single
+# request's prompt tokens exceed `above_prompt_tokens` (highest matching tier wins).
+
+[models."gpt-6.1-terra"]
+input = 2.00
+cache_read = 0.50
+output = 8.00
+
+[models."gpt-6.2-sol"]
+input = 2.50
+cache_read = 0.625
+output = 10.00
+
+[models."gpt-6.2-astra"]
+input = 1.25
+cache_read = 0.3125
+output = 5.00
+
+[models."gpt-4o-mini"]
+input = 0.15
+cache_read = 0.075
+output = 0.60
+
+[models."gpt-4o"]
+input = 2.50
+cache_read = 1.25
+output = 10.00
+
+[models."gpt-4.1-mini"]
+input = 0.40
+cache_read = 0.10
+output = 1.60
+
+[models."gpt-4.1"]
+input = 2.00
+cache_read = 0.50
+output = 8.00
+
+[models."claude-haiku-4-5"]
+input = 1.00
+cache_read = 0.10
+output = 5.00
+
+[models."claude-haiku-5-5"]
+input = 0.10
+cache_read = 0.01
+output = 0.50
+
+[[models."claude-haiku-5-5".tiers]]
+above_prompt_tokens = 100000
+input = 0.20
+cache_read = 0.02
+output = 1.00
+
+[models."claude-sonnet-4"]
+input = 3.00
+cache_read = 0.30
+output = 15.00
+
+[[models."claude-sonnet-4".tiers]]
+above_prompt_tokens = 200000
+input = 6.00
+cache_read = 0.60
+output = 22.50
+
+[models."claude-sonnet-4.5"]
+input = 3.00
+cache_read = 0.30
+output = 15.00
+
+[[models."claude-sonnet-4.5".tiers]]
+above_prompt_tokens = 200000
+input = 6.00
+cache_read = 0.60
+output = 22.50
+
+[models."claude-sonnet-4-5"]
+input = 3.00
+cache_read = 0.30
+output = 15.00
+
+[[models."claude-sonnet-4-5".tiers]]
+above_prompt_tokens = 200000
+input = 6.00
+cache_read = 0.60
+output = 22.50
+
+[models."claude-sonnet-5-5"]
+input = 2.00
+cache_read = 0.10
+output = 10.00
+
+[[models."claude-sonnet-5-5".tiers]]
+above_prompt_tokens = 200000
+input = 4.00
+cache_read = 0.20
+output = 15.00
+
+[models."claude-opus-4"]
+input = 15.00
+cache_read = 1.50
+output = 75.00
+
+[models."claude-opus-4.5"]
+input = 5.00
+cache_read = 0.50
+output = 25.00
+
+[models."claude-opus-4-5"]
+input = 5.00
+cache_read = 0.50
+output = 25.00
+
+[models."claude-opus-5-5"]
+input = 4.00
+cache_read = 0.20
+output = 20.00
+
+[[models."claude-opus-5-5".tiers]]
+above_prompt_tokens = 200000
+input = 8.00
+cache_read = 0.40
+output = 30.00

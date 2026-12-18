@@ -44,9 +44,17 @@ from maverick_harness.context.output_store import (
     prune_old_output_dirs,
     session_outputs_dir,
 )
+from maverick_harness.harness.budget import (
+    BudgetTracker,
+    apply_budget_slash_command,
+    format_tokens,
+    format_usd,
+    load_budget_config,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     AssistantTextDelta,
+    BudgetWarning,
     ContextCompacted,
     RepeatedCall,
     RulePinned,
@@ -109,6 +117,7 @@ from maverick_harness.telemetry.checks import (
     format_turn_issues_note,
     index_and_check_trace_safe,
 )
+from maverick_harness.telemetry.store import get_session_usage_totals
 from maverick_harness.tools.files import _is_secret_path, validate_workspace_root
 from maverick_harness.tools.todo import format_todo_list
 
@@ -332,7 +341,7 @@ def _stop_reason_for_error(message: str, kind: str = "") -> s.StopReason | None:
     """Map known non-fatal stop reasons, or return None for runtime/API errors (JSON-RPC error)."""
     if kind == "refusal":
         return "refusal"
-    if kind in {"max_steps", "doom_loop"}:
+    if kind in {"max_steps", "doom_loop", "budget_exceeded"}:
         return "max_turn_requests"
     if kind == "max_tokens":
         return "max_tokens"
@@ -394,6 +403,10 @@ class MelAcpAgent:
         provenance_check: ProvenanceCheckSetting | None = None,
         trace_sessions: bool = True,
         verify_command: str | None = None,
+        max_turn_cost: float | None = None,
+        max_session_cost: float | None = None,
+        max_turn_tokens: int | None = None,
+        max_session_tokens: int | None = None,
     ) -> None:
         self._default_model = default_model
         self._agent_name = agent_name
@@ -420,6 +433,10 @@ class MelAcpAgent:
         )
         self._trace_sessions = trace_sessions
         self._verify_command = verify_command
+        self._max_turn_cost = max_turn_cost
+        self._max_session_cost = max_session_cost
+        self._max_turn_tokens = max_turn_tokens
+        self._max_session_tokens = max_session_tokens
         self._provenance_check = provenance_check
         self._provenance_store: ProvenanceStore | None = None
         try:
@@ -722,6 +739,17 @@ class MelAcpAgent:
             sess.notice_task = asyncio.create_task(
                 self._send_startup_notice(sess.session_id, self._startup_notice)
             )
+        elif (
+            sess.runner.budget_tracker.project_limits is not None
+            and sess.runner.budget_tracker.project_limits.has_any_limit()
+        ):
+            proj_msg = (
+                f"Project budget active (.maverick/budget.toml): "
+                f"{sess.runner.budget_tracker.project_limits.summary()}"
+            )
+            sess.notice_task = asyncio.create_task(
+                self._send_startup_notice(sess.session_id, proj_msg)
+            )
 
     def _builder_accepts_mcp_session(self) -> bool:
         try:
@@ -820,6 +848,18 @@ class MelAcpAgent:
                 base_dir=self._outputs_root,
             )
 
+        resolved_budget = load_budget_config(
+            workspace_root=workspace_root,
+            cli_max_turn_cost=self._max_turn_cost,
+            cli_max_session_cost=self._max_session_cost,
+            cli_max_turn_tokens=self._max_turn_tokens,
+            cli_max_session_tokens=self._max_session_tokens,
+        )
+        budget_tracker = BudgetTracker(
+            resolved_budget.limits,
+            project_limits=resolved_budget.project_limits,
+            warnings=resolved_budget.warnings,
+        )
         runner = HarnessRunner(
             agent,
             context_window=self._context_window,
@@ -827,6 +867,7 @@ class MelAcpAgent:
             verify_command=self._verify_command,
             surface="zed",
             session_id=session_id,
+            budget_tracker=budget_tracker,
         )
         tracer = resolve_session_tracer(
             "zed",
@@ -1031,6 +1072,21 @@ class MelAcpAgent:
             history = deserialize_messages(stored.conversation_json)
             sess.runner.agent.message_history = history
         sess.runner.sync_todos_from_history()
+        seed_surface = "tui" if from_terminal else "zed"
+        seed_cost, seed_tok, seed_priced, seed_warn = await asyncio.to_thread(
+            get_session_usage_totals,
+            seed_surface,
+            session_id,
+            db_path=self._telemetry_db_path,
+            traces_dir=self._traces_root,
+            refresh=True,
+        )
+        sess.runner.budget_tracker.seed_session_totals(
+            cost_usd=seed_cost,
+            tokens=seed_tok,
+            has_priced_calls=seed_priced,
+            warning=seed_warn,
+        )
         sess.title = stored.title
         sess.turns = stored.turns
         if stored.created_at:
@@ -1534,6 +1590,15 @@ class MelAcpAgent:
                             description=desc[:400],
                         ),
                     )
+                elif isinstance(event, BudgetWarning):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning",
+                            title="Budget warning",
+                            description=event.message,
+                        ),
+                    )
                 elif isinstance(event, AssistantTextDelta):
                     if event.text:
                         streamed = True
@@ -1566,6 +1631,50 @@ class MelAcpAgent:
                                 severity="warning",
                                 title="Verify failed",
                                 description=f"Turn finished with status '{event.verify_status}'.",
+                            ),
+                        )
+                    usage_parts: list[str] = []
+                    if event.cost_usd is not None:
+                        sess_c = (
+                            event.session_cost_usd
+                            if event.session_cost_usd is not None
+                            else sess.runner.budget_tracker.session_cost_usd_or_none
+                        )
+                        usage_parts.append(
+                            f"turn {format_usd(event.cost_usd)}"
+                            + (
+                                f" · session {format_usd(sess_c)}"
+                                if sess_c is not None
+                                else ""
+                            )
+                        )
+                    elif (
+                        sess.runner.budget_tracker.session_cost_usd_or_none is not None
+                    ):
+                        usage_parts.append(
+                            f"session {format_usd(sess.runner.budget_tracker.session_cost_usd_or_none)}"
+                        )
+                    if event.input_tokens or event.output_tokens:
+                        usage_parts.append(
+                            f"{event.input_tokens:,} in / {event.output_tokens:,} out"
+                        )
+                    sess_toks = (
+                        event.session_tokens
+                        or sess.runner.budget_tracker.session_tokens
+                    )
+                    if sess_toks > 0:
+                        usage_parts.append(f"session {format_tokens(sess_toks)} tok")
+                    if sess.runner.budget_tracker.limits.has_any_limit():
+                        usage_parts.append(
+                            f"budget: {sess.runner.budget_tracker.limits.summary()}"
+                        )
+                    if usage_parts:
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="info",
+                                title="Usage",
+                                description=" · ".join(usage_parts),
                             ),
                         )
                     stop_reason = "end_turn"
@@ -1678,12 +1787,19 @@ class MelAcpAgent:
             reply += (
                 f"\nDecisions: {format_decision_counts(sess.runner.decision_counts)}"
             )
+            reply += (
+                f"\nBudget: {sess.runner.budget_tracker.limits.summary()} "
+                f"(session: {format_usd(sess.runner.budget_tracker.session_cost_usd_or_none)}, "
+                f"{format_tokens(sess.runner.budget_tracker.session_tokens)} tok)"
+            )
             verify_line = format_verify_status_line(
                 sess.workspace_root,
                 explicit_command=sess.runner.verify_command,
                 enabled=sess.runner.verify_enabled,
             )
             reply += f"\nVerify: {verify_line}"
+        elif cmd == "/budget":
+            _, reply = apply_budget_slash_command(sess.runner.budget_tracker, arg)
         elif cmd == "/verify":
             sub = arg.strip().lower() or "status"
             if sub == "on":
@@ -2018,6 +2134,10 @@ async def run_acp_stdio(
     trace_sessions: bool = True,
     verify_command: str | None = None,
     provenance_check: ProvenanceCheckSetting | None = None,
+    max_turn_cost: float | None = None,
+    max_session_cost: float | None = None,
+    max_turn_tokens: int | None = None,
+    max_session_tokens: int | None = None,
 ) -> None:
     """Run MelAcpAgent over stdio with strict stdout isolation (all logs -> stderr)."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -2039,6 +2159,10 @@ async def run_acp_stdio(
         trace_sessions=trace_sessions,
         verify_command=verify_command,
         provenance_check=provenance_check,
+        max_turn_cost=max_turn_cost,
+        max_session_cost=max_session_cost,
+        max_turn_tokens=max_turn_tokens,
+        max_session_tokens=max_session_tokens,
     )
     try:
         await acp.run_agent(

@@ -34,6 +34,7 @@ from maverick_harness.agent.factory import (
     mask_secret,
     save_env_key,
 )
+from maverick_harness.agent.pricing import load_price_table
 from maverick_harness.agent.summarizer import make_llm_summarizer
 from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
@@ -77,8 +78,15 @@ from maverick_harness.evals.runner import (
     load_eval_suite,
 )
 from maverick_harness.evals.workspace import EvalIsolation
+from maverick_harness.harness.budget import (
+    EXIT_CODE_BUDGET_EXCEEDED,
+    BudgetTracker,
+    format_usd,
+    load_budget_config,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
+    BudgetWarning,
     ContextCompacted,
     RunError,
     ToolCallStarted,
@@ -171,6 +179,10 @@ from maverick_harness.telemetry import (
     refresh_index,
     run_readonly_query,
 )
+from maverick_harness.telemetry.store import (
+    get_session_usage_totals,
+    list_unpriced_models_seen,
+)
 from maverick_harness.tools.web import detect_web_search_backend
 from maverick_harness.tui.app import make_terminal_approver, run_tui
 
@@ -208,6 +220,8 @@ async def _run_headless(
                     f"[verify] {event.status} (exit={event.exit_code}, {event.duration_ms}ms)",
                     err=True,
                 )
+            elif isinstance(event, BudgetWarning):
+                click.echo(f"[budget] {event.message}", err=True)
             elif isinstance(event, ContextCompacted):
                 if stats is not None:
                     stats["compactions"] = stats.get("compactions", 0) + 1
@@ -228,14 +242,27 @@ async def _run_headless(
                 verify_note = (
                     f" verify={event.verify_status}" if event.verify_status else ""
                 )
+                cost_note = (
+                    f" cost={format_usd(event.cost_usd)}"
+                    if event.cost_usd is not None
+                    else ""
+                )
+                sess_note = (
+                    f" session={format_usd(event.session_cost_usd)}"
+                    if event.session_cost_usd is not None
+                    else ""
+                )
                 click.echo(
                     f"[usage] steps={event.requests} "
-                    f"in={event.input_tokens} out={event.output_tokens}{verify_note}",
+                    f"in={event.input_tokens} out={event.output_tokens}"
+                    f"{cost_note}{sess_note}{verify_note}",
                     err=True,
                 )
             elif isinstance(event, RunError):
                 click.echo(f"[error] {event.message}", err=True)
-                exit_code = 1
+                exit_code = (
+                    EXIT_CODE_BUDGET_EXCEEDED if event.kind == "budget_exceeded" else 1
+                )
     finally:
         if tracer is not None:
             turn_issues = await asyncio.to_thread(
@@ -387,6 +414,7 @@ async def _run_eval_cli(
     eval_kind: EvalKindFilter = "all",
     eval_trials: int = DEFAULT_EVAL_TRIALS,
     eval_verify: str | None = None,
+    max_suite_cost: float | None = None,
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
     if eval_trials > 1 and eval_isolation != "copy":
@@ -451,6 +479,7 @@ async def _run_eval_cli(
         include_user_policy=eval_include_user_policy,
         trials=eval_trials,
         verify_command=eval_verify,
+        max_suite_cost_usd=max_suite_cost,
     )
     report = await runner.run(cases)
 
@@ -480,7 +509,9 @@ async def _run_eval_cli(
             if r.kind == "regression"
             else "[dim]capability[/dim]"
         )
-        if r.model_unavailable:
+        if r.skipped_budget:
+            pass_cell = "[yellow]not run (budget)[/yellow]"
+        elif r.model_unavailable:
             pass_cell = "[yellow]MODEL UNAVAILABLE[/yellow]"
         elif r.passed:
             pass_cell = "[green]PASS[/green]"
@@ -591,6 +622,10 @@ async def _run_eval_cli(
     if report.unavailable_count > 0:
         split_parts.append(
             f"[yellow]Model unavailable: {report.unavailable_count}/{report.total}[/yellow]"
+        )
+    if report.skipped_budget_count > 0:
+        split_parts.append(
+            f"[yellow]Not run (budget): {report.skipped_budget_count}/{report.total}[/yellow]"
         )
     split_line = f" • {' • '.join(split_parts)}" if split_parts else ""
     if report.trials > 1:
@@ -1365,6 +1400,69 @@ def _run_doctor(
             f"{src_counts['project']} project{disabled_note}), 0 skipped",
         )
 
+    price_table = load_price_table(use_cache=False)
+    unpriced_seen = list_unpriced_models_seen()
+    price_src = (
+        f"built-in + {price_table.user_path}"
+        if price_table.user_loaded and price_table.user_path is not None
+        else f"built-in ({price_table.builtin_path})"
+    )
+    unpriced_note = (
+        f"; unpriced model(s) seen: {', '.join(unpriced_seen[:5])}"
+        + (f" (+{len(unpriced_seen) - 5} more)" if len(unpriced_seen) > 5 else "")
+        if unpriced_seen
+        else ""
+    )
+    if price_table.warnings:
+        table.add_row(
+            "Prices",
+            "[yellow]WARN[/yellow]",
+            f"{len(price_table.models)} model(s) ({price_src}); "
+            f"{rich_escape(price_table.warnings[0])}{rich_escape(unpriced_note)}",
+        )
+    elif unpriced_seen:
+        table.add_row(
+            "Prices",
+            "[yellow]WARN[/yellow]",
+            f"{len(price_table.models)} model(s) ({price_src}){rich_escape(unpriced_note)}",
+        )
+    else:
+        table.add_row(
+            "Prices",
+            "[green]OK[/green]",
+            f"{len(price_table.models)} model(s) ({price_src})",
+        )
+
+    doctor_budget = load_budget_config(workspace_root=Path.cwd())
+    if doctor_budget.warnings:
+        table.add_row(
+            "Budget",
+            "[yellow]WARN[/yellow]",
+            f"{rich_escape(doctor_budget.limits.summary())} — "
+            f"{rich_escape(doctor_budget.warnings[0])}",
+        )
+    elif doctor_budget.limits.has_any_limit():
+        b_sources = [
+            s
+            for s, present in (
+                ("user", doctor_budget.user_path is not None),
+                ("project", doctor_budget.project_path is not None),
+            )
+            if present
+        ]
+        src_txt = f" ({', '.join(b_sources)})" if b_sources else ""
+        table.add_row(
+            "Budget",
+            "[green]OK[/green]",
+            f"{rich_escape(doctor_budget.limits.summary())}{src_txt}",
+        )
+    else:
+        table.add_row(
+            "Budget",
+            "[dim]Off[/dim]",
+            "No budget limits configured (~/.maverick/budget.toml or .maverick/budget.toml)",
+        )
+
     console.print(table)
     return 1 if has_blocker else 0
 
@@ -1627,6 +1725,41 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help="Verify command to run after file-editing turns during --eval-file.",
 )
 @click.option(
+    "--max-suite-cost",
+    "max_suite_cost",
+    type=float,
+    default=None,
+    help="Stop remaining --eval-file cases once cumulative suite USD cost reaches this limit.",
+)
+@click.option(
+    "--max-turn-cost",
+    "max_turn_cost",
+    type=float,
+    default=None,
+    help="Maximum estimated USD cost per turn (warns at 80%, stops cleanly at 100%).",
+)
+@click.option(
+    "--max-session-cost",
+    "max_session_cost",
+    type=float,
+    default=None,
+    help="Maximum estimated USD cost across the session (warns at 80%, refuses further turns at 100%).",
+)
+@click.option(
+    "--max-turn-tokens",
+    "max_turn_tokens",
+    type=int,
+    default=None,
+    help="Maximum uncached input + output tokens per turn.",
+)
+@click.option(
+    "--max-session-tokens",
+    "max_session_tokens",
+    type=int,
+    default=None,
+    help="Maximum uncached input + output tokens across the session.",
+)
+@click.option(
     "--verify",
     "verify_command",
     type=str,
@@ -1770,6 +1903,11 @@ def main(
     eval_kind: str,
     eval_trials: int,
     eval_verify: str | None,
+    max_suite_cost: float | None,
+    max_turn_cost: float | None,
+    max_session_cost: float | None,
+    max_turn_tokens: int | None,
+    max_session_tokens: int | None,
     verify_command: str | None,
     serve: bool,
     open_browser: bool,
@@ -1824,6 +1962,16 @@ def main(
             "--eval-trials > 1 requires --eval-isolation copy "
             "so each trial runs in a clean workspace."
         )
+    if max_suite_cost is not None and max_suite_cost <= 0:
+        raise click.UsageError("--max-suite-cost must be a positive number.")
+    if max_turn_cost is not None and max_turn_cost <= 0:
+        raise click.UsageError("--max-turn-cost must be a positive number.")
+    if max_session_cost is not None and max_session_cost <= 0:
+        raise click.UsageError("--max-session-cost must be a positive number.")
+    if max_turn_tokens is not None and max_turn_tokens <= 0:
+        raise click.UsageError("--max-turn-tokens must be a positive integer.")
+    if max_session_tokens is not None and max_session_tokens <= 0:
+        raise click.UsageError("--max-session-tokens must be a positive integer.")
 
     if verify_command is not None:
         try:
@@ -1916,6 +2064,10 @@ def main(
                 trace_sessions=not no_trace,
                 verify_command=verify_command,
                 provenance_check=cast(ProvenanceCheckSetting | None, provenance_check),
+                max_turn_cost=max_turn_cost,
+                max_session_cost=max_session_cost,
+                max_turn_tokens=max_turn_tokens,
+                max_session_tokens=max_session_tokens,
             )
         except DatabaseLockedError as e:
             click.echo(f"[error] {e}", err=True)
@@ -2015,6 +2167,7 @@ def main(
                 eval_kind=cast(EvalKindFilter, eval_kind),
                 eval_trials=eval_trials,
                 eval_verify=eval_verify or verify_command,
+                max_suite_cost=max_suite_cost,
             )
         )
         sys.exit(code)
@@ -2314,7 +2467,46 @@ def main(
                     agent.output_store.rebind_session_dir(out_dir, base_dir=base_out)
                 if resumed_session is not None:
                     restore_history_onto_agent(agent, resumed_session)
-                runner = HarnessRunner(agent, verify_command=verify_command)
+                resolved_budget = load_budget_config(
+                    workspace_root=cwd,
+                    cli_max_turn_cost=max_turn_cost,
+                    cli_max_session_cost=max_session_cost,
+                    cli_max_turn_tokens=max_turn_tokens,
+                    cli_max_session_tokens=max_session_tokens,
+                )
+                for b_warn in resolved_budget.warnings:
+                    click.echo(f"[warning] {b_warn}", err=True)
+                if resolved_budget.project_summary:
+                    click.echo(
+                        f"[budget] Project budget (.maverick/budget.toml): {resolved_budget.project_summary}",
+                        err=True,
+                    )
+                headless_budget = BudgetTracker(
+                    resolved_budget.limits,
+                    project_limits=resolved_budget.project_limits,
+                    warnings=resolved_budget.warnings,
+                )
+                if resumed_session is not None:
+                    s_cost, s_tok, s_priced, s_warn = get_session_usage_totals(
+                        "tui", resumed_session.session_id, refresh=True
+                    )
+                    headless_budget.seed_session_totals(
+                        cost_usd=s_cost,
+                        tokens=s_tok,
+                        has_priced_calls=s_priced,
+                        warning=s_warn,
+                    )
+                runner = HarnessRunner(
+                    agent,
+                    verify_command=verify_command,
+                    surface="tui" if resumed_session is not None else "cli",
+                    session_id=(
+                        resumed_session.session_id
+                        if resumed_session is not None
+                        else ""
+                    ),
+                    budget_tracker=headless_budget,
+                )
                 turn_stats: dict[str, int] = {}
                 try:
                     rc = await _run_headless(
@@ -2409,7 +2601,23 @@ def main(
             )
             if resumed_session is not None:
                 restore_history_onto_agent(agent, resumed_session)
-            runner = HarnessRunner(agent, verify_command=verify_command)
+            resolved_budget = load_budget_config(
+                workspace_root=cwd,
+                cli_max_turn_cost=max_turn_cost,
+                cli_max_session_cost=max_session_cost,
+                cli_max_turn_tokens=max_turn_tokens,
+                cli_max_session_tokens=max_session_tokens,
+            )
+            tui_budget = BudgetTracker(
+                resolved_budget.limits,
+                project_limits=resolved_budget.project_limits,
+                warnings=resolved_budget.warnings,
+            )
+            runner = HarnessRunner(
+                agent,
+                verify_command=verify_command,
+                budget_tracker=tui_budget,
+            )
             try:
                 await run_tui(
                     runner,
@@ -2612,6 +2820,34 @@ def replay_cmd(
     default=None,
     help="Ask before running files written or downloaded by the agent (off | default | always).",
 )
+@click.option(
+    "--max-turn-cost",
+    "max_turn_cost",
+    type=float,
+    default=None,
+    help="Maximum estimated USD cost per turn.",
+)
+@click.option(
+    "--max-session-cost",
+    "max_session_cost",
+    type=float,
+    default=None,
+    help="Maximum estimated USD cost across the session.",
+)
+@click.option(
+    "--max-turn-tokens",
+    "max_turn_tokens",
+    type=int,
+    default=None,
+    help="Maximum uncached input + output tokens per turn.",
+)
+@click.option(
+    "--max-session-tokens",
+    "max_session_tokens",
+    type=int,
+    default=None,
+    help="Maximum uncached input + output tokens across the session.",
+)
 def acp_cmd(
     agent_name: str,
     model: str | None,
@@ -2625,6 +2861,10 @@ def acp_cmd(
     no_trace: bool,
     verify_command: str | None,
     provenance_check: str | None,
+    max_turn_cost: float | None,
+    max_session_cost: float | None,
+    max_turn_tokens: int | None,
+    max_session_tokens: int | None,
 ) -> None:
     """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
     import stat
@@ -2702,6 +2942,10 @@ def acp_cmd(
             trace_sessions=not no_trace,
             verify_command=verify_command,
             provenance_check=cast(ProvenanceCheckSetting | None, provenance_check),
+            max_turn_cost=max_turn_cost,
+            max_session_cost=max_session_cost,
+            max_turn_tokens=max_turn_tokens,
+            max_session_tokens=max_session_tokens,
         )
     )
 

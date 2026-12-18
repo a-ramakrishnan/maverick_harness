@@ -136,6 +136,15 @@ export type TimelineItem =
       note: string;
       severity: "warn" | "error";
     }
+  | {
+      kind: "budget_warning";
+      id: string;
+      ts: string;
+      message: string;
+      scope: string;
+      dimension: string;
+      percent: number;
+    }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
   | {
@@ -379,6 +388,17 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           ts: ev.ts,
           note: ev.note,
           severity: ev.severity,
+        });
+        break;
+      case "BudgetWarning":
+        items.push({
+          kind: "budget_warning",
+          id,
+          ts: ev.ts,
+          message: ev.message,
+          scope: ev.scope,
+          dimension: ev.dimension,
+          percent: ev.percent,
         });
         break;
       case "ModelSwitched":

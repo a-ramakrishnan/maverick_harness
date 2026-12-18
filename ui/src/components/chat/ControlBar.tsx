@@ -12,6 +12,13 @@ import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
 const AGENT_OPTIONS = AGENTS.map((a) => ({ value: a.name, description: a.description }));
 
+function formatUsd(val: number | null | undefined): string {
+  if (val === null || val === undefined) return "–";
+  if (val === 0) return "$0.00";
+  if (val < 0.01) return `$${val.toFixed(4)}`;
+  return `$${val.toFixed(2)}`;
+}
+
 export function ControlBar({
   session,
   usage,
@@ -176,6 +183,65 @@ export function ControlBar({
           cached ·{" "}
           <span className="font-medium text-foreground">{formatTokens(usage.output_tokens)}</span>{" "}
           out · <Tag>{usage.requests} steps</Tag>
+          {session.budget && (
+            <span
+              aria-label="Session cost and budget"
+              className="inline-flex items-center gap-1.5 pl-1"
+            >
+              <span>·</span>
+              {session.budget.session_cost_usd !== null || session.budget.turn_cost_usd !== null ? (
+                <span>
+                  turn{" "}
+                  <span className="font-medium text-foreground">
+                    {formatUsd(session.budget.turn_cost_usd)}
+                  </span>{" "}
+                  / session{" "}
+                  <span className="font-medium text-foreground">
+                    {formatUsd(session.budget.session_cost_usd)}
+                  </span>
+                </span>
+              ) : (
+                <span>
+                  session{" "}
+                  <span className="font-medium text-foreground">
+                    {formatTokens(session.budget.session_tokens)} tok
+                  </span>
+                </span>
+              )}
+              {session.budget.progress_ratio !== null && (
+                <span
+                  className="inline-flex items-center gap-1.5"
+                  title={session.budget.progress_label ?? "Budget usage"}
+                >
+                  <span
+                    role="progressbar"
+                    aria-label="Budget progress"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.min(100, Math.round(session.budget.progress_ratio * 100))}
+                    className="inline-block h-1.5 w-16 overflow-hidden rounded-full bg-muted"
+                  >
+                    <span
+                      className={`block h-full transition-all ${
+                        session.budget.progress_ratio >= 1
+                          ? "bg-destructive"
+                          : session.budget.progress_ratio >= 0.8
+                            ? "bg-warning"
+                            : "bg-primary"
+                      }`}
+                      style={{
+                        width: `${Math.min(100, Math.max(2, Math.round(session.budget.progress_ratio * 100)))}%`,
+                      }}
+                    />
+                  </span>
+                  <span className="text-[10px]">
+                    {session.budget.progress_label ??
+                      `${Math.round(session.budget.progress_ratio * 100)}%`}
+                  </span>
+                </span>
+              )}
+            </span>
+          )}
         </div>
       </div>
     </header>

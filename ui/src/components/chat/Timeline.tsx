@@ -662,6 +662,13 @@ export function TimelineCard({
           <span>{item.note}</span>
         </Pill>
       );
+    case "budget_warning":
+      return (
+        <Pill className="border-warning/40 bg-warning/10 text-warning">
+          <AlertOctagon className="size-3 shrink-0" />
+          <span>{item.message}</span>
+        </Pill>
+      );
     case "model_switch":
       return (
         <Pill className="border-border bg-card text-muted-foreground">

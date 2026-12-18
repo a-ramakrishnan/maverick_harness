@@ -22,7 +22,7 @@ from maverick_harness.context.compaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
     "tui",
@@ -235,12 +235,28 @@ CREATE TABLE IF NOT EXISTS issues (
     detected_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS budget_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    dimension TEXT NOT NULL DEFAULT '',
+    spent REAL NOT NULL DEFAULT 0.0,
+    limit_val REAL NOT NULL DEFAULT 0.0,
+    percent REAL NOT NULL DEFAULT 0.0,
+    message TEXT NOT NULL DEFAULT '',
+    model_spec TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
 CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at);
 CREATE INDEX IF NOT EXISTS idx_traces_workspace ON traces(workspace);
 CREATE INDEX IF NOT EXISTS idx_turns_trace ON turns(trace_id);
 CREATE INDEX IF NOT EXISTS idx_turns_ts ON turns(ts_start);
 CREATE INDEX IF NOT EXISTS idx_turns_surface_model ON turns(surface, model_spec);
+CREATE INDEX IF NOT EXISTS idx_turns_surface_session ON turns(surface, session_id);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_trace ON tool_calls(trace_id);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_name ON tool_calls(tool_name);
 CREATE INDEX IF NOT EXISTS idx_tool_calls_shell_key ON tool_calls(shell_key);
@@ -259,9 +275,12 @@ CREATE INDEX IF NOT EXISTS idx_issues_trace ON issues(trace_id);
 CREATE INDEX IF NOT EXISTS idx_issues_check ON issues(check_id);
 CREATE INDEX IF NOT EXISTS idx_issues_severity ON issues(severity);
 CREATE INDEX IF NOT EXISTS idx_issues_trace_turn ON issues(trace_id, turn_index);
+CREATE INDEX IF NOT EXISTS idx_budget_events_trace ON budget_events(trace_id);
+CREATE INDEX IF NOT EXISTS idx_budget_events_kind ON budget_events(kind);
 """
 
 _ALL_TABLES: tuple[str, ...] = (
+    "budget_events",
     "issues",
     "shell_commands",
     "repeated_calls",
@@ -660,6 +679,7 @@ def _classify_run_error_kind(message: str, raw_kind: str) -> str:
     k = (raw_kind or "").strip().lower()
     mapping = {
         "doom_loop": "doom_loop",
+        "budget_exceeded": "budget_exceeded",
         "max_steps": "max_steps_exceeded",
         "max_steps_exceeded": "max_steps_exceeded",
         "refusal": "policy_refusal",
@@ -1327,6 +1347,39 @@ def _index_single_file_conn(
                             ),
                         )
 
+                elif et == "BudgetWarning":
+                    t_idx = _ensure_turn(ts_val)
+                    scope = str(ev.get("scope") or "")
+                    dim = str(ev.get("dimension") or "")
+                    b_kind = (
+                        "unpriced_model"
+                        if dim == "unpriced"
+                        else (
+                            "telemetry_fallback" if dim == "telemetry" else "warning_80"
+                        )
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO budget_events (
+                            trace_id, turn_index, ts, kind, scope, dimension,
+                            spent, limit_val, percent, message, model_spec
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            ts_val,
+                            b_kind,
+                            scope,
+                            dim,
+                            float(ev.get("spent") or 0.0),
+                            float(ev.get("limit") or 0.0),
+                            float(ev.get("percent") or 0.0),
+                            redact_secrets(str(ev.get("message") or "")),
+                            str(ev.get("model_spec") or model_spec or ""),
+                        ),
+                    )
+
                 elif et == "AssistantReply":
                     t_idx = _ensure_turn(ts_val)
                     ev_model = str(ev.get("model_spec") or "").strip()
@@ -1339,11 +1392,17 @@ def _index_single_file_conn(
                     reqs = int(ev.get("requests") or 0)
                     dur_ms = int(ev.get("duration_ms") or 0)
                     v_status = str(ev.get("verify_status") or "")
-                    cost = (
-                        estimate_cost_usd(active_model, in_t, out_t, cache_t)
-                        if active_model
-                        else None
-                    )
+                    ev_cost = ev.get("cost_usd")
+                    if isinstance(ev_cost, (int, float)) and not isinstance(
+                        ev_cost, bool
+                    ):
+                        cost: float | None = float(ev_cost)
+                    else:
+                        cost = (
+                            estimate_cost_usd(active_model, in_t, out_t, cache_t)
+                            if active_model
+                            else None
+                        )
                     conn.execute(
                         """
                         UPDATE turns
@@ -1399,11 +1458,34 @@ def _index_single_file_conn(
                             dur_ms,
                         ),
                     )
-                    cost = (
-                        estimate_cost_usd(model_spec, in_t, out_t, cache_t)
-                        if model_spec and (in_t or out_t)
-                        else None
-                    )
+                    ev_cost = ev.get("cost_usd")
+                    if isinstance(ev_cost, (int, float)) and not isinstance(
+                        ev_cost, bool
+                    ):
+                        cost = float(ev_cost)
+                    else:
+                        cost = (
+                            estimate_cost_usd(model_spec, in_t, out_t, cache_t)
+                            if model_spec and (in_t or out_t)
+                            else None
+                        )
+                    if norm_kind == "budget_exceeded":
+                        conn.execute(
+                            """
+                            INSERT INTO budget_events (
+                                trace_id, turn_index, ts, kind, scope, dimension,
+                                spent, limit_val, percent, message, model_spec
+                            ) VALUES (?, ?, ?, 'exceeded', '', '', ?, 0.0, 100.0, ?, ?)
+                            """,
+                            (
+                                trace_id,
+                                t_idx,
+                                ts_val,
+                                float(cost or 0.0),
+                                msg,
+                                model_spec,
+                            ),
+                        )
                     conn.execute(
                         """
                         UPDATE turns
@@ -1776,3 +1858,120 @@ def get_telemetry_status(db_path: Path | None = None) -> TelemetryStatus:
             tool_call_count=0,
             broken_lines=0,
         )
+
+
+def get_session_usage_totals(
+    surface: str,
+    session_id: str,
+    *,
+    db_path: Path | None = None,
+    traces_dir: Path | None = None,
+    refresh: bool = False,
+) -> tuple[float, int, bool, str | None]:
+    """Query cumulative ``(cost_usd, billable_tokens, has_priced, warning)`` for a session.
+
+    Reads from the M32 telemetry index so session totals survive resume across
+    TUI, Web UI, and Zed without introducing a separate database. If the index
+    is missing, returns zeros cleanly; if the index is corrupt or unreadable,
+    returns zeros plus a warning so the caller falls back to its running total.
+    """
+    if not session_id:
+        return 0.0, 0, False, None
+    target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
+    if refresh:
+        try:
+            refresh_index(db_path=target_db, traces_dir=traces_dir, run_checks=False)
+        except (sqlite3.Error, OSError) as exc:
+            return (
+                0.0,
+                0,
+                False,
+                f"Telemetry index unreadable ({exc}); falling back to in-process session totals.",
+            )
+    if not target_db.is_file():
+        return 0.0, 0, False, None
+    try:
+        conn = sqlite3.connect(
+            f"file:{quote(str(target_db))}?mode=ro",
+            uri=True,
+            timeout=5.0,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            if surface:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN cost_usd ELSE 0.0 END), 0.0) AS total_cost,
+                        COALESCE(SUM(
+                            (CASE WHEN input_tokens > cache_read_tokens THEN input_tokens - cache_read_tokens ELSE 0 END)
+                            + output_tokens
+                        ), 0) AS total_tokens,
+                        SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS priced_turns
+                    FROM turns
+                    WHERE surface = ? AND session_id = ?
+                    """,
+                    (surface, session_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN cost_usd ELSE 0.0 END), 0.0) AS total_cost,
+                        COALESCE(SUM(
+                            (CASE WHEN input_tokens > cache_read_tokens THEN input_tokens - cache_read_tokens ELSE 0 END)
+                            + output_tokens
+                        ), 0) AS total_tokens,
+                        SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS priced_turns
+                    FROM turns
+                    WHERE session_id = ?
+                    """,
+                    (session_id,),
+                ).fetchone()
+            if row is None:
+                return 0.0, 0, False, None
+            total_cost = float(row["total_cost"] or 0.0)
+            total_tokens = int(row["total_tokens"] or 0)
+            has_priced = int(row["priced_turns"] or 0) > 0
+            return total_cost, total_tokens, has_priced, None
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as exc:
+        return (
+            0.0,
+            0,
+            False,
+            f"Telemetry index unreadable ({exc}); falling back to in-process session totals.",
+        )
+
+
+def list_unpriced_models_seen(db_path: Path | None = None) -> list[str]:
+    """Return distinct non-local model specs seen in telemetry with no price entry."""
+    from maverick_harness.agent.pricing import is_local_model, load_price_table
+
+    target_db = (db_path or default_telemetry_db_path()).expanduser().resolve()
+    if not target_db.is_file():
+        return []
+    table = load_price_table()
+    try:
+        conn = sqlite3.connect(
+            f"file:{quote(str(target_db))}?mode=ro",
+            uri=True,
+            timeout=5.0,
+        )
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT model_spec FROM turns WHERE model_spec != '' ORDER BY model_spec"
+            ).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return []
+    unpriced: list[str] = []
+    for (spec,) in rows:
+        s = str(spec or "").strip()
+        if not s or is_local_model(s):
+            continue
+        if table.lookup(s) is None:
+            unpriced.append(s)
+    return unpriced

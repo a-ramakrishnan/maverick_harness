@@ -68,4 +68,5 @@ def make_llm_summarizer(
             pool.shutdown(wait=False, cancel_futures=True)
 
     _summarize.last_usage = (0, 0, 0, 0)  # type: ignore[attr-defined]
+    _summarize.model_spec = model_spec  # type: ignore[attr-defined]
     return _summarize
