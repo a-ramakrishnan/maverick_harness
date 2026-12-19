@@ -1479,3 +1479,58 @@ def test_f59_mel_notes_are_not_replayed_as_user_messages(tmp_path: Path) -> None
     assert len(notices) == 3
     assert all(n.severity == "info" and n.title == "Mel note" for n in notices)
     assert any(BUDGET_WARN_MODEL_NOTE in n.description for n in notices)
+
+
+def test_f57_every_listed_cloud_model_has_a_price_in_prices_toml() -> None:
+    """F57: all listed cloud models and current Claude models have entries in prices.toml."""
+    from maverick_harness.agent.factory import (
+        DEFAULT_ANTHROPIC_MODELS,
+        DEFAULT_MODELS,
+        DEFAULT_OPENAI_MODELS,
+        DEFAULT_OPENROUTER_MODELS,
+        estimate_cost_usd,
+    )
+    from maverick_harness.agent.pricing import load_price_table
+
+    tbl = load_price_table(use_cache=False)
+    listed = {
+        *DEFAULT_MODELS,
+        *DEFAULT_OPENAI_MODELS,
+        *DEFAULT_ANTHROPIC_MODELS,
+        *DEFAULT_OPENROUTER_MODELS,
+        "anthropic:claude-fable-5-2",
+        "anthropic:claude-opus-5",
+        "anthropic:claude-opus-5-5",
+        "anthropic:claude-sonnet-5",
+        "anthropic:claude-sonnet-5-5",
+        "anthropic:claude-haiku-5-5",
+        "anthropic:claude-opus-4-6",
+        "anthropic:claude-opus-4-7",
+        "anthropic:claude-opus-4-8",
+        "anthropic:claude-sonnet-4-6",
+    }
+    for spec in sorted(listed):
+        entry = tbl.lookup(spec)
+        assert entry is not None, f"Missing price in prices.toml for '{spec}'"
+        assert entry.input > 0
+        assert entry.output > 0
+        assert entry.cache_read >= 0
+        assert entry.cache_write >= entry.input
+        assert entry.cache_write_1h >= entry.cache_write
+        cost = estimate_cost_usd(spec, 10_000, 1_000, 2_000)
+        assert cost is not None and cost > 0
+
+    # Spot-check official base rates for F57 additions
+    fable = tbl.lookup("anthropic:claude-fable-5-2")
+    assert fable is not None
+    assert fable.input == pytest.approx(8.0)
+    assert fable.cache_read == pytest.approx(0.20)
+    assert fable.output == pytest.approx(40.0)
+    opus5 = tbl.lookup("anthropic:claude-opus-5")
+    assert opus5 is not None
+    assert opus5.input == pytest.approx(5.0)
+    assert opus5.output == pytest.approx(25.0)
+    sonnet5 = tbl.lookup("anthropic:claude-sonnet-5")
+    assert sonnet5 is not None
+    assert sonnet5.input == pytest.approx(2.0)
+    assert sonnet5.output == pytest.approx(10.0)
