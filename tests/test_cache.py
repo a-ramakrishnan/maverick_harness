@@ -743,6 +743,55 @@ def test_telemetry_cache_report_and_unknown_cache_break_check(
     assert report["breaks_by_reason"][0]["reason"] == "unknown"
     assert report["breaks_by_reason"][0]["traces"] == 1
 
+    # Test default/bounded --since windows ("7d", "30d") on the real schema
+    # Also ensure an old trace (>40 days ago) is excluded by 7d and 30d windows
+    old_ts = (datetime.now(UTC) - timedelta(days=45)).isoformat()
+    old_trace = traces_dir / "20261001-120000-build.jsonl"
+    old_lines = [
+        json.dumps(
+            {
+                "ts": old_ts,
+                "event_type": "TurnStarted",
+                "prompt": "old turn",
+                "agent_name": "build",
+                "model_spec": "anthropic:claude-haiku-5-5",
+                "surface": "tui",
+                "session_id": "tui-old",
+                "cache_ttl": "1h",
+                "prefix_hash": "old123",
+            }
+        ),
+        json.dumps(
+            {
+                "ts": old_ts,
+                "event_type": "AssistantReply",
+                "text": "old done",
+                "model_spec": "anthropic:claude-haiku-5-5",
+                "input_tokens": 9999,
+                "output_tokens": 100,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 9000,
+                "cache_write_1h_tokens": 9000,
+                "cache_ttl": "1h",
+                "requests": 1,
+            }
+        ),
+    ]
+    old_trace.write_text("\n".join(old_lines) + "\n", encoding="utf-8")
+    index_trace_file(old_trace, db_path=db_path, traces_root=traces_dir)
+
+    rep_all = generate_report("cache", db_path=db_path, since="all")
+    assert rep_all["summary"]["turns"] == 2
+
+    for window in ("7d", "30d"):
+        rep_win = generate_report("cache", db_path=db_path, since=window)
+        assert rep_win["report"] == "cache"
+        assert rep_win["summary"]["turns"] == 1
+        assert rep_win["summary"]["requests"] == 2
+        assert rep_win["summary"]["cache_write_1h_tokens"] == 8100
+        assert rep_win["summary"]["total_breaks"] == 1
+        assert rep_win["summary"]["unknown_breaks"] == 1
+
     # Built-in check unknown_cache_break fires on this trace
     loaded = load_checks(workspace_root=tmp_path)
     assert any(c.id == "unknown_cache_break" for c in loaded.active_checks)
@@ -751,15 +800,57 @@ def test_telemetry_cache_report_and_unknown_cache_break_check(
         i.check_id == "unknown_cache_break" and i.severity == "warn" for i in issues
     )
 
-    # CLI `mel telemetry cache --json` works
+    # CLI `mel telemetry cache` works with default (--since 30d), --since 7d, and --since all
     runner_cli = CliRunner()
-    res = runner_cli.invoke(
+    res_default = runner_cli.invoke(
+        main,
+        ["telemetry", "cache", "--db", str(db_path), "--json"],
+    )
+    assert res_default.exit_code == 0, res_default.output
+    parsed_default = json.loads(res_default.output)
+    assert parsed_default["summary"]["turns"] == 1
+    assert parsed_default["summary"]["unknown_breaks"] == 1
+
+    res_7d = runner_cli.invoke(
+        main,
+        ["telemetry", "cache", "--db", str(db_path), "--since", "7d", "--json"],
+    )
+    assert res_7d.exit_code == 0, res_7d.output
+    assert json.loads(res_7d.output)["summary"]["turns"] == 1
+
+    res_all = runner_cli.invoke(
         main,
         ["telemetry", "cache", "--db", str(db_path), "--since", "all", "--json"],
     )
-    assert res.exit_code == 0, res.output
-    parsed = json.loads(res.output)
-    assert parsed["summary"]["unknown_breaks"] == 1
+    assert res_all.exit_code == 0, res_all.output
+    assert json.loads(res_all.output)["summary"]["turns"] == 2
+
+    # Web API `/api/telemetry/reports/cache` (default 30d and explicit 7d)
+    app = create_app(
+        api_token="tok-cache-api",
+        default_workspace_root=tmp_path,
+        sessions_db_path=tmp_path / "web_sessions.db",
+        acquire_db_lock=False,
+        traces_dir=traces_dir,
+        outputs_dir=tmp_path / "outputs",
+        telemetry_db_path=db_path,
+        provenance_db_path=tmp_path / "prov.db",
+        mcp_enabled=False,
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-cache-api"}
+
+    api_30d = client.get("/api/telemetry/reports/cache", headers=headers)
+    assert api_30d.status_code == 200, api_30d.text
+    body_30d = api_30d.json()
+    assert body_30d["report"] == "cache"
+    assert body_30d["summary"]["turns"] == 1
+    assert body_30d["summary"]["unknown_breaks"] == 1
+    assert body_30d["breaks_by_reason"][0]["reason"] == "unknown"
+
+    api_7d = client.get("/api/telemetry/reports/cache?since=7d", headers=headers)
+    assert api_7d.status_code == 200, api_7d.text
+    assert api_7d.json()["summary"]["turns"] == 1
 
 
 # ---------------------------------------------------------------------------

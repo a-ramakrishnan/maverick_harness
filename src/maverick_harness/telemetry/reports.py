@@ -1012,7 +1012,7 @@ def _build_issues(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str,
 def _build_cache(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, Any]:
     t_where, t_params = _trace_where(
         filters,
-        ts_expr="COALESCE(NULLIF(tu.started_at, ''), tr.indexed_at)",
+        ts_expr="COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
         model_expr="COALESCE(NULLIF(tu.model_spec, ''), tr.model_spec)",
     )
     sum_row = conn.execute(
@@ -1084,7 +1084,11 @@ def _build_cache(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, 
             }
         )
 
-    tr_where, tr_params = _trace_where(filters)
+    tr_where, tr_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(cb.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+        model_expr="COALESCE(NULLIF(cb.model_spec, ''), tr.model_spec)",
+    )
     break_rows = conn.execute(
         f"""
         SELECT
