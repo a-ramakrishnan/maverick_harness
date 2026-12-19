@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,6 +54,43 @@ class SchemaAwareToolset(WrapperToolset[Any]):
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         tools = await self.wrapped.get_tools(ctx)
         return dict(sorted(tools.items(), key=lambda kv: kv[0]))
+
+
+def filter_toolsets_by_names(
+    toolsets: Sequence[AbstractToolset[Any]] | None,
+    allowed_tools: Collection[str] | None,
+) -> list[AbstractToolset[Any]]:
+    """Narrow MCP / external toolsets to tool names listed in ``allowed_tools`` (F62).
+
+    When ``allowed_tools`` is ``None``, returns ``list(toolsets)`` unchanged.
+    Otherwise preserves ``SchemaAwareToolset`` schema filtering so M18 prefix
+    fingerprints and overhead measurements reflect the narrowed MCP tool list.
+    """
+    if not toolsets:
+        return []
+    if allowed_tools is None:
+        return list(toolsets)
+    allowed_set = frozenset(allowed_tools)
+
+    def _keep(_ctx: RunContext[Any], tool_def: Any) -> bool:
+        return getattr(tool_def, "name", "") in allowed_set
+
+    filtered: list[AbstractToolset[Any]] = []
+    for ts in toolsets:
+        if isinstance(ts, SchemaAwareToolset):
+            kept_schemas = [
+                s for s in ts.tool_schemas if str(s.get("name", "")) in allowed_set
+            ]
+            filtered.append(
+                SchemaAwareToolset(
+                    wrapped=ts.wrapped.filtered(_keep),
+                    tool_schemas=kept_schemas,
+                    server_name=ts.server_name,
+                )
+            )
+        else:
+            filtered.append(ts.filtered(_keep))
+    return filtered
 
 
 def extract_toolset_schemas(

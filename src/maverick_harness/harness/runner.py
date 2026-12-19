@@ -103,7 +103,7 @@ from maverick_harness.harness.verify import (
 )
 from maverick_harness.permissions.gate import (
     ACTIVE_DECISION_CONTEXT,
-    _check_permission_async,
+    check_permission_async,
 )
 from maverick_harness.tools.todo import (
     TODO_CLEARED_NOTE,
@@ -1348,7 +1348,7 @@ class HarnessRunner:
         verify_attempt: int,
     ) -> tuple[bool, VerifyFinished | None]:
         """Gate untrusted F60 auto-verify commands through the permission policy like `run_bash`."""
-        denial = await _check_permission_async(
+        perm = await check_permission_async(
             "run_bash",
             {"command": cfg.command},
             self.agent.policy,
@@ -1357,21 +1357,21 @@ class HarnessRunner:
             on_decision=self.agent.record_decision,
             agent_name=self.agent.agent_name,
         )
-        if denial is None:
+        if perm.allowed:
             return True, None
         self.last_verify_status = "not_approved"
-        is_unattended = self.agent.approver is None and (
-            "non-interactively" in denial or "unattended" in denial
-        )
-        if is_unattended:
+        denial = perm.denial_message or perm.reason or "permission denied"
+        if perm.outcome == "denied_unattended":
             if fb_spec.kind in self._unattended_auto_verify_noted:
                 return False, None
             self._unattended_auto_verify_noted.add(fb_spec.kind)
             note = (
-                f"Skipped auto-verify ({fb_spec.kind}): requires approval "
-                f"in {self.agent.policy.mode} mode (unattended run)."
-                if "non-interactively" in denial
-                else f"Skipped auto-verify ({fb_spec.kind}): {denial}"
+                f"Skipped auto-verify ({fb_spec.kind}): {denial}"
+                if perm.once_only
+                else (
+                    f"Skipped auto-verify ({fb_spec.kind}): requires approval "
+                    f"in {self.agent.policy.mode} mode (unattended run)."
+                )
             )
             return (
                 False,

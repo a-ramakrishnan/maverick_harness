@@ -25,6 +25,18 @@ ApprovalString = Literal["allow_once", "allow_session", "deny"]
 
 
 @dataclass(frozen=True)
+class PermissionCheckResult:
+    """Structured outcome of evaluating (and optionally prompting for) a tool call."""
+
+    allowed: bool
+    outcome: PermissionOutcome
+    denial_message: str | None = None
+    once_only: bool = False
+    source: str = ""
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class ApprovalReply:
     """Rich approval outcome returned by built-in UI/ACP approvers when requested."""
 
@@ -274,7 +286,7 @@ def _check_permission_sync(
     return None
 
 
-async def _check_permission_async(
+async def check_permission_async(
     tool_name: str,
     kwargs: dict[str, Any],
     policy: PermissionPolicy,
@@ -284,8 +296,12 @@ async def _check_permission_async(
     tool_call_id: str = "",
     on_decision: DecisionCallback | None = None,
     agent_name: str = "",
-) -> str | None:
-    """Async version of _check_permission supporting both sync and async approvers."""
+) -> PermissionCheckResult:
+    """Evaluate a tool call against ``policy`` (prompting ``approver`` if needed).
+
+    Emits the M3 ``PermissionDecision`` audit record and returns a structured
+    :class:`PermissionCheckResult` so callers never need to parse denial strings.
+    """
     result = (
         precomputed
         if precomputed is not None
@@ -303,7 +319,14 @@ async def _check_permission_async(
             on_decision=on_decision,
             agent_name=agent_name,
         )
-        return f"Permission denied for '{tool_name}': {result.reason}"
+        return PermissionCheckResult(
+            allowed=False,
+            outcome="denied_rule",
+            denial_message=f"Permission denied for '{tool_name}': {result.reason}",
+            once_only=result.once_only,
+            source=result.source,
+            reason=result.reason,
+        )
 
     if result.decision is Decision.ASK:
         if approver is None:
@@ -318,13 +341,22 @@ async def _check_permission_async(
                 agent_name=agent_name,
             )
             if result.once_only:
-                return (
+                msg = (
                     f"Permission denied for '{tool_name}': {result.reason} "
                     "(unattended runs cannot approve once-only policy prompts)."
                 )
-            return (
-                f"Permission denied for '{tool_name}': approval required "
-                "but running non-interactively without --auto-approve."
+            else:
+                msg = (
+                    f"Permission denied for '{tool_name}': approval required "
+                    "but running non-interactively without --auto-approve."
+                )
+            return PermissionCheckResult(
+                allowed=False,
+                outcome="denied_unattended",
+                denial_message=msg,
+                once_only=result.once_only,
+                source=result.source,
+                reason=result.reason,
             )
         raw_answer = _call_approver(approver, tool_name, kwargs, result)
         if inspect.isawaitable(raw_answer):
@@ -347,19 +379,36 @@ async def _check_permission_async(
         if not allowed:
             if outcome == "denied_unattended":
                 if result.once_only:
-                    return (
+                    msg = (
                         f"Permission denied for '{tool_name}': {result.reason} "
                         "(unattended runs cannot approve once-only policy prompts)."
                     )
-                return (
-                    f"Permission denied for '{tool_name}': approval required "
-                    "but running non-interactively without --auto-approve."
+                else:
+                    msg = (
+                        f"Permission denied for '{tool_name}': approval required "
+                        "but running non-interactively without --auto-approve."
+                    )
+            else:
+                msg = (
+                    f"Permission denied: user rejected '{tool_name}'. "
+                    "Ask the user how they would like to proceed or choose a safer approach."
                 )
-            return (
-                f"Permission denied: user rejected '{tool_name}'. "
-                "Ask the user how they would like to proceed or choose a safer approach."
+            return PermissionCheckResult(
+                allowed=False,
+                outcome=outcome,
+                denial_message=msg,
+                once_only=result.once_only,
+                source=src_ov or result.source,
+                reason=reason_ov or result.reason,
             )
-        return None
+        return PermissionCheckResult(
+            allowed=True,
+            outcome=outcome,
+            denial_message=None,
+            once_only=result.once_only,
+            source=src_ov or result.source,
+            reason=reason_ov or result.reason,
+        )
 
     _emit_decision(
         tool_name=tool_name,
@@ -371,7 +420,39 @@ async def _check_permission_async(
         on_decision=on_decision,
         agent_name=agent_name,
     )
-    return None
+    return PermissionCheckResult(
+        allowed=True,
+        outcome="allowed_auto",
+        denial_message=None,
+        once_only=result.once_only,
+        source=result.source,
+        reason=result.reason,
+    )
+
+
+async def _check_permission_async(
+    tool_name: str,
+    kwargs: dict[str, Any],
+    policy: PermissionPolicy,
+    approver: Approver | None,
+    *,
+    precomputed: PolicyResult | None = None,
+    tool_call_id: str = "",
+    on_decision: DecisionCallback | None = None,
+    agent_name: str = "",
+) -> str | None:
+    """Async version of _check_permission supporting both sync and async approvers."""
+    res = await check_permission_async(
+        tool_name,
+        kwargs,
+        policy,
+        approver,
+        precomputed=precomputed,
+        tool_call_id=tool_call_id,
+        on_decision=on_decision,
+        agent_name=agent_name,
+    )
+    return res.denial_message
 
 
 def _is_write_result_error(result: Any) -> bool:

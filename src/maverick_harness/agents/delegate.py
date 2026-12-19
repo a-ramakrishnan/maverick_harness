@@ -30,6 +30,7 @@ from maverick_harness.harness.events import (
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.mcp.session import McpSession
+from maverick_harness.mcp.toolsets import filter_toolsets_by_names
 from maverick_harness.permissions.gate import Approver
 from maverick_harness.permissions.policy import (
     PermissionMode,
@@ -203,6 +204,7 @@ def make_delegate_tool(
             sub_toolsets = read_only_toolsets
         else:
             sub_toolsets = toolsets
+        sub_toolsets = filter_toolsets_by_names(sub_toolsets, spec.tools) or None
         resolved_parent_store = (
             parent_output_store()
             if callable(parent_output_store)
@@ -428,7 +430,7 @@ def build_agent_from_spec(
     def _current_trace_summaries() -> bool:
         return parent_ref[0].trace_summaries if parent_ref else trace_summaries
 
-    effective_toolsets: list[AbstractToolset[Any]] = (
+    unfiltered_toolsets: list[AbstractToolset[Any]] = (
         list(toolsets)
         if toolsets is not None
         else (
@@ -436,6 +438,9 @@ def build_agent_from_spec(
             if mcp_session is not None
             else []
         )
+    )
+    effective_toolsets: list[AbstractToolset[Any]] = filter_toolsets_by_names(
+        unfiltered_toolsets, spec.tools
     )
 
     extra_tools: list[Callable[..., Any]] = []
@@ -458,7 +463,7 @@ def build_agent_from_spec(
                 get_summarizer=_current_summarizer,
                 trace_summaries=_current_trace_summaries,
                 mcp_session=mcp_session,
-                toolsets=effective_toolsets or None,
+                toolsets=unfiltered_toolsets or None,
                 parent_policy=(
                     lambda: parent_ref[0].policy if parent_ref else effective_policy
                 ),

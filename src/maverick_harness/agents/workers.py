@@ -13,14 +13,18 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from maverick_harness.permissions.evaluators import PermissionMode
 from maverick_harness.permissions.policy import VALID_PERMISSION_MODES
+from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK
 
 WorkerSource = Literal["builtin", "user", "project"]
+
+KNOWN_BUILTIN_TOOL_NAMES: frozenset[str] = frozenset(BUILTIN_TOOL_RISK.keys())
 
 ALLOWED_WORKER_KEYS: frozenset[str] = frozenset(
     {
@@ -66,6 +70,7 @@ class LoadedWorkers:
 
     workers: dict[str, Any] = field(default_factory=dict)
     warnings: list[WorkerLoadWarning] = field(default_factory=list)
+    tool_warnings: list[WorkerLoadWarning] = field(default_factory=list)
     overridden: dict[str, list[WorkerSource]] = field(default_factory=dict)
 
     def counts_by_source(self) -> dict[WorkerSource, int]:
@@ -75,6 +80,19 @@ class LoadedWorkers:
             if src in counts:
                 counts[src] += 1
         return counts
+
+
+def unknown_worker_tools(
+    spec: Any,
+    *,
+    extra_known: Collection[str] = (),
+) -> list[str]:
+    """Return tool names in ``spec.tools`` that are not recognized built-in (or extra) tools (F61)."""
+    tools = getattr(spec, "tools", None)
+    if not tools:
+        return []
+    known = KNOWN_BUILTIN_TOOL_NAMES | set(extra_known)
+    return [t for t in tools if t not in known]
 
 
 def builtin_workers_dir() -> Path:
@@ -486,5 +504,26 @@ def load_worker_catalog(
                 if prev_src in ("builtin", "user", "project"):
                     result.overridden.setdefault(spec.name, []).append(prev_src)
             result.workers[spec.name] = spec
+
+    # F61: warn about unknown tool names on active workers without skipping them.
+    for spec in result.workers.values():
+        unknown = unknown_worker_tools(spec)
+        if unknown:
+            src_raw = getattr(spec, "source", "builtin")
+            src: WorkerSource = (
+                src_raw if src_raw in ("builtin", "user", "project") else "builtin"
+            )
+            src_path = Path(getattr(spec, "source_path", None) or spec.name)
+            result.tool_warnings.append(
+                WorkerLoadWarning(
+                    path=src_path,
+                    source=src,
+                    message=(
+                        f"Worker '{spec.name}' lists unknown tool name(s): "
+                        f"{', '.join(unknown)} (not built-in tools; typos will be ignored "
+                        "unless provided by an MCP server)."
+                    ),
+                )
+            )
 
     return result

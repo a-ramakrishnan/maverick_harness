@@ -37,7 +37,7 @@ from maverick_harness.agent.factory import (
 from maverick_harness.agent.pricing import load_price_table
 from maverick_harness.agent.summarizer import make_llm_summarizer
 from maverick_harness.agents.delegate import build_agent_from_spec
-from maverick_harness.agents.workers import load_worker_catalog
+from maverick_harness.agents.workers import load_worker_catalog, unknown_worker_tools
 from maverick_harness.context.compaction import (
     HistorySummarizer,
     make_tiktoken_counter,
@@ -224,8 +224,17 @@ async def _run_headless(
                     err=True,
                 )
             elif isinstance(event, VerifyFinished):
+                detail = ""
+                if event.output_preview and event.status in {
+                    "not_approved",
+                    "skipped_missing_tool",
+                    "skipped_no_changes",
+                }:
+                    first_line = event.output_preview.splitlines()[0].strip()
+                    if first_line:
+                        detail = f" — {first_line}"
                 click.echo(
-                    f"[verify] {event.status} (exit={event.exit_code}, {event.duration_ms}ms)",
+                    f"[verify] {event.status} (exit={event.exit_code}, {event.duration_ms}ms){detail}",
                     err=True,
                 )
             elif isinstance(event, BudgetWarning):
@@ -1427,15 +1436,26 @@ def _run_doctor(
 
     loaded_workers = load_worker_catalog(workspace_root=Path.cwd())
     w_counts = loaded_workers.counts_by_source()
-    if loaded_workers.warnings:
-        first_w = loaded_workers.warnings[0].format()
+    if loaded_workers.warnings or loaded_workers.tool_warnings:
+        notes: list[str] = []
+        if loaded_workers.warnings:
+            w0 = loaded_workers.warnings[0]
+            notes.append(
+                f"{len(loaded_workers.warnings)} skipped — "
+                f"{rich_escape(f'{w0.path.name}: {w0.message}'[:140])}"
+            )
+        if loaded_workers.tool_warnings:
+            tw0 = loaded_workers.tool_warnings[0]
+            notes.append(
+                f"{len(loaded_workers.tool_warnings)} unknown-tool warning(s) — "
+                f"{rich_escape(tw0.message[:140])}"
+            )
         table.add_row(
             "Workers",
             "[yellow]WARN[/yellow]",
             f"{len(loaded_workers.workers)} available "
             f"({w_counts['builtin']} built-in, {w_counts['user']} user, "
-            f"{w_counts['project']} project), "
-            f"{len(loaded_workers.warnings)} skipped — {rich_escape(first_w[:120])}",
+            f"{w_counts['project']} project), " + "; ".join(notes),
         )
     else:
         table.add_row(
@@ -5132,6 +5152,7 @@ def workers_list_cmd(workspace: Path | None, as_json: bool) -> None:
                 for spec in loaded.workers.values()
             ],
             "warnings": [w.format() for w in loaded.warnings],
+            "tool_warnings": [w.format() for w in loaded.tool_warnings],
         }
         click.echo(json.dumps(payload, indent=2))
         return
@@ -5169,6 +5190,8 @@ def workers_list_cmd(workspace: Path | None, as_json: bool) -> None:
     console.print(tbl)
     for w in loaded.warnings:
         console.print(f"[yellow]Warning (skipped):[/yellow] {rich_escape(w.format())}")
+    for tw in loaded.tool_warnings:
+        console.print(f"[yellow]Warning:[/yellow] {rich_escape(tw.format())}")
 
 
 @workers_group.command("show")
@@ -5196,6 +5219,7 @@ def workers_show_cmd(name: str, workspace: Path | None, as_json: bool) -> None:
         click.echo(f"[error] Unknown worker '{name}'. Available: {avail}", err=True)
         sys.exit(1)
 
+    unknown_tools = unknown_worker_tools(spec)
     if as_json:
         payload = {
             "name": spec.name,
@@ -5205,6 +5229,7 @@ def workers_show_cmd(name: str, workspace: Path | None, as_json: bool) -> None:
             "read_only": spec.read_only,
             "permission_mode": spec.permission_mode,
             "tools": list(spec.tools) if spec.tools is not None else None,
+            "unknown_tools": unknown_tools,
             "max_steps": spec.max_steps,
             "can_delegate": spec.can_delegate,
             "model_override": spec.model_override,
@@ -5233,6 +5258,12 @@ def workers_show_cmd(name: str, workspace: Path | None, as_json: bool) -> None:
             else "(default)"
         )
     )
+    if unknown_tools:
+        console.print(
+            f"  [yellow]Warning:[/yellow]         unknown tool name(s): "
+            f"{rich_escape(', '.join(unknown_tools))} "
+            "(not built-in tools; typos will be ignored unless provided by an MCP server)"
+        )
     console.print(f"  Max steps:       {spec.max_steps}")
     console.print(f"  Can delegate:    {spec.can_delegate}")
     console.print(

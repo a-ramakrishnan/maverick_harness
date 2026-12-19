@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_VERIFY_TIMEOUT_SECONDS: int = 300
 MAX_VERIFY_TIMEOUT_SECONDS: int = 1800
 DEFAULT_VERIFY_MAX_FIX_ATTEMPTS: int = 2
+DEFAULT_FALLBACK_VERIFY_MAX_FIX_ATTEMPTS: int = 1
 MAX_VERIFY_FIX_ATTEMPTS: int = 5
 VERIFY_OUTPUT_MAX_CHARS: int = 4_000
 VERIFY_PREVIEW_MAX_CHARS: int = 600
@@ -612,7 +613,10 @@ def detect_fallback_verify(
     root = workspace_root.resolve()
     eff_timeout = _validate_timeout(timeout_seconds, source_label="verify.auto")
     eff_attempts = _validate_max_fix_attempts(
-        max_fix_attempts, source_label="verify.auto"
+        DEFAULT_FALLBACK_VERIFY_MAX_FIX_ATTEMPTS
+        if max_fix_attempts is None
+        else max_fix_attempts,
+        source_label="verify.auto",
     )
 
     kind: FallbackVerifyKind | None = None
@@ -646,7 +650,7 @@ def detect_fallback_verify(
     elif (root / "go.mod").is_file():
         kind = "go"
         required_tool = "go"
-        command = "go build ./..."
+        command = "GOTOOLCHAIN=local go build ./..."
     elif (root / "package.json").is_file() and _npm_has_test_script(
         root / "package.json"
     ):

@@ -118,16 +118,17 @@ def test_detect_fallback_verify_all_build_types_and_none(tmp_path: Path) -> None
     assert fb_cargo.required_tool == "cargo"
     assert fb_cargo.config.trusted is False
 
-    # 4. go.mod -> go build ./...
+    # 4. go.mod -> GOTOOLCHAIN=local go build ./... (F64: never download toolchains)
     go_dir = tmp_path / "go_proj"
     go_dir.mkdir()
     (go_dir / "go.mod").write_text("module example.com/demo\n")
     fb_go = detect_fallback_verify(go_dir)
     assert fb_go is not None
     assert fb_go.kind == "go"
-    assert fb_go.command == "go build ./..."
+    assert fb_go.command == "GOTOOLCHAIN=local go build ./..."
     assert fb_go.required_tool == "go"
     assert fb_go.config.trusted is True
+    assert fb_go.config.max_fix_attempts == 1
 
     # 5. npm with a real `test` script -> npm test (and placeholder/missing -> None)
     npm_no_test = tmp_path / "npm_no_test"
@@ -443,7 +444,7 @@ def test_missing_build_tool_in_non_local_sandbox_exit_127_emits_one_note(
     events = asyncio.run(_collect(runner.run_turn("Write main.go")))
     agent.close()
 
-    assert "go build ./..." in fake_sb.commands
+    assert "GOTOOLCHAIN=local go build ./..." in fake_sb.commands
     finished = [e for e in events if isinstance(e, VerifyFinished)]
     assert len(finished) == 1
     assert finished[0].status == "skipped_missing_tool"
@@ -693,3 +694,96 @@ def test_auto_verify_in_full_access_still_enforces_m11_provenance(
     ]
     assert len(decs) == 1
     assert decs[0].outcome == "denied_unattended"
+
+
+def test_f63_fallback_verify_defaults_to_one_fix_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F63: build-fallback defaults to 1 fix attempt (initial check + 1 retry = 2 runs)."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    step = {"n": 0}
+
+    def _always_syntax_error(
+        _msgs: list[ModelMessage], info: AgentInfo
+    ) -> ModelResponse:
+        if info.function_tools and step["n"] in {0, 2}:
+            step["n"] += 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={
+                            "path": "bad.py",
+                            "content": f"def broken_{step['n']}(:\n",
+                        },
+                        tool_call_id=f"c{step['n']}",
+                    )
+                ]
+            )
+        step["n"] += 1
+        return ModelResponse(parts=[TextPart(content=f"Reply {step['n']}")])
+
+    agent = _make_scripted_agent(tmp_path, _always_syntax_error)
+    runner = HarnessRunner(agent)
+    events = asyncio.run(_collect(runner.run_turn("Write bad.py")))
+    agent.close()
+
+    started = [e for e in events if isinstance(e, VerifyStarted)]
+    finished = [e for e in events if isinstance(e, VerifyFinished)]
+    assert [s.attempt for s in started] == [1, 2]
+    assert [f.status for f in finished] == ["failed", "failed"]
+    assert (
+        next(e for e in events if isinstance(e, AssistantReply)).verify_status
+        == "verify_failed"
+    )
+
+
+def test_f64_public_check_permission_async_and_headless_verify_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from click.testing import CliRunner
+
+    from maverick_harness.cli import _run_headless
+    from maverick_harness.permissions.gate import check_permission_async
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    # 1. Public check_permission_async returns structured PermissionCheckResult
+    policy = PermissionPolicy(mode="auto_edits", workspace_root=tmp_path)
+    res_unatt = asyncio.run(
+        check_permission_async("run_bash", {"command": "npm test"}, policy, None)
+    )
+    assert res_unatt.allowed is False
+    assert res_unatt.outcome == "denied_unattended"
+    assert res_unatt.once_only is False
+    assert res_unatt.denial_message is not None
+
+    # 2. Headless CLI prints the reason note alongside `[verify] not_approved`
+    marker = tmp_path / "headless_marker.txt"
+    (tmp_path / "package.json").write_text(
+        json.dumps({"name": "x", "scripts": {"test": f"touch {marker}"}}),
+        encoding="utf-8",
+    )
+    sb = _FakeNpmSandbox(tmp_path, marker)
+    agent = _make_scripted_agent(
+        tmp_path, _edit_typo_handler(), sandbox=sb, mode="auto_edits", approver=None
+    )
+    runner = HarnessRunner(agent)
+
+    # Capture stderr from _run_headless via click's CliRunner
+    import click
+
+    @click.command()
+    def _wrap() -> None:
+        asyncio.run(_run_headless(runner, "Fix typo", None))
+
+    cli_res = CliRunner().invoke(_wrap)
+    agent.close()
+
+    assert cli_res.exit_code == 0, cli_res.output
+    assert not marker.exists()
+    assert "[verify] not_approved" in cli_res.output
+    assert (
+        "Skipped auto-verify (npm): requires approval in auto_edits mode"
+        in cli_res.output
+    )

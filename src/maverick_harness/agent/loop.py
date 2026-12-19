@@ -41,7 +41,10 @@ from maverick_harness.harness.cache import (
     normalize_cache_ttl,
 )
 from maverick_harness.harness.events import ProvenanceRecorded
-from maverick_harness.mcp.toolsets import extract_toolset_schemas
+from maverick_harness.mcp.toolsets import (
+    extract_toolset_schemas,
+    filter_toolsets_by_names,
+)
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy, build_policy
 from maverick_harness.permissions.provenance import ProvenanceRecord, ProvenanceTracker
@@ -147,7 +150,9 @@ class CodingAgent:
             )
         )
         self._instructions = instructions
-        self._toolsets: list[AbstractToolset[Any]] = list(toolsets) if toolsets else []
+        self._toolsets: list[AbstractToolset[Any]] = filter_toolsets_by_names(
+            toolsets, allowed_tools
+        )
         self._agent = Agent(
             model=self._create_model(self.model_spec),
             instructions=instructions,

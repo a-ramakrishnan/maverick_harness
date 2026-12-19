@@ -614,3 +614,139 @@ def test_parse_worker_markdown_supports_inline_and_block_lists_and_comments(
     assert spec.can_delegate is False
     assert spec.model_override == "anthropic:claude-haiku-5-5"
     assert spec.role_instructions == "Line 1.\n\nLine 2."
+
+
+def test_f61_unknown_worker_tool_names_warn_in_show_and_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_workers = tmp_path / ".maverick" / "workers"
+    _write_worker(
+        repo_workers,
+        "typo_worker.md",
+        "---\nname: typo_worker\ndescription: Has typos\ntools: [read_fle, grep_serch]\n---\nBody.\n",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "maverick_harness.agents.workers.default_user_workers_dir",
+        lambda: tmp_path / "empty_user_workers",
+    )
+
+    loaded = load_worker_catalog(workspace_root=tmp_path)
+    assert "typo_worker" in loaded.workers
+    assert loaded.warnings == []
+    assert len(loaded.tool_warnings) == 1
+    assert "read_fle" in loaded.tool_warnings[0].message
+    assert "grep_serch" in loaded.tool_warnings[0].message
+
+    runner = CliRunner()
+    r_show = runner.invoke(cli_main, ["workers", "show", "typo_worker"])
+    assert r_show.exit_code == 0, r_show.output
+    assert "Warning:" in r_show.output
+    assert "read_fle" in r_show.output
+    assert "grep_serch" in r_show.output
+
+    r_show_json = runner.invoke(cli_main, ["workers", "show", "typo_worker", "--json"])
+    assert r_show_json.exit_code == 0
+    assert json.loads(r_show_json.output)["unknown_tools"] == [
+        "read_fle",
+        "grep_serch",
+    ]
+
+    r_doc = runner.invoke(cli_main, ["doctor", "--no-mcp"])
+    assert "Workers" in r_doc.output
+    assert "unknown-tool warning" in r_doc.output
+    assert "read_fle" in r_doc.output
+
+
+def test_f62_worker_tools_narrow_mcp_toolsets_on_parent_and_subagent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic_ai import RunContext
+    from pydantic_ai.toolsets import FunctionToolset
+    from pydantic_ai.usage import RunUsage
+
+    from maverick_harness.mcp.toolsets import (
+        SchemaAwareToolset,
+        extract_toolset_schemas,
+        filter_toolsets_by_names,
+    )
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "maverick_harness.agents.workers.default_user_workers_dir",
+        lambda: tmp_path / "empty_user_workers",
+    )
+
+    ft: FunctionToolset[None] = FunctionToolset()
+
+    @ft.tool_plain
+    def srv_alpha() -> str:
+        """Alpha tool."""
+        return "alpha"
+
+    @ft.tool_plain
+    def srv_beta() -> str:
+        """Beta tool."""
+        return "beta"
+
+    mcp_ts = SchemaAwareToolset(
+        wrapped=ft,
+        tool_schemas=[
+            {"name": "srv_alpha", "description": "Alpha tool.", "parameters": {}},
+            {"name": "srv_beta", "description": "Beta tool.", "parameters": {}},
+        ],
+        server_name="srv",
+    )
+
+    repo_workers = tmp_path / ".maverick" / "workers"
+    _write_worker(
+        repo_workers,
+        "only_alpha.md",
+        "---\nname: only_alpha\ndescription: Only alpha MCP\ntools: [read_file, srv_alpha]\n---\nUse alpha.\n",
+    )
+    _write_worker(
+        repo_workers,
+        "no_mcp.md",
+        "---\nname: no_mcp\ndescription: Builtin only\ntools: [read_file]\n---\nRead only.\n",
+    )
+    loaded = load_worker_catalog(workspace_root=tmp_path)
+
+    # 1. Worker listing [read_file, srv_alpha] sees srv_alpha and NOT srv_beta
+    a_alpha = build_agent_from_spec(
+        "only_alpha",
+        model_spec="openai:gpt-4o",
+        workspace_root=tmp_path,
+        catalog=loaded.workers,
+        toolsets=[mcp_ts],
+    )
+    try:
+        schemas = extract_toolset_schemas(a_alpha._toolsets)
+        assert [s["name"] for s in schemas] == ["srv_alpha"]
+        ctx = RunContext(deps=None, model=a_alpha._agent.model, usage=RunUsage())  # type: ignore[arg-type]
+        live_tools = asyncio.run(a_alpha._toolsets[0].get_tools(ctx))
+        assert list(live_tools.keys()) == ["srv_alpha"]
+    finally:
+        a_alpha.close()
+
+    # 2. Worker listing [read_file] sees ZERO MCP tools
+    a_none = build_agent_from_spec(
+        "no_mcp",
+        model_spec="openai:gpt-4o",
+        workspace_root=tmp_path,
+        catalog=loaded.workers,
+        toolsets=[mcp_ts],
+    )
+    try:
+        assert extract_toolset_schemas(a_none._toolsets) == []
+        ctx = RunContext(deps=None, model=a_none._agent.model, usage=RunUsage())  # type: ignore[arg-type]
+        live_tools = asyncio.run(a_none._toolsets[0].get_tools(ctx))
+        assert live_tools == {}
+    finally:
+        a_none.close()
+
+    # 3. Direct helper preserves all tools when allowed_tools is None
+    unfiltered = filter_toolsets_by_names([mcp_ts], None)
+    assert [s["name"] for s in extract_toolset_schemas(unfiltered)] == [
+        "srv_alpha",
+        "srv_beta",
+    ]

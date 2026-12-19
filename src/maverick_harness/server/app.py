@@ -1315,6 +1315,7 @@ def create_app(
                 for spec in loaded.workers.values()
             ],
             "warnings": [w.format() for w in loaded.warnings],
+            "tool_warnings": [w.format() for w in loaded.tool_warnings],
         }
 
     @app.get("/api/models")
