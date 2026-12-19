@@ -1534,3 +1534,71 @@ def test_f57_every_listed_cloud_model_has_a_price_in_prices_toml() -> None:
     assert sonnet5 is not None
     assert sonnet5.input == pytest.approx(2.0)
     assert sonnet5.output == pytest.approx(10.0)
+
+
+def test_claude_4_6_and_later_long_prompts_priced_at_base_rate() -> None:
+    """Claude 4.6+ models have flat 1M-context pricing; only Haiku 5.5 has a >100K tier."""
+    from maverick_harness.agent.factory import estimate_cost_usd
+    from maverick_harness.agent.pricing import load_price_table
+
+    tbl = load_price_table(use_cache=False)
+
+    # Sonnet 5.5: $2/M in, $10/M out -> 300K in + 1K out = $0.61 (not $1.215)
+    sonnet55 = tbl.lookup("anthropic:claude-sonnet-5-5")
+    assert sonnet55 is not None
+    assert sonnet55.tiers == ()
+    assert estimate_cost_usd(
+        "anthropic:claude-sonnet-5-5",
+        300_000,
+        1_000,
+        0,
+        prompt_tokens=300_000,
+    ) == pytest.approx(0.61)
+
+    # Opus 5.5: $4/M in, $20/M out -> 300K in + 1K out = $1.22 (not $2.43)
+    opus55 = tbl.lookup("anthropic:claude-opus-5-5")
+    assert opus55 is not None
+    assert opus55.tiers == ()
+    assert estimate_cost_usd(
+        "anthropic:claude-opus-5-5",
+        300_000,
+        1_000,
+        0,
+        prompt_tokens=300_000,
+    ) == pytest.approx(1.22)
+
+    # Sonnet 5 and Sonnet 4.6 also stay at base rates above 200K
+    for spec, expected in (
+        ("anthropic:claude-sonnet-5", 0.61),
+        ("anthropic:claude-sonnet-4-6", 0.915),
+    ):
+        entry = tbl.lookup(spec)
+        assert entry is not None
+        assert entry.tiers == ()
+        assert estimate_cost_usd(
+            spec,
+            300_000,
+            1_000,
+            0,
+            prompt_tokens=300_000,
+        ) == pytest.approx(expected)
+
+    # Haiku 5.5 keeps its >100K long-prompt tier ($0.50/M in, $2.50/M out)
+    haiku55 = tbl.lookup("anthropic:claude-haiku-5-5")
+    assert haiku55 is not None
+    assert len(haiku55.tiers) == 1
+    assert haiku55.tiers[0].above_prompt_tokens == 100_000
+    assert estimate_cost_usd(
+        "anthropic:claude-haiku-5-5",
+        150_000,
+        1_000,
+        0,
+        prompt_tokens=150_000,
+    ) == pytest.approx(0.15 * 0.50 + 0.001 * 2.50)
+
+    # Older Sonnet 4 / 4.5 tiers remain untouched
+    for spec in ("anthropic:claude-sonnet-4", "anthropic:claude-sonnet-4-5"):
+        entry = tbl.lookup(spec)
+        assert entry is not None
+        assert len(entry.tiers) == 1
+        assert entry.tiers[0].above_prompt_tokens == 200_000

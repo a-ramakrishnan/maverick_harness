@@ -4,6 +4,9 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **Long-context pricing tiers:** Removed erroneous `>200K` prompt-token tier surcharges for `claude-sonnet-4-6`, `claude-sonnet-5`, `claude-sonnet-5-5`, and `claude-opus-5-5` in `agent/prices.toml` (keeping `claude-haiku-5-5`'s `>100K` tier and existing `claude-sonnet-4`/`4.5` tiers), so long prompts on Claude 4.6+ models are priced at their flat standard rates.
+
 ## [0.9.0] - 2026-12-19
 
 ### Added

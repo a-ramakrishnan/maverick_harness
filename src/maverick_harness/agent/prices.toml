@@ -134,14 +134,6 @@ cache_write = 3.75
 cache_write_1h = 6.00
 output = 15.00
 
-[[models."claude-sonnet-4-6".tiers]]
-above_prompt_tokens = 200000
-input = 6.00
-cache_read = 0.60
-cache_write = 7.50
-cache_write_1h = 12.00
-output = 22.50
-
 [models."claude-sonnet-5"]
 input = 2.00
 cache_read = 0.20
@@ -149,28 +141,12 @@ cache_write = 2.50
 cache_write_1h = 4.00
 output = 10.00
 
-[[models."claude-sonnet-5".tiers]]
-above_prompt_tokens = 200000
-input = 4.00
-cache_read = 0.40
-cache_write = 5.00
-cache_write_1h = 8.00
-output = 15.00
-
 [models."claude-sonnet-5-5"]
 input = 2.00
 cache_read = 0.10
 cache_write = 2.50
 cache_write_1h = 4.00
 output = 10.00
-
-[[models."claude-sonnet-5-5".tiers]]
-above_prompt_tokens = 200000
-input = 4.00
-cache_read = 0.20
-cache_write = 5.00
-cache_write_1h = 8.00
-output = 15.00
 
 [models."claude-opus-4"]
 input = 15.00
@@ -227,14 +203,6 @@ cache_read = 0.20
 cache_write = 5.00
 cache_write_1h = 8.00
 output = 20.00
-
-[[models."claude-opus-5-5".tiers]]
-above_prompt_tokens = 200000
-input = 8.00
-cache_read = 0.40
-cache_write = 10.00
-cache_write_1h = 16.00
-output = 30.00
 
 [models."claude-fable-5-2"]
 input = 8.00
