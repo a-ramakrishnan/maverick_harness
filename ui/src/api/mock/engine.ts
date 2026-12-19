@@ -1206,6 +1206,66 @@ export async function getTelemetryReport(
       ],
     };
   }
+  if (reportName === "cache") {
+    return {
+      report: "cache" as const,
+      meta,
+      summary: {
+        turns: 5,
+        requests: 12,
+        input_tokens: 48200,
+        cache_read_tokens: 41000,
+        cache_write_tokens: 4200,
+        cache_write_5m_tokens: 1200,
+        cache_write_1h_tokens: 3000,
+        hit_rate: 0.8506,
+        total_breaks: 1,
+        unknown_breaks: 0,
+      },
+      by_model: [
+        {
+          model_spec: "anthropic:claude-haiku-5-5",
+          turns: 5,
+          requests: 12,
+          input_tokens: 48200,
+          cache_read_tokens: 41000,
+          cache_write_tokens: 4200,
+          cache_write_5m_tokens: 1200,
+          cache_write_1h_tokens: 3000,
+          hit_rate: 0.8506,
+        },
+      ],
+      breaks_by_reason: [
+        {
+          reason: "compaction",
+          count: 1,
+          traces: 1,
+          rewrite_tokens: 1200,
+        },
+      ],
+      recent_breaks: [
+        {
+          id: 1,
+          trace_id: 1,
+          turn_index: 3,
+          request_index: 6,
+          ts: "2026-12-18T08:04:00+00:00",
+          reason: "compaction",
+          model_spec: "anthropic:claude-haiku-5-5",
+          agent_name: "build",
+          cache_ttl: "1h",
+          prev_cache_read_tokens: 14000,
+          cache_read_tokens: 3200,
+          cache_write_tokens: 1200,
+          input_tokens: 4600,
+          elapsed_seconds: 12.4,
+          detail: "Conversation compacted; 3,200 tokens still read from cache",
+          rel_path: sampleTrace,
+          surface: "web",
+        },
+      ],
+    };
+  }
   if (reportName === "cost") {
     return {
       report: "cost" as const,

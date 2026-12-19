@@ -84,9 +84,17 @@ from maverick_harness.harness.budget import (
     format_usd,
     load_budget_config,
 )
+from maverick_harness.harness.cache import (
+    default_user_config_path,
+    format_cache_hit_pct,
+    project_config_path,
+    resolve_cache_ttl,
+    resolve_resumed_system_prompt,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     BudgetWarning,
+    CacheBreak,
     ContextCompacted,
     RunError,
     ToolCallStarted,
@@ -222,6 +230,11 @@ async def _run_headless(
                 )
             elif isinstance(event, BudgetWarning):
                 click.echo(f"[budget] {event.message}", err=True)
+            elif isinstance(event, CacheBreak):
+                click.echo(
+                    f"[cache] break ({event.reason}): {event.detail}",
+                    err=True,
+                )
             elif isinstance(event, ContextCompacted):
                 if stats is not None:
                     stats["compactions"] = stats.get("compactions", 0) + 1
@@ -252,9 +265,16 @@ async def _run_headless(
                     if event.session_cost_usd is not None
                     else ""
                 )
+                cache_pct = format_cache_hit_pct(
+                    event.input_tokens,
+                    event.cache_read_tokens,
+                    cache_write_tokens=event.cache_write_tokens,
+                    model_spec=event.model_spec or runner.agent.model_spec,
+                )
                 click.echo(
                     f"[usage] steps={event.requests} "
-                    f"in={event.input_tokens} out={event.output_tokens}"
+                    f"in={event.input_tokens} out={event.output_tokens} "
+                    f"cache={cache_pct}"
                     f"{cost_note}{sess_note}{verify_note}",
                     err=True,
                 )
@@ -298,6 +318,7 @@ async def _run_swarm_cli(
     console: Console,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
+    cache_ttl: str | None = None,
 ) -> int:
     """Run a batch of SwarmTasks concurrently and render a Rich summary table."""
     try:
@@ -345,6 +366,7 @@ async def _run_swarm_cli(
         traces_dir=traces_dir,
         mcp_config_path=mcp_config_path,
         mcp_enabled=mcp_enabled,
+        cache_ttl=cache_ttl,
     )
     report = await swarm.run_all(tasks)
 
@@ -415,6 +437,7 @@ async def _run_eval_cli(
     eval_trials: int = DEFAULT_EVAL_TRIALS,
     eval_verify: str | None = None,
     max_suite_cost: float | None = None,
+    cache_ttl: str | None = None,
 ) -> int:
     """Run a graded EvalCase suite concurrently and print a Rich Scorecard."""
     if eval_trials > 1 and eval_isolation != "copy":
@@ -480,6 +503,7 @@ async def _run_eval_cli(
         trials=eval_trials,
         verify_command=eval_verify,
         max_suite_cost_usd=max_suite_cost,
+        cache_ttl=cache_ttl,
     )
     report = await runner.run(cases)
 
@@ -1041,6 +1065,7 @@ def _run_doctor(
     *,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
+    cache_ttl: str | None = None,
 ) -> int:
     """Check Python/uv, provider keys, Ollama & context_length, Docker, and built Web UI."""
     from maverick_harness.server.app import get_static_ui_dir
@@ -1463,6 +1488,21 @@ def _run_doctor(
             "No budget limits configured (~/.maverick/budget.toml or .maverick/budget.toml)",
         )
 
+    cwd_now = Path.cwd()
+    interactive_ttl = resolve_cache_ttl("tui", workspace_root=cwd_now)
+    batch_ttl = resolve_cache_ttl("cli", workspace_root=cwd_now)
+    cfg_sources = [
+        str(p)
+        for p in (default_user_config_path(), project_config_path(cwd_now))
+        if p.is_file()
+    ]
+    cfg_note = f" (config: {', '.join(cfg_sources)})" if cfg_sources else " (defaults)"
+    table.add_row(
+        "Prompt cache",
+        "[green]OK[/green]" if interactive_ttl != "off" else "[dim]Off[/dim]",
+        f"interactive={interactive_ttl}, headless/eval={batch_ttl}{cfg_note}",
+    )
+
     console.print(table)
     return 1 if has_blocker else 0
 
@@ -1870,6 +1910,13 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     default=None,
     help="Pick a saved terminal session for this folder, or pass a session id/prefix directly.",
 )
+@click.option(
+    "--cache-ttl",
+    "cache_ttl",
+    type=click.Choice(["5m", "1h", "off"], case_sensitive=False),
+    default=None,
+    help="Override prompt-cache lifetime (5m, 1h, or off; default 1h interactive, 5m headless/evals).",
+)
 def main(
     ctx: click.Context,
     agent_name: str,
@@ -1920,6 +1967,7 @@ def main(
     no_mcp: bool,
     continue_session: bool,
     resume_session: str | None,
+    cache_ttl: str | None,
 ) -> None:
     """Maverick Harness — a coding agent built from scratch."""
     if ctx.invoked_subcommand is not None:
@@ -2068,6 +2116,7 @@ def main(
                 max_session_cost=max_session_cost,
                 max_turn_tokens=max_turn_tokens,
                 max_session_tokens=max_session_tokens,
+                cache_ttl=cache_ttl,
             )
         except DatabaseLockedError as e:
             click.echo(f"[error] {e}", err=True)
@@ -2168,6 +2217,7 @@ def main(
                 eval_trials=eval_trials,
                 eval_verify=eval_verify or verify_command,
                 max_suite_cost=max_suite_cost,
+                cache_ttl=cache_ttl,
             )
         )
         sys.exit(code)
@@ -2202,6 +2252,7 @@ def main(
                 console=console,
                 mcp_config_path=mcp_config,
                 mcp_enabled=not no_mcp,
+                cache_ttl=cache_ttl,
             )
         )
         sys.exit(code)
@@ -2431,6 +2482,23 @@ def main(
                 project_approval=proj_approval,
                 interactive_project_approval=False,
             )
+            effective_cache_ttl = resolve_cache_ttl(
+                "cli", cli_override=cache_ttl, workspace_root=cwd
+            )
+            resumed_ts = (
+                resumed_session.last_request_at or resumed_session.updated_at
+                if resumed_session is not None
+                else ""
+            )
+            resumed_prompt = (
+                resolve_resumed_system_prompt(
+                    resumed_session.system_prompt,
+                    resumed_ts,
+                    cache_ttl=effective_cache_ttl,
+                )
+                if resumed_session is not None
+                else None
+            )
             async with mcp_session:
                 agent = build_agent_from_spec(
                     agent_name,
@@ -2447,6 +2515,8 @@ def main(
                     summarizer=summarizer,
                     trace_summaries=trace_summaries,
                     mcp_session=mcp_session,
+                    cache_ttl=effective_cache_ttl,
+                    system_prompt_override=resumed_prompt,
                 )
                 if effective_trace is not None:
                     base_out = default_outputs_dir()
@@ -2485,6 +2555,7 @@ def main(
                     resolved_budget.limits,
                     project_limits=resolved_budget.project_limits,
                     warnings=resolved_budget.warnings,
+                    cache_ttl=agent.cache_ttl,
                 )
                 if resumed_session is not None:
                     s_cost, s_tok, s_priced, s_warn = get_session_usage_totals(
@@ -2507,6 +2578,15 @@ def main(
                     ),
                     budget_tracker=headless_budget,
                 )
+                if resumed_session is not None:
+                    runner.seed_resumed_cache(
+                        model_spec=resumed_session.model_spec,
+                        agent_name=resumed_session.agent_name,
+                        system_prompt=resumed_session.system_prompt,
+                        cache_ttl=resumed_session.cache_ttl,
+                        last_request_at=resumed_ts,
+                        had_prior_turns=resumed_session.turns > 0,
+                    )
                 turn_stats: dict[str, int] = {}
                 try:
                     rc = await _run_headless(
@@ -2533,6 +2613,7 @@ def main(
                             compactions=resumed_session.compactions
                             + turn_stats.get("compactions", 0),
                             max_steps=max_steps,
+                            last_request_at=runner.last_request_at,
                         )
                         tui_manager.save_session(updated_rec)
                     return rc
@@ -2582,6 +2663,23 @@ def main(
             project_approval=proj_approval,
             interactive_project_approval=False,
         )
+        effective_cache_ttl = resolve_cache_ttl(
+            "tui", cli_override=cache_ttl, workspace_root=cwd
+        )
+        resumed_ts = (
+            resumed_session.last_request_at or resumed_session.updated_at
+            if resumed_session is not None
+            else ""
+        )
+        resumed_prompt = (
+            resolve_resumed_system_prompt(
+                resumed_session.system_prompt,
+                resumed_ts,
+                cache_ttl=effective_cache_ttl,
+            )
+            if resumed_session is not None
+            else None
+        )
         async with mcp_session:
             agent = build_agent_from_spec(
                 agent_name,
@@ -2598,6 +2696,8 @@ def main(
                 summarizer=summarizer,
                 trace_summaries=trace_summaries,
                 mcp_session=mcp_session,
+                cache_ttl=effective_cache_ttl,
+                system_prompt_override=resumed_prompt,
             )
             if resumed_session is not None:
                 restore_history_onto_agent(agent, resumed_session)
@@ -2612,6 +2712,7 @@ def main(
                 resolved_budget.limits,
                 project_limits=resolved_budget.project_limits,
                 warnings=resolved_budget.warnings,
+                cache_ttl=agent.cache_ttl,
             )
             runner = HarnessRunner(
                 agent,
@@ -2848,6 +2949,13 @@ def replay_cmd(
     default=None,
     help="Maximum uncached input + output tokens across the session.",
 )
+@click.option(
+    "--cache-ttl",
+    "cache_ttl",
+    type=click.Choice(["5m", "1h", "off"], case_sensitive=False),
+    default=None,
+    help="Override prompt-cache lifetime (5m, 1h, or off; default 1h in ACP/Zed).",
+)
 def acp_cmd(
     agent_name: str,
     model: str | None,
@@ -2865,6 +2973,7 @@ def acp_cmd(
     max_session_cost: float | None,
     max_turn_tokens: int | None,
     max_session_tokens: int | None,
+    cache_ttl: str | None,
 ) -> None:
     """Run Mel Harness as an Agent Client Protocol (ACP) stdio agent."""
     import stat
@@ -2946,6 +3055,7 @@ def acp_cmd(
             max_session_cost=max_session_cost,
             max_turn_tokens=max_turn_tokens,
             max_session_tokens=max_session_tokens,
+            cache_ttl=cache_ttl,
         )
     )
 
@@ -4147,6 +4257,83 @@ def _run_telemetry_report_cli(
         elif not by_check:
             console.print("[dim]No issues detected in this window.[/dim]")
 
+    elif report_name == "cache":
+        hit_pct = (
+            f"{summary['hit_rate'] * 100:.1f}%"
+            if summary.get("hit_rate") is not None
+            else "n/a"
+        )
+        console.print(
+            f"[bold cyan]Prompt Cache[/bold cyan] [dim]({header_sub})[/dim] — "
+            f"requests={summary['requests']} • hit_rate={hit_pct} • "
+            f"read={summary['cache_read_tokens']:,} • "
+            f"write_5m={summary['cache_write_5m_tokens']:,} • "
+            f"write_1h={summary['cache_write_1h_tokens']:,} • "
+            f"breaks={summary['total_breaks']} (unknown={summary['unknown_breaks']})"
+        )
+        by_model = data.get("by_model", [])
+        if by_model:
+            mtbl = Table(title="Cache Hit Rate by Model")
+            mtbl.add_column("Model", style="bold", no_wrap=True)
+            mtbl.add_column("Reqs", justify="right")
+            mtbl.add_column("Hit %", justify="right")
+            mtbl.add_column("Input", justify="right")
+            mtbl.add_column("Cache Read", justify="right")
+            mtbl.add_column("Write 5m", justify="right")
+            mtbl.add_column("Write 1h", justify="right")
+            for row in by_model:
+                mpct = (
+                    f"{row['hit_rate'] * 100:.1f}%"
+                    if row.get("hit_rate") is not None
+                    else "n/a"
+                )
+                mtbl.add_row(
+                    row["model_spec"],
+                    str(row["requests"]),
+                    mpct,
+                    f"{row['input_tokens']:,}",
+                    f"{row['cache_read_tokens']:,}",
+                    f"{row['cache_write_5m_tokens']:,}",
+                    f"{row['cache_write_1h_tokens']:,}",
+                )
+            console.print(mtbl)
+        by_reason = data.get("breaks_by_reason", [])
+        if by_reason:
+            btbl = Table(title="Cache Breaks by Reason")
+            btbl.add_column("Reason", style="bold", no_wrap=True)
+            btbl.add_column("Count", justify="right")
+            btbl.add_column("Traces", justify="right")
+            for row in by_reason:
+                r_lbl = (
+                    f"[yellow]{row['reason']}[/yellow]"
+                    if row["reason"] == "unknown"
+                    else row["reason"]
+                )
+                btbl.add_row(r_lbl, str(row["count"]), str(row["traces"]))
+            console.print(btbl)
+        recent = data.get("recent_breaks", [])
+        if recent:
+            rtbl = Table(title="Recent Cache Breaks")
+            rtbl.add_column("Reason", no_wrap=True)
+            rtbl.add_column("Model", no_wrap=True)
+            rtbl.add_column("Turn", justify="right")
+            rtbl.add_column("Trace")
+            rtbl.add_column("Detail")
+            for row in recent[:20]:
+                r_lbl = (
+                    f"[yellow]{row['reason']}[/yellow]"
+                    if row["reason"] == "unknown"
+                    else row["reason"]
+                )
+                rtbl.add_row(
+                    r_lbl,
+                    row["model_spec"],
+                    str(row["turn_index"]),
+                    rich_escape(row["rel_path"][-45:]),
+                    rich_escape(row["detail"][:80]),
+                )
+            console.print(rtbl)
+
 
 @main.group("telemetry")
 def telemetry_group() -> None:
@@ -4311,6 +4498,30 @@ def telemetry_issues_cmd(
     """Show trace issues detected by active checks."""
     _run_telemetry_report_cli(
         "issues",
+        since=since,
+        surface=surface,
+        model=model,
+        include_evals=include_evals,
+        extra_paths=extra_paths,
+        db_path=db_path,
+        as_json=as_json,
+    )
+
+
+@telemetry_group.command("cache")
+@_telemetry_common_options
+def telemetry_cache_cmd(
+    since: str,
+    surface: str | None,
+    model: str | None,
+    include_evals: bool,
+    extra_paths: tuple[Path, ...],
+    db_path: Path | None,
+    as_json: bool,
+) -> None:
+    """Show prompt-cache hit rates, 5m/1h writes, and cache-break reasons."""
+    _run_telemetry_report_cli(
+        "cache",
         since=since,
         surface=surface,
         model=model,

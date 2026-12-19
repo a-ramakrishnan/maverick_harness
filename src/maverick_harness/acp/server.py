@@ -52,10 +52,16 @@ from maverick_harness.harness.budget import (
     format_usd,
     load_budget_config,
 )
+from maverick_harness.harness.cache import (
+    format_cache_hit_pct,
+    resolve_cache_ttl,
+    resolve_resumed_system_prompt,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     AssistantTextDelta,
     BudgetWarning,
+    CacheBreak,
     ContextCompacted,
     RepeatedCall,
     RulePinned,
@@ -408,6 +414,7 @@ class MelAcpAgent:
         max_session_cost: float | None = None,
         max_turn_tokens: int | None = None,
         max_session_tokens: int | None = None,
+        cache_ttl: str | None = None,
     ) -> None:
         self._default_model = default_model
         self._agent_name = agent_name
@@ -438,6 +445,7 @@ class MelAcpAgent:
         self._max_session_cost = max_session_cost
         self._max_turn_tokens = max_turn_tokens
         self._max_session_tokens = max_session_tokens
+        self._cache_ttl = cache_ttl
         self._provenance_check = provenance_check
         self._provenance_store: ProvenanceStore | None = None
         try:
@@ -752,12 +760,12 @@ class MelAcpAgent:
                 self._send_startup_notice(sess.session_id, proj_msg)
             )
 
-    def _builder_accepts_mcp_session(self) -> bool:
+    def _builder_accepts_kwarg(self, name: str) -> bool:
         try:
             params = inspect.signature(self._agent_builder).parameters
         except (TypeError, ValueError):
             return False
-        return "mcp_session" in params or any(
+        return name in params or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
 
@@ -766,11 +774,20 @@ class MelAcpAgent:
         agent_name: str,
         *,
         mcp_session: McpSession | None = None,
+        cache_ttl: str | None = None,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> CodingAgent:
-        if mcp_session is not None and self._builder_accepts_mcp_session():
-            return self._agent_builder(agent_name, mcp_session=mcp_session, **kwargs)
-        return self._agent_builder(agent_name, **kwargs)
+        extra: dict[str, Any] = {}
+        if mcp_session is not None and self._builder_accepts_kwarg("mcp_session"):
+            extra["mcp_session"] = mcp_session
+        if cache_ttl is not None and self._builder_accepts_kwarg("cache_ttl"):
+            extra["cache_ttl"] = cache_ttl
+        if system_prompt_override is not None and self._builder_accepts_kwarg(
+            "system_prompt_override"
+        ):
+            extra["system_prompt_override"] = system_prompt_override
+        return self._agent_builder(agent_name, **extra, **kwargs)
 
     async def _open_session(
         self,
@@ -781,6 +798,7 @@ class MelAcpAgent:
         agent_name: str | None = None,
         mcp_servers: list[Any] | None = None,
         existing_trace_path: str = "",
+        system_prompt_override: str | None = None,
     ) -> _AcpSession:
         session_ref: list[_AcpSession] = []
         sandbox = self._make_sandbox(workspace_root)
@@ -826,6 +844,9 @@ class MelAcpAgent:
             client_overrides=self._mcp_client_overrides,
         )
         await mcp_session.connect()
+        effective_cache_ttl = resolve_cache_ttl(
+            "zed", cli_override=self._cache_ttl, workspace_root=workspace_root
+        )
         try:
             agent = self._build_agent(
                 agent_name or self._agent_name,
@@ -837,6 +858,8 @@ class MelAcpAgent:
                 autonomous=False,
                 context_window=self._context_window,
                 mcp_session=mcp_session,
+                cache_ttl=effective_cache_ttl,
+                system_prompt_override=system_prompt_override,
             )
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
@@ -860,6 +883,7 @@ class MelAcpAgent:
             resolved_budget.limits,
             project_limits=resolved_budget.project_limits,
             warnings=resolved_budget.warnings,
+            cache_ttl=agent.cache_ttl,
         )
         runner = HarnessRunner(
             agent,
@@ -899,6 +923,9 @@ class MelAcpAgent:
             sandbox_type=self._sandbox_type,
             workspace_root=str(sess.workspace_root),
             trace_path=str(sess.tracer.path) if sess.tracer is not None else "",
+            system_prompt=sess.runner.agent._instructions,
+            cache_ttl=sess.runner.agent.cache_ttl,
+            last_request_at=sess.runner.last_request_at,
             turns=sess.turns,
             created_at=sess.created_at,
         )
@@ -1034,6 +1061,15 @@ class MelAcpAgent:
                 logger.debug(
                     "Failed to copy terminal provenance for %s: %s", session_id, e
                 )
+        effective_ttl = resolve_cache_ttl(
+            "zed", cli_override=self._cache_ttl, workspace_root=workspace_root
+        )
+        resumed_ts = stored.last_request_at or stored.updated_at
+        resumed_prompt = resolve_resumed_system_prompt(
+            stored.system_prompt,
+            resumed_ts,
+            cache_ttl=effective_ttl,
+        )
         try:
             sess = await self._open_session(
                 session_id,
@@ -1042,6 +1078,7 @@ class MelAcpAgent:
                 agent_name=target_agent,
                 mcp_servers=mcp_servers,
                 existing_trace_path=resume_trace_path,
+                system_prompt_override=resumed_prompt,
             )
         except (ValueError, RuntimeError, acp.RequestError):
             if target_model != self._default_model:
@@ -1052,6 +1089,7 @@ class MelAcpAgent:
                     agent_name=target_agent,
                     mcp_servers=mcp_servers,
                     existing_trace_path=resume_trace_path,
+                    system_prompt_override=resumed_prompt,
                 )
             else:
                 raise
@@ -1073,6 +1111,14 @@ class MelAcpAgent:
             history = deserialize_messages(stored.conversation_json)
             sess.runner.agent.message_history = history
         sess.runner.sync_todos_from_history()
+        sess.runner.seed_resumed_cache(
+            model_spec=stored.model_spec,
+            agent_name=stored.agent_name,
+            system_prompt=stored.system_prompt,
+            cache_ttl=stored.cache_ttl,
+            last_request_at=resumed_ts,
+            had_prior_turns=stored.turns > 0,
+        )
         seed_surface = "tui" if from_terminal else "zed"
         seed_cost, seed_tok, seed_priced, seed_warn = await asyncio.to_thread(
             get_session_usage_totals,
@@ -1387,6 +1433,7 @@ class MelAcpAgent:
                     autonomous=False,
                     context_window=old_agent.context_window,
                     mcp_session=sess.mcp_session,
+                    cache_ttl=old_agent.cache_ttl,
                 )
             except (ValueError, RuntimeError) as e:
                 sandbox.close()
@@ -1610,6 +1657,15 @@ class MelAcpAgent:
                             description=event.message,
                         ),
                     )
+                elif isinstance(event, CacheBreak):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning" if event.reason == "unknown" else "info",
+                            title=f"Cache break ({event.reason})",
+                            description=event.detail,
+                        ),
+                    )
                 elif isinstance(event, AssistantTextDelta):
                     if event.text:
                         streamed = True
@@ -1666,8 +1722,14 @@ class MelAcpAgent:
                             f"session {format_usd(sess.runner.budget_tracker.session_cost_usd_or_none)}"
                         )
                     if event.input_tokens or event.output_tokens:
+                        cache_pct = format_cache_hit_pct(
+                            event.input_tokens,
+                            event.cache_read_tokens,
+                            cache_write_tokens=event.cache_write_tokens,
+                            model_spec=event.model_spec or sess.runner.agent.model_spec,
+                        )
                         usage_parts.append(
-                            f"{event.input_tokens:,} in / {event.output_tokens:,} out"
+                            f"{event.input_tokens:,} in / {event.output_tokens:,} out · cache {cache_pct}"
                         )
                     sess_toks = (
                         event.session_tokens
@@ -2149,6 +2211,7 @@ async def run_acp_stdio(
     max_session_cost: float | None = None,
     max_turn_tokens: int | None = None,
     max_session_tokens: int | None = None,
+    cache_ttl: str | None = None,
 ) -> None:
     """Run MelAcpAgent over stdio with strict stdout isolation (all logs -> stderr)."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -2174,6 +2237,7 @@ async def run_acp_stdio(
         max_session_cost=max_session_cost,
         max_turn_tokens=max_turn_tokens,
         max_session_tokens=max_session_tokens,
+        cache_ttl=cache_ttl,
     )
     try:
         await acp.run_agent(

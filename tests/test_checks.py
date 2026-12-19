@@ -106,8 +106,8 @@ def test_builtin_checks_are_valid_and_overrides_work(tmp_path: Path) -> None:
     """All 15 built-in checks load cleanly; user/project files override by id and disable."""
     loaded = load_checks(include_user=False, include_project=False)
     assert loaded.errors == []
-    assert len(loaded.checks) == 16
-    assert len(loaded.active_checks) == 16
+    assert len(loaded.checks) == 17
+    assert len(loaded.active_checks) == 17
     expected_ids = {
         "repeated_step",
         "doom_loop_stop",
@@ -125,6 +125,7 @@ def test_builtin_checks_are_valid_and_overrides_work(tmp_path: Path) -> None:
         "expensive_turn",
         "ran_agent_made_file",
         "budget_stop",
+        "unknown_cache_break",
     }
     assert {c.id for c in loaded.checks} == expected_ids
     assert all(c.source == "builtin" for c in loaded.checks)
@@ -896,7 +897,7 @@ def test_cli_checks_commands_report_and_doctor(
     )
     assert res_list.exit_code == 0, res_list.output
     listed = json.loads(res_list.output)
-    assert len(listed["checks"]) == 16
+    assert len(listed["checks"]) == 17
 
     res_show = runner.invoke(
         cli_main,
@@ -947,7 +948,7 @@ def test_cli_checks_commands_report_and_doctor(
     monkeypatch.chdir(proj_dir)
     res_doc_ok = runner.invoke(cli_main, ["doctor"])
     assert "Checks" in res_doc_ok.output
-    assert "16 active" in res_doc_ok.output
+    assert "17 active" in res_doc_ok.output
 
     bad_proj = proj_dir / ".maverick" / "checks.toml"
     bad_proj.parent.mkdir(parents=True, exist_ok=True)

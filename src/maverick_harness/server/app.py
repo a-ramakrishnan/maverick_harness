@@ -76,10 +76,16 @@ from maverick_harness.harness.budget import (
     apply_budget_slash_command,
     load_budget_config,
 )
+from maverick_harness.harness.cache import (
+    format_cache_hit_pct,
+    resolve_cache_ttl,
+    resolve_resumed_system_prompt,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     BudgetWarning,
     ContextCompacted,
+    ModelRequestStats,
     ProvenanceRecorded,
     RunError,
     ToolCallFinished,
@@ -439,6 +445,9 @@ class SessionInfo(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_ttl: str = "1h"
+    cache_hit_pct: str = "n/a"
     requests: int = 0
     context_tokens: int = 0
     context_window: int = 0
@@ -489,6 +498,7 @@ class _ManagedSession:
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
     requests: int = 0
     compactions: int = 0
     created_at: str = field(default_factory=_utc_now)
@@ -561,6 +571,14 @@ class _ManagedSession:
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
             cache_read_tokens=self.cache_read_tokens,
+            cache_write_tokens=self.cache_write_tokens,
+            cache_ttl=self.runner.agent.cache_ttl,
+            cache_hit_pct=format_cache_hit_pct(
+                self.input_tokens,
+                self.cache_read_tokens,
+                cache_write_tokens=self.cache_write_tokens,
+                model_spec=self.runner.agent.model_spec,
+            ),
             requests=self.requests,
             context_tokens=self.current_context_tokens(),
             context_window=self.current_context_window(),
@@ -621,6 +639,7 @@ def create_app(
     max_session_cost: float | None = None,
     max_turn_tokens: int | None = None,
     max_session_tokens: int | None = None,
+    cache_ttl: str | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     sessions: dict[str, _ManagedSession] = {}
@@ -648,6 +667,7 @@ def create_app(
         *,
         seed_surface: str | None = None,
         seed_session_id: str | None = None,
+        cache_ttl: str = "5m",
     ) -> BudgetTracker:
         resolved = load_budget_config(
             workspace_root=workspace_root,
@@ -660,6 +680,7 @@ def create_app(
             resolved.limits,
             project_limits=resolved.project_limits,
             warnings=resolved.warnings,
+            cache_ttl=cache_ttl,
         )
         if seed_session_id:
             s_cost, s_tok, s_priced, s_warn = get_session_usage_totals(
@@ -813,12 +834,12 @@ def create_app(
     )
     builder = agent_builder or build_agent_from_spec
 
-    def _builder_accepts_mcp_session() -> bool:
+    def _builder_accepts_kwarg(name: str) -> bool:
         try:
             params = inspect.signature(builder).parameters
         except (TypeError, ValueError):
             return False
-        return "mcp_session" in params or any(
+        return name in params or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
 
@@ -826,11 +847,20 @@ def create_app(
         agent_name: str,
         *,
         mcp_session: McpSession | None = None,
+        cache_ttl: str | None = None,
+        system_prompt_override: str | None = None,
         **kwargs: Any,
     ) -> CodingAgent:
-        if mcp_session is not None and _builder_accepts_mcp_session():
-            return builder(agent_name, mcp_session=mcp_session, **kwargs)
-        return builder(agent_name, **kwargs)
+        extra: dict[str, Any] = {}
+        if mcp_session is not None and _builder_accepts_kwarg("mcp_session"):
+            extra["mcp_session"] = mcp_session
+        if cache_ttl is not None and _builder_accepts_kwarg("cache_ttl"):
+            extra["cache_ttl"] = cache_ttl
+        if system_prompt_override is not None and _builder_accepts_kwarg(
+            "system_prompt_override"
+        ):
+            extra["system_prompt_override"] = system_prompt_override
+        return builder(agent_name, **extra, **kwargs)
 
     def _make_session_tracer(
         *,
@@ -879,6 +909,9 @@ def create_app(
                 compaction_target_tokens=sess.compaction_target_tokens,
                 trace_summaries=bool(sess.trace_summaries),
                 trace_path=str(sess.tracer.path) if sess.tracer is not None else "",
+                system_prompt=sess.runner.agent._instructions,
+                cache_ttl=sess.runner.agent.cache_ttl,
+                last_request_at=sess.runner.last_request_at,
                 turns=sess.turns,
                 input_tokens=sess.input_tokens,
                 output_tokens=sess.output_tokens,
@@ -955,6 +988,12 @@ def create_app(
             input_tokens=stored.input_tokens,
             output_tokens=stored.output_tokens,
             cache_read_tokens=stored.cache_read_tokens,
+            cache_ttl=stored.cache_ttl or "1h",
+            cache_hit_pct=format_cache_hit_pct(
+                stored.input_tokens,
+                stored.cache_read_tokens,
+                model_spec=stored.model_spec,
+            ),
             requests=stored.requests,
             context_tokens=stored.context_tokens,
             context_window=context_window_for_model(
@@ -1098,6 +1137,15 @@ def create_app(
             client_overrides=mcp_client_overrides,
         )
         await mcp_session.connect()
+        effective_cache_ttl = resolve_cache_ttl(
+            "web", cli_override=cache_ttl, workspace_root=session_root
+        )
+        resumed_ts = stored.last_request_at or stored.updated_at
+        resumed_prompt = resolve_resumed_system_prompt(
+            stored.system_prompt,
+            resumed_ts,
+            cache_ttl=effective_cache_ttl,
+        )
         try:
             agent = _build_session_agent(
                 stored.agent_name,
@@ -1109,6 +1157,8 @@ def create_app(
                 workspace_root=session_root,
                 autonomous=False,
                 mcp_session=mcp_session,
+                cache_ttl=effective_cache_ttl,
+                system_prompt_override=resumed_prompt,
             )
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
@@ -1173,6 +1223,7 @@ def create_app(
                     session_root,
                     seed_surface="web",
                     seed_session_id=stored.session_id,
+                    cache_ttl=agent.cache_ttl,
                 ),
             ),
             mcp_session=mcp_session,
@@ -1181,6 +1232,14 @@ def create_app(
                 session_id=stored.session_id,
                 existing_trace_path=stored.trace_path,
             ),
+        )
+        sess.runner.seed_resumed_cache(
+            model_spec=stored.model_spec,
+            agent_name=stored.agent_name,
+            system_prompt=stored.system_prompt,
+            cache_ttl=stored.cache_ttl,
+            last_request_at=resumed_ts,
+            had_prior_turns=stored.turns > 0,
         )
         session_ref.append(sess)
         sessions[stored.session_id] = sess
@@ -1417,6 +1476,9 @@ def create_app(
             client_overrides=mcp_client_overrides,
         )
         await mcp_session.connect()
+        effective_cache_ttl = resolve_cache_ttl(
+            "web", cli_override=cache_ttl, workspace_root=session_root
+        )
         try:
             agent = _build_session_agent(
                 req.agent_name,
@@ -1428,6 +1490,7 @@ def create_app(
                 workspace_root=session_root,
                 autonomous=False,
                 mcp_session=mcp_session,
+                cache_ttl=effective_cache_ttl,
             )
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
@@ -1487,7 +1550,9 @@ def create_app(
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
                 session_id=session_id,
-                budget_tracker=_make_budget_tracker(session_root),
+                budget_tracker=_make_budget_tracker(
+                    session_root, cache_ttl=agent.cache_ttl
+                ),
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1631,6 +1696,15 @@ def create_app(
             if req is not None and req.model_spec
             else (stored.model_spec or default_model)
         )
+        effective_cache_ttl = resolve_cache_ttl(
+            "web", cli_override=cache_ttl, workspace_root=session_root
+        )
+        resumed_ts = stored.last_request_at or stored.updated_at
+        resumed_prompt = resolve_resumed_system_prompt(
+            stored.system_prompt,
+            resumed_ts,
+            cache_ttl=effective_cache_ttl,
+        )
         try:
             agent = _build_session_agent(
                 agent_name,
@@ -1642,6 +1716,8 @@ def create_app(
                 workspace_root=session_root,
                 autonomous=False,
                 mcp_session=mcp_session,
+                cache_ttl=effective_cache_ttl,
+                system_prompt_override=resumed_prompt,
             )
         except (ValueError, RuntimeError) as first_err:
             if target_model != default_model:
@@ -1656,6 +1732,8 @@ def create_app(
                         workspace_root=session_root,
                         autonomous=False,
                         mcp_session=mcp_session,
+                        cache_ttl=effective_cache_ttl,
+                        system_prompt_override=resumed_prompt,
                     )
                 except (ValueError, RuntimeError) as second_err:
                     await mcp_session.aclose()
@@ -1723,6 +1801,7 @@ def create_app(
                     session_root,
                     seed_surface="tui",
                     seed_session_id=terminal_session_id,
+                    cache_ttl=agent.cache_ttl,
                 ),
             ),
             mcp_session=mcp_session,
@@ -1737,6 +1816,14 @@ def create_app(
             requests=stored.requests,
             compactions=stored.compactions,
             events=ui_events,
+        )
+        sess.runner.seed_resumed_cache(
+            model_spec=stored.model_spec,
+            agent_name=stored.agent_name,
+            system_prompt=stored.system_prompt,
+            cache_ttl=stored.cache_ttl,
+            last_request_at=resumed_ts,
+            had_prior_turns=stored.turns > 0,
         )
         session_ref.append(sess)
         sessions[new_session_id] = sess
@@ -1908,6 +1995,7 @@ def create_app(
                     workspace_root=sess.workspace_root,
                     autonomous=False,
                     mcp_session=sess.mcp_session,
+                    cache_ttl=old_agent.cache_ttl,
                 )
             except (ValueError, RuntimeError) as e:
                 new_sandbox.close()
@@ -2949,7 +3037,7 @@ def create_app(
                 async for event in sess.runner.run_turn(prompt_text):
                     if sess.tracer is not None:
                         sess.tracer.log_event(event)
-                    if isinstance(event, ProvenanceRecorded):
+                    if isinstance(event, (ProvenanceRecorded, ModelRequestStats)):
                         continue
                     if isinstance(event, ContextCompacted):
                         sess.compactions += 1
@@ -2960,12 +3048,14 @@ def create_app(
                         sess.input_tokens += event.input_tokens
                         sess.output_tokens += event.output_tokens
                         sess.cache_read_tokens += event.cache_read_tokens
+                        sess.cache_write_tokens += event.cache_write_tokens
                         sess.requests += event.requests
                     elif isinstance(event, RunError):
                         turn_had_error = True
                         sess.input_tokens += event.input_tokens
                         sess.output_tokens += event.output_tokens
                         sess.cache_read_tokens += event.cache_read_tokens
+                        sess.cache_write_tokens += event.cache_write_tokens
                         sess.requests += event.requests
                     record = {
                         "ts": _utc_now(),
@@ -3201,6 +3291,7 @@ def create_app(
             trials=req.trials,
             verify_command=req.verify,
             max_suite_cost_usd=req.max_suite_cost_usd,
+            cache_ttl=cache_ttl,
         )
         report = await runner.run(cases)
         return report.model_dump()

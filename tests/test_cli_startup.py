@@ -747,7 +747,9 @@ def test_anthropic_provider_factory_startup_doctor_and_server_settings(
     assert isinstance(model, AnthropicModel)
     assert model.client.max_retries == 8
     assert model.settings is not None
-    assert model.settings.get("anthropic_cache") is True
+    assert model.settings.get("anthropic_cache") == "5m"
+    assert model.settings.get("anthropic_cache_instructions") == "5m"
+    assert model.settings.get("anthropic_cache_tool_definitions") == "5m"
 
     # Verify prompt caching actually emits cache_control over HTTP
     import asyncio

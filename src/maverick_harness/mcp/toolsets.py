@@ -20,7 +20,7 @@ from fastmcp.client.transports import (
 from pydantic_ai import RunContext
 from pydantic_ai.mcp import CallToolFunc, MCPToolset
 from pydantic_ai.messages import BinaryContent
-from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 
 from maverick_harness.mcp.config import McpServerEntry
@@ -46,9 +46,14 @@ class ToolCollision:
 
 @dataclass
 class SchemaAwareToolset(WrapperToolset[Any]):
-    """WrapperToolset carrying pre-extracted JSON schemas for synchronous overhead measurement."""
+    """WrapperToolset carrying pre-extracted JSON schemas in deterministic sorted order."""
 
     tool_schemas: list[dict[str, Any]] = field(default_factory=list)
+    server_name: str = ""
+
+    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
+        tools = await self.wrapped.get_tools(ctx)
+        return dict(sorted(tools.items(), key=lambda kv: kv[0]))
 
 
 def extract_toolset_schemas(
@@ -331,4 +336,9 @@ def wrap_mcp_toolset(
         lambda _ctx, tool_def: tool_def.name in allowed_frozen
     )
     prefixed = filtered.prefixed(server_name)
-    return SchemaAwareToolset(wrapped=prefixed, tool_schemas=list(tool_schemas))
+    sorted_schemas = sorted(tool_schemas, key=lambda s: str(s.get("name", "")))
+    return SchemaAwareToolset(
+        wrapped=prefixed,
+        tool_schemas=sorted_schemas,
+        server_name=server_name,
+    )

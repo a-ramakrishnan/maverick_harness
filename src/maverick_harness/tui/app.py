@@ -35,10 +35,16 @@ from maverick_harness.harness.budget import (
     format_tokens,
     format_usd,
 )
+from maverick_harness.harness.cache import (
+    format_cache_hit_pct,
+    resolve_resumed_system_prompt,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     BudgetWarning,
+    CacheBreak,
     ContextCompacted,
+    ModelRequestStats,
     PermissionDecision,
     RepeatedCall,
     RulePinned,
@@ -336,12 +342,23 @@ async def run_tui(
     total_cache = (
         initial_session.cache_read_tokens if initial_session is not None else 0
     )
+    total_cache_write = 0
     total_requests = initial_session.requests if initial_session is not None else 0
     total_compactions = (
         initial_session.compactions if initial_session is not None else 0
     )
     total_cost_usd: float | None = runner.budget_tracker.session_cost_usd_or_none
     if initial_session is not None:
+        if runner.cache_tracker.last_request_ts is None:
+            resumed_ts = initial_session.last_request_at or initial_session.updated_at
+            runner.seed_resumed_cache(
+                model_spec=initial_session.model_spec,
+                agent_name=initial_session.agent_name,
+                system_prompt=initial_session.system_prompt,
+                cache_ttl=initial_session.cache_ttl,
+                last_request_at=resumed_ts,
+                had_prior_turns=initial_session.turns > 0,
+            )
         seed_cost, seed_tok, seed_priced, seed_warn = get_session_usage_totals(
             "tui",
             active_session_id,
@@ -377,6 +394,7 @@ async def run_tui(
             requests=total_requests,
             compactions=total_compactions,
             max_steps=max_steps_override,
+            last_request_at=runner.last_request_at,
         )
         active_title = record.title
         manager.save_session(record)
@@ -390,9 +408,16 @@ async def run_tui(
         if sess_cost is None:
             sess_cost = total_cost_usd
         cost_part = f" • ~{format_usd(sess_cost)}" if sess_cost is not None else ""
+        cache_pct = format_cache_hit_pct(
+            total_in,
+            total_cache,
+            cache_write_tokens=total_cache_write,
+            model_spec=runner.agent.model_spec,
+        )
         console.print(
             f"[dim]Session totals: {total_requests} step(s) • "
-            f"{total_in:,} in ({total_cache:,} cached) / {total_out:,} out{cost_part}[/dim]"
+            f"{total_in:,} in ({total_cache:,} cached, cache: {cache_pct}) / "
+            f"{total_out:,} out{cost_part}[/dim]"
         )
 
     def _short_time(iso_ts: str) -> str:
@@ -434,7 +459,8 @@ async def run_tui(
             f"[dim]Model:[/dim] {runner.agent.model_spec}   "
             f"[dim]Mode:[/dim] {mode_label}\n"
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
-            f"[dim]Permissions:[/dim] {approval_label}\n"
+            f"[dim]Permissions:[/dim] {approval_label}   "
+            f"[dim]Cache TTL:[/dim] {runner.agent.cache_ttl}\n"
             f"[dim]Workspace:[/dim] {runner.agent.workspace_root}{trace_line}{budget_lines}\n"
             f"[dim]Commands:[/dim] /help, /status, /budget, /sessions, /resume, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
             f"[dim]Pin:[/dim] !PIN -> <rule>",
@@ -531,6 +557,12 @@ async def run_tui(
                     f"\n[dim]Verify:[/dim] "
                     f"{rich_escape(format_verify_status_line(runner.agent.workspace_root, explicit_command=runner.verify_command, enabled=runner.verify_enabled, store_path=runner.verify_approvals_path))}"
                 )
+                status_cache_pct = format_cache_hit_pct(
+                    total_in,
+                    total_cache,
+                    cache_write_tokens=total_cache_write,
+                    model_spec=runner.agent.model_spec,
+                )
                 console.print(
                     Panel.fit(
                         f"[dim]Session:[/dim] {active_session_id}   "
@@ -539,10 +571,11 @@ async def run_tui(
                         f"[dim]Context:[/dim] ~{est:,} / {trigger:,} trigger tokens "
                         f"({pct:.1f}% of trigger · window {window:,})   "
                         f"[dim]Compactions:[/dim] {total_compactions}\n"
-                        f"[dim]Tokens:[/dim] {total_in:,} in ({total_cache:,} cached) / "
+                        f"[dim]Tokens:[/dim] {total_in:,} in ({total_cache:,} cached, cache: {status_cache_pct}) / "
                         f"{total_out:,} out ({total_requests} steps){cost_text}\n"
                         f"[dim]Messages:[/dim] {len(runner.agent.message_history)}   "
                         f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
+                        f"[dim]Cache TTL:[/dim] {runner.agent.cache_ttl}   "
                         f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
                         f"[dim]Trace:[/dim] {trace_text}\n"
                         f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
@@ -660,10 +693,21 @@ async def run_tui(
                 runner.agent.policy.mode = restored_mode
                 runner.agent.policy.allowed_tools.clear()
 
-                if (
-                    target.agent_name != runner.agent.agent_name
-                    and target.agent_name in BUILTIN_AGENTS
-                ):
+                resumed_prompt = resolve_resumed_system_prompt(
+                    target.system_prompt,
+                    target.last_request_at or target.updated_at,
+                    cache_ttl=runner.agent.cache_ttl,
+                )
+                target_agent_name = (
+                    target.agent_name
+                    if target.agent_name in BUILTIN_AGENTS
+                    else runner.agent.agent_name
+                )
+                needs_agent_rebuild = target_agent_name != runner.agent.agent_name or (
+                    resumed_prompt is not None
+                    and resumed_prompt != runner.agent._instructions
+                )
+                if needs_agent_rebuild:
                     approver = (
                         None
                         if runner.agent.policy.auto_approve
@@ -673,7 +717,7 @@ async def run_tui(
                         mcp_session.set_policy(runner.agent.policy)
                         mcp_session.set_approver(approver)
                     runner.agent = build_agent_from_spec(
-                        target.agent_name,
+                        target_agent_name,
                         model_spec=runner.agent.model_spec,
                         read_only_override=read_only,
                         max_steps_override=max_steps_override,
@@ -689,6 +733,8 @@ async def run_tui(
                         trace_summaries=runner.agent.trace_summaries,
                         mcp_session=mcp_session,
                         output_store=runner.agent.output_store,
+                        cache_ttl=runner.agent.cache_ttl,
+                        system_prompt_override=resumed_prompt,
                     )
 
                 if runner.agent.output_store.is_disk_backed:
@@ -703,6 +749,17 @@ async def run_tui(
                     )
                 stripped = restore_history_onto_agent(runner.agent, target)
                 runner.sync_todos_from_history()
+                resumed_ts = target.last_request_at or target.updated_at
+                runner.cache_tracker.reset()
+                runner.seed_resumed_cache(
+                    model_spec=target.model_spec,
+                    agent_name=target.agent_name,
+                    system_prompt=target.system_prompt,
+                    cache_ttl=target.cache_ttl,
+                    last_request_at=resumed_ts,
+                    had_prior_turns=target.turns > 0,
+                )
+                total_cache_write = 0
                 active_session_id = target.session_id
                 runner.session_id = active_session_id
                 if runner.agent.policy.provenance_tracker is not None:
@@ -826,9 +883,9 @@ async def run_tui(
                 active_title = ""
                 already_persisted = False
                 total_turns = 0
-                total_in = total_out = total_cache = total_requests = (
-                    total_compactions
-                ) = 0
+                total_in = total_out = total_cache = total_cache_write = (
+                    total_requests
+                ) = total_compactions = 0
                 total_cost_usd = None
                 runner.budget_tracker.reset_session()
                 if saved_old:
@@ -929,6 +986,7 @@ async def run_tui(
                     trace_summaries=runner.agent.trace_summaries,
                     mcp_session=mcp_session,
                     output_store=runner.agent.output_store,
+                    cache_ttl=runner.agent.cache_ttl,
                 )
                 if runner.agent.policy.provenance_tracker is not None:
                     runner.agent.policy.provenance_tracker.set_on_record(
@@ -1088,7 +1146,9 @@ async def run_tui(
                 async for event in runner.run_turn(user_input):
                     if tracer:
                         tracer.log_event(event)
-                    if isinstance(event, (TurnStarted, PermissionDecision)):
+                    if isinstance(
+                        event, (TurnStarted, PermissionDecision, ModelRequestStats)
+                    ):
                         continue
                     status_active[0] = False
                     status.stop()
@@ -1122,11 +1182,20 @@ async def run_tui(
                         )
                         status_active[0] = True
                         status.start()
+                    elif isinstance(event, CacheBreak):
+                        cb_style = "bold yellow" if event.reason == "unknown" else "dim"
+                        console.print(
+                            f"  [{cb_style}]⚡ Cache break ({event.reason}): "
+                            f"{rich_escape(event.detail)}[/{cb_style}]"
+                        )
+                        status_active[0] = True
+                        status.start()
                     elif isinstance(event, AssistantReply):
                         total_turns += 1
                         total_in += event.input_tokens
                         total_out += event.output_tokens
                         total_cache += event.cache_read_tokens
+                        total_cache_write += event.cache_write_tokens
                         total_requests += event.requests
                         elapsed_ms = (
                             event.duration_ms
@@ -1142,6 +1211,8 @@ async def run_tui(
                                 event.input_tokens,
                                 event.output_tokens,
                                 event.cache_read_tokens,
+                                cache_write_tokens=event.cache_write_tokens,
+                                cache_write_1h_tokens=event.cache_write_1h_tokens,
                             )
                         )
                         sess_cost = event.session_cost_usd
@@ -1178,10 +1249,16 @@ async def run_tui(
                                 else ""
                             )
                         )
+                        cache_pct = format_cache_hit_pct(
+                            event.input_tokens,
+                            event.cache_read_tokens,
+                            cache_write_tokens=event.cache_write_tokens,
+                            model_spec=active_model,
+                        )
                         subtitle = (
                             f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
                             f"steps: {event.requests} • "
-                            f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
+                            f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {cache_pct}) / "
                             f"{event.output_tokens:,} out{cost_str}[/dim]{verify_note}"
                         )
                         console.print(
@@ -1308,10 +1385,16 @@ async def run_tui(
                             )
                             err_cost = f" • ~{format_usd(event.cost_usd)}{sess_p}"
                         if event.input_tokens or event.output_tokens or err_cost:
+                            err_cache_pct = format_cache_hit_pct(
+                                event.input_tokens,
+                                event.cache_read_tokens,
+                                cache_write_tokens=event.cache_write_tokens,
+                                model_spec=runner.agent.model_spec,
+                            )
                             console.print(
                                 f"[bold red]Error:[/bold red] {event.message}\n"
                                 f"  [dim]{format_duration(elapsed_ms)} • "
-                                f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached) / "
+                                f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {err_cache_pct}) / "
                                 f"{event.output_tokens:,} out{err_cost}[/dim]"
                             )
                         else:

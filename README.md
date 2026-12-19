@@ -653,6 +653,27 @@ Mel automatically flags problems from recorded traces using declarative TOML che
 
 ---
 
+## Prompt Caching & Cache-Friendly Context (M18)
+
+Mel keeps the prefix of every request identical across turns so cloud providers (such as Anthropic Claude) serve 90%+ of repeated input tokens from prompt cache:
+
+- **Surface-aware cache lifetimes (`--cache-ttl`):** Interactive sessions (**TUI**, **Web UI**, **Zed**) default to a **1-hour** (`1h`) cache TTL, while batch runs (**headless `--prompt`**, **evals**, **swarm**) default to **5 minutes** (`5m`). Override via `--cache-ttl 5m|1h|off` (on `mel` or `mel acp`) or in `~/.maverick/config.toml` / `<repo>/.maverick/config.toml`:
+  ```toml
+  # ~/.maverick/config.toml (or <repo>/.maverick/config.toml)
+  cache_ttl = "1h"   # 5m | 1h | off
+  ```
+- **3-point breakpoints & deterministic prefix:** Anthropic requests set cache breakpoints on the **system prompt**, **tool definitions**, and **conversation tail** (`anthropic_cache_instructions`, `anthropic_cache_tool_definitions`, `anthropic_cache`). Built-in tool definitions are frozen per agent and MCP tools are sorted deterministically by server name then tool name, with a per-request SHA-256 fingerprint (`prefix_hash`, `prompt_hash`, `tools_hash`) logged to traces.
+- **Cache-write pricing:** `agent/prices.toml` (and `~/.maverick/prices.toml` overrides) includes 5-minute (`1.25×`) and 1-hour (`2.0×`) cache-write rates—including tiered models such as Claude Haiku 5.5 above 100K tokens (`$0.625` / `$1.00` per 1M). Every cost calculation (usage lines, M10 before/after budget checks, telemetry cost, and M13 `expensive_turn`) accounts for cache writes.
+- **Cache-preserving compaction:** With an explicit context limit, compaction shrinks to **45%** of the limit and runs **at most once per turn** unless context crosses the hard limit. Because system instructions and tool schemas never change during compaction, they stay cached on the very next request.
+- **Resume without cold-starting the cache:** Resuming a saved session (TUI `--continue`/`--resume`/`/resume`, Web UI hydration / Open in Web UI, or Zed `load_session`) reuses the saved system prompt verbatim when the elapsed time since the last request is within the active TTL, and rebuilds it once expired.
+- **Visibility, telemetry & checks:**
+  - Every usage line (TUI, headless `[usage]`, Web UI header/timeline, Zed `Usage` notice) shows the cache hit rate (`cache: 94%`, or `cache: n/a` for providers that don't report caching).
+  - Unexpected drops emit a `CacheBreak` event classified by reason (`compaction`, `model_switch`, `agent_switch`, `prompt_changed`, `tools_changed`, `cache_expired`, or `unknown`).
+  - Run `mel telemetry cache` (or open **Telemetry → Cache** in the Web UI) to inspect hit rates, 5m/1h cache writes, and break reasons across models.
+  - The built-in M13 check `unknown_cache_break` (`warn`) flags any cache break with no known cause.
+
+---
+
 ## Troubleshooting
 
 Run `maverick-harness doctor` first. Common fixes:

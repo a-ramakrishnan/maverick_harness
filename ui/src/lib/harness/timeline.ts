@@ -66,6 +66,7 @@ export type TimelineItem =
       input_tokens: number;
       output_tokens: number;
       cache_read_tokens?: number;
+      cache_write_tokens?: number;
       duration_ms?: number;
       verify_status?: string;
     }
@@ -75,9 +76,11 @@ export type TimelineItem =
       ts: string;
       failure: FailureKind;
       message: string;
+      model_spec?: string | null;
       input_tokens?: number;
       output_tokens?: number;
       cache_read_tokens?: number;
+      cache_write_tokens?: number;
       duration_ms?: number;
     }
   | {
@@ -144,6 +147,15 @@ export type TimelineItem =
       scope: string;
       dimension: string;
       percent: number;
+    }
+  | {
+      kind: "cache_break";
+      id: string;
+      ts: string;
+      reason: string;
+      detail: string;
+      prev_cache_read_tokens: number;
+      cache_read_tokens: number;
     }
   | {
       kind: "mel_note";
@@ -274,11 +286,14 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           id,
           ts: ev.ts,
           text: ev.text,
-          model_spec: model,
+          model_spec: ev.model_spec ?? model,
           steps: ev.requests,
           input_tokens: ev.input_tokens,
           output_tokens: ev.output_tokens,
           ...(ev.cache_read_tokens > 0 ? { cache_read_tokens: ev.cache_read_tokens } : {}),
+          ...(ev.cache_write_tokens && ev.cache_write_tokens > 0
+            ? { cache_write_tokens: ev.cache_write_tokens }
+            : {}),
           ...(duration_ms !== undefined ? { duration_ms } : {}),
           ...(ev.verify_status ? { verify_status: ev.verify_status } : {}),
         });
@@ -294,9 +309,13 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           ts: ev.ts,
           failure: classifyFailure(ev.message, ev.kind),
           message: ev.message,
+          model_spec: model,
           ...(ev.input_tokens > 0 ? { input_tokens: ev.input_tokens } : {}),
           ...(ev.output_tokens > 0 ? { output_tokens: ev.output_tokens } : {}),
           ...(ev.cache_read_tokens > 0 ? { cache_read_tokens: ev.cache_read_tokens } : {}),
+          ...(ev.cache_write_tokens && ev.cache_write_tokens > 0
+            ? { cache_write_tokens: ev.cache_write_tokens }
+            : {}),
           ...(duration_ms !== undefined ? { duration_ms } : {}),
           ...(ev.verify_status ? { verify_status: ev.verify_status } : {}),
         });
@@ -410,6 +429,19 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           dimension: ev.dimension,
           percent: ev.percent,
         });
+        break;
+      case "CacheBreak":
+        items.push({
+          kind: "cache_break",
+          id,
+          ts: ev.ts,
+          reason: ev.reason,
+          detail: ev.detail,
+          prev_cache_read_tokens: ev.prev_cache_read_tokens,
+          cache_read_tokens: ev.cache_read_tokens,
+        });
+        break;
+      case "ModelRequestStats":
         break;
       case "MelNote":
         items.push({

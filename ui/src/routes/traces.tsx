@@ -99,6 +99,8 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   QueueUpdated: "neutral",
   ChecksNote: "warning",
   BudgetWarning: "warning",
+  ModelRequestStats: "neutral",
+  CacheBreak: "warning",
   MelNote: "neutral",
   RunError: "danger",
 };
@@ -154,6 +156,10 @@ function summarize(ev: HarnessEvent): string {
       return ev.note;
     case "BudgetWarning":
       return ev.message;
+    case "ModelRequestStats":
+      return `req #${ev.request_index} (${ev.model_spec}, ttl=${ev.cache_ttl}) in=${formatTokens(ev.input_tokens)} cached=${formatTokens(ev.cache_read_tokens)} write=${formatTokens(ev.cache_write_tokens)} prefix=${ev.prefix_hash}`;
+    case "CacheBreak":
+      return `[${ev.reason}] ${ev.detail}`;
     case "MelNote":
       return ev.message;
     case "RunError":

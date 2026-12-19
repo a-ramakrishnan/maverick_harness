@@ -22,7 +22,7 @@ from maverick_harness.context.compaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
     "tui",
@@ -110,6 +110,9 @@ CREATE TABLE IF NOT EXISTS turns (
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_ttl TEXT NOT NULL DEFAULT '',
     requests INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL,
@@ -167,6 +170,9 @@ CREATE TABLE IF NOT EXISTS errors (
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_ttl TEXT NOT NULL DEFAULT '',
     requests INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER NOT NULL DEFAULT 0
 );
@@ -250,6 +256,46 @@ CREATE TABLE IF NOT EXISTS budget_events (
     model_spec TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS model_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    request_index INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT '',
+    model_spec TEXT NOT NULL DEFAULT '',
+    agent_name TEXT NOT NULL DEFAULT '',
+    prefix_hash TEXT NOT NULL DEFAULT '',
+    prompt_hash TEXT NOT NULL DEFAULT '',
+    tools_hash TEXT NOT NULL DEFAULT '',
+    cache_ttl TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL
+);
+
+CREATE TABLE IF NOT EXISTS cache_breaks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    request_index INTEGER NOT NULL DEFAULT 0,
+    ts TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT 'unknown',
+    model_spec TEXT NOT NULL DEFAULT '',
+    agent_name TEXT NOT NULL DEFAULT '',
+    cache_ttl TEXT NOT NULL DEFAULT '',
+    prev_prefix_hash TEXT NOT NULL DEFAULT '',
+    prefix_hash TEXT NOT NULL DEFAULT '',
+    prev_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    elapsed_seconds REAL,
+    detail TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
 CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at);
 CREATE INDEX IF NOT EXISTS idx_traces_workspace ON traces(workspace);
@@ -277,9 +323,14 @@ CREATE INDEX IF NOT EXISTS idx_issues_severity ON issues(severity);
 CREATE INDEX IF NOT EXISTS idx_issues_trace_turn ON issues(trace_id, turn_index);
 CREATE INDEX IF NOT EXISTS idx_budget_events_trace ON budget_events(trace_id);
 CREATE INDEX IF NOT EXISTS idx_budget_events_kind ON budget_events(kind);
+CREATE INDEX IF NOT EXISTS idx_model_requests_trace ON model_requests(trace_id);
+CREATE INDEX IF NOT EXISTS idx_cache_breaks_trace ON cache_breaks(trace_id);
+CREATE INDEX IF NOT EXISTS idx_cache_breaks_reason ON cache_breaks(reason);
 """
 
 _ALL_TABLES: tuple[str, ...] = (
+    "cache_breaks",
+    "model_requests",
     "budget_events",
     "issues",
     "shell_commands",
@@ -1053,12 +1104,13 @@ def _index_single_file_conn(
 
                     current_turn_index += 1
                     prompt_text = redact_secrets(str(ev.get("prompt") or ""))
+                    turn_cache_ttl = str(ev.get("cache_ttl") or "")
                     conn.execute(
                         """
                         INSERT INTO turns (
                             trace_id, turn_index, ts_start, surface, session_id,
-                            agent_name, model_spec, prompt, status
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'in_progress')
+                            agent_name, model_spec, prompt, cache_ttl, status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'in_progress')
                         """,
                         (
                             trace_id,
@@ -1069,6 +1121,7 @@ def _index_single_file_conn(
                             ev_agent or agent_name,
                             ev_model or model_spec,
                             prompt_text,
+                            turn_cache_ttl,
                         ),
                     )
 
@@ -1380,6 +1433,101 @@ def _index_single_file_conn(
                         ),
                     )
 
+                elif et == "ModelRequestStats":
+                    t_idx = _ensure_turn(ts_val)
+                    req_model = str(ev.get("model_spec") or model_spec or "")
+                    r_in = int(ev.get("input_tokens") or 0)
+                    r_out = int(ev.get("output_tokens") or 0)
+                    r_cr = int(ev.get("cache_read_tokens") or 0)
+                    r_cw = int(ev.get("cache_write_tokens") or 0)
+                    r_cw1h = int(ev.get("cache_write_1h_tokens") or 0)
+                    r_cost_raw = ev.get("cost_usd")
+                    if isinstance(r_cost_raw, (int, float)) and not isinstance(
+                        r_cost_raw, bool
+                    ):
+                        r_cost: float | None = float(r_cost_raw)
+                    else:
+                        r_cost = (
+                            estimate_cost_usd(
+                                req_model,
+                                r_in,
+                                r_out,
+                                r_cr,
+                                cache_write_tokens=r_cw,
+                                cache_write_1h_tokens=r_cw1h,
+                                prompt_tokens=r_in,
+                            )
+                            if req_model
+                            else None
+                        )
+                    conn.execute(
+                        """
+                        INSERT INTO model_requests (
+                            trace_id, turn_index, request_index, ts, model_spec,
+                            agent_name, prefix_hash, prompt_hash, tools_hash,
+                            cache_ttl, input_tokens, output_tokens,
+                            cache_read_tokens, cache_write_tokens,
+                            cache_write_1h_tokens, cost_usd
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            int(ev.get("request_index") or 0),
+                            ts_val,
+                            req_model,
+                            str(ev.get("agent_name") or agent_name or ""),
+                            str(ev.get("prefix_hash") or ""),
+                            str(ev.get("prompt_hash") or ""),
+                            str(ev.get("tools_hash") or ""),
+                            str(ev.get("cache_ttl") or ""),
+                            r_in,
+                            r_out,
+                            r_cr,
+                            r_cw,
+                            r_cw1h,
+                            r_cost,
+                        ),
+                    )
+
+                elif et == "CacheBreak":
+                    t_idx = _ensure_turn(ts_val)
+                    el_raw = ev.get("elapsed_seconds")
+                    el_val = (
+                        float(el_raw)
+                        if isinstance(el_raw, (int, float))
+                        and not isinstance(el_raw, bool)
+                        else None
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO cache_breaks (
+                            trace_id, turn_index, request_index, ts, reason,
+                            model_spec, agent_name, cache_ttl, prev_prefix_hash,
+                            prefix_hash, prev_cache_read_tokens, cache_read_tokens,
+                            cache_write_tokens, input_tokens, elapsed_seconds, detail
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            trace_id,
+                            t_idx,
+                            int(ev.get("request_index") or 0),
+                            ts_val,
+                            str(ev.get("reason") or "unknown"),
+                            str(ev.get("model_spec") or model_spec or ""),
+                            str(ev.get("agent_name") or agent_name or ""),
+                            str(ev.get("cache_ttl") or ""),
+                            str(ev.get("prev_prefix_hash") or ""),
+                            str(ev.get("prefix_hash") or ""),
+                            int(ev.get("prev_cache_read_tokens") or 0),
+                            int(ev.get("cache_read_tokens") or 0),
+                            int(ev.get("cache_write_tokens") or 0),
+                            int(ev.get("input_tokens") or 0),
+                            el_val,
+                            redact_secrets(str(ev.get("detail") or "")),
+                        ),
+                    )
+
                 elif et == "AssistantReply":
                     t_idx = _ensure_turn(ts_val)
                     ev_model = str(ev.get("model_spec") or "").strip()
@@ -1389,6 +1537,9 @@ def _index_single_file_conn(
                     in_t = int(ev.get("input_tokens") or 0)
                     out_t = int(ev.get("output_tokens") or 0)
                     cache_t = int(ev.get("cache_read_tokens") or 0)
+                    cw_t = int(ev.get("cache_write_tokens") or 0)
+                    cw_1h_t = int(ev.get("cache_write_1h_tokens") or 0)
+                    ev_ttl = str(ev.get("cache_ttl") or "")
                     reqs = int(ev.get("requests") or 0)
                     dur_ms = int(ev.get("duration_ms") or 0)
                     v_status = str(ev.get("verify_status") or "")
@@ -1399,7 +1550,14 @@ def _index_single_file_conn(
                         cost: float | None = float(ev_cost)
                     else:
                         cost = (
-                            estimate_cost_usd(active_model, in_t, out_t, cache_t)
+                            estimate_cost_usd(
+                                active_model,
+                                in_t,
+                                out_t,
+                                cache_t,
+                                cache_write_tokens=cw_t,
+                                cache_write_1h_tokens=cw_1h_t,
+                            )
                             if active_model
                             else None
                         )
@@ -1408,8 +1566,10 @@ def _index_single_file_conn(
                         UPDATE turns
                         SET ts_end = ?, model_spec = ?, status = 'ok',
                             verify_status = ?, input_tokens = ?, output_tokens = ?,
-                            cache_read_tokens = ?, requests = ?, duration_ms = ?,
-                            cost_usd = ?
+                            cache_read_tokens = ?, cache_write_tokens = ?,
+                            cache_write_1h_tokens = ?,
+                            cache_ttl = CASE WHEN ? != '' THEN ? ELSE cache_ttl END,
+                            requests = ?, duration_ms = ?, cost_usd = ?
                         WHERE trace_id = ? AND turn_index = ?
                         """,
                         (
@@ -1419,6 +1579,10 @@ def _index_single_file_conn(
                             in_t,
                             out_t,
                             cache_t,
+                            cw_t,
+                            cw_1h_t,
+                            ev_ttl,
+                            ev_ttl,
                             reqs,
                             dur_ms,
                             cost,
@@ -1435,6 +1599,9 @@ def _index_single_file_conn(
                     in_t = int(ev.get("input_tokens") or 0)
                     out_t = int(ev.get("output_tokens") or 0)
                     cache_t = int(ev.get("cache_read_tokens") or 0)
+                    cw_t = int(ev.get("cache_write_tokens") or 0)
+                    cw_1h_t = int(ev.get("cache_write_1h_tokens") or 0)
+                    ev_ttl = str(ev.get("cache_ttl") or "")
                     reqs = int(ev.get("requests") or 0)
                     dur_ms = int(ev.get("duration_ms") or 0)
                     conn.execute(
@@ -1465,7 +1632,14 @@ def _index_single_file_conn(
                         cost = float(ev_cost)
                     else:
                         cost = (
-                            estimate_cost_usd(model_spec, in_t, out_t, cache_t)
+                            estimate_cost_usd(
+                                model_spec,
+                                in_t,
+                                out_t,
+                                cache_t,
+                                cache_write_tokens=cw_t,
+                                cache_write_1h_tokens=cw_1h_t,
+                            )
                             if model_spec and (in_t or out_t)
                             else None
                         )
@@ -1493,6 +1667,9 @@ def _index_single_file_conn(
                             input_tokens = CASE WHEN ? > 0 THEN ? ELSE input_tokens END,
                             output_tokens = CASE WHEN ? > 0 THEN ? ELSE output_tokens END,
                             cache_read_tokens = CASE WHEN ? > 0 THEN ? ELSE cache_read_tokens END,
+                            cache_write_tokens = CASE WHEN ? > 0 THEN ? ELSE cache_write_tokens END,
+                            cache_write_1h_tokens = CASE WHEN ? > 0 THEN ? ELSE cache_write_1h_tokens END,
+                            cache_ttl = CASE WHEN ? != '' THEN ? ELSE cache_ttl END,
                             requests = CASE WHEN ? > 0 THEN ? ELSE requests END,
                             duration_ms = CASE WHEN ? > 0 THEN ? ELSE duration_ms END,
                             cost_usd = COALESCE(?, cost_usd)
@@ -1506,6 +1683,12 @@ def _index_single_file_conn(
                             out_t,
                             cache_t,
                             cache_t,
+                            cw_t,
+                            cw_t,
+                            cw_1h_t,
+                            cw_1h_t,
+                            ev_ttl,
+                            ev_ttl,
                             reqs,
                             reqs,
                             dur_ms,

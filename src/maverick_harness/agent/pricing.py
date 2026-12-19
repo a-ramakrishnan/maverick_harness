@@ -20,10 +20,17 @@ PriceSource = Literal["builtin", "user"]
 
 _LOCAL_PROVIDER_PREFIXES: tuple[str, ...] = ("ollama:", "lmstudio:")
 _ALLOWED_MODEL_KEYS: frozenset[str] = frozenset(
-    {"input", "cache_read", "output", "tiers"}
+    {"input", "cache_read", "cache_write", "cache_write_1h", "output", "tiers"}
 )
 _ALLOWED_TIER_KEYS: frozenset[str] = frozenset(
-    {"above_prompt_tokens", "input", "cache_read", "output"}
+    {
+        "above_prompt_tokens",
+        "input",
+        "cache_read",
+        "cache_write",
+        "cache_write_1h",
+        "output",
+    }
 )
 
 
@@ -35,6 +42,14 @@ class PriceTier:
     input: float
     cache_read: float
     output: float
+    cache_write: float = 0.0
+    cache_write_1h: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.cache_write == 0.0 and self.input > 0.0:
+            object.__setattr__(self, "cache_write", self.input)
+        if self.cache_write_1h == 0.0 and self.cache_write > 0.0:
+            object.__setattr__(self, "cache_write_1h", self.cache_write)
 
 
 @dataclass(frozen=True)
@@ -45,18 +60,41 @@ class ModelPrice:
     input: float
     cache_read: float
     output: float
+    cache_write: float = 0.0
+    cache_write_1h: float = 0.0
     tiers: tuple[PriceTier, ...] = ()
     source: PriceSource = "builtin"
 
+    def __post_init__(self) -> None:
+        if self.cache_write == 0.0 and self.input > 0.0:
+            object.__setattr__(self, "cache_write", self.input)
+        if self.cache_write_1h == 0.0 and self.cache_write > 0.0:
+            object.__setattr__(self, "cache_write_1h", self.cache_write)
+
     def rates_for_prompt(self, prompt_tokens: int) -> tuple[float, float, float]:
         """Return ``(input, cache_read, output)`` USD/1M rates for ``prompt_tokens``."""
-        in_r, cache_r, out_r = self.input, self.cache_read, self.output
+        in_r, cache_r, _cw5, _cw1h, out_r = self.full_rates_for_prompt(prompt_tokens)
+        return in_r, cache_r, out_r
+
+    def full_rates_for_prompt(
+        self, prompt_tokens: int
+    ) -> tuple[float, float, float, float, float]:
+        """Return ``(input, cache_read, cache_write, cache_write_1h, output)`` USD/1M rates."""
+        in_r = self.input
+        cache_r = self.cache_read
+        cw5_r = self.cache_write
+        cw1h_r = self.cache_write_1h
+        out_r = self.output
         for tier in self.tiers:
             if prompt_tokens > tier.above_prompt_tokens:
-                in_r, cache_r, out_r = tier.input, tier.cache_read, tier.output
+                in_r = tier.input
+                cache_r = tier.cache_read
+                cw5_r = tier.cache_write
+                cw1h_r = tier.cache_write_1h
+                out_r = tier.output
             else:
                 break
-        return in_r, cache_r, out_r
+        return in_r, cache_r, cw5_r, cw1h_r, out_r
 
 
 @dataclass
@@ -159,6 +197,16 @@ def _parse_prices_toml(
             field_name="cache_read",
             model_key=raw_name,
         )
+        cache_write_rate = _parse_rate(
+            entry.get("cache_write", in_rate),
+            field_name="cache_write",
+            model_key=raw_name,
+        )
+        cache_write_1h_rate = _parse_rate(
+            entry.get("cache_write_1h", cache_write_rate),
+            field_name="cache_write_1h",
+            model_key=raw_name,
+        )
 
         tiers_list: list[PriceTier] = []
         raw_tiers = entry.get("tiers", [])
@@ -212,12 +260,24 @@ def _parse_prices_toml(
                     field_name=f"tiers[{idx}].cache_read",
                     model_key=raw_name,
                 )
+                t_cw = _parse_rate(
+                    tier_raw.get("cache_write", t_in),
+                    field_name=f"tiers[{idx}].cache_write",
+                    model_key=raw_name,
+                )
+                t_cw1h = _parse_rate(
+                    tier_raw.get("cache_write_1h", t_cw),
+                    field_name=f"tiers[{idx}].cache_write_1h",
+                    model_key=raw_name,
+                )
                 tiers_list.append(
                     PriceTier(
                         above_prompt_tokens=thresh_raw,
                         input=t_in,
                         cache_read=t_cache,
                         output=t_out,
+                        cache_write=t_cw,
+                        cache_write_1h=t_cw1h,
                     )
                 )
             tiers_list.sort(key=lambda t: t.above_prompt_tokens)
@@ -227,6 +287,8 @@ def _parse_prices_toml(
             input=in_rate,
             cache_read=cache_rate,
             output=out_rate,
+            cache_write=cache_write_rate,
+            cache_write_1h=cache_write_1h_rate,
             tiers=tuple(tiers_list),
             source=source,
         )
@@ -315,10 +377,16 @@ def estimate_cost_usd(
     output_tokens: int,
     cache_read_tokens: int = 0,
     *,
+    cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
     prompt_tokens: int | None = None,
     price_table: PriceTable | None = None,
 ) -> float | None:
     """Estimate USD cost for a priced cloud model, or None for local/unpriced models.
+
+    Follows pydantic-ai's inclusive bucket convention:
+    - ``input_tokens`` includes ``cache_read_tokens`` and ``cache_write_tokens``.
+    - ``cache_write_tokens`` includes ``cache_write_1h_tokens`` (the remainder are 5m writes).
 
     When ``prompt_tokens`` is provided for a single model request, tiered prompt
     pricing (e.g. >100K prompt tokens on Claude Haiku 5.5) applies. When omitted
@@ -331,14 +399,27 @@ def estimate_cost_usd(
     if entry is None:
         return None
     if prompt_tokens is None:
-        in_rate, cache_rate, out_rate = entry.input, entry.cache_read, entry.output
+        in_rate = entry.input
+        cache_rate = entry.cache_read
+        cw5_rate = entry.cache_write
+        cw1h_rate = entry.cache_write_1h
+        out_rate = entry.output
     else:
-        in_rate, cache_rate, out_rate = entry.rates_for_prompt(max(0, prompt_tokens))
-    uncached_in = max(0, input_tokens - cache_read_tokens)
+        in_rate, cache_rate, cw5_rate, cw1h_rate, out_rate = (
+            entry.full_rates_for_prompt(max(0, prompt_tokens))
+        )
+    in_t = max(0, int(input_tokens))
+    cr_t = max(0, int(cache_read_tokens))
+    cw_total = max(0, int(cache_write_tokens))
+    cw_1h = max(0, min(cw_total, int(cache_write_1h_tokens)))
+    cw_5m = max(0, cw_total - cw_1h)
+    uncached_in = max(0, in_t - cr_t - cw_total)
     return (
         (uncached_in * in_rate)
-        + (max(0, cache_read_tokens) * cache_rate)
-        + (max(0, output_tokens) * out_rate)
+        + (cr_t * cache_rate)
+        + (cw_5m * cw5_rate)
+        + (cw_1h * cw1h_rate)
+        + (max(0, int(output_tokens)) * out_rate)
     ) / 1_000_000.0
 
 
@@ -347,21 +428,34 @@ def estimate_input_cost_usd(
     estimated_input_tokens: int,
     *,
     cached_input_tokens: int = 0,
+    cache_ttl: str | None = None,
     price_table: PriceTable | None = None,
 ) -> float | None:
     """Estimate input-only USD cost for a single upcoming request.
 
     ``estimated_input_tokens`` is the total prompt size (used for prompt-size
-    tier selection, including cache reads); ``cached_input_tokens`` is the
-    prefix expected to hit prompt cache and be billed at ``cache_read``.
+    tier selection, including cache reads & writes); ``cached_input_tokens`` is
+    the prefix expected to hit prompt cache and be billed at ``cache_read``.
+    When ``cache_ttl`` is ``"5m"`` or ``"1h"``, newly added uncached tokens are
+    priced at the corresponding cache-write rate (matching Anthropic billing).
     """
     total_in = max(0, int(estimated_input_tokens))
     cached = max(0, min(total_in, int(cached_input_tokens)))
+    new_tokens = max(0, total_in - cached)
+    cw_total = 0
+    cw_1h = 0
+    if cache_ttl == "1h" and new_tokens > 0:
+        cw_total = new_tokens
+        cw_1h = new_tokens
+    elif cache_ttl == "5m" and new_tokens > 0:
+        cw_total = new_tokens
     return estimate_cost_usd(
         model_spec,
         total_in,
         0,
         cached,
+        cache_write_tokens=cw_total,
+        cache_write_1h_tokens=cw_1h,
         prompt_tokens=total_in,
         price_table=price_table,
     )

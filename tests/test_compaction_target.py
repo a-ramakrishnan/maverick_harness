@@ -96,7 +96,7 @@ def test_step2_agent_effective_compaction_target_tokens(
     assert agent_4o.effective_max_context_tokens() == 96_000
     assert agent_4o.effective_compaction_target_tokens() == 57_600
 
-    # Explicit max_context_tokens=12_000 -> 60% target = 7_200
+    # Explicit max_context_tokens=12_000 -> 45% target = 5_400
     agent_explicit = CodingAgent(
         model_spec="openai:gpt-4o",
         tools=[],
@@ -104,7 +104,7 @@ def test_step2_agent_effective_compaction_target_tokens(
         max_context_tokens=12_000,
     )
     assert agent_explicit.effective_max_context_tokens() == 12_000
-    assert agent_explicit.effective_compaction_target_tokens() == 7_200
+    assert agent_explicit.effective_compaction_target_tokens() == 5_400
 
     # Explicit compaction_target_tokens clamped to trigger
     agent_clamped = CodingAgent(
@@ -283,7 +283,7 @@ def test_step4_14_file_fake_model_run_lands_under_target_with_pin_preserved(
 
     agent._agent.model = FunctionModel(fake_model)
     runner = HarnessRunner(agent, max_context_tokens=12_000)
-    assert agent.effective_compaction_target_tokens() == 7_200
+    assert agent.effective_compaction_target_tokens() == 5_400
 
     async def _run() -> list[object]:
         return [

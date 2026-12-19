@@ -399,6 +399,8 @@ class ModelSpend:
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_write_1h_tokens: int = 0
     billable_tokens: int = 0
     cost_usd: float | None = 0.0
     priced: bool = True
@@ -417,10 +419,12 @@ class BudgetTracker:
         session_cost_usd: float = 0.0,
         session_tokens: int = 0,
         session_has_priced_calls: bool = False,
+        cache_ttl: str | None = None,
     ) -> None:
         self.limits: BudgetLimits = (
             limits.copy() if limits is not None else BudgetLimits()
         )
+        self.cache_ttl: str | None = cache_ttl
         self._explicit_price_table: PriceTable | None = price_table
         self.project_limits: BudgetLimits | None = (
             project_limits.copy() if project_limits is not None else None
@@ -441,6 +445,8 @@ class BudgetTracker:
         self.turn_input_tokens: int = 0
         self.turn_output_tokens: int = 0
         self.turn_cache_read_tokens: int = 0
+        self.turn_cache_write_tokens: int = 0
+        self.turn_cache_write_1h_tokens: int = 0
         self.turn_requests: int = 0
         self.turn_has_priced_calls: bool = False
         self.turn_by_model: dict[str, ModelSpend] = {}
@@ -516,6 +522,8 @@ class BudgetTracker:
         self.turn_input_tokens = 0
         self.turn_output_tokens = 0
         self.turn_cache_read_tokens = 0
+        self.turn_cache_write_tokens = 0
+        self.turn_cache_write_1h_tokens = 0
         self.turn_requests = 0
         self.turn_has_priced_calls = False
         self.turn_by_model = {}
@@ -542,6 +550,8 @@ class BudgetTracker:
         self.turn_input_tokens = 0
         self.turn_output_tokens = 0
         self.turn_cache_read_tokens = 0
+        self.turn_cache_write_tokens = 0
+        self.turn_cache_write_1h_tokens = 0
         self.turn_requests = 0
         self.turn_has_priced_calls = False
         self.turn_by_model = {}
@@ -595,6 +605,8 @@ class BudgetTracker:
         output_tokens: int,
         cache_read_tokens: int = 0,
         *,
+        cache_write_tokens: int = 0,
+        cache_write_1h_tokens: int = 0,
         requests: int = 1,
         prompt_tokens: int | None = None,
     ) -> tuple[float | None, str | None]:
@@ -605,11 +617,13 @@ class BudgetTracker:
         in_t = max(0, int(input_tokens))
         out_t = max(0, int(output_tokens))
         cache_t = max(0, int(cache_read_tokens))
+        cw_t = max(0, int(cache_write_tokens))
+        cw_1h_t = max(0, min(cw_t, int(cache_write_1h_tokens)))
         reqs = max(0, int(requests))
         billable = billable_tokens(in_t, out_t, cache_t)
 
         table = self._price_table()
-        total_prompt = max(in_t, cache_t)
+        total_prompt = max(in_t, cache_t + cw_t)
         inferred_prompt = (
             max(0, int(prompt_tokens))
             if prompt_tokens is not None
@@ -620,6 +634,8 @@ class BudgetTracker:
             in_t,
             out_t,
             cache_t,
+            cache_write_tokens=cw_t,
+            cache_write_1h_tokens=cw_1h_t,
             prompt_tokens=inferred_prompt,
             price_table=table,
         )
@@ -635,6 +651,8 @@ class BudgetTracker:
         self.turn_input_tokens += in_t
         self.turn_output_tokens += out_t
         self.turn_cache_read_tokens += cache_t
+        self.turn_cache_write_tokens += cw_t
+        self.turn_cache_write_1h_tokens += cw_1h_t
         self.turn_tokens += billable
         self.turn_requests += reqs
         if call_cost is not None:
@@ -653,6 +671,8 @@ class BudgetTracker:
         ms.input_tokens += in_t
         ms.output_tokens += out_t
         ms.cache_read_tokens += cache_t
+        ms.cache_write_tokens += cw_t
+        ms.cache_write_1h_tokens += cw_1h_t
         ms.billable_tokens += billable
         if call_cost is not None:
             ms.priced = True
@@ -773,6 +793,7 @@ class BudgetTracker:
                 model_spec,
                 est_in,
                 cached_input_tokens=cached_tokens,
+                cache_ttl=self.cache_ttl,
                 price_table=self._price_table(),
             )
             if est_cost is not None:

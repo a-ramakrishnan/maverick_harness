@@ -35,6 +35,11 @@ from maverick_harness.context.compaction import (
 )
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.portable import sanitize_history_for_model_switch
+from maverick_harness.harness.cache import (
+    CacheTtl,
+    compute_prefix_fingerprint,
+    normalize_cache_ttl,
+)
 from maverick_harness.harness.events import ProvenanceRecorded
 from maverick_harness.mcp.toolsets import extract_toolset_schemas
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
@@ -71,6 +76,7 @@ class CodingAgent:
         trace_summaries: bool = False,
         include_todo: bool = True,
         output_store: OutputStore | None = None,
+        cache_ttl: CacheTtl | str | None = None,
     ) -> None:
         provider_name, model_name = parse_model_spec(model_spec)
         self.agent_name = (
@@ -79,6 +85,7 @@ class CodingAgent:
             else ("explore" if read_only else "build")
         )
         self.model_spec = f"{provider_name}:{model_name}"
+        self.cache_ttl: CacheTtl = normalize_cache_ttl(cache_ttl) or "5m"
         self.read_only = read_only
         self.max_steps = max_steps
         self.context_window = context_window
@@ -139,7 +146,7 @@ class CodingAgent:
         self._instructions = instructions
         self._toolsets: list[AbstractToolset[Any]] = list(toolsets) if toolsets else []
         self._agent = Agent(
-            model=create_model(self.model_spec),
+            model=self._create_model(self.model_spec),
             instructions=instructions,
             capabilities=[ProcessHistory(self._apply_history_processor)],
             toolsets=self._toolsets or None,
@@ -159,6 +166,9 @@ class CodingAgent:
         )
         if extra_tools:
             tool_list.extend(extra_tools)
+        self._frozen_tool_names: tuple[str, ...] = tuple(
+            getattr(fn, "__name__", "tool") for fn in tool_list
+        )
         self._tool_fallback_schemas: list[dict[str, Any]] = [
             {
                 "name": getattr(fn, "__name__", "tool"),
@@ -182,6 +192,53 @@ class CodingAgent:
                 takes_ctx=True,
             )
             self._agent.tool(gated)
+        self._frozen_tool_schemas: tuple[dict[str, Any], ...] = tuple(
+            self._collect_tool_schemas()
+        )
+
+    def _create_model(self, model_spec: str) -> Any:
+        """Create a model with active ``cache_ttl``, staying compatible with 1-arg test mocks."""
+        try:
+            return create_model(model_spec, cache_ttl=self.cache_ttl)
+        except TypeError as exc:
+            if "cache_ttl" not in str(exc):
+                raise
+            return create_model(model_spec)
+
+    def _collect_tool_schemas(self) -> list[dict[str, Any]]:
+        schemas: list[dict[str, Any]] = []
+        toolset = getattr(self._agent, "_function_toolset", None)
+        tools_map = getattr(toolset, "tools", None)
+        if isinstance(tools_map, dict) and tools_map:
+            for name, tool in tools_map.items():
+                fn_schema = getattr(tool, "function_schema", None)
+                json_schema = getattr(fn_schema, "json_schema", None)
+                schemas.append(
+                    {
+                        "name": name,
+                        "description": getattr(tool, "description", "") or "",
+                        "parameters": json_schema
+                        if isinstance(json_schema, dict)
+                        else {},
+                    }
+                )
+        else:
+            schemas = list(self._tool_fallback_schemas)
+        mcp_schemas = extract_toolset_schemas(self._toolsets)
+        if mcp_schemas:
+            schemas.extend(mcp_schemas)
+        return schemas
+
+    @property
+    def frozen_tool_names(self) -> tuple[str, ...]:
+        """Immutable tuple of registered built-in tool names for this agent."""
+        return self._frozen_tool_names
+
+    def prefix_fingerprint(self) -> tuple[str, str, str]:
+        """Return ``(prefix_hash, prompt_hash, tools_hash)`` for the current system prompt & tools."""
+        return compute_prefix_fingerprint(
+            self._instructions, self._collect_tool_schemas()
+        )
 
     def record_decision(self, decision: Any) -> None:
         """Append a PermissionDecision record for HarnessRunner to drain."""
@@ -328,7 +385,7 @@ class CodingAgent:
         return int(self.effective_context_window(model_spec) * DEFAULT_COMPACTION_RATIO)
 
     def effective_compaction_target_tokens(self, model_spec: str | None = None) -> int:
-        """Resolve post-compaction target size (45% of window, or 60% of explicit limit)."""
+        """Resolve post-compaction target size (45% of window or 45% of explicit limit)."""
         trigger = self.effective_max_context_tokens(model_spec)
         if self.compaction_target_tokens is not None:
             return min(self.compaction_target_tokens, trigger)
@@ -348,7 +405,7 @@ class CodingAgent:
         """
         provider_name, model_name = parse_model_spec(new_model_spec)
         normalized = f"{provider_name}:{model_name}"
-        new_model = create_model(normalized)
+        new_model = self._create_model(normalized)
         stripped = 0
         self.last_compaction = None
         self.last_compaction_report = None
