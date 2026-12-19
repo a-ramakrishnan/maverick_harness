@@ -101,7 +101,10 @@ from maverick_harness.harness.verify import (
     resolve_verify_config,
     run_verify_command,
 )
-from maverick_harness.permissions.gate import ACTIVE_DECISION_CONTEXT
+from maverick_harness.permissions.gate import (
+    ACTIVE_DECISION_CONTEXT,
+    _check_permission_async,
+)
 from maverick_harness.tools.todo import (
     TODO_CLEARED_NOTE,
     TodoItem,
@@ -570,6 +573,7 @@ class HarnessRunner:
         self.last_request_at: str = ""
         self.last_verify_status: str = ""
         self._missing_verify_tools_noted: set[str] = set()
+        self._unattended_auto_verify_noted: set[str] = set()
         if context_window is not None:
             self._agent.context_window = context_window
         if max_context_tokens is not None:
@@ -1336,6 +1340,62 @@ class HarnessRunner:
             )
         return cfg, None, "", None
 
+    async def _authorize_auto_verify(
+        self,
+        *,
+        cfg: Any,
+        fb_spec: FallbackVerifySpec,
+        verify_attempt: int,
+    ) -> tuple[bool, VerifyFinished | None]:
+        """Gate untrusted F60 auto-verify commands through the permission policy like `run_bash`."""
+        denial = await _check_permission_async(
+            "run_bash",
+            {"command": cfg.command},
+            self.agent.policy,
+            self.agent.approver,
+            tool_call_id=f"verify-auto-{verify_attempt + 1}",
+            on_decision=self.agent.record_decision,
+            agent_name=self.agent.agent_name,
+        )
+        if denial is None:
+            return True, None
+        self.last_verify_status = "not_approved"
+        is_unattended = self.agent.approver is None and (
+            "non-interactively" in denial or "unattended" in denial
+        )
+        if is_unattended:
+            if fb_spec.kind in self._unattended_auto_verify_noted:
+                return False, None
+            self._unattended_auto_verify_noted.add(fb_spec.kind)
+            note = (
+                f"Skipped auto-verify ({fb_spec.kind}): requires approval "
+                f"in {self.agent.policy.mode} mode (unattended run)."
+                if "non-interactively" in denial
+                else f"Skipped auto-verify ({fb_spec.kind}): {denial}"
+            )
+            return (
+                False,
+                VerifyFinished(
+                    command=cfg.command,
+                    status="not_approved",
+                    exit_code=None,
+                    duration_ms=0,
+                    output_preview=note,
+                    attempt=0,
+                ),
+            )
+        return (
+            False,
+            VerifyFinished(
+                command=cfg.command,
+                status="not_approved",
+                exit_code=None,
+                duration_ms=0,
+                output_preview=f"Skipped auto-verify ({fb_spec.kind}): {denial}",
+                attempt=0,
+            ),
+        )
+
     async def run_turn(self, user_prompt: str) -> AsyncIterator[HarnessEvent]:
         """Run one user turn and yield live tool & reply events."""
         async with self._lock:
@@ -1817,6 +1877,27 @@ class HarnessRunner:
                         if gate_status:
                             final_verify_status = gate_status
                         break
+
+                    # F60 security gate: repo-controlled auto-verify commands
+                    # (cmake, gradle, cargo, npm) must go through the permission
+                    # policy just like `run_bash`.
+                    if fb_spec is not None and not cfg.trusted:
+                        allowed, deny_ev = await self._authorize_auto_verify(
+                            cfg=cfg,
+                            fb_spec=fb_spec,
+                            verify_attempt=verify_attempt,
+                        )
+                        for ev in self._drain_pending_events(
+                            pending_budget_warnings=pending_budget_warnings,
+                            pending_cache_events=pending_cache_events,
+                            include_compactions=False,
+                        ):
+                            yield ev
+                        if not allowed:
+                            final_verify_status = "not_approved"
+                            if deny_ev is not None:
+                                yield deny_ev
+                            break
 
                     verify_attempt += 1
                     yield VerifyStarted(command=cfg.command, attempt=verify_attempt)

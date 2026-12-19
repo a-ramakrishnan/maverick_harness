@@ -103,6 +103,7 @@ class CodingAgent:
         self.policy = policy or build_policy(
             auto_approve=False, workspace_root=self.workspace_root
         )
+        self.approver: Approver | None = approver
         self.message_history: list[ModelMessage] = []
         self.last_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
         self.last_compaction: tuple[int, int, int, int] | None = None

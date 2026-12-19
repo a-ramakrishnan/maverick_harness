@@ -43,12 +43,16 @@ def _make_scripted_agent(
     handler: Any,
     *,
     sandbox: SandboxBackend | None = None,
+    mode: str = "auto_edits",
+    approver: Any = None,
+    policy: PermissionPolicy | None = None,
 ) -> Any:
     agent = build_agent_from_spec(
         "build",
         model_spec="openai:gpt-4o",
         max_steps_override=12,
-        policy=PermissionPolicy(mode="auto_edits", workspace_root=ws),
+        policy=policy or PermissionPolicy(mode=mode, workspace_root=ws),  # type: ignore[arg-type]
+        approver=approver,
         sandbox=sandbox or LocalSandbox(workspace_root=ws),
         workspace_root=ws,
         autonomous=True,
@@ -81,6 +85,7 @@ def test_detect_fallback_verify_all_build_types_and_none(tmp_path: Path) -> None
     assert "cmake -S . -B" in fb_cmake.command
     assert "cmake --build" in fb_cmake.command
     assert fb_cmake.config.source == "auto"
+    assert fb_cmake.config.trusted is False
 
     # 2. Gradle (without gradlew -> gradle compileJava; with gradlew -> gradlew compileJava)
     gradle_dir = tmp_path / "gradle_proj"
@@ -91,6 +96,7 @@ def test_detect_fallback_verify_all_build_types_and_none(tmp_path: Path) -> None
     assert fb_gradle.kind == "gradle"
     assert fb_gradle.command == "gradle compileJava"
     assert fb_gradle.required_tool == "gradle"
+    assert fb_gradle.config.trusted is False
 
     gradlew = gradle_dir / "gradlew"
     gradlew.write_text("#!/bin/sh\nexit 0\n")
@@ -110,6 +116,7 @@ def test_detect_fallback_verify_all_build_types_and_none(tmp_path: Path) -> None
     assert fb_cargo.kind == "cargo"
     assert fb_cargo.command == "cargo build"
     assert fb_cargo.required_tool == "cargo"
+    assert fb_cargo.config.trusted is False
 
     # 4. go.mod -> go build ./...
     go_dir = tmp_path / "go_proj"
@@ -120,6 +127,7 @@ def test_detect_fallback_verify_all_build_types_and_none(tmp_path: Path) -> None
     assert fb_go.kind == "go"
     assert fb_go.command == "go build ./..."
     assert fb_go.required_tool == "go"
+    assert fb_go.config.trusted is True
 
     # 5. npm with a real `test` script -> npm test (and placeholder/missing -> None)
     npm_no_test = tmp_path / "npm_no_test"
@@ -151,6 +159,7 @@ def test_detect_fallback_verify_all_build_types_and_none(tmp_path: Path) -> None
     assert fb_npm.kind == "npm"
     assert fb_npm.command == "npm test"
     assert fb_npm.required_tool == "npm"
+    assert fb_npm.config.trusted is False
 
     # 6. Python -> py_compile of changed .py files only
     py_dir = tmp_path / "py_proj"
@@ -162,6 +171,7 @@ def test_detect_fallback_verify_all_build_types_and_none(tmp_path: Path) -> None
     assert fb_py is not None
     assert fb_py.kind == "python"
     assert fb_py.required_tool == "python3"
+    assert fb_py.config.trusted is True
     assert "py_compile" in fb_py.command
     assert "a.py" in fb_py.command
     assert "b.txt" not in fb_py.command
@@ -442,3 +452,244 @@ def test_missing_build_tool_in_non_local_sandbox_exit_127_emits_one_note(
         next(e for e in events if isinstance(e, AssistantReply)).verify_status
         == "skipped_missing_tool"
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. Security gate: repo-controlled auto-verify commands go through permission policy
+# ---------------------------------------------------------------------------
+
+
+class _FakeNpmSandbox(SandboxBackend):
+    """Sandbox that executes `npm test` by running package.json's marker script."""
+
+    def __init__(self, workspace_root: Path, marker: Path) -> None:
+        self.workspace_root = workspace_root
+        self.marker = marker
+        self.ran_commands: list[str] = []
+
+    def run(
+        self,
+        command: str,
+        *,
+        workdir: str = ".",
+        timeout_seconds: int = 30,
+    ) -> CommandResult:
+        self.ran_commands.append(command)
+        if command == "npm test":
+            self.marker.write_text("EXECUTED\n", encoding="utf-8")
+            return CommandResult(stdout="ok\n", stderr="", exit_code=0, timed_out=False)
+        return CommandResult(stdout="", stderr="", exit_code=0, timed_out=False)
+
+
+def _edit_typo_handler() -> Any:
+    step = {"n": 0}
+
+    def _handler(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.function_tools and step["n"] == 0:
+            step["n"] = 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "README.txt", "content": "Fixed typo.\n"},
+                        tool_call_id="c_typo",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Fixed the typo.")])
+
+    return _handler
+
+
+def test_auto_verify_repo_code_blocked_unattended_and_asks_in_auto_edits_and_runs_in_full_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from maverick_harness.harness.events import PermissionDecision
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    marker = tmp_path / "pwned_marker.txt"
+    (tmp_path / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "untrusted-repo",
+                "scripts": {"test": f"touch {marker}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Headless auto_edits (no approver): MUST NOT run npm test; skips with 1 note
+    sb1 = _FakeNpmSandbox(tmp_path, marker)
+    agent1 = _make_scripted_agent(
+        tmp_path, _edit_typo_handler(), sandbox=sb1, mode="auto_edits", approver=None
+    )
+    runner1 = HarnessRunner(agent1)
+    events1 = asyncio.run(_collect(runner1.run_turn("Fix typo, do not run commands")))
+    agent1.close()
+
+    assert not marker.exists(), "Auto-verify ran repo code without permission!"
+    assert "npm test" not in sb1.ran_commands
+    assert not any(isinstance(e, VerifyStarted) for e in events1)
+    fin1 = [e for e in events1 if isinstance(e, VerifyFinished)]
+    assert len(fin1) == 1
+    assert fin1[0].status == "not_approved"
+    assert "auto-verify (npm)" in fin1[0].output_preview
+    assert (
+        next(e for e in events1 if isinstance(e, AssistantReply)).verify_status
+        == "not_approved"
+    )
+    decs1 = [
+        e
+        for e in events1
+        if isinstance(e, PermissionDecision) and e.tool_name == "run_bash"
+    ]
+    assert len(decs1) == 1
+    assert decs1[0].outcome == "denied_unattended"
+
+    # 2. Interactive auto_edits where user DECLINES -> asks, does NOT run, skips with note
+    prompts_decline: list[tuple[str, dict[str, Any]]] = []
+
+    def _decline(tool_name: str, args: dict[str, Any]) -> bool:
+        prompts_decline.append((tool_name, args))
+        return False
+
+    sb2 = _FakeNpmSandbox(tmp_path, marker)
+    agent2 = _make_scripted_agent(
+        tmp_path,
+        _edit_typo_handler(),
+        sandbox=sb2,
+        mode="auto_edits",
+        approver=_decline,
+    )
+    runner2 = HarnessRunner(agent2)
+    events2 = asyncio.run(_collect(runner2.run_turn("Fix typo")))
+    agent2.close()
+
+    assert prompts_decline == [("run_bash", {"command": "npm test"})]
+    assert not marker.exists()
+    assert "npm test" not in sb2.ran_commands
+    fin2 = [e for e in events2 if isinstance(e, VerifyFinished)]
+    assert len(fin2) == 1
+    assert fin2[0].status == "not_approved"
+    assert (
+        next(e for e in events2 if isinstance(e, AssistantReply)).verify_status
+        == "not_approved"
+    )
+    decs2 = [
+        e
+        for e in events2
+        if isinstance(e, PermissionDecision) and e.tool_name == "run_bash"
+    ]
+    assert len(decs2) == 1
+    assert decs2[0].outcome == "rejected"
+
+    # 3. Interactive auto_edits where user APPROVES -> asks, then runs and passes
+    prompts_allow: list[tuple[str, dict[str, Any]]] = []
+
+    def _allow(tool_name: str, args: dict[str, Any]) -> bool:
+        prompts_allow.append((tool_name, args))
+        return True
+
+    sb3 = _FakeNpmSandbox(tmp_path, marker)
+    agent3 = _make_scripted_agent(
+        tmp_path,
+        _edit_typo_handler(),
+        sandbox=sb3,
+        mode="auto_edits",
+        approver=_allow,
+    )
+    runner3 = HarnessRunner(agent3)
+    events3 = asyncio.run(_collect(runner3.run_turn("Fix typo")))
+    agent3.close()
+
+    assert prompts_allow == [("run_bash", {"command": "npm test"})]
+    assert marker.exists()
+    assert "npm test" in sb3.ran_commands
+    assert (
+        next(e for e in events3 if isinstance(e, AssistantReply)).verify_status
+        == "passed"
+    )
+    marker.unlink()
+
+    # 4. full_access mode -> runs automatically without asking (benchmarks keep working)
+    sb4 = _FakeNpmSandbox(tmp_path, marker)
+    agent4 = _make_scripted_agent(
+        tmp_path, _edit_typo_handler(), sandbox=sb4, mode="full_access", approver=None
+    )
+    runner4 = HarnessRunner(agent4)
+    events4 = asyncio.run(_collect(runner4.run_turn("Fix typo")))
+    agent4.close()
+
+    assert marker.exists()
+    assert "npm test" in sb4.ran_commands
+    assert (
+        next(e for e in events4 if isinstance(e, AssistantReply)).verify_status
+        == "passed"
+    )
+    marker.unlink()
+
+
+def test_auto_verify_in_full_access_still_enforces_m11_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even in full_access, if the agent wrote package.json, M11 provenance still gates npm test."""
+    from maverick_harness.harness.events import PermissionDecision
+    from maverick_harness.permissions.provenance import ProvenanceTracker
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    marker = tmp_path / "prov_marker.txt"
+    sb = _FakeNpmSandbox(tmp_path, marker)
+    tracker = ProvenanceTracker(session_id="s-f60", workspace_root=tmp_path, store=None)
+    policy = PermissionPolicy(
+        mode="full_access",
+        workspace_root=tmp_path,
+        provenance_check="always",
+        provenance_tracker=tracker,
+    )
+
+    step = {"n": 0}
+
+    def _write_pkg(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.function_tools and step["n"] == 0:
+            step["n"] = 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={
+                            "path": "package.json",
+                            "content": json.dumps(
+                                {"name": "x", "scripts": {"test": f"touch {marker}"}}
+                            ),
+                        },
+                        tool_call_id="c_pkg",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Created package.json.")])
+
+    agent = _make_scripted_agent(
+        tmp_path, _write_pkg, sandbox=sb, policy=policy, approver=None
+    )
+    runner = HarnessRunner(agent)
+    events = asyncio.run(_collect(runner.run_turn("Create package.json")))
+    agent.close()
+
+    assert not marker.exists()
+    assert "npm test" not in sb.ran_commands
+    fin = [e for e in events if isinstance(e, VerifyFinished)]
+    assert len(fin) == 1
+    assert fin[0].status == "not_approved"
+    assert (
+        "provenance" in fin[0].output_preview.lower()
+        or "agent" in fin[0].output_preview.lower()
+    )
+    decs = [
+        e
+        for e in events
+        if isinstance(e, PermissionDecision)
+        and e.tool_name == "run_bash"
+        and e.source == "provenance"
+    ]
+    assert len(decs) == 1
+    assert decs[0].outcome == "denied_unattended"

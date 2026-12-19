@@ -13,7 +13,7 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
   - Added `mel workers list`, `mel workers show <name>`, and a **Workers** diagnostic row in `mel doctor` reporting skipped/invalid worker files.
 - **Build-Fallback Verification (F60):**
   - When no `--verify` flag and no `<repo>/.maverick/verify.toml` are configured and files change during a turn, `harness/verify.py` auto-detects a single standard build check without installing anything: `CMakeLists.txt` (temp-dir configure & build), Gradle (`compileJava`), `Cargo.toml` (`cargo build`), `go.mod` (`go build ./...`), `package.json` with a real `scripts.test` (`npm test`), or changed `.py` files (`py_compile` into a temporary pycache prefix).
-  - Runs with M5's up-to-2 fix-attempt loop, skips with a single `skipped_missing_tool` note when the build tool is not installed, and can be disabled via `[verify] auto = false` in `~/.maverick/config.toml` or `<repo>/.maverick/config.toml`.
+  - Runs with M5's up-to-2 fix-attempt loop, gates repo-controlled build commands (`cmake`, Gradle, `cargo`, `npm`) through the active permission policy like `run_bash` (asks in `supervised`/`auto_edits`, allowed in `full_access`, enforces hard floors & M11 provenance, and skips with a single note when unattended or declined; pure compile checks `py_compile` and `go build` stay trusted), skips with a single `skipped_missing_tool` note when the build tool is not installed, and can be disabled via `[verify] auto = false` in `~/.maverick/config.toml` or `<repo>/.maverick/config.toml`.
 
 ## [0.9.1] - 2026-12-19
 

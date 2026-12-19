@@ -667,6 +667,10 @@ def detect_fallback_verify(
     if kind is None:
         return None
 
+    # Only pure compile checks that do not execute repo-controlled scripts/hooks
+    # (Python py_compile and `go build`) are trusted automatically; cmake, gradle,
+    # cargo, and npm can execute arbitrary project code and must pass through the
+    # active permission policy like `run_bash`.
     cfg = VerifyConfig(
         command=command,
         timeout_seconds=eff_timeout,
@@ -674,7 +678,7 @@ def detect_fallback_verify(
         source="auto",
         config_path=None,
         fingerprint="",
-        trusted=True,
+        trusted=(kind in ("python", "go")),
     )
     return FallbackVerifySpec(
         kind=kind,
