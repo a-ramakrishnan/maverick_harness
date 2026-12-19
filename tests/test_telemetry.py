@@ -1221,3 +1221,89 @@ def test_f51_query_string_length_limit_and_f52_compound_shell_commands(
     )
     assert cli_res.exit_code != 0
     assert "too big" in cli_res.output.lower() or "failed" in cli_res.output.lower()
+
+
+def test_f58_concurrent_schema_init_and_version_upgrade_no_table_race(
+    tmp_path: Path,
+) -> None:
+    """F58: concurrent writers initializing or upgrading telemetry.db never drop tables mid-flight."""
+    traces_dir = tmp_path / "traces"
+    files: list[Path] = []
+    for i in range(8):
+        fp = traces_dir / "web" / f"20261219-10{i:02d}00-build-sess-{i}.jsonl"
+        _write_jsonl(
+            fp,
+            [
+                {
+                    "ts": _ts(i),
+                    "event_type": "TurnStarted",
+                    "prompt": f"Race prompt {i}",
+                    "agent_name": "build",
+                    "model_spec": "ollama:qwen3.5:9b",
+                    "surface": "web",
+                    "session_id": f"sess-race-{i}",
+                },
+                {
+                    "ts": _ts(i + 1),
+                    "event_type": "ToolCallStarted",
+                    "tool_name": "read_file",
+                    "tool_call_id": f"tc-{i}",
+                    "args": '{"path": "a.py"}',
+                },
+                {
+                    "ts": _ts(i + 2),
+                    "event_type": "ToolCallFinished",
+                    "tool_name": "read_file",
+                    "tool_call_id": f"tc-{i}",
+                    "output_preview": "ok",
+                },
+                {
+                    "ts": _ts(i + 3),
+                    "event_type": "AssistantReply",
+                    "text": f"Done {i}",
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                },
+            ],
+        )
+        files.append(fp)
+
+    # Stress both fresh creation and schema-version upgrade under barrier-synchronized concurrency
+    for mode in ("fresh", "upgrade"):
+        db_path = tmp_path / f"telemetry_{mode}.db"
+        if mode == "upgrade":
+            # Seed a legacy schema_version=1 database so every thread enters _ensure_schema
+            # expecting to upgrade, racing at the exact barrier point.
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("CREATE TABLE traces (trace_id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO meta(key, value) VALUES ('schema_version', '1')")
+            conn.commit()
+            conn.close()
+
+        barrier = threading.Barrier(len(files))
+        errors: list[Exception] = []
+
+        def _worker(
+            fp: Path,
+            b: threading.Barrier = barrier,
+            db: Path = db_path,
+            errs: list[Exception] = errors,
+        ) -> None:
+            try:
+                b.wait(timeout=10)
+                index_trace_file(fp, db_path=db, traces_root=traces_dir)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(fp,)) for fp in files]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+
+        assert errors == [], f"Errors in mode={mode}: {errors}"
+        st = get_telemetry_status(db_path)
+        assert st.trace_count == len(files)
+        assert st.turn_count == len(files)
+        assert st.tool_call_count == len(files)

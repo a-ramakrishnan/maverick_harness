@@ -328,6 +328,10 @@ CREATE INDEX IF NOT EXISTS idx_cache_breaks_trace ON cache_breaks(trace_id);
 CREATE INDEX IF NOT EXISTS idx_cache_breaks_reason ON cache_breaks(reason);
 """
 
+_SCHEMA_STATEMENTS: tuple[str, ...] = tuple(
+    stmt.strip() for stmt in _SCHEMA_SQL.split(";") if stmt.strip()
+)
+
 _ALL_TABLES: tuple[str, ...] = (
     "cache_breaks",
     "model_requests",
@@ -461,45 +465,60 @@ def _open_write_conn(db_path: Path) -> tuple[sqlite3.Connection, bool]:
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> bool:
-    """Create tables or rebuild automatically on schema version mismatch. Returns True if rebuilt."""
-    existing_tables = {
-        row[0]
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-        ).fetchall()
-    }
-    if not existing_tables:
-        conn.executescript(_SCHEMA_SQL)
+    """Create tables or rebuild automatically on schema version mismatch under a write lock.
+
+    Holding ``BEGIN IMMEDIATE`` across the version check and DDL prevents a second
+    concurrent writer from seeing freshly created tables before ``schema_version`` is
+    recorded and dropping them mid-flight (F58).
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing_tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        if not existing_tables:
+            for stmt in _SCHEMA_STATEMENTS:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.execute("COMMIT")
+            return False
+
+        current_version: str | None = None
+        if "meta" in existing_tables:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is not None:
+                current_version = str(row[0])
+
+        if current_version == str(SCHEMA_VERSION):
+            # Ensure any missing index/table is present without dropping data
+            for stmt in _SCHEMA_STATEMENTS:
+                conn.execute(stmt)
+            conn.execute("COMMIT")
+            return False
+
+        # Schema changed or corrupt -> rebuild cleanly in reverse-FK order under the write lock
+        for tbl in _ALL_TABLES:
+            conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+        for stmt in _SCHEMA_STATEMENTS:
+            conn.execute(stmt)
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
-        return False
-
-    current_version: str | None = None
-    if "meta" in existing_tables:
-        row = conn.execute(
-            "SELECT value FROM meta WHERE key = 'schema_version'"
-        ).fetchone()
-        if row is not None:
-            current_version = str(row[0])
-
-    if current_version == str(SCHEMA_VERSION):
-        # Ensure any missing index/table is present without dropping data
-        conn.executescript(_SCHEMA_SQL)
-        return False
-
-    # Schema changed or corrupt -> rebuild cleanly
-    conn.execute("PRAGMA foreign_keys = OFF")
-    for tbl in _ALL_TABLES:
-        conn.execute(f"DROP TABLE IF EXISTS {tbl}")
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(_SCHEMA_SQL)
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-        (str(SCHEMA_VERSION),),
-    )
-    return True
+        conn.execute("COMMIT")
+        return True
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
 
 
 def _run_with_lock_retry(fn: Any, *, retries: int = 8) -> Any:
