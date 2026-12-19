@@ -4,8 +4,13 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-19
+
 ### Fixed
 - **Long-context pricing tiers:** Removed erroneous `>200K` prompt-token tier surcharges for `claude-sonnet-4-6`, `claude-sonnet-5`, `claude-sonnet-5-5`, and `claude-opus-5-5` in `agent/prices.toml` (keeping `claude-haiku-5-5`'s `>100K` tier and existing `claude-sonnet-4`/`4.5` tiers), so long prompts on Claude 4.6+ models are priced at their flat standard rates.
+
+### Notes
+- Upgrading from `0.8.x` bumps `telemetry.db` to `SCHEMA_VERSION = 6`; on first run, Mel automatically rebuilds the telemetry index from your saved JSONL traces under `~/.maverick/traces/`.
 
 ## [0.9.0] - 2026-12-19
 
@@ -15,7 +20,7 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
   - Enabled 3-point Anthropic prompt caching (`anthropic_cache`, `anthropic_cache_instructions`, `anthropic_cache_tool_definitions` at the resolved TTL), stabilized tool ordering by sorting MCP servers by name and MCP tools alphabetically per server, and froze per-agent built-in tool schemas with SHA-256 prefix fingerprints (`prefix_hash`, `prompt_hash`, `tools_hash`).
   - Added 5-minute (`1.25×`) and 1-hour (`2.0×`) cache-write rates (`cache_write`, `cache_write_1h`) across `agent/prices.toml` and `agent/pricing.py` (including tiered rates such as Claude Haiku 5.5 above 100K prompt tokens: `$0.625` / `$1.00` per 1M), and wired them into `estimate_cost_usd`, M10 before/after budget checks, telemetry cost aggregation, and M13 `expensive_turn`.
   - Tuned explicit-limit compaction (`DEFAULT_EXPLICIT_TARGET_RATIO = 0.45`, down from `0.60`) and added the once-per-turn compaction rule (compact at most once per turn unless over the hard limit) while keeping system instructions and tool definitions cached across compactions.
-  - Added `ModelRequestStats` and `CacheBreak` trace events with 7 classified reasons (`compaction`, `model_switch`, `agent_switch`, `prompt_changed`, `tools_changed`, `cache_expired`, `unknown`), bumped `telemetry.db` to `SCHEMA_VERSION = 6` (`model_requests`, `cache_breaks`, and `turns.cache_write_tokens`/`cache_write_1h_tokens`/`cache_ttl`), added `mel telemetry cache` + the Web UI **Telemetry → Cache** tab (`GET /api/telemetry/reports/cache`), and added the `unknown_cache_break` (`warn`) built-in M13 trace check.
+  - Added `ModelRequestStats` and `CacheBreak` trace events with 7 classified reasons (`compaction`, `model_switch`, `agent_switch`, `prompt_changed`, `tools_changed`, `cache_expired`, `unknown`), bumped `telemetry.db` to `SCHEMA_VERSION = 6` (automatically rebuilds the index from saved traces on first run; adds `model_requests`, `cache_breaks`, and `turns.cache_write_tokens`/`cache_write_1h_tokens`/`cache_ttl`), added `mel telemetry cache` + the Web UI **Telemetry → Cache** tab (`GET /api/telemetry/reports/cache`), and added the `unknown_cache_break` (`warn`) built-in M13 trace check.
   - Displayed cache hit `%` (or `n/a` for providers that don't report caching) on every usage line across TUI, headless CLI, Web UI (`ControlBar`, `Timeline`), and Zed ACP, plus cache-break pills/notices in chat and Traces.
   - Bumped `sessions.db` to `SCHEMA_VERSION = 5` storing `system_prompt`, `cache_ttl`, and `last_request_at` so resuming within the cache TTL reuses the saved system prompt verbatim (keeping the prompt cache warm) and rebuilds it once expired across TUI, Web UI, and Zed.
 - **Cost & Token Budgets per Turn and per Session (M10):**
@@ -35,7 +40,7 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 - Added `--version` / `-V` flag to the `mel` / `maverick-harness` CLI (`click.version_option`).
 
 ### Fixed
-- **Provenance concurrency hang guard (F55):** Released pending same-step write entries when argument validation fails or a tool never runs, and bounded `wait_for_pending_writes` with a timeout so an invalid write alongside `run_bash` never hangs a turn.
+- **Provenance concurrency hang guard (M11):** Released pending same-step write entries when argument validation fails or a tool never runs, and bounded `wait_for_pending_writes` with a timeout so an invalid write alongside `run_bash` never hangs a turn.
 - **Model pricing coverage (F57):** Added built-in pricing (including 5m and 1h cache-write rates) for `claude-fable-5-2`, `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4-6`, `claude-opus-4-7`, `claude-opus-4-8`, and `claude-sonnet-4-6` in `agent/prices.toml`, with a regression test covering every listed cloud model.
 - **Telemetry concurrent schema rebuild race (F58):** Replaced `executescript()` in `telemetry/store.py` `_ensure_schema()` with explicit statements inside a single `BEGIN IMMEDIATE` write transaction so concurrent TUI/Web/Zed writers never drop tables mid-flight.
 - **History replay of harness notes (F59):** Recognized `[Mel note:` history entries across Zed ACP replay, Web UI history/timeline, TUI titles, pinned-rule extraction, and `mel evals mine`, rendering them as dim notes instead of user prompts and preventing stray `_(stopped)_` markers.
