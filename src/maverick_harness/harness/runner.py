@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -91,12 +91,20 @@ from maverick_harness.harness.loop_tracker import (
     workspace_snapshot,
 )
 from maverick_harness.harness.verify import (
+    FallbackVerifySpec,
     VerifyConfigError,
+    check_verify_tool_available,
+    detect_fallback_verify,
     format_verify_failure_note,
+    is_missing_tool_result,
+    resolve_verify_auto_enabled,
     resolve_verify_config,
     run_verify_command,
 )
-from maverick_harness.permissions.gate import ACTIVE_DECISION_CONTEXT
+from maverick_harness.permissions.gate import (
+    ACTIVE_DECISION_CONTEXT,
+    check_permission_async,
+)
 from maverick_harness.tools.todo import (
     TODO_CLEARED_NOTE,
     TodoItem,
@@ -564,6 +572,8 @@ class HarnessRunner:
         )
         self.last_request_at: str = ""
         self.last_verify_status: str = ""
+        self._missing_verify_tools_noted: set[str] = set()
+        self._unattended_auto_verify_noted: set[str] = set()
         if context_window is not None:
             self._agent.context_window = context_window
         if max_context_tokens is not None:
@@ -1220,10 +1230,14 @@ class HarnessRunner:
         verify_attempt: int,
         turn_start_snapshot: str | None,
         mutated_in_turn: bool,
-    ) -> tuple[Any | None, str, VerifyFinished | None]:
-        """Resolve verify config and gate checks. Returns (cfg_to_run, final_status, early_event)."""
+        mutated_paths: Sequence[str] = (),
+    ) -> tuple[Any | None, FallbackVerifySpec | None, str, VerifyFinished | None]:
+        """Resolve verify config (or F60 build fallback) and gate checks.
+
+        Returns ``(cfg_to_run, fallback_spec, final_status, early_event)``.
+        """
         if self.is_subagent or self.agent.read_only or not self.verify_enabled:
-            return None, "", None
+            return None, None, "", None
         try:
             resolved_verify = resolve_verify_config(
                 self.agent.workspace_root,
@@ -1237,6 +1251,7 @@ class HarnessRunner:
             self.last_verify_status = "failed"
             return (
                 None,
+                None,
                 "verify_failed",
                 VerifyFinished(
                     command=self.verify_command or "",
@@ -1248,7 +1263,52 @@ class HarnessRunner:
                 ),
             )
         if resolved_verify.config is None:
-            return None, "", None
+            # F60: build-fallback verify when no verify.toml / --verify is configured.
+            if verify_attempt == 0:
+                after_turn_snap = workspace_snapshot(self.agent.workspace_root)
+                if turn_start_snapshot is not None and after_turn_snap is not None:
+                    files_changed = after_turn_snap != turn_start_snapshot
+                else:
+                    files_changed = mutated_in_turn
+                if not files_changed:
+                    return None, None, "", None
+            if not resolve_verify_auto_enabled(self.agent.workspace_root):
+                return None, None, "", None
+            changed_files = self._collect_turn_changed_files(
+                list(mutated_paths), turn_start_snapshot
+            )
+            fb = detect_fallback_verify(
+                self.agent.workspace_root,
+                changed_files=changed_files,
+                timeout_seconds=self.verify_timeout_seconds,
+                max_fix_attempts=self.verify_max_fix_attempts,
+            )
+            if fb is None:
+                return None, None, "", None
+            avail = check_verify_tool_available(fb.required_tool, self.agent.sandbox)
+            if avail is False:
+                self.last_verify_status = "skipped_missing_tool"
+                if fb.required_tool not in self._missing_verify_tools_noted:
+                    self._missing_verify_tools_noted.add(fb.required_tool)
+                    return (
+                        None,
+                        None,
+                        "skipped_missing_tool",
+                        VerifyFinished(
+                            command=fb.command,
+                            status="skipped_missing_tool",
+                            exit_code=127,
+                            duration_ms=0,
+                            output_preview=(
+                                f"Skipped auto-verify ({fb.kind}): "
+                                f"'{fb.required_tool}' is not installed."
+                            ),
+                            attempt=0,
+                        ),
+                    )
+                return None, None, "skipped_missing_tool", None
+            return fb.config, fb, "", None
+
         cfg = resolved_verify.config
         if verify_attempt == 0:
             after_turn_snap = workspace_snapshot(self.agent.workspace_root)
@@ -1258,10 +1318,11 @@ class HarnessRunner:
                 files_changed = mutated_in_turn
             if not files_changed:
                 self.last_verify_status = "skipped_no_changes"
-                return None, "skipped_no_changes", None
+                return None, None, "skipped_no_changes", None
         if not resolved_verify.is_approved:
             self.last_verify_status = "not_approved"
             return (
+                None,
                 None,
                 "not_approved",
                 VerifyFinished(
@@ -1277,7 +1338,63 @@ class HarnessRunner:
                     attempt=0,
                 ),
             )
-        return cfg, "", None
+        return cfg, None, "", None
+
+    async def _authorize_auto_verify(
+        self,
+        *,
+        cfg: Any,
+        fb_spec: FallbackVerifySpec,
+        verify_attempt: int,
+    ) -> tuple[bool, VerifyFinished | None]:
+        """Gate untrusted F60 auto-verify commands through the permission policy like `run_bash`."""
+        perm = await check_permission_async(
+            "run_bash",
+            {"command": cfg.command},
+            self.agent.policy,
+            self.agent.approver,
+            tool_call_id=f"verify-auto-{verify_attempt + 1}",
+            on_decision=self.agent.record_decision,
+            agent_name=self.agent.agent_name,
+        )
+        if perm.allowed:
+            return True, None
+        self.last_verify_status = "not_approved"
+        denial = perm.denial_message or perm.reason or "permission denied"
+        if perm.outcome == "denied_unattended":
+            if fb_spec.kind in self._unattended_auto_verify_noted:
+                return False, None
+            self._unattended_auto_verify_noted.add(fb_spec.kind)
+            note = (
+                f"Skipped auto-verify ({fb_spec.kind}): {denial}"
+                if perm.once_only
+                else (
+                    f"Skipped auto-verify ({fb_spec.kind}): requires approval "
+                    f"in {self.agent.policy.mode} mode (unattended run)."
+                )
+            )
+            return (
+                False,
+                VerifyFinished(
+                    command=cfg.command,
+                    status="not_approved",
+                    exit_code=None,
+                    duration_ms=0,
+                    output_preview=note,
+                    attempt=0,
+                ),
+            )
+        return (
+            False,
+            VerifyFinished(
+                command=cfg.command,
+                status="not_approved",
+                exit_code=None,
+                duration_ms=0,
+                output_preview=f"Skipped auto-verify ({fb_spec.kind}): {denial}",
+                attempt=0,
+            ),
+        )
 
     async def run_turn(self, user_prompt: str) -> AsyncIterator[HarnessEvent]:
         """Run one user turn and yield live tool & reply events."""
@@ -1747,11 +1864,12 @@ class HarnessRunner:
                         self._last_request_message_count = len(turn_messages)
                     final_reply_text = str(run.result.output)
 
-                    # M5: verify-before-finishing hook (editable non-subagent turns only).
-                    cfg, gate_status, gate_event = self._check_verify_gate(
+                    # M5 / F60: verify-before-finishing hook (editable non-subagent turns only).
+                    cfg, fb_spec, gate_status, gate_event = self._check_verify_gate(
                         verify_attempt=verify_attempt,
                         turn_start_snapshot=turn_start_snapshot,
                         mutated_in_turn=mutated_in_turn,
+                        mutated_paths=mutated_paths,
                     )
                     if gate_event is not None:
                         yield gate_event
@@ -1759,6 +1877,27 @@ class HarnessRunner:
                         if gate_status:
                             final_verify_status = gate_status
                         break
+
+                    # F60 security gate: repo-controlled auto-verify commands
+                    # (cmake, gradle, cargo, npm) must go through the permission
+                    # policy just like `run_bash`.
+                    if fb_spec is not None and not cfg.trusted:
+                        allowed, deny_ev = await self._authorize_auto_verify(
+                            cfg=cfg,
+                            fb_spec=fb_spec,
+                            verify_attempt=verify_attempt,
+                        )
+                        for ev in self._drain_pending_events(
+                            pending_budget_warnings=pending_budget_warnings,
+                            pending_cache_events=pending_cache_events,
+                            include_compactions=False,
+                        ):
+                            yield ev
+                        if not allowed:
+                            final_verify_status = "not_approved"
+                            if deny_ev is not None:
+                                yield deny_ev
+                            break
 
                     verify_attempt += 1
                     yield VerifyStarted(command=cfg.command, attempt=verify_attempt)
@@ -1773,6 +1912,29 @@ class HarnessRunner:
                         self.agent.sandbox.cancel_running()
                         self.agent.message_history = turn_messages
                         raise
+
+                    if fb_spec is not None and is_missing_tool_result(
+                        vres, fb_spec.required_tool
+                    ):
+                        final_verify_status = "skipped_missing_tool"
+                        self.last_verify_status = "skipped_missing_tool"
+                        if (
+                            fb_spec.required_tool
+                            not in self._missing_verify_tools_noted
+                        ):
+                            self._missing_verify_tools_noted.add(fb_spec.required_tool)
+                            yield VerifyFinished(
+                                command=vres.command,
+                                status="skipped_missing_tool",
+                                exit_code=vres.exit_code,
+                                duration_ms=vres.duration_ms,
+                                output_preview=(
+                                    f"Skipped auto-verify ({fb_spec.kind}): "
+                                    f"'{fb_spec.required_tool}' is not installed."
+                                ),
+                                attempt=verify_attempt,
+                            )
+                        break
 
                     yield VerifyFinished(
                         command=vres.command,

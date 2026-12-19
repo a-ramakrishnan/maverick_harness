@@ -149,6 +149,7 @@ VerifyEventStatus = Literal[
     "passed",
     "failed",
     "skipped_no_changes",
+    "skipped_missing_tool",
     "not_approved",
     "timeout",
 ]

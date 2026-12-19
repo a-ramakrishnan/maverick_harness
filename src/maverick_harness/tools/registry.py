@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 
 from maverick_harness.context.output_store import OutputStore
@@ -27,8 +27,14 @@ def get_tools(
     web_download_fn: DownloadFn | None = None,
     web_search_fn: SearchFn | None = None,
     include_todo: bool = True,
+    allowed_tools: Collection[str] | None = None,
 ) -> list[Callable]:
-    """Return the tool functions to expose to an agent."""
+    """Return the tool functions to expose to an agent.
+
+    When ``allowed_tools`` is provided (M8 worker profiles), it strictly narrows
+    the tools that would otherwise be offered and never grants tools outside the
+    normal read-only/full set.
+    """
     effective_root: Path | None = (
         workspace_root.resolve()
         if workspace_root is not None
@@ -52,14 +58,19 @@ def get_tools(
         read_only_tools.append(make_todo_write_tool())
 
     if read_only:
-        return read_only_tools
+        offered: list[Callable] = read_only_tools
+    else:
+        backend = sandbox or LocalSandbox(
+            workspace_root=effective_root,
+            allow_outside_workspace=container_mode,
+        )
+        offered = [
+            *read_only_tools,
+            *rw_file_tools,
+            make_bash_tool(backend, store=store),
+        ]
 
-    backend = sandbox or LocalSandbox(
-        workspace_root=effective_root,
-        allow_outside_workspace=container_mode,
-    )
-    return [
-        *read_only_tools,
-        *rw_file_tools,
-        make_bash_tool(backend, store=store),
-    ]
+    if allowed_tools is not None:
+        allowed_set = set(allowed_tools)
+        return [fn for fn in offered if getattr(fn, "__name__", "") in allowed_set]
+    return offered

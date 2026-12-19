@@ -134,7 +134,7 @@ uv run maverick-harness --model openai:gpt-6.1-terra
 ```
 
 Useful CLI flags:
-- `--agent build|plan|explore|reviewer` — select the agent role (default: `build`).
+- `--agent <name>` — select a worker role (built-ins: `build`, `plan`, `explore`, `reviewer`, or custom Markdown workers in `~/.maverick/workers/` and `<repo>/.maverick/workers/`; default: `build`). Inspect merged workers with `mel workers list` and `mel workers show <name>`. Worker files are tighten-only: they can narrow tools and choose a stricter permission mode, never loosen session permissions or bypass hard floors/provenance.
 - `--sandbox local|docker` — run shell commands locally or inside Docker.
 - `--model <provider:model>` — e.g. `openai:gpt-6.1-terra`, `anthropic:claude-opus-5-5`, `openrouter:anthropic/claude-sonnet-4`, `ollama:qwen3.5:4b`, `lmstudio:qwen2.5-coder`.
 - `--trace traces/` — write JSONL session traces for later analysis/replay.
@@ -502,7 +502,7 @@ Every tool call permission decision — across the terminal, Web UI, Zed, headle
 
 When an editable agent (`build`) finishes a turn in which files actually changed, Mel can automatically run your project's verify command (tests, lint, or build) before handing control back. If verify fails, Mel sends the trimmed, secret-redacted output (start and end only) back to the model as a harness-level note and lets it fix the issue in the same turn (up to 2 automatic fix attempts by default, sharing the turn's `max_steps`). If verify still fails after the fix attempts, the reply stands with a `verify_failed` warning badge rather than failing the turn with a `RunError`.
 
-- **Project configuration (`.maverick/verify.toml`):** Mel never guesses a verify command at runtime. Use `mel verify init` to create `.maverick/verify.toml` with a suggested command for your stack (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.mod`, or `Makefile`), then approve its fingerprint:
+- **Project configuration (`.maverick/verify.toml`) & build fallback (F60):** Use `mel verify init` to create `.maverick/verify.toml` with a suggested command for your stack (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.mod`, or `Makefile`), then approve its fingerprint:
   ```toml
   command = "uv run pytest -q"
   timeout_seconds = 300
@@ -518,6 +518,7 @@ When an editable agent (`build`) finishes a turn in which files actually changed
 - **Trust & safety:**
   - Project `.maverick/verify.toml` files require explicit fingerprint approval stored in `~/.maverick/verify_approvals.json` (mode `0600`). Editing `.maverick/verify.toml` invalidates the fingerprint until you approve it again, and editing `.maverick/**` itself remains a hard floor.
   - Passing `--verify "<cmd>"` on the CLI (`mel --verify "pytest -q"`, `--prompt`, `--serve`, or `mel acp`) overrides `.maverick/verify.toml` and is trusted directly.
+  - **Build fallback (F60):** When neither `--verify` nor `.maverick/verify.toml` is configured and files change in a turn, Mel falls back to a standard build check without installing anything (`CMakeLists.txt` temp-dir configure+build, Gradle `compileJava`, `Cargo.toml` → `cargo build`, `go.mod` → `GOTOOLCHAIN=local go build ./...`, `package.json` with a `test` script → `npm test`, or Python `py_compile` of changed `.py` files) with up to 1 fix attempt by default. Repo-controlled commands (`cmake`, Gradle, `cargo`, `npm`) go through the permission policy like `run_bash` (asking in `supervised`/`auto_edits`, allowed in `full_access`, with hard floors and M11 provenance enforced, and skipped with a note if declined or unattended); missing build tools skip with a single note. Set `[verify]` `auto = false` in `~/.maverick/config.toml` or `<repo>/.maverick/config.toml` to disable it.
   - Verify runs inside the agent's active sandbox (Docker when `--sandbox docker` is used), only on turns where files changed, never on read-only agents (`plan`, `explore`, `reviewer`), and never inside delegated subagents (the parent turn's verify covers their edits). Cancelling a turn kills the running verify command immediately.
 - **Session controls & status:**
   - Use `/verify on`, `/verify off`, `/verify now`, or `/verify status` in the Terminal UI, Web UI chat, or Zed (`mel acp`), or click the **Verify** button in the Web UI control bar.

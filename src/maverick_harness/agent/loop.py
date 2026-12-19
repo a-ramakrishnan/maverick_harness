@@ -41,7 +41,10 @@ from maverick_harness.harness.cache import (
     normalize_cache_ttl,
 )
 from maverick_harness.harness.events import ProvenanceRecorded
-from maverick_harness.mcp.toolsets import extract_toolset_schemas
+from maverick_harness.mcp.toolsets import (
+    extract_toolset_schemas,
+    filter_toolsets_by_names,
+)
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy, build_policy
 from maverick_harness.permissions.provenance import ProvenanceRecord, ProvenanceTracker
@@ -77,6 +80,7 @@ class CodingAgent:
         include_todo: bool = True,
         output_store: OutputStore | None = None,
         cache_ttl: CacheTtl | str | None = None,
+        allowed_tools: Sequence[str] | None = None,
     ) -> None:
         provider_name, model_name = parse_model_spec(model_spec)
         self.agent_name = (
@@ -102,6 +106,7 @@ class CodingAgent:
         self.policy = policy or build_policy(
             auto_approve=False, workspace_root=self.workspace_root
         )
+        self.approver: Approver | None = approver
         self.message_history: list[ModelMessage] = []
         self.last_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
         self.last_compaction: tuple[int, int, int, int] | None = None
@@ -114,6 +119,7 @@ class CodingAgent:
         self.pending_provenance: list[ProvenanceRecorded] = []
         self.subagent_repeated_calls: list[Any] = []
         self.subagent_budget_warnings: list[Any] = []
+        self.worker_warnings: list[str] = []
         self.budget_tracker: Any = None
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
         if self.policy.provenance_tracker is None:
@@ -144,7 +150,9 @@ class CodingAgent:
             )
         )
         self._instructions = instructions
-        self._toolsets: list[AbstractToolset[Any]] = list(toolsets) if toolsets else []
+        self._toolsets: list[AbstractToolset[Any]] = filter_toolsets_by_names(
+            toolsets, allowed_tools
+        )
         self._agent = Agent(
             model=self._create_model(self.model_spec),
             instructions=instructions,
@@ -152,18 +160,23 @@ class CodingAgent:
             toolsets=self._toolsets or None,
         )
 
-        tool_list = (
-            list(tools)
-            if tools is not None
-            else get_tools(
+        if tools is not None:
+            tool_list = list(tools)
+            if allowed_tools is not None:
+                allowed_set = set(allowed_tools)
+                tool_list = [
+                    fn for fn in tool_list if getattr(fn, "__name__", "") in allowed_set
+                ]
+        else:
+            tool_list = get_tools(
                 read_only=read_only,
                 sandbox=self.sandbox,
                 container_mode=self.policy.container_mode,
                 store=self.output_store,
                 workspace_root=self.workspace_root,
                 include_todo=include_todo,
+                allowed_tools=allowed_tools,
             )
-        )
         if extra_tools:
             tool_list.extend(extra_tools)
         self._frozen_tool_names: tuple[str, ...] = tuple(

@@ -34,6 +34,13 @@ VALID_PERMISSION_MODES: frozenset[str] = frozenset(
     {"supervised", "auto_edits", "full_access"}
 )
 
+# Higher rank = stricter permission mode (used by M8 tighten-only worker enforcement).
+PERMISSION_MODE_STRICTNESS: dict[PermissionMode, int] = {
+    "full_access": 0,
+    "auto_edits": 1,
+    "supervised": 2,
+}
+
 
 def normalize_permission_mode(value: str | None) -> PermissionMode:
     """Validate and return a PermissionMode, falling back to 'supervised' if None."""
@@ -43,6 +50,34 @@ def normalize_permission_mode(value: str | None) -> PermissionMode:
         return cast(PermissionMode, value)
     raise ValueError(
         f"Unknown permission_mode '{value}'. Expected one of: supervised, auto_edits, full_access."
+    )
+
+
+def tighten_permission_mode(
+    session_mode: PermissionMode,
+    requested_mode: PermissionMode | None,
+    *,
+    worker_name: str | None = None,
+) -> tuple[PermissionMode, str | None]:
+    """Apply a worker's requested permission mode only when stricter than ``session_mode``.
+
+    Returns ``(effective_mode, warning_or_none)``. A worker can tighten
+    (e.g. ``full_access -> auto_edits -> supervised``), never loosen; requesting
+    a looser mode keeps ``session_mode`` and returns a warning message.
+    """
+    if requested_mode is None:
+        return session_mode, None
+    req_rank = PERMISSION_MODE_STRICTNESS[requested_mode]
+    sess_rank = PERMISSION_MODE_STRICTNESS[session_mode]
+    if req_rank >= sess_rank:
+        return requested_mode, None
+    who = f"Worker '{worker_name}'" if worker_name else "Worker"
+    return (
+        session_mode,
+        (
+            f"{who} requested looser permission mode '{requested_mode}' than session mode "
+            f"'{session_mode}'; keeping '{session_mode}'."
+        ),
     )
 
 

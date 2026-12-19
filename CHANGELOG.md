@@ -4,6 +4,17 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Markdown Worker Profiles & Tighten-Only Enforcement (M8):**
+  - Shipped the 4 built-in workers (`build`, `plan`, `explore`, `reviewer`) as Markdown files under `src/maverick_harness/agents/builtin/*.md` with byte-identical prompts (preserving M18 prefix fingerprints) and packaged them in the wheel.
+  - Added `agents/workers.py` parsing YAML-subset front matter (`name`, `description`, `tools`, `model`, `permission_mode`, `max_steps`, `can_delegate`, `read_only`) and Markdown system-prompt bodies with 3-level precedence (`<repo>/.maverick/workers/` > `~/.maverick/workers/` > built-ins). Invalid files emit one warning and are skipped without crashing Mel.
+  - Enforced tighten-only semantics: worker `tools` strictly narrow what `tools/registry.py` and MCP toolsets (F62) offer, worker `permission_mode` applies only when stricter than the session's mode (otherwise warning once and keeping the session mode), and hard floors + M11 provenance always remain enforced.
+  - Replaced static `BUILTIN_AGENTS` lookups across `cli.py` (runtime `--agent` validation), `tui/app.py` (`/agent`, `/resume`), `server/app.py` (`/api/health`, `/api/workers`, sessions), `acp/server.py`, and `agents/delegate.py`.
+  - Added `mel workers list`, `mel workers show <name>`, and a **Workers** diagnostic row in `mel doctor` reporting skipped/invalid worker files and unknown tool-name warnings (F61).
+- **Build-Fallback Verification (F60, F63–F64):**
+  - When no `--verify` flag and no `<repo>/.maverick/verify.toml` are configured and files change during a turn, `harness/verify.py` auto-detects a single standard build check without installing anything: `CMakeLists.txt` (temp-dir configure & build), Gradle (`compileJava`), `Cargo.toml` (`cargo build`), `go.mod` (`GOTOOLCHAIN=local go build ./...`), `package.json` with a real `scripts.test` (`npm test`), or changed `.py` files (`py_compile` into a temporary pycache prefix).
+  - Runs with 1 fix attempt by default (F63), gates repo-controlled build commands (`cmake`, Gradle, `cargo`, `npm`) through the active permission policy via structured `check_permission_async` (F64: asks in `supervised`/`auto_edits`, allowed in `full_access`, enforces hard floors & M11 provenance, and prints the skip reason on headless `[verify]` lines when unattended or declined; pure compile checks `py_compile` and `GOTOOLCHAIN=local go build` stay trusted), skips with a single `skipped_missing_tool` note when the build tool is not installed, and can be disabled via `[verify] auto = false` in `~/.maverick/config.toml` or `<repo>/.maverick/config.toml`.
+
 ## [0.9.1] - 2026-12-19
 
 ### Fixed
