@@ -4,6 +4,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19
+
 ### Added
 - **Cache-Friendly Context, 3-Point Caching, Cache-Write Pricing & Break Tracking (M18):**
   - Added `harness/cache.py` with surface-aware prompt-cache lifetimes (`1h` default for TUI, Web UI, and Zed; `5m` for headless `--prompt` and evals), overridable via `--cache-ttl 5m|1h|off` (on `mel` and `mel acp`) or `cache_ttl` / `[cache].ttl` in `~/.maverick/config.toml` and `<repo>/.maverick/config.toml`, and surfaced in `mel doctor`.
@@ -28,6 +30,13 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
   - Updated Terminal UI, Web UI (`ApprovalBanner` with file previews, binary handling, multi-file listing, **View diff** Inspector link, and `POST /api/sessions/{id}/approvals/{call_id}` `allow_until_changed`), and Zed ACP permission cards with **Allow once**, **Allow this file until it changes**, and **Deny** (no session-wide allow button).
   - Added the `ran_agent_made_file` (`info`) built-in trace check in `telemetry/checks.toml`, `allow_until_changed` support in `EvalRunner`'s scripted approver, and the `perm-provenance-agent-file-asks` / `perm-provenance-user-file-allowed` regression pair in `tasks/permission_evals.json`.
 - Added `--version` / `-V` flag to the `mel` / `maverick-harness` CLI (`click.version_option`).
+
+### Fixed
+- **Provenance concurrency hang guard (F55):** Released pending same-step write entries when argument validation fails or a tool never runs, and bounded `wait_for_pending_writes` with a timeout so an invalid write alongside `run_bash` never hangs a turn.
+- **Model pricing coverage (F57):** Added built-in pricing (including 5m and 1h cache-write rates) for `claude-fable-5-2`, `claude-opus-5`, `claude-sonnet-5`, `claude-opus-4-6`, `claude-opus-4-7`, `claude-opus-4-8`, and `claude-sonnet-4-6` in `agent/prices.toml`, with a regression test covering every listed cloud model.
+- **Telemetry concurrent schema rebuild race (F58):** Replaced `executescript()` in `telemetry/store.py` `_ensure_schema()` with explicit statements inside a single `BEGIN IMMEDIATE` write transaction so concurrent TUI/Web/Zed writers never drop tables mid-flight.
+- **History replay of harness notes (F59):** Recognized `[Mel note:` history entries across Zed ACP replay, Web UI history/timeline, TUI titles, pinned-rule extraction, and `mel evals mine`, rendering them as dim notes instead of user prompts and preventing stray `_(stopped)_` markers.
+- **Cache telemetry report date filter:** Fixed `_build_cache` in `telemetry/reports.py` to filter turns on `tu.ts_start` (matching the other telemetry reports) so `mel telemetry cache` and the Web UI **Telemetry → Cache** tab work across all `--since` windows (`7d`, `30d`, `all`).
 
 ## [0.8.0] - 2026-12-18
 
