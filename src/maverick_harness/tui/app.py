@@ -18,8 +18,8 @@ from maverick_harness.agent.factory import (
     list_available_models,
 )
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
-from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.commands import TUI_COMMANDS
 from maverick_harness.context.compaction import (
     estimate_tokens,
@@ -698,9 +698,10 @@ async def run_tui(
                     target.last_request_at or target.updated_at,
                     cache_ttl=runner.agent.cache_ttl,
                 )
+                loaded_workers = load_worker_catalog(runner.agent.workspace_root)
                 target_agent_name = (
                     target.agent_name
-                    if target.agent_name in BUILTIN_AGENTS
+                    if target.agent_name in loaded_workers.workers
                     else runner.agent.agent_name
                 )
                 needs_agent_rebuild = target_agent_name != runner.agent.agent_name or (
@@ -726,6 +727,7 @@ async def run_tui(
                         sandbox=runner.agent.sandbox,
                         workspace_root=runner.agent.workspace_root,
                         autonomous=False,
+                        catalog=loaded_workers.workers,
                         context_window=runner.agent.context_window,
                         max_context_tokens=runner.agent.max_context_tokens,
                         compaction_target_tokens=runner.agent.compaction_target_tokens,
@@ -736,6 +738,8 @@ async def run_tui(
                         cache_ttl=runner.agent.cache_ttl,
                         system_prompt_override=resumed_prompt,
                     )
+                    for warn in runner.agent.worker_warnings:
+                        console.print(f"[yellow]Warning: {warn}[/yellow]")
 
                 if runner.agent.output_store.is_disk_backed:
                     base_out = (
@@ -953,9 +957,12 @@ async def run_tui(
                     )
                 continue
             if user_input.startswith("/agent"):
+                loaded_workers = load_worker_catalog(runner.agent.workspace_root)
+                for w in loaded_workers.warnings:
+                    console.print(f"[yellow]Warning: {w.format()}[/yellow]")
                 parts = user_input.split(maxsplit=1)
-                if len(parts) < 2 or parts[1].strip() not in BUILTIN_AGENTS:
-                    names = ", ".join(sorted(BUILTIN_AGENTS))
+                if len(parts) < 2 or parts[1].strip() not in loaded_workers.workers:
+                    names = ", ".join(sorted(loaded_workers.workers))
                     console.print(
                         f"[yellow]Usage: /agent <name>  (available: {names})[/yellow]"
                     )
@@ -979,6 +986,7 @@ async def run_tui(
                     sandbox=runner.agent.sandbox,
                     workspace_root=runner.agent.workspace_root,
                     autonomous=False,
+                    catalog=loaded_workers.workers,
                     context_window=runner.agent.context_window,
                     max_context_tokens=runner.agent.max_context_tokens,
                     compaction_target_tokens=runner.agent.compaction_target_tokens,
@@ -988,6 +996,8 @@ async def run_tui(
                     output_store=runner.agent.output_store,
                     cache_ttl=runner.agent.cache_ttl,
                 )
+                for warn in runner.agent.worker_warnings:
+                    console.print(f"[yellow]Warning: {warn}[/yellow]")
                 if runner.agent.policy.provenance_tracker is not None:
                     runner.agent.policy.provenance_tracker.set_on_record(
                         runner.agent.record_provenance
@@ -1081,6 +1091,7 @@ async def run_tui(
                                 elif vev.status in {
                                     "not_approved",
                                     "skipped_no_changes",
+                                    "skipped_missing_tool",
                                 }:
                                     console.print(
                                         f"  [yellow]⚠ Verify ({vev.status}):[/yellow] "
@@ -1349,9 +1360,17 @@ async def run_tui(
                                 f"  [yellow]⏱ Verify timed out[/yellow] "
                                 f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
                             )
-                        elif event.status == "not_approved":
+                        elif event.status in {
+                            "not_approved",
+                            "skipped_missing_tool",
+                        }:
+                            label = (
+                                "Verify not approved"
+                                if event.status == "not_approved"
+                                else "Verify skipped"
+                            )
                             console.print(
-                                f"  [yellow]⚠ Verify not approved:[/yellow] "
+                                f"  [yellow]⚠ {label}:[/yellow] "
                                 f"[dim]{rich_escape(event.output_preview)}[/dim]"
                             )
                         else:

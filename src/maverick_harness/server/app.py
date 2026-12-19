@@ -33,8 +33,8 @@ from maverick_harness.agent.factory import (
 )
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
-from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.context.compaction import (
     HistorySummarizer,
     context_window_for_model,
@@ -849,6 +849,7 @@ def create_app(
         mcp_session: McpSession | None = None,
         cache_ttl: str | None = None,
         system_prompt_override: str | None = None,
+        catalog: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> CodingAgent:
         extra: dict[str, Any] = {}
@@ -860,6 +861,8 @@ def create_app(
             "system_prompt_override"
         ):
             extra["system_prompt_override"] = system_prompt_override
+        if catalog is not None and _builder_accepts_kwarg("catalog"):
+            extra["catalog"] = catalog
         return builder(agent_name, **extra, **kwargs)
 
     def _make_session_tracer(
@@ -1283,13 +1286,35 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        loaded_workers = load_worker_catalog(server_workspace_root)
         return {
             "status": "ok",
-            "agents": sorted(BUILTIN_AGENTS),
+            "agents": sorted(loaded_workers.workers),
             "providers": list(SUPPORTED_PROVIDERS),
             "default_model": default_model,
             "models": list_available_models(default_model),
             "allow_api_auto_approve": allow_api_auto_approve,
+        }
+
+    @app.get("/api/workers")
+    async def get_workers() -> dict[str, Any]:
+        loaded = load_worker_catalog(server_workspace_root)
+        return {
+            "workers": [
+                {
+                    "name": spec.name,
+                    "description": spec.description,
+                    "source": spec.source,
+                    "read_only": spec.read_only,
+                    "max_steps": spec.max_steps,
+                    "can_delegate": spec.can_delegate,
+                    "model_override": spec.model_override,
+                    "tools": list(spec.tools) if spec.tools is not None else None,
+                    "permission_mode": spec.permission_mode,
+                }
+                for spec in loaded.workers.values()
+            ],
+            "warnings": [w.format() for w in loaded.warnings],
         }
 
     @app.get("/api/models")
@@ -1416,13 +1441,14 @@ def create_app(
                 status_code=403,
                 detail="full_access (auto_approve) over API is disabled (start with --allow-api-auto-approve to enable).",
             )
-        if req.agent_name not in BUILTIN_AGENTS:
+        session_root = _resolve_workspace_root(req.workspace_root)
+        loaded_workers = load_worker_catalog(session_root)
+        if req.agent_name not in loaded_workers.workers:
             raise HTTPException(
                 status_code=400, detail=f"Unknown agent '{req.agent_name}'."
             )
         session_id = f"sess-{uuid.uuid4().hex[:8]}"
         session_ref: list[_ManagedSession] = []
-        session_root = _resolve_workspace_root(req.workspace_root)
         wt_info: WorktreeInfo | None = None
         if req.use_worktree:
             if req.sandbox == "docker":
@@ -1647,8 +1673,11 @@ def create_app(
         session_root = server_workspace_root
         # Safe-restore rule: full_access is never restored automatically; allowed_tools is empty.
         restored_mode = safe_restore_mode(stored.permission_mode, None)
+        loaded_workers = load_worker_catalog(session_root)
         agent_name = (
-            stored.agent_name if stored.agent_name in BUILTIN_AGENTS else "build"
+            stored.agent_name
+            if stored.agent_name in loaded_workers.workers
+            else "build"
         )
         sandbox_type: Literal["local", "docker"] = (
             "docker" if stored.sandbox_type == "docker" else "local"
@@ -1973,7 +2002,8 @@ def create_app(
                     status_code=409,
                     detail="Cannot switch agent while a turn is running.",
                 )
-            if req.agent_name not in BUILTIN_AGENTS:
+            loaded_workers = load_worker_catalog(sess.workspace_root)
+            if req.agent_name not in loaded_workers.workers:
                 raise HTTPException(
                     status_code=400, detail=f"Unknown agent '{req.agent_name}'."
                 )
@@ -1993,6 +2023,7 @@ def create_app(
                     approver=new_approver,
                     sandbox=new_sandbox,
                     workspace_root=sess.workspace_root,
+                    catalog=loaded_workers.workers,
                     autonomous=False,
                     mcp_session=sess.mcp_session,
                     cache_ttl=old_agent.cache_ttl,

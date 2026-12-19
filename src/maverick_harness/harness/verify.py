@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import shlex
+import shutil
 import sys
 import time
 import tomllib
 import uuid
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,7 +26,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 from maverick_harness.context.compaction import redact_secrets
+from maverick_harness.harness.cache import (
+    default_user_config_path,
+    project_config_path,
+)
 from maverick_harness.sandbox.base import CommandResult, SandboxBackend
+from maverick_harness.sandbox.local import LocalSandbox
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_VERIFY_TIMEOUT_SECONDS: int = 300
 MAX_VERIFY_TIMEOUT_SECONDS: int = 1800
@@ -39,9 +50,11 @@ VerifyStatus = Literal[
     "failed",
     "verify_failed",
     "skipped_no_changes",
+    "skipped_missing_tool",
     "not_approved",
     "timeout",
 ]
+FallbackVerifyKind = Literal["cmake", "gradle", "cargo", "go", "npm", "python"]
 VerifyApprovalState = Literal["approved", "declined", "unknown", "changed"]
 VerifyApprovalDecision = Literal["approved", "declined"]
 
@@ -68,10 +81,20 @@ class VerifyConfig:
     command: str
     timeout_seconds: int = DEFAULT_VERIFY_TIMEOUT_SECONDS
     max_fix_attempts: int = DEFAULT_VERIFY_MAX_FIX_ATTEMPTS
-    source: Literal["flag", "file", "eval"] = "file"
+    source: Literal["flag", "file", "eval", "auto"] = "file"
     config_path: Path | None = None
     fingerprint: str = ""
     trusted: bool = False
+
+
+@dataclass(frozen=True)
+class FallbackVerifySpec:
+    """Auto-detected build-fallback command when no verify.toml is present (F60)."""
+
+    kind: FallbackVerifyKind
+    command: str
+    required_tool: str
+    config: VerifyConfig
 
 
 @dataclass(frozen=True)
@@ -479,6 +502,218 @@ def suggest_verify_command(workspace_root: Path) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# F60: build-fallback auto-detection (used only when no verify.toml exists)
+# ---------------------------------------------------------------------------
+
+_GRADLE_MARKERS: tuple[str, ...] = (
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+)
+
+
+def _read_verify_auto_from_toml(path: Path) -> bool | None:
+    """Read ``[verify].auto`` boolean from a config.toml file, or None if unset/invalid."""
+    if not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        logger.warning("Ignoring invalid config file '%s': %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        return None
+    verify_tbl = data.get("verify")
+    if not isinstance(verify_tbl, dict):
+        return None
+    raw = verify_tbl.get("auto")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    logger.warning("Ignoring non-boolean [verify].auto in '%s' (got %r).", path, raw)
+    return None
+
+
+def resolve_verify_auto_enabled(
+    workspace_root: Path,
+    *,
+    user_config_path: Path | None = None,
+) -> bool:
+    """Return whether F60 build-fallback verify is enabled (repo > user > True)."""
+    proj = _read_verify_auto_from_toml(project_config_path(workspace_root))
+    if proj is not None:
+        return proj
+    u_path = (
+        user_config_path if user_config_path is not None else default_user_config_path()
+    )
+    user_val = _read_verify_auto_from_toml(u_path)
+    if user_val is not None:
+        return user_val
+    return True
+
+
+def _npm_has_test_script(package_json: Path) -> bool:
+    """Return True when package.json defines a non-placeholder ``scripts.test``."""
+    try:
+        data = json.loads(package_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    scripts = data.get("scripts")
+    if not isinstance(scripts, dict):
+        return False
+    raw_test = scripts.get("test")
+    if not isinstance(raw_test, str):
+        return False
+    cleaned = raw_test.strip()
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    return not ("no test specified" in lower and "exit 1" in lower)
+
+
+def _normalize_changed_python_files(
+    root: Path, changed_files: Sequence[str]
+) -> list[str]:
+    """Return sorted relative paths of existing changed ``.py`` files inside ``root``."""
+    resolved_root = root.resolve()
+    rel_paths: set[str] = set()
+    for raw in changed_files:
+        if not raw or not isinstance(raw, str):
+            continue
+        p = Path(raw)
+        candidate = p if p.is_absolute() else (resolved_root / p)
+        try:
+            resolved = candidate.resolve()
+            rel = resolved.relative_to(resolved_root)
+        except (OSError, ValueError):
+            continue
+        if resolved.suffix == ".py" and resolved.is_file():
+            rel_paths.add(rel.as_posix())
+    return sorted(rel_paths)
+
+
+def detect_fallback_verify(
+    workspace_root: Path,
+    *,
+    changed_files: Sequence[str] = (),
+    timeout_seconds: int | None = None,
+    max_fix_attempts: int | None = None,
+) -> FallbackVerifySpec | None:
+    """Detect a single standard build-fallback command when no verify.toml exists (F60).
+
+    Detects from standard project files only and never installs anything:
+    CMakeLists.txt -> Gradle -> Cargo.toml -> go.mod -> npm test -> Python changed files.
+    """
+    root = workspace_root.resolve()
+    eff_timeout = _validate_timeout(timeout_seconds, source_label="verify.auto")
+    eff_attempts = _validate_max_fix_attempts(
+        max_fix_attempts, source_label="verify.auto"
+    )
+
+    kind: FallbackVerifyKind | None = None
+    command = ""
+    required_tool = ""
+
+    if (root / "CMakeLists.txt").is_file():
+        kind = "cmake"
+        required_tool = "cmake"
+        command = (
+            "tmpd=$(mktemp -d) && trap 'rm -rf \"$tmpd\"' EXIT && "
+            'cmake -S . -B "$tmpd" && cmake --build "$tmpd"'
+        )
+    elif any((root / marker).is_file() for marker in _GRADLE_MARKERS):
+        kind = "gradle"
+        gradlew = root / "gradlew"
+        if gradlew.is_file():
+            required_tool = "java"
+            command = (
+                "./gradlew compileJava"
+                if os.access(gradlew, os.X_OK)
+                else "sh ./gradlew compileJava"
+            )
+        else:
+            required_tool = "gradle"
+            command = "gradle compileJava"
+    elif (root / "Cargo.toml").is_file():
+        kind = "cargo"
+        required_tool = "cargo"
+        command = "cargo build"
+    elif (root / "go.mod").is_file():
+        kind = "go"
+        required_tool = "go"
+        command = "go build ./..."
+    elif (root / "package.json").is_file() and _npm_has_test_script(
+        root / "package.json"
+    ):
+        kind = "npm"
+        required_tool = "npm"
+        command = "npm test"
+    else:
+        py_files = _normalize_changed_python_files(root, changed_files)
+        if py_files:
+            kind = "python"
+            required_tool = "python3"
+            quoted = " ".join(shlex.quote(p) for p in py_files)
+            command = (
+                "tmpd=$(mktemp -d) && trap 'rm -rf \"$tmpd\"' EXIT && "
+                f'PYTHONPYCACHEPREFIX="$tmpd" python3 -m py_compile {quoted}'
+            )
+
+    if kind is None:
+        return None
+
+    cfg = VerifyConfig(
+        command=command,
+        timeout_seconds=eff_timeout,
+        max_fix_attempts=eff_attempts,
+        source="auto",
+        config_path=None,
+        fingerprint="",
+        trusted=True,
+    )
+    return FallbackVerifySpec(
+        kind=kind,
+        command=command,
+        required_tool=required_tool,
+        config=cfg,
+    )
+
+
+def check_verify_tool_available(
+    required_tool: str,
+    sandbox: SandboxBackend,
+) -> bool | None:
+    """Return False when a local sandbox clearly lacks ``required_tool``, else True/None."""
+    if not required_tool:
+        return True
+    if type(sandbox) is LocalSandbox:
+        return shutil.which(required_tool) is not None
+    return None
+
+
+def is_missing_tool_result(
+    result: VerifyRunResult,
+    required_tool: str,
+) -> bool:
+    """Return True when a verify run failed because ``required_tool`` is not installed."""
+    if result.status != "failed":
+        return False
+    if result.exit_code == 127:
+        return True
+    lower = (result.output or "").lower()
+    tool_l = required_tool.lower()
+    return (
+        f"{tool_l}: command not found" in lower
+        or f"{tool_l}: not found" in lower
+        or f"'{tool_l}' is not recognized" in lower
+    )
+
+
 def format_verify_toml(
     command: str,
     *,
@@ -635,7 +870,17 @@ def format_verify_status_line(
     except VerifyConfigError as e:
         return f"invalid ({e})"
     if resolved.config is None:
-        return "not configured (.maverick/verify.toml)"
+        auto_on = resolve_verify_auto_enabled(workspace_root)
+        if not auto_on:
+            return "not configured (.maverick/verify.toml; auto-fallback off)"
+        fb = detect_fallback_verify(workspace_root)
+        if fb is not None:
+            on_off = "on" if enabled else "off"
+            return (
+                f"{on_off} · auto-fallback ({fb.kind}) · `{fb.command}` "
+                f"(max_fix {fb.config.max_fix_attempts})"
+            )
+        return "not configured (.maverick/verify.toml; auto-fallback on)"
     state_str = (
         "trusted (--verify)"
         if resolved.config.trusted

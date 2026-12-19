@@ -1,3 +1,4 @@
+import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
@@ -13,6 +14,7 @@ from maverick_harness.agents.catalog import (
     format_subagent_catalog,
     get_agent_spec,
 )
+from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.harness.budget import BudgetTracker
@@ -33,10 +35,31 @@ from maverick_harness.permissions.policy import (
     PermissionMode,
     PermissionPolicy,
     build_policy,
+    tighten_permission_mode,
 )
 from maverick_harness.sandbox.base import SandboxBackend
 
+logger = logging.getLogger(__name__)
+
 MAX_DELEGATE_OUTPUT_CHARS = 6_000
+
+
+def _clone_policy_with_mode(
+    policy: PermissionPolicy, mode: PermissionMode
+) -> PermissionPolicy:
+    """Return a policy tightened to ``mode`` preserving evaluators, risk, and provenance."""
+    if policy.mode == mode:
+        return policy
+    return PermissionPolicy(
+        mode=mode,
+        container_mode=policy.container_mode,
+        workspace_root=policy.workspace_root,
+        risk_registry=policy.risk_registry.clone(),
+        evaluators=list(policy.evaluators),
+        warnings=list(policy.warnings),
+        provenance_check=policy.provenance_check,
+        provenance_tracker=policy.provenance_tracker,
+    )
 
 
 def make_delegate_tool(
@@ -83,8 +106,18 @@ def make_delegate_tool(
             agent_name: Name of the subagent from the Available subagents catalog.
             task: Clear, self-contained task description and what to return.
         """
+        effective_root = (
+            workspace_root
+            if workspace_root is not None
+            else getattr(sandbox, "workspace_root", None)
+        )
+        active_catalog = (
+            catalog
+            if catalog is not None
+            else load_worker_catalog(effective_root).workers
+        )
         try:
-            spec = get_agent_spec(agent_name, catalog=catalog)
+            spec = get_agent_spec(agent_name, catalog=active_catalog)
         except ValueError as e:
             return f"Error: {e}"
 
@@ -101,11 +134,6 @@ def make_delegate_tool(
             )
 
         resolved_default = default_model() if callable(default_model) else default_model
-        effective_root = (
-            workspace_root
-            if workspace_root is not None
-            else getattr(sandbox, "workspace_root", None)
-        )
         base_prompt = build_system_prompt(
             workspace=effective_root, read_only=spec.read_only, autonomous=True
         )
@@ -121,6 +149,11 @@ def make_delegate_tool(
                     if resolved_parent_policy.mode == "full_access"
                     else "supervised"
                 )
+                sub_mode, mode_warn = tighten_permission_mode(
+                    sub_mode, spec.permission_mode, worker_name=spec.name
+                )
+                if mode_warn:
+                    logger.warning(mode_warn)
                 sub_policy = PermissionPolicy(
                     mode=sub_mode,
                     container_mode=container_mode,
@@ -132,8 +165,16 @@ def make_delegate_tool(
                     provenance_tracker=resolved_parent_policy.provenance_tracker,
                 )
             else:
+                base_sub_mode: PermissionMode = (
+                    "full_access" if allow_mutating_subagents else "supervised"
+                )
+                sub_mode, mode_warn = tighten_permission_mode(
+                    base_sub_mode, spec.permission_mode, worker_name=spec.name
+                )
+                if mode_warn:
+                    logger.warning(mode_warn)
                 sub_policy = PermissionPolicy(
-                    auto_approve=allow_mutating_subagents,
+                    mode=sub_mode,
                     container_mode=container_mode,
                     workspace_root=effective_root,
                     risk_registry=resolved_parent_policy.risk_registry.clone(),
@@ -148,6 +189,12 @@ def make_delegate_tool(
                 container_mode=container_mode,
                 workspace_root=effective_root,
             )
+            sub_mode, mode_warn = tighten_permission_mode(
+                sub_policy.mode, spec.permission_mode, worker_name=spec.name
+            )
+            if mode_warn:
+                logger.warning(mode_warn)
+            sub_policy = _clone_policy_with_mode(sub_policy, sub_mode)
         if mcp_session is not None:
             sub_toolsets: Sequence[AbstractToolset[Any]] | None = (
                 mcp_session.toolsets_for(read_only=spec.read_only)
@@ -190,6 +237,7 @@ def make_delegate_tool(
             ),
             output_store=sub_output_store,
             cache_ttl=resolved_cache_ttl,
+            allowed_tools=spec.tools,
         )
         resolved_parent_budget = (
             parent_budget_tracker()
@@ -294,22 +342,36 @@ def build_agent_from_spec(
     output_store: OutputStore | None = None,
     cache_ttl: CacheTtl | str | None = None,
     system_prompt_override: str | None = None,
+    model_override_explicit: bool = False,
 ) -> CodingAgent:
     """Build a CodingAgent configured from an AgentSpec (with delegate_task if allowed)."""
-    spec = get_agent_spec(agent_name, catalog=catalog)
-    effective_read_only = read_only_override or spec.read_only
-    effective_max_steps = (
-        max_steps_override if max_steps_override is not None else spec.max_steps
-    )
-    effective_model = spec.model_override or model_spec
     effective_root = (
         workspace_root
         if workspace_root is not None
         else getattr(sandbox, "workspace_root", None)
     )
+    resolved_catalog = (
+        catalog if catalog is not None else load_worker_catalog(effective_root).workers
+    )
+    spec = get_agent_spec(agent_name, catalog=resolved_catalog)
+    effective_read_only = read_only_override or spec.read_only
+    effective_max_steps = (
+        max_steps_override if max_steps_override is not None else spec.max_steps
+    )
+    effective_model = (
+        model_spec if model_override_explicit else (spec.model_override or model_spec)
+    )
     effective_policy = policy or build_policy(
         auto_approve=False, workspace_root=effective_root
     )
+    worker_warnings: list[str] = []
+    effective_mode, mode_warn = tighten_permission_mode(
+        effective_policy.mode, spec.permission_mode, worker_name=spec.name
+    )
+    if mode_warn is not None:
+        logger.warning(mode_warn)
+        worker_warnings.append(mode_warn)
+    effective_policy = _clone_policy_with_mode(effective_policy, effective_mode)
 
     base_prompt = build_system_prompt(
         workspace=effective_root, read_only=effective_read_only, autonomous=autonomous
@@ -378,13 +440,15 @@ def build_agent_from_spec(
 
     extra_tools: list[Callable[..., Any]] = []
     if spec.can_delegate and not effective_read_only:
-        sub_catalog = format_subagent_catalog(catalog=catalog, exclude={spec.name})
+        sub_catalog = format_subagent_catalog(
+            catalog=resolved_catalog, exclude={spec.name}
+        )
         if sub_catalog:
             prompt_parts.append(sub_catalog)
         extra_tools.append(
             make_delegate_tool(
                 default_model=_current_parent_model,
-                catalog=catalog,
+                catalog=resolved_catalog,
                 sandbox=sandbox,
                 workspace_root=effective_root,
                 container_mode=effective_policy.container_mode,
@@ -437,8 +501,10 @@ def build_agent_from_spec(
         trace_summaries=trace_summaries,
         output_store=output_store,
         cache_ttl=cache_ttl,
+        allowed_tools=spec.tools,
     )
     parent_ref.append(agent)
+    agent.worker_warnings = worker_warnings
     agent.subagent_usage = sub_usage
     agent.subagent_compactions = sub_compactions
     agent.subagent_decisions = sub_decisions

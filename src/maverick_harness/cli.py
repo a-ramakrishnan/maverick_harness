@@ -36,8 +36,8 @@ from maverick_harness.agent.factory import (
 )
 from maverick_harness.agent.pricing import load_price_table
 from maverick_harness.agent.summarizer import make_llm_summarizer
-from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.context.compaction import (
     HistorySummarizer,
     make_tiktoken_counter,
@@ -1425,6 +1425,27 @@ def _run_doctor(
             f"{src_counts['project']} project{disabled_note}), 0 skipped",
         )
 
+    loaded_workers = load_worker_catalog(workspace_root=Path.cwd())
+    w_counts = loaded_workers.counts_by_source()
+    if loaded_workers.warnings:
+        first_w = loaded_workers.warnings[0].format()
+        table.add_row(
+            "Workers",
+            "[yellow]WARN[/yellow]",
+            f"{len(loaded_workers.workers)} available "
+            f"({w_counts['builtin']} built-in, {w_counts['user']} user, "
+            f"{w_counts['project']} project), "
+            f"{len(loaded_workers.warnings)} skipped — {rich_escape(first_w[:120])}",
+        )
+    else:
+        table.add_row(
+            "Workers",
+            "[green]OK[/green]",
+            f"{len(loaded_workers.workers)} available "
+            f"({w_counts['builtin']} built-in, {w_counts['user']} user, "
+            f"{w_counts['project']} project), 0 skipped",
+        )
+
     price_table = load_price_table(use_cache=False)
     unpriced_seen = list_unpriced_models_seen()
     price_src = (
@@ -1595,10 +1616,10 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
 @click.option(
     "--agent",
     "agent_name",
-    type=click.Choice(sorted(BUILTIN_AGENTS)),
+    type=str,
     default="build",
     show_default=True,
-    help="Agent persona to run ('build', 'plan', 'explore', or 'reviewer'). Ignored with --swarm-file/--eval-file.",
+    help="Worker persona to run (built-ins: build, plan, explore, reviewer; or custom .maverick/workers/<name>.md). Ignored with --swarm-file/--eval-file.",
 )
 @click.option(
     "--model",
@@ -2026,6 +2047,15 @@ def main(
             build_flag_verify_config(verify_command)
         except VerifyConfigError as e:
             raise click.UsageError(f"Invalid --verify command: {e}") from None
+
+    loaded_acp_workers = load_worker_catalog(workspace_root=Path.cwd())
+    for w in loaded_acp_workers.warnings:
+        click.echo(f"[warning] Worker skipped: {w.format()}", err=True)
+    if agent_name not in loaded_acp_workers.workers:
+        avail_agents = ", ".join(sorted(loaded_acp_workers.workers))
+        raise click.UsageError(
+            f"Unknown agent '{agent_name}'. Available workers: {avail_agents}"
+        )
     if eval_verify is not None:
         try:
             build_flag_verify_config(eval_verify)
@@ -2357,12 +2387,13 @@ def main(
                 _cleanup_resumed()
                 sys.exit(1)
 
+            loaded_workers_resume = load_worker_catalog(workspace_root=cwd_resolved)
             resolved_permission_mode = safe_restore_mode(
                 resumed_session.permission_mode, explicit_permission_mode
             )
             if (
                 ctx.get_parameter_source("agent_name") == ParameterSource.DEFAULT
-                and resumed_session.agent_name in BUILTIN_AGENTS
+                and resumed_session.agent_name in loaded_workers_resume.workers
             ):
                 agent_name = resumed_session.agent_name
         except SystemExit:
@@ -2370,6 +2401,15 @@ def main(
         except Exception:
             _cleanup_resumed()
             raise
+
+    loaded_workers = load_worker_catalog(workspace_root=Path.cwd())
+    for w in loaded_workers.warnings:
+        click.echo(f"[warning] Worker skipped: {w.format()}", err=True)
+    if agent_name not in loaded_workers.workers:
+        avail_agents = ", ".join(sorted(loaded_workers.workers))
+        raise click.UsageError(
+            f"Unknown agent '{agent_name}'. Available workers: {avail_agents}"
+        )
 
     if resumed_session is not None and model is None and resumed_session.model_spec:
         resolved_model = resumed_session.model_spec
@@ -2510,6 +2550,7 @@ def main(
                     sandbox=sandbox,
                     workspace_root=cwd,
                     autonomous=True,
+                    catalog=loaded_workers.workers,
                     context_window=context_window,
                     compaction_target_tokens=compaction_target,
                     summarizer=summarizer,
@@ -2517,7 +2558,10 @@ def main(
                     mcp_session=mcp_session,
                     cache_ttl=effective_cache_ttl,
                     system_prompt_override=resumed_prompt,
+                    model_override_explicit=(model is not None),
                 )
+                for w_warn in agent.worker_warnings:
+                    click.echo(f"[warning] {w_warn}", err=True)
                 if effective_trace is not None:
                     base_out = default_outputs_dir()
                     try:
@@ -2691,6 +2735,7 @@ def main(
                 sandbox=sandbox,
                 workspace_root=cwd,
                 autonomous=False,
+                catalog=loaded_workers.workers,
                 context_window=context_window,
                 compaction_target_tokens=compaction_target,
                 summarizer=summarizer,
@@ -2698,7 +2743,10 @@ def main(
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=resumed_prompt,
+                model_override_explicit=(model is not None),
             )
+            for w_warn in agent.worker_warnings:
+                console.print(f"[yellow]Warning:[/yellow] {rich_escape(w_warn)}")
             if resumed_session is not None:
                 restore_history_onto_agent(agent, resumed_session)
             resolved_budget = load_budget_config(
@@ -2841,10 +2889,10 @@ def replay_cmd(
 @click.option(
     "--agent",
     "agent_name",
-    type=click.Choice(sorted(BUILTIN_AGENTS)),
+    type=str,
     default="build",
     show_default=True,
-    help="Agent persona for new ACP sessions.",
+    help="Worker/agent persona for new ACP sessions.",
 )
 @click.option(
     "--model",
@@ -2987,6 +3035,15 @@ def acp_cmd(
             build_flag_verify_config(verify_command)
         except VerifyConfigError as e:
             raise click.UsageError(f"Invalid --verify command: {e}") from None
+
+    loaded_acp_workers = load_worker_catalog(workspace_root=Path.cwd())
+    for w in loaded_acp_workers.warnings:
+        click.echo(f"[warning] Worker skipped: {w.format()}", err=True)
+    if agent_name not in loaded_acp_workers.workers:
+        avail_agents = ", ".join(sorted(loaded_acp_workers.workers))
+        raise click.UsageError(
+            f"Unknown agent '{agent_name}'. Available workers: {avail_agents}"
+        )
 
     if ignored_yes or ignored_auto_approve:
         click.echo(
@@ -5030,6 +5087,159 @@ def checks_run_cmd(
         console.print(tbl)
     else:
         console.print("[green]No issues detected in this window.[/green]")
+
+
+@main.group("workers")
+def workers_group() -> None:
+    """Inspect built-in, user, and project Markdown worker profiles."""
+
+
+@workers_group.command("list")
+@click.option(
+    "--workspace",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Workspace root to scan for .maverick/workers/ (defaults to cwd).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print workers and warnings as JSON.",
+)
+def workers_list_cmd(workspace: Path | None, as_json: bool) -> None:
+    """List merged worker profiles (project > user > built-in)."""
+    ws = (workspace or Path.cwd()).resolve()
+    loaded = load_worker_catalog(workspace_root=ws)
+    if as_json:
+        payload = {
+            "workspace": str(ws),
+            "workers": [
+                {
+                    "name": spec.name,
+                    "source": spec.source,
+                    "source_path": spec.source_path,
+                    "description": spec.description,
+                    "read_only": spec.read_only,
+                    "permission_mode": spec.permission_mode,
+                    "tools": list(spec.tools) if spec.tools is not None else None,
+                    "max_steps": spec.max_steps,
+                    "can_delegate": spec.can_delegate,
+                    "model_override": spec.model_override,
+                    "overrides": loaded.overridden.get(spec.name, []),
+                }
+                for spec in loaded.workers.values()
+            ],
+            "warnings": [w.format() for w in loaded.warnings],
+        }
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    console = Console()
+    tbl = Table(title=f"Workers ({len(loaded.workers)})")
+    tbl.add_column("Name", style="bold", no_wrap=True)
+    tbl.add_column("Source", no_wrap=True)
+    tbl.add_column("Access", no_wrap=True)
+    tbl.add_column("Tools")
+    tbl.add_column("Max Steps", justify="right", no_wrap=True)
+    tbl.add_column("Model")
+    tbl.add_column("Description")
+    for spec in loaded.workers.values():
+        src_style = (
+            f"[cyan]{spec.source}[/cyan]"
+            if spec.source == "project"
+            else f"[green]{spec.source}[/green]"
+            if spec.source == "user"
+            else spec.source
+        )
+        access = "read-only" if spec.read_only else "full"
+        if spec.permission_mode:
+            access = f"{access} ({spec.permission_mode})"
+        tools_txt = ", ".join(spec.tools) if spec.tools is not None else "(default)"
+        tbl.add_row(
+            spec.name,
+            src_style,
+            access,
+            rich_escape(tools_txt),
+            str(spec.max_steps),
+            rich_escape(spec.model_override or "–"),
+            rich_escape(spec.description),
+        )
+    console.print(tbl)
+    for w in loaded.warnings:
+        console.print(f"[yellow]Warning (skipped):[/yellow] {rich_escape(w.format())}")
+
+
+@workers_group.command("show")
+@click.argument("name")
+@click.option(
+    "--workspace",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Workspace root to scan for .maverick/workers/ (defaults to cwd).",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print the worker definition as JSON.",
+)
+def workers_show_cmd(name: str, workspace: Path | None, as_json: bool) -> None:
+    """Show the full configuration and system prompt for a worker."""
+    ws = (workspace or Path.cwd()).resolve()
+    loaded = load_worker_catalog(workspace_root=ws)
+    spec = loaded.workers.get(name)
+    if spec is None:
+        avail = ", ".join(sorted(loaded.workers))
+        click.echo(f"[error] Unknown worker '{name}'. Available: {avail}", err=True)
+        sys.exit(1)
+
+    if as_json:
+        payload = {
+            "name": spec.name,
+            "source": spec.source,
+            "source_path": spec.source_path,
+            "description": spec.description,
+            "read_only": spec.read_only,
+            "permission_mode": spec.permission_mode,
+            "tools": list(spec.tools) if spec.tools is not None else None,
+            "max_steps": spec.max_steps,
+            "can_delegate": spec.can_delegate,
+            "model_override": spec.model_override,
+            "overrides": loaded.overridden.get(spec.name, []),
+            "role_instructions": spec.role_instructions,
+        }
+        click.echo(json.dumps(payload, indent=2))
+        return
+
+    console = Console()
+    overrides = loaded.overridden.get(spec.name, [])
+    override_note = f" (overrides: {', '.join(overrides)})" if overrides else ""
+    console.print(f"[bold cyan]Worker:[/bold cyan] {rich_escape(spec.name)}")
+    console.print(
+        f"  Source:          {spec.source}{override_note}"
+        + (f" — {rich_escape(spec.source_path)}" if spec.source_path else "")
+    )
+    console.print(f"  Description:     {rich_escape(spec.description or '–')}")
+    console.print(f"  Read-only:       {spec.read_only}")
+    console.print(f"  Permission mode: {spec.permission_mode or '(inherit)'}")
+    console.print(
+        "  Tools:           "
+        + (
+            rich_escape(", ".join(spec.tools))
+            if spec.tools is not None
+            else "(default)"
+        )
+    )
+    console.print(f"  Max steps:       {spec.max_steps}")
+    console.print(f"  Can delegate:    {spec.can_delegate}")
+    console.print(
+        f"  Model:           {rich_escape(spec.model_override or '(inherit)')}"
+    )
+    console.print("\n[bold]System prompt:[/bold]")
+    console.print(rich_escape(spec.role_instructions))
 
 
 if __name__ == "__main__":

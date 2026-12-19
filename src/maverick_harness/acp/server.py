@@ -30,8 +30,8 @@ from pydantic_ai.messages import (
 from maverick_harness.agent.factory import DEFAULT_MODEL, list_available_models
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
-from maverick_harness.agents.catalog import BUILTIN_AGENTS
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.commands import TUI_COMMANDS
 from maverick_harness.context.compaction import (
     estimate_tokens,
@@ -705,7 +705,7 @@ class MelAcpAgent:
                 current_value=sess.runner.agent.agent_name,
                 options=[
                     s.SessionConfigSelectOption(value=name, name=name)
-                    for name in sorted(BUILTIN_AGENTS)
+                    for name in sorted(load_worker_catalog(sess.workspace_root).workers)
                 ],
             ),
         ]
@@ -776,6 +776,7 @@ class MelAcpAgent:
         mcp_session: McpSession | None = None,
         cache_ttl: str | None = None,
         system_prompt_override: str | None = None,
+        catalog: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> CodingAgent:
         extra: dict[str, Any] = {}
@@ -787,6 +788,8 @@ class MelAcpAgent:
             "system_prompt_override"
         ):
             extra["system_prompt_override"] = system_prompt_override
+        if catalog is not None and self._builder_accepts_kwarg("catalog"):
+            extra["catalog"] = catalog
         return self._agent_builder(agent_name, **extra, **kwargs)
 
     async def _open_session(
@@ -1043,9 +1046,10 @@ class MelAcpAgent:
             existing.runner.agent.close()
 
         target_model = stored.model_spec or self._default_model
+        loaded_workers = load_worker_catalog(workspace_root)
         target_agent = (
             stored.agent_name
-            if stored.agent_name in BUILTIN_AGENTS
+            if stored.agent_name in loaded_workers.workers
             else self._agent_name
         )
         resume_trace_path = "" if from_terminal else stored.trace_path
@@ -1412,7 +1416,8 @@ class MelAcpAgent:
             except (ValueError, RuntimeError) as e:
                 raise acp.RequestError.invalid_params({"value": str(e)}) from e
         elif config_id == "agent":
-            if val_str not in BUILTIN_AGENTS:
+            loaded_workers = load_worker_catalog(sess.workspace_root)
+            if val_str not in loaded_workers.workers:
                 raise acp.RequestError.invalid_params(
                     {"value": f"Unknown agent '{val_str}'."}
                 )
@@ -1434,6 +1439,7 @@ class MelAcpAgent:
                     context_window=old_agent.context_window,
                     mcp_session=sess.mcp_session,
                     cache_ttl=old_agent.cache_ttl,
+                    catalog=loaded_workers.workers,
                 )
             except (ValueError, RuntimeError) as e:
                 sandbox.close()
@@ -1633,6 +1639,7 @@ class MelAcpAgent:
                         "timeout",
                         "not_approved",
                         "skipped_no_changes",
+                        "skipped_missing_tool",
                     }:
                         sev = "warning"
                         title = f"Verify {event.status}"
@@ -1953,10 +1960,11 @@ class MelAcpAgent:
                 except (ValueError, RuntimeError) as e:
                     reply = f"Cannot switch model: {e}"
         elif cmd == "/agent":
-            if not arg or arg not in BUILTIN_AGENTS:
+            loaded_workers = load_worker_catalog(sess.workspace_root)
+            if not arg or arg not in loaded_workers.workers:
                 reply = (
                     f"Current agent: {sess.runner.agent.agent_name} "
-                    f"(available: {', '.join(sorted(BUILTIN_AGENTS))})"
+                    f"(available: {', '.join(sorted(loaded_workers.workers))})"
                 )
             else:
                 await self.set_config_option("agent", sess.session_id, arg)
