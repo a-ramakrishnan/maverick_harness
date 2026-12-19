@@ -444,7 +444,8 @@ def build_agent_from_spec(
     )
 
     extra_tools: list[Callable[..., Any]] = []
-    if spec.can_delegate and not effective_read_only:
+    delegate_allowed_by_tools = spec.tools is None or "delegate_task" in spec.tools
+    if spec.can_delegate and not effective_read_only and delegate_allowed_by_tools:
         sub_catalog = format_subagent_catalog(
             catalog=resolved_catalog, exclude={spec.name}
         )

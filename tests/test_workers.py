@@ -750,3 +750,86 @@ def test_f62_worker_tools_narrow_mcp_toolsets_on_parent_and_subagent(
         "srv_alpha",
         "srv_beta",
     ]
+
+
+def test_f65_worker_tools_allowlist_gates_delegate_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F65: delegate_task is only added when `tools` is omitted or explicitly includes it."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "maverick_harness.agents.workers.default_user_workers_dir",
+        lambda: tmp_path / "empty_user_workers",
+    )
+    repo_workers = tmp_path / ".maverick" / "workers"
+    _write_worker(
+        repo_workers,
+        "no_delegate_in_tools.md",
+        "---\nname: no_delegate_in_tools\ndescription: Narrowed writer\nread_only: false\ncan_delegate: true\ntools: [read_file, write_file]\n---\nOnly read and write.\n",
+    )
+    _write_worker(
+        repo_workers,
+        "with_delegate_in_tools.md",
+        "---\nname: with_delegate_in_tools\ndescription: Delegating writer\nread_only: false\ncan_delegate: true\ntools: [read_file, write_file, delegate_task]\n---\nRead, write, delegate.\n",
+    )
+    _write_worker(
+        repo_workers,
+        "empty_tools.md",
+        "---\nname: empty_tools\ndescription: Zero tools\nread_only: false\ncan_delegate: true\ntools: []\n---\nNo tools.\n",
+    )
+    loaded = load_worker_catalog(workspace_root=tmp_path)
+
+    # 1. tools=[read_file, write_file] + can_delegate=true -> NO delegate_task
+    a1 = build_agent_from_spec(
+        "no_delegate_in_tools",
+        model_spec="openai:gpt-4o",
+        workspace_root=tmp_path,
+        catalog=loaded.workers,
+    )
+    try:
+        assert set(a1._frozen_tool_names) == {"read_file", "write_file"}
+        assert "delegate_task" not in a1._frozen_tool_names
+        assert "Available subagents" not in a1._instructions
+    finally:
+        a1.close()
+
+    # 2. tools=[read_file, write_file, delegate_task] + can_delegate=true -> HAS delegate_task
+    a2 = build_agent_from_spec(
+        "with_delegate_in_tools",
+        model_spec="openai:gpt-4o",
+        workspace_root=tmp_path,
+        catalog=loaded.workers,
+    )
+    try:
+        assert set(a2._frozen_tool_names) == {
+            "read_file",
+            "write_file",
+            "delegate_task",
+        }
+        assert "Available subagents" in a2._instructions
+    finally:
+        a2.close()
+
+    # 3. tools=[] + can_delegate=true -> ZERO tools (no delegate_task)
+    a3 = build_agent_from_spec(
+        "empty_tools",
+        model_spec="openai:gpt-4o",
+        workspace_root=tmp_path,
+        catalog=loaded.workers,
+    )
+    try:
+        assert a3._frozen_tool_names == ()
+    finally:
+        a3.close()
+
+    # 4. Built-in `build` (tools omitted, can_delegate=true) still gets delegate_task
+    a4 = build_agent_from_spec(
+        "build",
+        model_spec="openai:gpt-4o",
+        workspace_root=tmp_path,
+        catalog=loaded.workers,
+    )
+    try:
+        assert "delegate_task" in a4._frozen_tool_names
+    finally:
+        a4.close()
