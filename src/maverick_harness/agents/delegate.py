@@ -16,6 +16,7 @@ from maverick_harness.agents.catalog import (
 from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.harness.budget import BudgetTracker
+from maverick_harness.harness.cache import CacheTtl
 from maverick_harness.harness.events import (
     AssistantReply,
     BudgetWarning,
@@ -60,6 +61,7 @@ def make_delegate_tool(
     parent_budget_tracker: (
         BudgetTracker | Callable[[], BudgetTracker | None] | None
     ) = None,
+    cache_ttl: CacheTtl | str | Callable[[], CacheTtl] | None = None,
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
     on_decision: Callable[[PermissionDecision], None] | None = None,
@@ -165,6 +167,7 @@ def make_delegate_tool(
             if resolved_parent_store is not None
             else OutputStore()
         )
+        resolved_cache_ttl = cache_ttl() if callable(cache_ttl) else cache_ttl
         subagent = CodingAgent(
             model_spec=spec.model_override or resolved_default,
             read_only=spec.read_only,
@@ -186,6 +189,7 @@ def make_delegate_tool(
                 trace_summaries() if callable(trace_summaries) else trace_summaries
             ),
             output_store=sub_output_store,
+            cache_ttl=resolved_cache_ttl,
         )
         resolved_parent_budget = (
             parent_budget_tracker()
@@ -288,6 +292,8 @@ def build_agent_from_spec(
     toolsets: Sequence[AbstractToolset[Any]] | None = None,
     mcp_session: McpSession | None = None,
     output_store: OutputStore | None = None,
+    cache_ttl: CacheTtl | str | None = None,
+    system_prompt_override: str | None = None,
 ) -> CodingAgent:
     """Build a CodingAgent configured from an AgentSpec (with delegate_task if allowed)."""
     spec = get_agent_spec(agent_name, catalog=catalog)
@@ -398,6 +404,7 @@ def build_agent_from_spec(
                 parent_budget_tracker=(
                     lambda: parent_ref[0].budget_tracker if parent_ref else None
                 ),
+                cache_ttl=lambda: parent_ref[0].cache_ttl if parent_ref else "5m",
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
                 on_decision=_record_sub_decision,
@@ -417,7 +424,11 @@ def build_agent_from_spec(
         autonomous=autonomous,
         extra_tools=extra_tools,
         toolsets=effective_toolsets or None,
-        system_prompt="\n\n".join(prompt_parts) + "\n",
+        system_prompt=(
+            system_prompt_override
+            if system_prompt_override is not None
+            else "\n\n".join(prompt_parts) + "\n"
+        ),
         agent_name=spec.name,
         context_window=context_window,
         max_context_tokens=max_context_tokens,
@@ -425,6 +436,7 @@ def build_agent_from_spec(
         summarizer=summarizer,
         trace_summaries=trace_summaries,
         output_store=output_store,
+        cache_ttl=cache_ttl,
     )
     parent_ref.append(agent)
     agent.subagent_usage = sub_usage

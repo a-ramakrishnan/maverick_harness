@@ -3,6 +3,7 @@ import hashlib
 import json
 import time
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -59,12 +60,19 @@ from maverick_harness.harness.budget import (
     BudgetBreach,
     BudgetTracker,
 )
+from maverick_harness.harness.cache import (
+    CacheBreakTracker,
+    compute_prefix_fingerprint,
+    normalize_cache_ttl,
+)
 from maverick_harness.harness.events import (
     AssistantReply,
     AssistantTextDelta,
     BudgetWarning,
+    CacheBreak,
     ContextCompacted,
     HarnessEvent,
+    ModelRequestStats,
     RepeatedCall,
     RulePinned,
     RunError,
@@ -548,7 +556,13 @@ class HarnessRunner:
         self.budget_tracker: BudgetTracker = (
             budget_tracker if budget_tracker is not None else BudgetTracker()
         )
+        if self.budget_tracker.cache_ttl is None:
+            self.budget_tracker.cache_ttl = agent.cache_ttl
         self._agent.budget_tracker = self.budget_tracker
+        self.cache_tracker: CacheBreakTracker = CacheBreakTracker(
+            cache_ttl=agent.cache_ttl
+        )
+        self.last_request_at: str = ""
         self.last_verify_status: str = ""
         if context_window is not None:
             self._agent.context_window = context_window
@@ -606,6 +620,8 @@ class HarnessRunner:
     def agent(self, new_agent: CodingAgent) -> None:
         self._agent = new_agent
         self._agent.budget_tracker = self.budget_tracker
+        self.budget_tracker.cache_ttl = new_agent.cache_ttl
+        self.cache_tracker.cache_ttl = new_agent.cache_ttl
         self._last_request_input_tokens = 0
         self._last_request_cache_read_tokens = 0
         self._last_request_estimated_input = 0
@@ -617,6 +633,49 @@ class HarnessRunner:
             and extract_todos_from_messages(new_agent.message_history) != self.todos
         ):
             self._todo_carryover_pending = True
+
+    def seed_resumed_cache(
+        self,
+        *,
+        model_spec: str,
+        agent_name: str,
+        system_prompt: str = "",
+        cache_ttl: str = "",
+        last_request_at: str = "",
+        had_prior_turns: bool = True,
+    ) -> None:
+        """Seed cache-break tracking from a persisted session on resume."""
+        if not had_prior_turns:
+            return
+        ts_epoch: float | None = None
+        if last_request_at:
+            try:
+                parsed = datetime.fromisoformat(last_request_at)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                ts_epoch = parsed.timestamp()
+            except ValueError:
+                ts_epoch = None
+        eff_prompt = system_prompt or self.agent._instructions
+        prefix_hash, prompt_hash, tools_hash = compute_prefix_fingerprint(
+            eff_prompt, self.agent._frozen_tool_schemas
+        )
+        try:
+            norm_ttl = normalize_cache_ttl(cache_ttl) or self.agent.cache_ttl
+        except ValueError:
+            norm_ttl = self.agent.cache_ttl
+        self.cache_tracker.seed_from_resumed_session(
+            model_spec=model_spec or self.agent.model_spec,
+            agent_name=agent_name or self.agent.agent_name,
+            prefix_hash=prefix_hash,
+            prompt_hash=prompt_hash,
+            tools_hash=tools_hash,
+            cache_ttl=norm_ttl,
+            last_request_ts=ts_epoch,
+            had_prior_turns=had_prior_turns,
+        )
+        if last_request_at:
+            self.last_request_at = last_request_at
 
     @property
     def max_context_tokens(self) -> int | None:
@@ -698,6 +757,7 @@ class HarnessRunner:
         pydantic_messages: list[ModelMessage],
         *,
         pending_budget_warnings: list[BudgetWarning] | None = None,
+        already_compacted_in_turn: bool = False,
     ) -> tuple[list[ModelMessage], ContextCompacted | None]:
         """Run transcript compaction on pydantic-ai messages via the adapter."""
         transcript = from_pydantic_messages(pydantic_messages)
@@ -711,6 +771,10 @@ class HarnessRunner:
         target = self.agent.effective_compaction_target_tokens()
         hard_limit = self._hard_context_limit()
         overhead = self._overhead_tokens()
+        if already_compacted_in_turn:
+            est_now = estimate_tokens(transcript, overhead_tokens=overhead)
+            if max(est_now, self._last_request_input_tokens) <= hard_limit:
+                return pydantic_messages, None
         compacted, report = maybe_compact_with_report(
             transcript,
             max_tokens=limit,
@@ -732,6 +796,7 @@ class HarnessRunner:
             self._last_request_estimated_input = 0
             self._last_request_message_count = 0
             self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
+            self.cache_tracker.mark_compacted()
             event = ContextCompacted(
                 before_messages=before_count,
                 after_messages=len(compacted),
@@ -823,15 +888,20 @@ class HarnessRunner:
         duration_ms: int,
         run_usage: RunUsage | None = None,
     ) -> RunError:
-        in_t = out_t = cache_t = reqs = 0
+        in_t = out_t = cache_t = cw_t = cw_1h_t = reqs = 0
         if run_usage is not None:
             in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+            cw_t = getattr(run_usage, "cache_write_tokens", 0) or 0
+            cw_1h_t = getattr(run_usage, "cache_write_1h_tokens", 0) or 0
         return RunError(
             message=message,
             kind=kind,
             input_tokens=in_t,
             output_tokens=out_t,
             cache_read_tokens=cache_t,
+            cache_write_tokens=cw_t,
+            cache_write_1h_tokens=cw_1h_t,
+            cache_ttl=self.agent.cache_ttl,
             requests=reqs,
             duration_ms=duration_ms,
             cost_usd=self.budget_tracker.turn_cost_usd_or_none
@@ -841,12 +911,108 @@ class HarnessRunner:
             session_tokens=self.budget_tracker.session_tokens,
         )
 
+    def _record_request_delta(
+        self,
+        run_usage: RunUsage,
+        synced: list[int],
+        *,
+        pending_budget_warnings: list[BudgetWarning],
+        pending_cache_events: list[HarnessEvent],
+    ) -> None:
+        """Record any newly completed request delta into budget, fingerprint, and cache trackers."""
+        cur_in = run_usage.input_tokens or 0
+        cur_out = run_usage.output_tokens or 0
+        cur_cache = run_usage.cache_read_tokens or 0
+        cur_cw = getattr(run_usage, "cache_write_tokens", 0) or 0
+        cur_cw_1h = getattr(run_usage, "cache_write_1h_tokens", 0) or 0
+        cur_reqs = run_usage.requests or 0
+        d_in = max(0, cur_in - synced[0])
+        d_out = max(0, cur_out - synced[1])
+        d_cache = max(0, cur_cache - synced[2])
+        d_cw = max(0, cur_cw - synced[3])
+        d_cw_1h = max(0, cur_cw_1h - synced[4])
+        d_reqs = max(0, cur_reqs - synced[5])
+        if not (d_in or d_out or d_cache or d_cw or d_cw_1h or d_reqs):
+            return
+        synced[:] = [cur_in, cur_out, cur_cache, cur_cw, cur_cw_1h, cur_reqs]
+        self.budget_tracker.cache_ttl = self.agent.cache_ttl
+        call_cost, warn = self.budget_tracker.record_call(
+            self.agent.model_spec,
+            d_in,
+            d_out,
+            d_cache,
+            cache_write_tokens=d_cw,
+            cache_write_1h_tokens=d_cw_1h,
+            requests=d_reqs or 1,
+        )
+        if warn:
+            pending_budget_warnings.append(
+                BudgetWarning(
+                    scope="model",
+                    dimension="unpriced",
+                    message=warn,
+                    model_spec=self.agent.model_spec,
+                )
+            )
+        if self.is_subagent:
+            return
+        self.last_request_at = datetime.now(UTC).isoformat()
+        prefix_hash, prompt_hash, tools_hash = self.agent.prefix_fingerprint()
+        req_idx = self.cache_tracker.request_count + 1
+        pending_cache_events.append(
+            ModelRequestStats(
+                request_index=req_idx,
+                model_spec=self.agent.model_spec,
+                agent_name=self.agent.agent_name,
+                prefix_hash=prefix_hash,
+                prompt_hash=prompt_hash,
+                tools_hash=tools_hash,
+                cache_ttl=self.agent.cache_ttl,
+                input_tokens=d_in,
+                output_tokens=d_out,
+                cache_read_tokens=d_cache,
+                cache_write_tokens=d_cw,
+                cache_write_1h_tokens=d_cw_1h,
+                cost_usd=call_cost,
+            )
+        )
+        brk = self.cache_tracker.observe_request(
+            model_spec=self.agent.model_spec,
+            agent_name=self.agent.agent_name,
+            prefix_hash=prefix_hash,
+            prompt_hash=prompt_hash,
+            tools_hash=tools_hash,
+            cache_ttl=self.agent.cache_ttl,
+            input_tokens=d_in,
+            cache_read_tokens=d_cache,
+            cache_write_tokens=d_cw,
+        )
+        if brk is not None:
+            pending_cache_events.append(
+                CacheBreak(
+                    reason=brk.reason,
+                    request_index=req_idx,
+                    model_spec=self.agent.model_spec,
+                    agent_name=self.agent.agent_name,
+                    cache_ttl=self.agent.cache_ttl,
+                    prev_prefix_hash=brk.prev_prefix_hash,
+                    prefix_hash=brk.prefix_hash,
+                    prev_cache_read_tokens=brk.prev_cache_read_tokens,
+                    cache_read_tokens=brk.cache_read_tokens,
+                    cache_write_tokens=brk.cache_write_tokens,
+                    input_tokens=brk.input_tokens,
+                    elapsed_seconds=brk.elapsed_seconds,
+                    detail=brk.detail,
+                )
+            )
+
     def _drain_pending_events(
         self,
         *,
         pending_compactions: list[ContextCompacted] | None = None,
         pending_repeated_calls: list[RepeatedCall] | None = None,
         pending_budget_warnings: list[BudgetWarning] | None = None,
+        pending_cache_events: list[HarnessEvent] | None = None,
         include_compactions: bool = True,
         include_budget: bool = True,
     ) -> list[HarnessEvent]:
@@ -876,6 +1042,9 @@ class HarnessRunner:
                 events.append(pending_repeated_calls.pop(0))
         while self.agent.subagent_repeated_calls:
             events.append(self.agent.subagent_repeated_calls.pop(0))
+        if pending_cache_events is not None:
+            while pending_cache_events:
+                events.append(pending_cache_events.pop(0))
         if include_budget:
             if pending_budget_warnings is not None:
                 while pending_budget_warnings:
@@ -954,6 +1123,9 @@ class HarnessRunner:
                 input_tokens=in_t,
                 output_tokens=out_t,
                 cache_read_tokens=cache_t,
+                cache_write_tokens=getattr(run_usage, "cache_write_tokens", 0) or 0,
+                cache_write_1h_tokens=getattr(run_usage, "cache_write_1h_tokens", 0)
+                or 0,
                 requests=reqs,
                 metadata=web_meta,
                 output_ref=(stored_ref.to_dict() if stored_ref is not None else None),
@@ -1123,13 +1295,12 @@ class HarnessRunner:
             pending_compactions: list[ContextCompacted] = []
             pending_repeated_calls: list[RepeatedCall] = []
             pending_budget_warnings: list[BudgetWarning] = []
+            pending_cache_events: list[HarnessEvent] = []
             bash_pre_snapshots: dict[str, str | None] = {}
             bash_workspace_changed: dict[str, bool | None] = {}
             mutated_paths: list[str] = []
-            budget_synced_in = 0
-            budget_synced_out = 0
-            budget_synced_cache = 0
-            budget_synced_reqs = 0
+            usage_synced: list[int] = [0, 0, 0, 0, 0, 0]
+            compacted_in_turn = False
             inject_80_model_note_pending = False
             self.agent.subagent_usage[:] = [0, 0, 0, 0]
             self.agent.summarizer_usage[:] = [0, 0, 0, 0]
@@ -1141,37 +1312,12 @@ class HarnessRunner:
             self.agent.late_tool_results.clear()
 
             def _sync_budget_usage() -> None:
-                nonlocal budget_synced_in, budget_synced_out
-                nonlocal budget_synced_cache, budget_synced_reqs
-                cur_in = run_usage.input_tokens or 0
-                cur_out = run_usage.output_tokens or 0
-                cur_cache = run_usage.cache_read_tokens or 0
-                cur_reqs = run_usage.requests or 0
-                d_in = max(0, cur_in - budget_synced_in)
-                d_out = max(0, cur_out - budget_synced_out)
-                d_cache = max(0, cur_cache - budget_synced_cache)
-                d_reqs = max(0, cur_reqs - budget_synced_reqs)
-                if d_in or d_out or d_cache or d_reqs:
-                    budget_synced_in = cur_in
-                    budget_synced_out = cur_out
-                    budget_synced_cache = cur_cache
-                    budget_synced_reqs = cur_reqs
-                    _, warn = self.budget_tracker.record_call(
-                        self.agent.model_spec,
-                        d_in,
-                        d_out,
-                        d_cache,
-                        requests=d_reqs or 1,
-                    )
-                    if warn:
-                        pending_budget_warnings.append(
-                            BudgetWarning(
-                                scope="model",
-                                dimension="unpriced",
-                                message=warn,
-                                model_spec=self.agent.model_spec,
-                            )
-                        )
+                self._record_request_delta(
+                    run_usage,
+                    usage_synced,
+                    pending_budget_warnings=pending_budget_warnings,
+                    pending_cache_events=pending_cache_events,
+                )
 
             if self.agent.policy.provenance_tracker is not None:
                 self.agent.policy.provenance_tracker.invalidate_snapshot_cache()
@@ -1194,6 +1340,8 @@ class HarnessRunner:
                 surface=self.surface,
                 session_id=self.session_id,
                 workspace=str(self.agent.workspace_root.resolve()),
+                cache_ttl=self.agent.cache_ttl,
+                prefix_hash=self.agent.prefix_fingerprint()[0],
             )
 
             tel_warn = self.budget_tracker.consume_telemetry_warning()
@@ -1260,14 +1408,17 @@ class HarnessRunner:
                     compacted_hist, pre_ev = self._compact_history(
                         self.agent.message_history,
                         pending_budget_warnings=pending_budget_warnings,
+                        already_compacted_in_turn=compacted_in_turn,
                     )
                     self.agent.message_history = compacted_hist
                     for ev in self._drain_pending_events(
                         pending_budget_warnings=pending_budget_warnings,
+                        pending_cache_events=pending_cache_events,
                         include_compactions=False,
                     ):
                         yield ev
                     if pre_ev is not None:
+                        compacted_in_turn = True
                         yield pre_ev
             except _ContextLimitExceeded as e:
                 if not self.is_subagent:
@@ -1325,7 +1476,7 @@ class HarnessRunner:
                 messages: list[ModelMessage],
             ) -> list[ModelMessage]:
                 nonlocal prev_cumulative_input, prev_cumulative_cache
-                nonlocal inject_80_model_note_pending
+                nonlocal inject_80_model_note_pending, compacted_in_turn
                 checked = _check_repeats_in_messages(messages)
                 self.live_messages = list(checked)
                 cur_cumulative = run_usage.input_tokens or 0
@@ -1355,9 +1506,12 @@ class HarnessRunner:
                     inject_80_model_note_pending = True
 
                 processed, ev = self._compact_history(
-                    checked, pending_budget_warnings=pending_budget_warnings
+                    checked,
+                    pending_budget_warnings=pending_budget_warnings,
+                    already_compacted_in_turn=compacted_in_turn,
                 )
                 if ev is not None:
+                    compacted_in_turn = True
                     pending_compactions.append(ev)
 
                 # Compaction may have invoked an LLM summarizer; re-check budget.
@@ -1435,12 +1589,14 @@ class HarnessRunner:
                                     pending_compactions=pending_compactions,
                                     pending_repeated_calls=pending_repeated_calls,
                                     pending_budget_warnings=pending_budget_warnings,
+                                    pending_cache_events=pending_cache_events,
                                 ):
                                     yield ev
                                 if Agent.is_call_tools_node(node):
                                     _sync_budget_usage()
                                     for ev in self._drain_pending_events(
                                         pending_budget_warnings=pending_budget_warnings,
+                                        pending_cache_events=pending_cache_events,
                                         include_compactions=False,
                                     ):
                                         yield ev
@@ -1563,6 +1719,7 @@ class HarnessRunner:
                         pending_compactions=pending_compactions,
                         pending_repeated_calls=pending_repeated_calls,
                         pending_budget_warnings=pending_budget_warnings,
+                        pending_cache_events=pending_cache_events,
                     ):
                         yield ev
                     end_breach, end_notice = self.budget_tracker.check_after_request(
@@ -1667,6 +1824,7 @@ class HarnessRunner:
                     _sync_budget_usage()
                     for ev in self._drain_pending_events(
                         pending_budget_warnings=pending_budget_warnings,
+                        pending_cache_events=pending_cache_events,
                         include_compactions=False,
                     ):
                         yield ev
@@ -1679,6 +1837,13 @@ class HarnessRunner:
                         input_tokens=in_t,
                         output_tokens=out_t,
                         cache_read_tokens=cache_t,
+                        cache_write_tokens=getattr(run_usage, "cache_write_tokens", 0)
+                        or 0,
+                        cache_write_1h_tokens=getattr(
+                            run_usage, "cache_write_1h_tokens", 0
+                        )
+                        or 0,
+                        cache_ttl=self.agent.cache_ttl,
                         requests=reqs,
                         duration_ms=_elapsed_ms(),
                         verify_status=final_verify_status,
@@ -1693,6 +1858,7 @@ class HarnessRunner:
                     pending_compactions=pending_compactions,
                     pending_repeated_calls=pending_repeated_calls,
                     pending_budget_warnings=pending_budget_warnings,
+                    pending_cache_events=pending_cache_events,
                 ):
                     yield ev
 
@@ -2057,6 +2223,8 @@ class HarnessRunner:
         self._last_request_cache_read_tokens = 0
         self._last_request_estimated_input = 0
         self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
+        if stages:
+            self.cache_tracker.mark_compacted()
         return before, after
 
     def reset(self) -> None:
@@ -2067,6 +2235,7 @@ class HarnessRunner:
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
         self.budget_tracker.invalidate_prompt_cache()
+        self.cache_tracker.reset()
         self.last_compaction_report = None
         self.todos = []
         self._todo_cleared_pending = False

@@ -1245,6 +1245,8 @@ def grade_case(
             result.input_tokens,
             result.output_tokens,
             result.cache_read_tokens,
+            cache_write_tokens=result.cache_write_tokens,
+            cache_write_1h_tokens=result.cache_write_1h_tokens,
         )
     )
     if cost_usd is not None:
@@ -1561,6 +1563,7 @@ class EvalRunner:
         trials: int = DEFAULT_EVAL_TRIALS,
         verify_command: str | None = None,
         max_suite_cost_usd: float | None = None,
+        cache_ttl: str | None = None,
     ) -> None:
         self.suite_name = suite_name
         self.default_model = default_model
@@ -1612,6 +1615,7 @@ class EvalRunner:
             load_user_policy=include_user_policy,
             load_policy_plugins=include_user_policy,
             verify_command=verify_command,
+            cache_ttl=cache_ttl,
         )
 
     @staticmethod

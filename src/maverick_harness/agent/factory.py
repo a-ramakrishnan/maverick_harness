@@ -9,7 +9,7 @@ from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from pydantic_ai.models import Model
-from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
@@ -25,6 +25,11 @@ from maverick_harness.agent.pricing import (
 from maverick_harness.context.compaction import (
     context_window_for_model,
     register_model_context_window,
+)
+from maverick_harness.harness.cache import (
+    CacheTtl,
+    build_anthropic_cache_settings,
+    normalize_cache_ttl,
 )
 
 DEFAULT_MODEL = "openai:gpt-6.1-terra"
@@ -87,6 +92,8 @@ def estimate_cost_usd(
     output_tokens: int,
     cache_read_tokens: int = 0,
     *,
+    cache_write_tokens: int = 0,
+    cache_write_1h_tokens: int = 0,
     prompt_tokens: int | None = None,
 ) -> float | None:
     """Estimate USD cost for priced cloud models (reading prices.toml + overrides), or None."""
@@ -95,6 +102,8 @@ def estimate_cost_usd(
         input_tokens,
         output_tokens,
         cache_read_tokens,
+        cache_write_tokens=cache_write_tokens,
+        cache_write_1h_tokens=cache_write_1h_tokens,
         prompt_tokens=prompt_tokens,
     )
 
@@ -354,10 +363,15 @@ def parse_model_spec(model_spec: str) -> tuple[str, str]:
     return provider_name, model_name
 
 
-def create_model(model_spec: str = DEFAULT_MODEL) -> Model:
+def create_model(
+    model_spec: str = DEFAULT_MODEL,
+    *,
+    cache_ttl: CacheTtl | str | None = None,
+) -> Model:
     """Resolve a 'provider:model_name' string into a Pydantic AI Model."""
     load_harness_env()
     provider_name, model_name = parse_model_spec(model_spec)
+    resolved_ttl: CacheTtl = normalize_cache_ttl(cache_ttl) or "5m"
 
     if provider_name == "anthropic":
         api_key = os.getenv("ANTHROPIC_API_KEY")
@@ -374,7 +388,7 @@ def create_model(model_spec: str = DEFAULT_MODEL) -> Model:
                     max_retries=PROVIDER_MAX_RETRIES,
                 )
             ),
-            settings=AnthropicModelSettings(anthropic_cache=True),
+            settings=build_anthropic_cache_settings(resolved_ttl),
         )
 
     if provider_name == "openrouter":

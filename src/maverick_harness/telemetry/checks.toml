@@ -349,3 +349,24 @@ SELECT
 FROM errors
 WHERE kind = 'budget_exceeded'
 """
+
+[[checks]]
+id = "unknown_cache_break"
+title = "Unexpected prompt-cache break"
+severity = "warn"
+description = "Prompt-cache reads dropped unexpectedly with no known cause (no compaction, model/agent switch, prompt/tools change, or TTL expiry)."
+sql = """
+SELECT
+    trace_id,
+    turn_index,
+    COALESCE(NULLIF(detail, ''), printf('Unknown cache break on request %d (%d -> %d cached tokens)', request_index, prev_cache_read_tokens, cache_read_tokens)) AS detail,
+    request_index,
+    model_spec,
+    cache_ttl,
+    prev_cache_read_tokens,
+    cache_read_tokens,
+    cache_write_tokens,
+    input_tokens
+FROM cache_breaks
+WHERE reason = 'unknown'
+"""

@@ -6,6 +6,7 @@ import { useState } from "react";
 import * as api from "@/api/client";
 import type {
   TelemetryApprovalsReport,
+  TelemetryCacheReport,
   TelemetryCostReport,
   TelemetryFailuresReport,
   TelemetryIssuesReport,
@@ -56,6 +57,7 @@ const REPORT_TABS: { id: TelemetryReportName; label: string }[] = [
   { id: "approvals", label: "Approvals" },
   { id: "failures", label: "Failures" },
   { id: "cost", label: "Cost" },
+  { id: "cache", label: "Cache" },
   { id: "issues", label: "Issues" },
 ];
 
@@ -230,6 +232,7 @@ export function TelemetryView() {
             {data.report === "approvals" && <ApprovalsPanel data={data} />}
             {data.report === "failures" && <FailuresPanel data={data} />}
             {data.report === "cost" && <CostPanel data={data} />}
+            {data.report === "cache" && <CachePanel data={data} />}
             {data.report === "issues" && <IssuesPanel data={data} />}
 
             <p className="font-mono text-[11px] text-muted-foreground">
@@ -844,6 +847,163 @@ function IssuesPanel({ data }: { data: TelemetryIssuesReport }) {
                     <TableCell className="font-mono text-xs">
                       {row.check_id} {row.source === "project" && <Tag tone="info">project</Tag>}
                     </TableCell>
+                    <TableCell className="font-mono text-xs">#{row.turn_index}</TableCell>
+                    <TableCell>
+                      <TraceLink relPath={row.rel_path} />
+                    </TableCell>
+                    <TableCell className="max-w-md truncate font-mono text-[11px] text-muted-foreground">
+                      {row.detail}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </section>
+      )}
+    </>
+  );
+}
+
+function CachePanel({ data }: { data: TelemetryCacheReport }) {
+  const s = data.summary;
+  const hitLabel = s.hit_rate !== null ? `${(s.hit_rate * 100).toFixed(1)}%` : "n/a";
+  return (
+    <>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <StatCard label="Hit Rate" hint={`${s.requests} req(s)`}>
+          <span className={s.hit_rate !== null && s.hit_rate >= 0.8 ? "text-success" : ""}>
+            {hitLabel}
+          </span>
+        </StatCard>
+        <StatCard label="Cache Read" hint={`of ${formatTokens(s.input_tokens)} in`}>
+          {formatTokens(s.cache_read_tokens)}
+        </StatCard>
+        <StatCard label="Write (5m)">{formatTokens(s.cache_write_5m_tokens)}</StatCard>
+        <StatCard label="Write (1h)">{formatTokens(s.cache_write_1h_tokens)}</StatCard>
+        <StatCard label="Cache Breaks">{s.total_breaks}</StatCard>
+        <StatCard label="Unknown Breaks">
+          <span className={s.unknown_breaks > 0 ? "text-warning" : "text-success"}>
+            {s.unknown_breaks}
+          </span>
+        </StatCard>
+      </div>
+
+      <section className="space-y-2">
+        <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+          Cache Hit Rate by Model
+        </h2>
+        <div className="rounded-lg border border-border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Model</TableHead>
+                <TableHead className="text-right">Reqs</TableHead>
+                <TableHead className="text-right">Hit %</TableHead>
+                <TableHead className="text-right">Input</TableHead>
+                <TableHead className="text-right">Cache Read</TableHead>
+                <TableHead className="text-right">Write 5m</TableHead>
+                <TableHead className="text-right">Write 1h</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {data.by_model.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={7} className="text-center text-xs text-muted-foreground">
+                    No requests recorded in this window.
+                  </TableCell>
+                </TableRow>
+              ) : (
+                data.by_model.map((row) => (
+                  <TableRow key={row.model_spec}>
+                    <TableCell className="font-mono text-xs font-medium">
+                      {row.model_spec}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">{row.requests}</TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {row.hit_rate !== null ? `${(row.hit_rate * 100).toFixed(1)}%` : "n/a"}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {formatTokens(row.input_tokens)}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs text-success">
+                      {formatTokens(row.cache_read_tokens)}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {formatTokens(row.cache_write_5m_tokens)}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {formatTokens(row.cache_write_1h_tokens)}
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      </section>
+
+      {data.breaks_by_reason.length > 0 && (
+        <section className="space-y-2">
+          <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+            Cache Breaks by Reason
+          </h2>
+          <div className="rounded-lg border border-border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Reason</TableHead>
+                  <TableHead className="text-right">Count</TableHead>
+                  <TableHead className="text-right">Traces</TableHead>
+                  <TableHead className="text-right">Rewrite Tokens</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.breaks_by_reason.map((row) => (
+                  <TableRow key={row.reason}>
+                    <TableCell>
+                      <Tag tone={row.reason === "unknown" ? "warning" : "neutral"}>
+                        {row.reason}
+                      </Tag>
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">{row.count}</TableCell>
+                    <TableCell className="text-right font-mono text-xs">{row.traces}</TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {formatTokens(row.rewrite_tokens)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </section>
+      )}
+
+      {data.recent_breaks.length > 0 && (
+        <section className="space-y-2">
+          <h2 className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+            Recent Cache Breaks
+          </h2>
+          <div className="rounded-lg border border-border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Reason</TableHead>
+                  <TableHead>Model</TableHead>
+                  <TableHead>Turn</TableHead>
+                  <TableHead>Trace</TableHead>
+                  <TableHead>Detail</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.recent_breaks.map((row) => (
+                  <TableRow key={row.id}>
+                    <TableCell>
+                      <Tag tone={row.reason === "unknown" ? "warning" : "neutral"}>
+                        {row.reason}
+                      </Tag>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs">{row.model_spec}</TableCell>
                     <TableCell className="font-mono text-xs">#{row.turn_index}</TableCell>
                     <TableCell>
                       <TraceLink relPath={row.rel_path} />

@@ -343,9 +343,10 @@ class McpSession:
 
         for conn in self._connected:
             kept_unprefixed = kept_by_server.get(conn.entry.name, set())
-            surviving_tools = [
-                t for t in conn.eligible_tools if t.name in kept_unprefixed
-            ]
+            surviving_tools = sorted(
+                (t for t in conn.eligible_tools if t.name in kept_unprefixed),
+                key=lambda t: t.name,
+            )
             prefixed_names = [f"{conn.entry.name}_{t.name}" for t in surviving_tools]
             surviving_prefixed = set(prefixed_names)
             schemas = [
@@ -675,16 +676,17 @@ class McpSession:
         return self.status()
 
     def toolsets_for(self, *, read_only: bool) -> list[AbstractToolset[Any]]:
-        """Return live wrapped toolsets visible to an agent (read-only agents get read-only tools only)."""
+        """Return live wrapped toolsets sorted by server name (and tools sorted by name)."""
         if self._is_closed:
             return []
+        ordered = sorted(self._connected, key=lambda c: c.entry.name)
         if read_only:
             return [
                 c.readonly_toolset
-                for c in self._connected
+                for c in ordered
                 if c.entry.read_only and c.readonly_toolset is not None
             ]
-        return [c.toolset for c in self._connected]
+        return [c.toolset for c in ordered]
 
     def status(self) -> list[McpServerStatus]:
         """Return the status list for all configured servers in config order."""

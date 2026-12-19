@@ -237,6 +237,9 @@ export interface SessionInfo {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
+  cache_ttl?: string;
+  cache_hit_pct?: string;
   requests: number;
   context_tokens?: number;
   context_window?: number;
@@ -415,6 +418,8 @@ export type HarnessEvent =
       input_tokens: number;
       output_tokens: number;
       cache_read_tokens: number;
+      cache_write_tokens?: number;
+      cache_write_1h_tokens?: number;
       requests: number;
     }
   | {
@@ -502,6 +507,9 @@ export type HarnessEvent =
       input_tokens: number;
       output_tokens: number;
       cache_read_tokens: number;
+      cache_write_tokens?: number;
+      cache_write_1h_tokens?: number;
+      cache_ttl?: string;
       requests: number;
       context_tokens?: number;
       context_window?: number;
@@ -511,6 +519,47 @@ export type HarnessEvent =
       session_cost_usd?: number | null;
       session_tokens?: number;
       budget?: BudgetSnapshot | null;
+    }
+  | {
+      event_type: "ModelRequestStats";
+      ts: string;
+      request_index: number;
+      model_spec: string;
+      agent_name: string;
+      cache_ttl: string;
+      prefix_hash: string;
+      prompt_hash: string;
+      tools_hash: string;
+      input_tokens: number;
+      output_tokens: number;
+      cache_read_tokens: number;
+      cache_write_tokens: number;
+      cache_write_1h_tokens: number;
+      cost_usd?: number | null;
+    }
+  | {
+      event_type: "CacheBreak";
+      ts: string;
+      reason:
+        | "compaction"
+        | "model_switch"
+        | "agent_switch"
+        | "prompt_changed"
+        | "tools_changed"
+        | "cache_expired"
+        | "unknown";
+      request_index: number;
+      model_spec: string;
+      agent_name: string;
+      cache_ttl: string;
+      prev_prefix_hash: string;
+      prefix_hash: string;
+      prev_cache_read_tokens: number;
+      cache_read_tokens: number;
+      cache_write_tokens: number;
+      input_tokens: number;
+      elapsed_seconds?: number | null;
+      detail: string;
     }
   | {
       event_type: "BudgetWarning";
@@ -555,6 +604,9 @@ export type HarnessEvent =
       input_tokens: number;
       output_tokens: number;
       cache_read_tokens: number;
+      cache_write_tokens?: number;
+      cache_write_1h_tokens?: number;
+      cache_ttl?: string;
       requests: number;
       context_tokens?: number;
       context_window?: number;
@@ -862,6 +914,9 @@ export interface TerminalSessionInfo {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
+  cache_ttl?: string;
+  cache_hit_pct?: string;
   requests: number;
   compactions: number;
   created_at: string;
@@ -869,9 +924,9 @@ export interface TerminalSessionInfo {
   in_use: boolean;
 }
 
-// ---- Telemetry (M32 & M13) ----
+// ---- Telemetry (M32, M13 & M18) ----
 export type TelemetryReportName =
-  "overview" | "tools" | "shell" | "approvals" | "failures" | "cost" | "issues";
+  "overview" | "tools" | "shell" | "approvals" | "failures" | "cost" | "issues" | "cache";
 
 export interface TelemetryFilters {
   since?: string;
@@ -1113,6 +1168,59 @@ export interface TelemetryIssuesReport {
   }[];
 }
 
+export interface TelemetryCacheReport {
+  report: "cache";
+  meta: TelemetryReportMeta;
+  summary: {
+    turns: number;
+    requests: number;
+    input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    cache_write_5m_tokens: number;
+    cache_write_1h_tokens: number;
+    hit_rate: number | null;
+    total_breaks: number;
+    unknown_breaks: number;
+  };
+  by_model: {
+    model_spec: string;
+    turns: number;
+    requests: number;
+    input_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    cache_write_5m_tokens: number;
+    cache_write_1h_tokens: number;
+    hit_rate: number | null;
+  }[];
+  breaks_by_reason: {
+    reason: string;
+    count: number;
+    traces: number;
+    rewrite_tokens: number;
+  }[];
+  recent_breaks: {
+    id: number;
+    trace_id: number;
+    turn_index: number;
+    request_index: number;
+    ts: string;
+    reason: string;
+    model_spec: string;
+    agent_name: string;
+    cache_ttl: string;
+    prev_cache_read_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+    input_tokens: number;
+    elapsed_seconds: number | null;
+    detail: string;
+    rel_path: string;
+    surface: string;
+  }[];
+}
+
 export type TelemetryReportResponse =
   | TelemetryOverviewReport
   | TelemetryToolsReport
@@ -1120,7 +1228,8 @@ export type TelemetryReportResponse =
   | TelemetryApprovalsReport
   | TelemetryFailuresReport
   | TelemetryCostReport
-  | TelemetryIssuesReport;
+  | TelemetryIssuesReport
+  | TelemetryCacheReport;
 
 // ---- HTTP helpers ----
 function authHeaders(extra?: HeadersInit): Record<string, string> {

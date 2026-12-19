@@ -490,6 +490,7 @@ def snapshot_agent_session(
     requests: int,
     compactions: int,
     max_steps: int | None = None,
+    last_request_at: str = "",
 ) -> StoredSession:
     """Build a ``StoredSession`` snapshot from a live ``CodingAgent``."""
     history = list(agent.message_history)
@@ -521,6 +522,9 @@ def snapshot_agent_session(
         max_context_tokens=agent.max_context_tokens,
         compaction_target_tokens=agent.compaction_target_tokens,
         trace_summaries=agent.trace_summaries,
+        system_prompt=getattr(agent, "_instructions", "") or "",
+        cache_ttl=getattr(agent, "cache_ttl", "") or "",
+        last_request_at=last_request_at or _utc_now(),
         turns=turns,
         input_tokens=input_tokens,
         output_tokens=output_tokens,

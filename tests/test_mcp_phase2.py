@@ -137,7 +137,7 @@ def test_toolset_prefix_and_allow_list(monkeypatch: pytest.MonkeyPatch) -> None:
             statuses = mcp_sess.status()
             assert len(statuses) == 1
             assert statuses[0].state == "connected"
-            assert statuses[0].tools == ["demo_ping", "demo_json_dict"]
+            assert statuses[0].tools == ["demo_json_dict", "demo_ping"]
             assert statuses[0].tool_count == 2
 
             agent = build_agent_from_spec("build", policy=policy, mcp_session=mcp_sess)

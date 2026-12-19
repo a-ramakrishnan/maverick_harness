@@ -2,6 +2,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from maverick_harness.harness.cache import CacheBreakReason
 from maverick_harness.tools.todo import TodoItem
 
 PermissionOutcome = Literal[
@@ -32,6 +33,8 @@ class TurnStarted(BaseModel):
     surface: str = ""
     session_id: str = ""
     workspace: str = ""
+    cache_ttl: str = ""
+    prefix_hash: str = ""
 
 
 class RulePinned(BaseModel):
@@ -56,6 +59,8 @@ class ToolCallFinished(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_write_1h_tokens: int = 0
     requests: int = 0
     metadata: dict[str, Any] | None = None
     output_ref: dict[str, Any] | None = None
@@ -75,6 +80,9 @@ class AssistantReply(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_write_1h_tokens: int = 0
+    cache_ttl: str = ""
     requests: int = 0
     duration_ms: int = 0
     verify_status: str = ""
@@ -186,12 +194,51 @@ class BudgetWarning(BaseModel):
     model_spec: str = ""
 
 
+class ModelRequestStats(BaseModel):
+    """Per-request prefix fingerprint and prompt-cache statistics (M18)."""
+
+    request_index: int
+    model_spec: str = ""
+    agent_name: str = ""
+    prefix_hash: str = ""
+    prompt_hash: str = ""
+    tools_hash: str = ""
+    cache_ttl: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_write_1h_tokens: int = 0
+    cost_usd: float | None = None
+
+
+class CacheBreak(BaseModel):
+    """Emitted when prompt-cache reads drop unexpectedly or after a known invalidation (M18)."""
+
+    reason: CacheBreakReason
+    request_index: int = 0
+    model_spec: str = ""
+    agent_name: str = ""
+    cache_ttl: str = ""
+    prev_prefix_hash: str = ""
+    prefix_hash: str = ""
+    prev_cache_read_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    input_tokens: int = 0
+    elapsed_seconds: float | None = None
+    detail: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_write_1h_tokens: int = 0
+    cache_ttl: str = ""
     requests: int = 0
     duration_ms: int = 0
     cost_usd: float | None = None
@@ -211,6 +258,8 @@ HarnessEvent = (
     | VerifyFinished
     | TodoUpdated
     | BudgetWarning
+    | ModelRequestStats
+    | CacheBreak
     | AssistantTextDelta
     | AssistantReply
     | ContextCompacted

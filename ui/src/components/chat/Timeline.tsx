@@ -31,6 +31,7 @@ import {
 import { shortModel } from "@/lib/harness/models";
 import { pinRule } from "@/lib/harness/pins";
 import type { TimelineItem, ToolStatus } from "@/lib/harness/timeline";
+import { formatCacheHitPct } from "@/lib/harness/usage";
 import { cn } from "@/lib/utils";
 
 function StatusIcon({ status }: { status: ToolStatus }) {
@@ -293,6 +294,14 @@ function AssistantCard({
             : ""}{" "}
           / {formatTokens(item.output_tokens)} out
         </span>
+        <span aria-hidden>·</span>
+        <span>
+          cache:{" "}
+          {formatCacheHitPct(item.input_tokens, item.cache_read_tokens ?? 0, {
+            cacheWriteTokens: item.cache_write_tokens,
+            modelSpec: item.model_spec,
+          })}
+        </span>
         {checkpointTurn !== undefined && onRevert && (
           <Button
             variant="ghost"
@@ -344,13 +353,23 @@ function ErrorCard({ item }: { item: Extract<TimelineItem, { kind: "error" }> })
               <span aria-hidden>·</span>
             )}
           {((item.input_tokens ?? 0) > 0 || (item.output_tokens ?? 0) > 0) && (
-            <span>
-              {formatTokens(item.input_tokens ?? 0)} in
-              {item.cache_read_tokens && item.cache_read_tokens > 0
-                ? ` (${formatTokens(item.cache_read_tokens)} cached)`
-                : ""}{" "}
-              / {formatTokens(item.output_tokens ?? 0)} out
-            </span>
+            <>
+              <span>
+                {formatTokens(item.input_tokens ?? 0)} in
+                {item.cache_read_tokens && item.cache_read_tokens > 0
+                  ? ` (${formatTokens(item.cache_read_tokens)} cached)`
+                  : ""}{" "}
+                / {formatTokens(item.output_tokens ?? 0)} out
+              </span>
+              <span aria-hidden>·</span>
+              <span>
+                cache:{" "}
+                {formatCacheHitPct(item.input_tokens ?? 0, item.cache_read_tokens ?? 0, {
+                  cacheWriteTokens: item.cache_write_tokens,
+                  modelSpec: item.model_spec,
+                })}
+              </span>
+            </>
           )}
         </div>
       )}
@@ -667,6 +686,20 @@ export function TimelineCard({
         <Pill className="border-warning/40 bg-warning/10 text-warning">
           <AlertOctagon className="size-3 shrink-0" />
           <span>{item.message}</span>
+        </Pill>
+      );
+    case "cache_break":
+      return (
+        <Pill
+          className={
+            item.reason === "unknown"
+              ? "border-warning/40 bg-warning/10 text-warning"
+              : "border-border bg-card text-muted-foreground"
+          }
+        >
+          <span>
+            Cache break ({item.reason}): {item.detail}
+          </span>
         </Pill>
       );
     case "mel_note":

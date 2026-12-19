@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { PERMISSION_MODE_META, resolvePermissionMode } from "@/lib/harness/approval";
 import { formatTokens } from "@/lib/harness/format";
 import { AGENTS } from "@/lib/harness/models";
-import { cachedPct, type Usage } from "@/lib/harness/usage";
+import { formatCacheHitPct, type Usage } from "@/lib/harness/usage";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
 const AGENT_OPTIONS = AGENTS.map((a) => ({ value: a.name, description: a.description }));
@@ -178,7 +178,10 @@ export function ControlBar({
           <span className="font-medium text-foreground">{formatTokens(usage.input_tokens)}</span> in
           ·{" "}
           <span className="text-success">
-            {cachedPct(usage.input_tokens, usage.cache_read_tokens)}%
+            {formatCacheHitPct(usage.input_tokens, usage.cache_read_tokens, {
+              cacheWriteTokens: usage.cache_write_tokens,
+              modelSpec: session.model_spec,
+            })}
           </span>{" "}
           cached ·{" "}
           <span className="font-medium text-foreground">{formatTokens(usage.output_tokens)}</span>{" "}

@@ -35,7 +35,7 @@ from maverick_harness.permissions.policy import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_MAX_STORED_EVENTS = 500
 
 
@@ -87,6 +87,9 @@ class StoredSession:
     compaction_target_tokens: int | None = None
     trace_summaries: bool = False
     trace_path: str = ""
+    system_prompt: str = ""
+    cache_ttl: str = ""
+    last_request_at: str = ""
     turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -214,11 +217,31 @@ def _migrate_v4(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v5(conn: sqlite3.Connection) -> None:
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "system_prompt" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN system_prompt TEXT NOT NULL DEFAULT ''"
+        )
+    if "cache_ttl" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN cache_ttl TEXT NOT NULL DEFAULT ''"
+        )
+    if "last_request_at" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN last_request_at TEXT NOT NULL DEFAULT ''"
+        )
+
+
 _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
     (3, _migrate_v3),
     (4, _migrate_v4),
+    (5, _migrate_v5),
 ]
 
 
@@ -371,6 +394,7 @@ class SessionStore:
             if raw_mode in VALID_PERMISSION_MODES
             else ("full_access" if bool(row["auto_approve"]) else "supervised")
         )
+        col_names = set(row.keys())
         return StoredSession(
             session_id=str(row["session_id"]),
             title=str(row["title"]),
@@ -389,6 +413,13 @@ class SessionStore:
             compaction_target_tokens=row["compaction_target_tokens"],
             trace_summaries=bool(row["trace_summaries"]),
             trace_path=str(row["trace_path"]),
+            system_prompt=str(row["system_prompt"])
+            if "system_prompt" in col_names
+            else "",
+            cache_ttl=str(row["cache_ttl"]) if "cache_ttl" in col_names else "",
+            last_request_at=str(row["last_request_at"])
+            if "last_request_at" in col_names
+            else "",
             turns=int(row["turns"]),
             input_tokens=int(row["input_tokens"]),
             output_tokens=int(row["output_tokens"]),
@@ -414,11 +445,12 @@ class SessionStore:
                     workspace_root, worktree_path, worktree_repo_root, worktree_branch,
                     permission_mode, auto_approve, max_steps,
                     context_window, max_context_tokens, compaction_target_tokens,
-                    trace_summaries, trace_path, turns, input_tokens, output_tokens,
+                    trace_summaries, trace_path, system_prompt, cache_ttl,
+                    last_request_at, turns, input_tokens, output_tokens,
                     cache_read_tokens, requests, compactions, context_tokens,
                     status, conversation_json, created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     title = excluded.title,
@@ -437,6 +469,9 @@ class SessionStore:
                     compaction_target_tokens = excluded.compaction_target_tokens,
                     trace_summaries = excluded.trace_summaries,
                     trace_path = excluded.trace_path,
+                    system_prompt = excluded.system_prompt,
+                    cache_ttl = excluded.cache_ttl,
+                    last_request_at = excluded.last_request_at,
                     turns = excluded.turns,
                     input_tokens = excluded.input_tokens,
                     output_tokens = excluded.output_tokens,
@@ -466,6 +501,9 @@ class SessionStore:
                     record.compaction_target_tokens,
                     int(record.trace_summaries),
                     record.trace_path,
+                    record.system_prompt,
+                    record.cache_ttl,
+                    record.last_request_at,
                     record.turns,
                     record.input_tokens,
                     record.output_tokens,

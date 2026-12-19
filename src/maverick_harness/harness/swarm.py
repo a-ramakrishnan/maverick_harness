@@ -14,6 +14,7 @@ from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.context.compaction import HistorySummarizer
 from maverick_harness.harness.budget import BudgetLimits, BudgetTracker
+from maverick_harness.harness.cache import CacheTtl, resolve_cache_ttl
 from maverick_harness.harness.events import (
     AssistantReply,
     ContextCompacted,
@@ -131,6 +132,8 @@ class SwarmTaskResult(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_write_1h_tokens: int = 0
     cost_usd: float | None = None
     duration_seconds: float = 0.0
     trace_path: str | None = None
@@ -211,6 +214,7 @@ class SwarmRunner:
         load_user_policy: bool = True,
         load_policy_plugins: bool = True,
         verify_command: str | None = None,
+        cache_ttl: str | None = None,
     ) -> None:
         self.default_model = default_model
         self.max_concurrency = max(1, max_concurrency)
@@ -240,6 +244,9 @@ class SwarmRunner:
         self.load_user_policy = load_user_policy
         self.load_policy_plugins = load_policy_plugins
         self.verify_command = verify_command
+        self.cache_ttl: CacheTtl = resolve_cache_ttl(
+            "eval", cli_override=cache_ttl, workspace_root=self.workspace_root
+        )
         self._custom_agent_factory = agent_factory
         self._agent_factory = agent_factory or self._default_agent_factory
 
@@ -323,6 +330,7 @@ class SwarmRunner:
             summarizer=self.summarizer_override,
             trace_summaries=task.trace_summaries or self.trace_summaries_override,
             mcp_session=mcp_session,
+            cache_ttl=self.cache_ttl,
         )
 
     def _custom_factory_accepts_kwarg(self, name: str) -> bool:
@@ -451,7 +459,8 @@ class SwarmRunner:
                     BudgetLimits(
                         max_session_cost_usd=task.max_cost_usd,
                         max_session_tokens=task.max_tokens,
-                    )
+                    ),
+                    cache_ttl=agent.cache_ttl,
                 )
                 runner = HarnessRunner(
                     agent,
@@ -481,11 +490,15 @@ class SwarmRunner:
                 outputs_bytes = 0
                 tool_calls: list[str] = []
                 decisions: list[DecisionRecord] = []
-                total_in = total_out = total_cache = total_req = 0
+                total_in = total_out = total_cache = total_cw = total_cw_1h = (
+                    total_req
+                ) = 0
 
                 prompts = [p for p in [task.prompt, *task.turns] if p]
                 for turn_prompt in prompts:
-                    turn_in = turn_out = turn_cache = turn_req = 0
+                    turn_in = turn_out = turn_cache = turn_cw = turn_cw_1h = (
+                        turn_req
+                    ) = 0
                     turn_errored = False
                     turn_verify_failed = False
                     async for event in runner.run_turn(turn_prompt):
@@ -542,6 +555,8 @@ class SwarmRunner:
                             turn_in = max(turn_in, event.input_tokens)
                             turn_out = max(turn_out, event.output_tokens)
                             turn_cache = max(turn_cache, event.cache_read_tokens)
+                            turn_cw = max(turn_cw, event.cache_write_tokens)
+                            turn_cw_1h = max(turn_cw_1h, event.cache_write_1h_tokens)
                             turn_req = max(turn_req, event.requests)
                         elif isinstance(event, AssistantReply):
                             reply = event
@@ -550,6 +565,8 @@ class SwarmRunner:
                             turn_in = max(turn_in, event.input_tokens)
                             turn_out = max(turn_out, event.output_tokens)
                             turn_cache = max(turn_cache, event.cache_read_tokens)
+                            turn_cw = max(turn_cw, event.cache_write_tokens)
+                            turn_cw_1h = max(turn_cw_1h, event.cache_write_1h_tokens)
                             turn_req = max(turn_req, event.requests)
                         elif isinstance(event, RunError):
                             errors.append(event.message)
@@ -558,11 +575,15 @@ class SwarmRunner:
                             turn_in = max(turn_in, event.input_tokens)
                             turn_out = max(turn_out, event.output_tokens)
                             turn_cache = max(turn_cache, event.cache_read_tokens)
+                            turn_cw = max(turn_cw, event.cache_write_tokens)
+                            turn_cw_1h = max(turn_cw_1h, event.cache_write_1h_tokens)
                             turn_req = max(turn_req, event.requests)
                             turn_errored = True
                     total_in += turn_in
                     total_out += turn_out
                     total_cache += turn_cache
+                    total_cw += turn_cw
+                    total_cw_1h += turn_cw_1h
                     total_req += turn_req
                     if turn_errored:
                         break
@@ -601,6 +622,8 @@ class SwarmRunner:
                         input_tokens=total_in,
                         output_tokens=total_out,
                         cache_read_tokens=total_cache,
+                        cache_write_tokens=total_cw,
+                        cache_write_1h_tokens=total_cw_1h,
                         cost_usd=task_budget.session_cost_usd_or_none,
                         duration_seconds=elapsed,
                         trace_path=str(trace_file) if trace_file else None,
@@ -633,6 +656,8 @@ class SwarmRunner:
                     input_tokens=total_in,
                     output_tokens=total_out,
                     cache_read_tokens=total_cache,
+                    cache_write_tokens=total_cw,
+                    cache_write_1h_tokens=total_cw_1h,
                     cost_usd=task_budget.session_cost_usd_or_none,
                     duration_seconds=elapsed,
                     trace_path=str(trace_file) if trace_file else None,

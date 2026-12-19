@@ -25,6 +25,7 @@ REPORT_NAMES: tuple[str, ...] = (
     "approvals",
     "failures",
     "cost",
+    "cache",
     "issues",
 )
 
@@ -1008,6 +1009,173 @@ def _build_issues(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str,
     }
 
 
+def _build_cache(conn: sqlite3.Connection, filters: ReportFilters) -> dict[str, Any]:
+    t_where, t_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+        model_expr="COALESCE(NULLIF(tu.model_spec, ''), tr.model_spec)",
+    )
+    sum_row = conn.execute(
+        f"""
+        SELECT
+            COUNT(*) AS turns,
+            COALESCE(SUM(tu.requests), 0) AS requests,
+            COALESCE(SUM(tu.input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(tu.cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(tu.cache_write_tokens), 0) AS cache_write_tokens,
+            COALESCE(SUM(tu.cache_write_1h_tokens), 0) AS cache_write_1h_tokens
+        FROM turns tu
+        JOIN traces tr ON tr.trace_id = tu.trace_id
+        WHERE {t_where}
+        """,
+        t_params,
+    ).fetchone()
+
+    in_tok = int(sum_row["input_tokens"] or 0) if sum_row else 0
+    cr_tok = int(sum_row["cache_read_tokens"] or 0) if sum_row else 0
+    cw_tok = int(sum_row["cache_write_tokens"] or 0) if sum_row else 0
+    cw_1h_tok = int(sum_row["cache_write_1h_tokens"] or 0) if sum_row else 0
+    cw_5m_tok = max(0, cw_tok - cw_1h_tok)
+    hit_rate = round(cr_tok / in_tok, 4) if in_tok > 0 else None
+
+    model_rows = conn.execute(
+        f"""
+        SELECT
+            COALESCE(NULLIF(tu.model_spec, ''), 'unknown') AS model_spec,
+            COUNT(*) AS turns,
+            COALESCE(SUM(tu.requests), 0) AS requests,
+            COALESCE(SUM(tu.input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(tu.cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(tu.cache_write_tokens), 0) AS cache_write_tokens,
+            COALESCE(SUM(tu.cache_write_1h_tokens), 0) AS cache_write_1h_tokens
+        FROM turns tu
+        JOIN traces tr ON tr.trace_id = tu.trace_id
+        WHERE {t_where}
+        GROUP BY COALESCE(NULLIF(tu.model_spec, ''), 'unknown')
+        ORDER BY input_tokens DESC
+        """,
+        t_params,
+    ).fetchall()
+    by_model = []
+    for r in model_rows:
+        m_in = int(r["input_tokens"] or 0)
+        m_cr = int(r["cache_read_tokens"] or 0)
+        m_cw = int(r["cache_write_tokens"] or 0)
+        m_cw1h = int(r["cache_write_1h_tokens"] or 0)
+        m_spec = str(r["model_spec"])
+        m_rate: float | None
+        if m_cr > 0 and m_in > 0:
+            m_rate = round(m_cr / m_in, 4)
+        elif m_in > 0 and not _is_local_model(m_spec):
+            m_rate = 0.0
+        else:
+            m_rate = None
+        by_model.append(
+            {
+                "model_spec": m_spec,
+                "turns": int(r["turns"] or 0),
+                "requests": int(r["requests"] or 0),
+                "input_tokens": m_in,
+                "cache_read_tokens": m_cr,
+                "cache_write_tokens": m_cw,
+                "cache_write_5m_tokens": max(0, m_cw - m_cw1h),
+                "cache_write_1h_tokens": m_cw1h,
+                "hit_rate": m_rate,
+            }
+        )
+
+    tr_where, tr_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(cb.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+        model_expr="COALESCE(NULLIF(cb.model_spec, ''), tr.model_spec)",
+    )
+    break_rows = conn.execute(
+        f"""
+        SELECT
+            cb.reason,
+            COUNT(*) AS count,
+            COUNT(DISTINCT cb.trace_id) AS traces,
+            COALESCE(SUM(cb.cache_write_tokens), 0) AS rewrite_tokens
+        FROM cache_breaks cb
+        JOIN traces tr ON tr.trace_id = cb.trace_id
+        WHERE {tr_where}
+        GROUP BY cb.reason
+        ORDER BY count DESC, cb.reason ASC
+        """,
+        tr_params,
+    ).fetchall()
+    breaks_by_reason = [
+        {
+            "reason": str(r["reason"]),
+            "count": int(r["count"] or 0),
+            "traces": int(r["traces"] or 0),
+            "rewrite_tokens": int(r["rewrite_tokens"] or 0),
+        }
+        for r in break_rows
+    ]
+    total_breaks = sum(b["count"] for b in breaks_by_reason)
+    unknown_breaks = sum(
+        b["count"] for b in breaks_by_reason if b["reason"] == "unknown"
+    )
+
+    recent_rows = conn.execute(
+        f"""
+        SELECT
+            cb.id, cb.trace_id, cb.turn_index, cb.request_index, cb.ts,
+            cb.reason, cb.model_spec, cb.agent_name, cb.cache_ttl,
+            cb.prev_cache_read_tokens, cb.cache_read_tokens,
+            cb.cache_write_tokens, cb.input_tokens, cb.elapsed_seconds,
+            cb.detail, tr.rel_path, tr.surface
+        FROM cache_breaks cb
+        JOIN traces tr ON tr.trace_id = cb.trace_id
+        WHERE {tr_where}
+        ORDER BY cb.ts DESC, cb.id DESC
+        LIMIT 50
+        """,
+        tr_params,
+    ).fetchall()
+    recent_breaks = [
+        {
+            "id": int(r["id"]),
+            "trace_id": int(r["trace_id"]),
+            "turn_index": int(r["turn_index"]),
+            "request_index": int(r["request_index"]),
+            "ts": str(r["ts"] or ""),
+            "reason": str(r["reason"]),
+            "model_spec": str(r["model_spec"] or ""),
+            "agent_name": str(r["agent_name"] or ""),
+            "cache_ttl": str(r["cache_ttl"] or ""),
+            "prev_cache_read_tokens": int(r["prev_cache_read_tokens"] or 0),
+            "cache_read_tokens": int(r["cache_read_tokens"] or 0),
+            "cache_write_tokens": int(r["cache_write_tokens"] or 0),
+            "input_tokens": int(r["input_tokens"] or 0),
+            "elapsed_seconds": r["elapsed_seconds"],
+            "detail": str(r["detail"] or ""),
+            "rel_path": str(r["rel_path"] or ""),
+            "surface": str(r["surface"] or ""),
+        }
+        for r in recent_rows
+    ]
+
+    return {
+        "summary": {
+            "turns": int(sum_row["turns"] or 0) if sum_row else 0,
+            "requests": int(sum_row["requests"] or 0) if sum_row else 0,
+            "input_tokens": in_tok,
+            "cache_read_tokens": cr_tok,
+            "cache_write_tokens": cw_tok,
+            "cache_write_5m_tokens": cw_5m_tok,
+            "cache_write_1h_tokens": cw_1h_tok,
+            "hit_rate": hit_rate,
+            "total_breaks": total_breaks,
+            "unknown_breaks": unknown_breaks,
+        },
+        "by_model": by_model,
+        "breaks_by_reason": breaks_by_reason,
+        "recent_breaks": recent_breaks,
+    }
+
+
 def generate_report(
     report_name: str,
     *,
@@ -1108,6 +1276,23 @@ def generate_report(
                 "by_model_day": [],
                 "by_model": [],
             },
+            "cache": {
+                "summary": {
+                    "turns": 0,
+                    "requests": 0,
+                    "input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "cache_write_5m_tokens": 0,
+                    "cache_write_1h_tokens": 0,
+                    "hit_rate": None,
+                    "total_breaks": 0,
+                    "unknown_breaks": 0,
+                },
+                "by_model": [],
+                "breaks_by_reason": [],
+                "recent_breaks": [],
+            },
             "issues": {
                 "summary": {
                     "total_issues": 0,
@@ -1133,6 +1318,7 @@ def generate_report(
             "approvals": _build_approvals,
             "failures": _build_failures,
             "cost": _build_cost,
+            "cache": _build_cache,
             "issues": _build_issues,
         }
         payload = builders[name](conn, filters)
