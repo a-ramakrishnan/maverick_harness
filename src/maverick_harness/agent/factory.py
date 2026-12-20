@@ -1,9 +1,13 @@
 import json
 import os
 import stat
+import time
+import urllib.parse
 import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
@@ -56,6 +60,24 @@ DEFAULT_MODELS: tuple[str, ...] = (
 PROVIDER_MAX_RETRIES = 8
 OPENAI_MAX_RETRIES = PROVIDER_MAX_RETRIES
 SUPPORTED_PROVIDERS = ("openai", "anthropic", "openrouter", "ollama", "lmstudio")
+
+PROVIDER_API_KEY_ENV: dict[str, str] = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+}
+_ENV_KEY_TO_PROVIDER: dict[str, str] = {
+    "OPENAI_API_KEY": "openai",
+    "ANTHROPIC_API_KEY": "anthropic",
+    "OPENROUTER_API_KEY": "openrouter",
+    "OLLAMA_BASE_URL": "ollama",
+    "LMSTUDIO_BASE_URL": "lmstudio",
+}
+NO_MODEL_AVAILABLE_ERROR: str = (
+    "No model available: set ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY "
+    "or start Ollama / LM Studio"
+)
+DEFAULT_PROVIDER_PAUSE_SECONDS: float = 30.0
 
 # Approximate USD per 1M tokens: (input, cached_input, output)
 # Loaded from the built-in agent/prices.toml (base tier); kept for backwards compatibility.
@@ -143,7 +165,27 @@ def save_env_key(key_name: str, value: str, env_path: Path | None = None) -> Pat
     target.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     if os.name == "posix":
         target.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    provider = _ENV_KEY_TO_PROVIDER.get(key_name)
+    if provider is not None:
+        GLOBAL_PROVIDER_HEALTH.clear_provider(provider)
     return target
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def urlopen_local(req: urllib.request.Request, *, timeout: float = 1.5) -> Any:
+    """Open a local probe request, bypassing HTTP(S)_PROXY for loopback hosts.
+
+    If a test has monkeypatched ``urllib.request.urlopen``, delegate to it so
+    existing offline unit tests continue to intercept the request.
+    """
+    host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+    if urllib.request.urlopen is _ORIG_URLOPEN and host in _LOOPBACK_HOSTS:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def detect_local_ollama_models(
@@ -160,7 +202,7 @@ def detect_local_ollama_models(
     tags_url = f"{raw}/api/tags"
     try:
         req = urllib.request.Request(tags_url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_local(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except Exception:  # noqa: BLE001
         return []
@@ -187,7 +229,7 @@ def detect_ollama_running_models(
     ps_url = f"{raw}/api/ps"
     try:
         req = urllib.request.Request(ps_url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_local(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except Exception:  # noqa: BLE001
         return []
@@ -198,44 +240,310 @@ def detect_ollama_running_models(
     return result
 
 
+def detect_local_lmstudio_models(
+    base_url: str | None = None,
+    *,
+    timeout: float = 1.5,
+) -> list[str]:
+    """Return loaded local LM Studio model IDs from ``/v1/models`` if reachable, else []."""
+    raw = (
+        base_url or os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
+    ).rstrip("/")
+    models_url = f"{raw}/models" if raw.endswith("/v1") else f"{raw}/v1/models"
+    try:
+        req = urllib.request.Request(models_url, headers={"Accept": "application/json"})
+        with urlopen_local(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    models: list[str] = []
+    entries = payload.get("data")
+    if not isinstance(entries, list):
+        entries = payload.get("models")
+    for item in entries or []:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id") or item.get("name")
+        if isinstance(raw_id, str):
+            name = raw_id.strip()
+            if name and "embed" not in name.lower() and name not in models:
+                models.append(name)
+    return models
+
+
+@dataclass(frozen=True)
+class ProviderHealthEvent:
+    """Outcome emitted when a provider transitions to dropped or paused (M9)."""
+
+    provider: str
+    action: Literal["dropped", "paused"]
+    reason: str
+    pause_seconds: float | None = None
+    first_notice: bool = True
+
+
+class ProviderHealthTracker:
+    """Per-session tracker for provider auth failures (drop) and rate/server errors (pause)."""
+
+    def __init__(
+        self,
+        *,
+        pause_seconds: float = DEFAULT_PROVIDER_PAUSE_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._pause_seconds = max(0.0, float(pause_seconds))
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._dropped: dict[str, str] = {}
+        self._paused: dict[str, tuple[float, str]] = {}
+
+    def record_error(
+        self,
+        provider: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+    ) -> ProviderHealthEvent | None:
+        """Record a provider error; returns a transition event if dropped or paused."""
+        prov = (provider or "").strip().lower()
+        if not prov:
+            return None
+        from maverick_harness.evals.replay import classify_provider_error
+
+        kind, code = classify_provider_error(message, status_code=status_code)
+        if kind == "auth_error":
+            err_code = code if code in {401, 403} else 401
+            reason = f"{err_code} earlier this session"
+            already_dropped = prov in self._dropped
+            self._dropped[prov] = reason
+            self._paused.pop(prov, None)
+            return ProviderHealthEvent(
+                provider=prov,
+                action="dropped",
+                reason=reason,
+                pause_seconds=None,
+                first_notice=not already_dropped,
+            )
+        if kind in {"rate_limit", "server_error"}:
+            err_code = code or (429 if kind == "rate_limit" else 500)
+            label = "rate-limited" if kind == "rate_limit" else "server error"
+            reason = f"{err_code} {label} (paused {round(self._pause_seconds)}s)"
+            now = self._clock()
+            prev = self._paused.get(prov)
+            already_paused = prev is not None and now < prev[0]
+            self._paused[prov] = (now + self._pause_seconds, reason)
+            return ProviderHealthEvent(
+                provider=prov,
+                action="paused",
+                reason=reason,
+                pause_seconds=self._pause_seconds,
+                first_notice=not already_paused,
+            )
+        return None
+
+    def clear_provider(self, provider: str) -> None:
+        """Restore a provider (e.g. after saving a new API key or updating its URL)."""
+        prov = (provider or "").strip().lower()
+        self._dropped.pop(prov, None)
+        self._paused.pop(prov, None)
+
+    def clear_all(self) -> None:
+        """Reset all tracked provider health state."""
+        self._dropped.clear()
+        self._paused.clear()
+
+    def unavailable_reason(self, provider: str) -> str | None:
+        """Return the reason ``provider`` is currently dropped/paused, or None if healthy."""
+        prov = (provider or "").strip().lower()
+        if prov in self._dropped:
+            return self._dropped[prov]
+        paused = self._paused.get(prov)
+        if paused is not None:
+            resume_at, reason = paused
+            if self._clock() < resume_at:
+                return reason
+            self._paused.pop(prov, None)
+        return None
+
+    def is_available(self, provider: str) -> bool:
+        return self.unavailable_reason(provider) is None
+
+    def snapshot_unavailable(self) -> dict[str, str]:
+        """Return ``{provider: reason}`` for all currently dropped or paused providers."""
+        out: dict[str, str] = {}
+        for prov in list(self._dropped.keys()) + list(self._paused.keys()):
+            reason = self.unavailable_reason(prov)
+            if reason is not None:
+                out[prov] = reason
+        return out
+
+
+GLOBAL_PROVIDER_HEALTH: ProviderHealthTracker = ProviderHealthTracker()
+
+
+@dataclass(frozen=True)
+class ModelPool:
+    """Snapshot of currently available models grouped by provider + missing-provider reasons."""
+
+    models_by_provider: dict[str, tuple[str, ...]]
+    unavailable_providers: dict[str, str]
+    preferred_default: str | None = None
+
+    @property
+    def all_models(self) -> list[str]:
+        ordered: list[str] = []
+        if self.preferred_default:
+            for models in self.models_by_provider.values():
+                if self.preferred_default in models:
+                    ordered.append(self.preferred_default)
+                    break
+        for models in self.models_by_provider.values():
+            for spec in models:
+                if spec not in ordered:
+                    ordered.append(spec)
+        return ordered
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.models_by_provider
+
+    def available_providers(self) -> list[str]:
+        return list(self.models_by_provider.keys())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "models": self.all_models,
+            "models_by_provider": {
+                prov: list(specs) for prov, specs in self.models_by_provider.items()
+            },
+            "unavailable_providers": dict(self.unavailable_providers),
+        }
+
+
+def _call_local_detector(
+    detector: Callable[..., list[str]], probe_timeout: float
+) -> list[str]:
+    """Call a local model detector while staying compatible with 0-arg test mocks like ``list``."""
+    if probe_timeout == 1.5:
+        return detector()
+    try:
+        return detector(timeout=probe_timeout)
+    except TypeError:
+        return detector()
+
+
+def build_model_pool(
+    default_model: str | None = None,
+    *,
+    ollama_models: list[str] | None = None,
+    lmstudio_models: list[str] | None = None,
+    health: ProviderHealthTracker | None = None,
+    load_env: bool = True,
+    probe_timeout: float = 1.5,
+) -> ModelPool:
+    """Build the live available model pool across cloud keys and local servers (M9 Step 1).
+
+    - Loads ``.env`` / ``~/.maverick/.env`` first (when ``load_env=True``).
+    - Adds ``default_model`` only when its provider is currently available.
+    - Returns an empty pool (never ``DEFAULT_MODELS``) when no provider is available.
+    - Probes Ollama and LM Studio and checks per-session/global provider health.
+    """
+    if load_env:
+        load_harness_env()
+
+    def _health_reason(prov: str) -> str | None:
+        if health is not None:
+            r = health.unavailable_reason(prov)
+            if r is not None:
+                return r
+        return GLOBAL_PROVIDER_HEALTH.unavailable_reason(prov)
+
+    models_by_provider: dict[str, list[str]] = {}
+    unavailable: dict[str, str] = {}
+
+    cloud_catalogs: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+        ("openai", "OPENAI_API_KEY", DEFAULT_OPENAI_MODELS),
+        ("anthropic", "ANTHROPIC_API_KEY", DEFAULT_ANTHROPIC_MODELS),
+        ("openrouter", "OPENROUTER_API_KEY", DEFAULT_OPENROUTER_MODELS),
+    )
+    for prov, env_var, specs in cloud_catalogs:
+        key_val = (os.getenv(env_var) or "").strip()
+        if not key_val:
+            unavailable[prov] = f"no {env_var}"
+            continue
+        h_reason = _health_reason(prov)
+        if h_reason is not None:
+            unavailable[prov] = h_reason
+            continue
+        models_by_provider[prov] = list(specs)
+
+    ollama_health = _health_reason("ollama")
+    if ollama_health is not None:
+        unavailable["ollama"] = ollama_health
+    else:
+        detected_ollama = (
+            ollama_models
+            if ollama_models is not None
+            else _call_local_detector(detect_local_ollama_models, probe_timeout)
+        )
+        if detected_ollama:
+            models_by_provider["ollama"] = [
+                f"ollama:{name}" for name in detected_ollama
+            ]
+        else:
+            unavailable["ollama"] = "Ollama not running"
+
+    lms_health = _health_reason("lmstudio")
+    if lms_health is not None:
+        unavailable["lmstudio"] = lms_health
+    else:
+        detected_lms = (
+            lmstudio_models
+            if lmstudio_models is not None
+            else _call_local_detector(detect_local_lmstudio_models, probe_timeout)
+        )
+        if detected_lms:
+            models_by_provider["lmstudio"] = [
+                f"lmstudio:{name}" for name in detected_lms
+            ]
+        else:
+            unavailable["lmstudio"] = "LM Studio not running"
+
+    preferred: str | None = None
+    if default_model and ":" in default_model:
+        try:
+            def_prov, _ = parse_model_spec(default_model)
+        except ValueError:
+            def_prov = ""
+        if def_prov and def_prov in models_by_provider:
+            preferred = default_model
+            if default_model not in models_by_provider[def_prov]:
+                models_by_provider[def_prov].insert(0, default_model)
+
+    return ModelPool(
+        models_by_provider={
+            prov: tuple(specs) for prov, specs in models_by_provider.items()
+        },
+        unavailable_providers=unavailable,
+        preferred_default=preferred,
+    )
+
+
 def list_available_models(
     default_model: str | None = None,
     *,
     ollama_models: list[str] | None = None,
+    lmstudio_models: list[str] | None = None,
+    health: ProviderHealthTracker | None = None,
+    load_env: bool = True,
 ) -> list[str]:
-    """Return deduplicated model specs available in the current environment."""
-    ordered: list[str] = []
-
-    def _add(spec: str) -> None:
-        if spec and spec not in ordered:
-            ordered.append(spec)
-
-    if default_model:
-        _add(default_model)
-
-    if os.getenv("OPENAI_API_KEY"):
-        for spec in DEFAULT_OPENAI_MODELS:
-            _add(spec)
-
-    if os.getenv("ANTHROPIC_API_KEY"):
-        for spec in DEFAULT_ANTHROPIC_MODELS:
-            _add(spec)
-
-    if os.getenv("OPENROUTER_API_KEY"):
-        for spec in DEFAULT_OPENROUTER_MODELS:
-            _add(spec)
-
-    detected = (
-        ollama_models if ollama_models is not None else detect_local_ollama_models()
-    )
-    for name in detected:
-        _add(f"ollama:{name}")
-
-    if not ordered:
-        for spec in DEFAULT_MODELS:
-            _add(spec)
-
-    return ordered
+    """Return deduplicated model specs available right now (empty list if none)."""
+    return build_model_pool(
+        default_model=default_model,
+        ollama_models=ollama_models,
+        lmstudio_models=lmstudio_models,
+        health=health,
+        load_env=load_env,
+    ).all_models
 
 
 def _ollama_names_match(requested: str, candidate: str) -> bool:

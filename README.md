@@ -120,7 +120,7 @@ uv sync
 
 ### 1. Interactive Terminal UI (TUI)
 
-Start a coding session in the current workspace (when `--model` is omitted, startup priority is `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `OPENROUTER_API_KEY` → local Ollama → interactive prompt):
+Start a coding session in the current workspace (when `--model` is omitted, startup reads the live available model pool in priority order `OPENAI_API_KEY` → `ANTHROPIC_API_KEY` → `OPENROUTER_API_KEY` → local Ollama → local LM Studio, and fails cleanly if no provider is configured):
 
 ```bash
 # Auto-detect local Ollama (or prompt for API key if none is set)
@@ -136,7 +136,7 @@ uv run maverick-harness --model openai:gpt-6.1-terra
 Useful CLI flags:
 - `--agent <name>` — select a worker role (built-ins: `build`, `plan`, `explore`, `reviewer`, or custom Markdown workers in `~/.maverick/workers/` and `<repo>/.maverick/workers/`; default: `build`). Inspect merged workers with `mel workers list` and `mel workers show <name>`. Worker files are tighten-only: they can narrow tools and choose a stricter permission mode, never loosen session permissions or bypass hard floors/provenance.
 - `--sandbox local|docker` — run shell commands locally or inside Docker.
-- `--model <provider:model>` — e.g. `openai:gpt-6.1-terra`, `anthropic:claude-opus-5-5`, `openrouter:anthropic/claude-sonnet-4`, `ollama:qwen3.5:4b`, `lmstudio:qwen2.5-coder`.
+- `--model <provider:model>` — e.g. `openai:gpt-6.1-terra`, `anthropic:claude-opus-5-5`, `openrouter:anthropic/claude-sonnet-4`, `ollama:qwen3.5:4b`, `lmstudio:qwen2.5-coder`. Inspect the live available pool, missing-provider reasons, and capability registry (`context`, `tools`, `vision`, `thinking`, prices) with `mel models` (`--json`) or `mel doctor --models`. During a session, 401/403 errors drop the failing provider (until a new key is saved) and 429/5xx errors pause it for 30 s with a `ProviderUnavailable` trace event.
 - `--trace traces/` — write JSONL session traces for later analysis/replay.
 - `--auto-approve` — skip interactive tool confirmation prompts in trusted environments.
 

@@ -21,13 +21,23 @@ from rich.console import Console
 from rich.markup import escape as rich_escape
 from rich.table import Table
 
+from maverick_harness.agent.capabilities import (
+    ModelCapabilities,
+    build_pool_capabilities,
+    format_cap_flag,
+)
 from maverick_harness.agent.factory import (
     DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_MODEL,
     DEFAULT_OPENROUTER_MODEL,
+    GLOBAL_PROVIDER_HEALTH,
+    NO_MODEL_AVAILABLE_ERROR,
+    ModelPool,
+    build_model_pool,
     check_ollama_context_mismatch,
     check_ollama_model_ready,
     default_user_env_path,
+    detect_local_lmstudio_models,
     detect_local_ollama_models,
     detect_ollama_running_models,
     load_harness_env,
@@ -96,6 +106,7 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     CacheBreak,
     ContextCompacted,
+    ProviderUnavailable,
     RunError,
     ToolCallStarted,
     VerifyFinished,
@@ -242,6 +253,11 @@ async def _run_headless(
             elif isinstance(event, CacheBreak):
                 click.echo(
                     f"[cache] break ({event.reason}): {event.detail}",
+                    err=True,
+                )
+            elif isinstance(event, ProviderUnavailable):
+                click.echo(
+                    f"[provider] {event.provider} {event.action}: {event.reason}",
                     err=True,
                 )
             elif isinstance(event, ContextCompacted):
@@ -758,45 +774,55 @@ def _resolve_startup_model(
     *,
     interactive: bool,
     console: Console,
+    allow_empty: bool = False,
 ) -> str:
-    """Resolve the startup model: explicit flag -> cloud keys -> local Ollama -> interactive onboarding."""
+    """Resolve the startup model: explicit flag -> available pool -> interactive onboarding."""
     load_harness_env()
     if explicit_model:
         return explicit_model
 
-    has_openai = bool(os.getenv("OPENAI_API_KEY"))
-    has_anthropic = bool(os.getenv("ANTHROPIC_API_KEY"))
-    has_openrouter = bool(os.getenv("OPENROUTER_API_KEY"))
-    if has_openai:
+    ollama_models = detect_local_ollama_models()
+    lmstudio_models = detect_local_lmstudio_models()
+    pool = build_model_pool(
+        ollama_models=ollama_models,
+        lmstudio_models=lmstudio_models,
+        load_env=False,
+    )
+
+    if "openai" in pool.models_by_provider:
         return DEFAULT_MODEL
-    if has_anthropic:
+    if "anthropic" in pool.models_by_provider:
         return DEFAULT_ANTHROPIC_MODEL
-    if has_openrouter:
+    if "openrouter" in pool.models_by_provider:
         return DEFAULT_OPENROUTER_MODEL
 
-    ollama_models = detect_local_ollama_models()
+    local_default: str | None = (
+        f"ollama:{ollama_models[0]}"
+        if ollama_models
+        else (f"lmstudio:{lmstudio_models[0]}" if lmstudio_models else None)
+    )
 
     if interactive:
-        if ollama_models:
-            local_spec = f"ollama:{ollama_models[0]}"
+        if local_default:
+            local_label = "Local Ollama" if ollama_models else "Local LM Studio"
             console.print(
-                f"[bold cyan]Local Ollama detected:[/bold cyan] {local_spec}\n"
+                f"[bold cyan]{local_label} detected:[/bold cyan] {local_default}\n"
                 "[dim]No OpenAI, Anthropic, or OpenRouter API key found in environment/.env.[/dim]\n"
-                f"  [1] Use local Ollama ({local_spec}) [default]\n"
+                f"  [1] Use {local_label.lower()} ({local_default}) [default]\n"
                 "  [2] Enter OpenAI API key for this session\n"
                 "  [3] Enter OpenRouter API key for this session\n"
                 "  [4] Enter Anthropic API key for this session"
             )
             choice = console.input("[bold]Choose provider [1/2/3/4]: [/bold]").strip()
             if choice in {"", "1"}:
-                return local_spec
+                return local_default
         else:
             console.print(
-                "[bold yellow]No API key or running local Ollama server detected.[/bold yellow]\n"
+                "[bold yellow]No API key or running local Ollama / LM Studio server detected.[/bold yellow]\n"
                 "  [1] Enter OpenAI API key for this session\n"
                 "  [2] Enter OpenRouter API key for this session\n"
                 "  [3] Enter Anthropic API key for this session\n"
-                "  [4] Exit (or start Ollama locally and re-run)"
+                "  [4] Exit (or start Ollama / LM Studio locally and re-run)"
             )
             choice = console.input("[bold]Choose option [1/2/3/4]: [/bold]").strip()
             if choice == "1":
@@ -806,16 +832,14 @@ def _resolve_startup_model(
             elif choice == "3":
                 choice = "4"
             else:
-                raise click.ClickException(
-                    "No model configured. Set OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY, "
-                    "or start Ollama and pass --model ollama:<model>."
-                )
+                raise click.ClickException(NO_MODEL_AVAILABLE_ERROR)
 
         if choice == "2":
             key = click.prompt("OPENAI_API_KEY", hide_input=True).strip()
             if not key:
                 raise click.ClickException("No OPENAI_API_KEY entered.")
             os.environ["OPENAI_API_KEY"] = key
+            GLOBAL_PROVIDER_HEALTH.clear_provider("openai")
             save_ans = (
                 console.input(
                     f"[dim]Save OPENAI_API_KEY to {default_user_env_path()}? [y/N]: [/dim]"
@@ -832,6 +856,7 @@ def _resolve_startup_model(
             if not key:
                 raise click.ClickException("No OPENROUTER_API_KEY entered.")
             os.environ["OPENROUTER_API_KEY"] = key
+            GLOBAL_PROVIDER_HEALTH.clear_provider("openrouter")
             save_ans = (
                 console.input(
                     f"[dim]Save OPENROUTER_API_KEY to {default_user_env_path()}? [y/N]: [/dim]"
@@ -848,6 +873,7 @@ def _resolve_startup_model(
             if not key:
                 raise click.ClickException("No ANTHROPIC_API_KEY entered.")
             os.environ["ANTHROPIC_API_KEY"] = key
+            GLOBAL_PROVIDER_HEALTH.clear_provider("anthropic")
             save_ans = (
                 console.input(
                     f"[dim]Save ANTHROPIC_API_KEY to {default_user_env_path()}? [y/N]: [/dim]"
@@ -860,9 +886,11 @@ def _resolve_startup_model(
                 console.print(f"[green]Saved to {saved} (mode 0600).[/green]")
             return DEFAULT_ANTHROPIC_MODEL
 
-    if ollama_models:
-        return f"ollama:{ollama_models[0]}"
-    return DEFAULT_MODEL
+    if local_default:
+        return local_default
+    if allow_empty:
+        return ""
+    raise click.ClickException(NO_MODEL_AVAILABLE_ERROR)
 
 
 def _check_port_available(host: str, port: int) -> None:
@@ -1069,12 +1097,71 @@ async def _probe_mcp_servers_for_doctor(
         return mcp_session.status()
 
 
+def _format_context_tokens(tokens: int) -> str:
+    if tokens >= 1_000_000 and tokens % 1_000_000 == 0:
+        return f"{tokens // 1_000_000}M"
+    if tokens >= 1_000 and tokens % 1_000 == 0:
+        return f"{tokens // 1_000}K"
+    return f"{tokens:,}"
+
+
+def _print_models_registry(
+    console: Console,
+    pool: ModelPool,
+    *,
+    probe_ollama: bool = True,
+    caps: list[ModelCapabilities] | None = None,
+) -> None:
+    """Render the available model pool joined with the M9 capability registry."""
+    records = (
+        caps
+        if caps is not None
+        else build_pool_capabilities(pool, probe_ollama=probe_ollama)
+    )
+    if records:
+        tbl = Table(title=f"Available Models ({len(records)})", padding=(0, 1))
+        tbl.add_column("Model", style="bold", overflow="fold")
+        tbl.add_column("Type", no_wrap=True)
+        tbl.add_column("Ctx", justify="right", no_wrap=True)
+        tbl.add_column("Tools", no_wrap=True)
+        tbl.add_column("Vision", no_wrap=True)
+        tbl.add_column("Think", no_wrap=True)
+        tbl.add_column("Price / 1M", no_wrap=True)
+        for rec in records:
+            price_txt = (
+                f"${rec.price.input:g}/${rec.price.output:g}"
+                if rec.price is not None
+                else ("local" if rec.is_local else "–")
+            )
+            tbl.add_row(
+                rich_escape(rec.model_spec),
+                "local" if rec.is_local else "cloud",
+                _format_context_tokens(rec.context_window),
+                format_cap_flag(rec.tool_calling),
+                format_cap_flag(rec.vision),
+                format_cap_flag(rec.thinking),
+                price_txt,
+            )
+        console.print(tbl)
+    else:
+        console.print(f"[yellow]{NO_MODEL_AVAILABLE_ERROR}[/yellow]")
+
+    if pool.unavailable_providers:
+        parts = [
+            f"{prov}: {reason}" for prov, reason in pool.unavailable_providers.items()
+        ]
+        console.print(
+            f"[dim]Unavailable providers: {rich_escape('; '.join(parts))}[/dim]"
+        )
+
+
 def _run_doctor(
     console: Console,
     *,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
     cache_ttl: str | None = None,
+    show_models: bool = False,
 ) -> int:
     """Check Python/uv, provider keys, Ollama & context_length, Docker, and built Web UI."""
     from maverick_harness.server.app import get_static_ui_dir
@@ -1122,6 +1209,12 @@ def _run_doctor(
     )
 
     ollama_models = detect_local_ollama_models()
+    lmstudio_models = detect_local_lmstudio_models()
+    doctor_pool = build_model_pool(
+        ollama_models=ollama_models,
+        lmstudio_models=lmstudio_models,
+        load_env=False,
+    )
     if ollama_models:
         table.add_row(
             "Local Ollama",
@@ -1135,15 +1228,36 @@ def _run_doctor(
             "Optional; install from ollama.com and run `ollama pull qwen3.5:4b`",
         )
 
-    has_any_provider = bool(
-        openai_set or anthropic_set or openrouter_set or ollama_models
-    )
+    avail_counts = [
+        f"{prov}={len(specs)}" for prov, specs in doctor_pool.models_by_provider.items()
+    ]
+    missing_reasons = [
+        f"{prov} ({reason})"
+        for prov, reason in doctor_pool.unavailable_providers.items()
+    ]
+    if avail_counts:
+        models_detail = ", ".join(avail_counts)
+        if missing_reasons:
+            models_detail += f" — missing: {', '.join(missing_reasons)}"
+        table.add_row("Models", "[green]OK[/green]", rich_escape(models_detail))
+    else:
+        table.add_row(
+            "Models",
+            "[red]FAIL[/red]",
+            rich_escape(
+                f"0 available — missing: {', '.join(missing_reasons)}"
+                if missing_reasons
+                else NO_MODEL_AVAILABLE_ERROR
+            ),
+        )
+
+    has_any_provider = not doctor_pool.is_empty
     if not has_any_provider:
         has_blocker = True
         table.add_row(
             "LLM provider",
             "[red]FAIL[/red]",
-            "Run `maverick-harness init`, set OPENAI_API_KEY/OPENROUTER_API_KEY, or start Ollama",
+            NO_MODEL_AVAILABLE_ERROR,
         )
 
     expected_ctx_raw = os.getenv("OLLAMA_NUM_CTX", "").strip()
@@ -1545,6 +1659,8 @@ def _run_doctor(
     )
 
     console.print(table)
+    if show_models:
+        _print_models_registry(console, doctor_pool)
     return 1 if has_blocker else 0
 
 
@@ -2147,7 +2263,7 @@ def main(
             sys.exit(1)
 
         serve_default_model = _resolve_startup_model(
-            model, interactive=False, console=console
+            model, interactive=False, console=console, allow_empty=True
         )
         try:
             app = create_app(
@@ -2828,11 +2944,52 @@ def main(
     default=False,
     help="Skip MCP server checks.",
 )
-def doctor_cmd(mcp_config: Path | None, no_mcp: bool) -> None:
+@click.option(
+    "--models",
+    "show_models",
+    is_flag=True,
+    default=False,
+    help="Also print the available model pool joined with the capability registry.",
+)
+def doctor_cmd(mcp_config: Path | None, no_mcp: bool, show_models: bool) -> None:
     """Check Python, uv, API keys, Ollama, Docker, MCP servers, and Web UI readiness."""
     if mcp_config is not None and no_mcp:
         raise click.UsageError("Cannot combine --mcp-config with --no-mcp.")
-    sys.exit(_run_doctor(Console(), mcp_config_path=mcp_config, mcp_enabled=not no_mcp))
+    sys.exit(
+        _run_doctor(
+            Console(),
+            mcp_config_path=mcp_config,
+            mcp_enabled=not no_mcp,
+            show_models=show_models,
+        )
+    )
+
+
+@main.command("models")
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print available models, capabilities, and unavailable providers as JSON.",
+)
+def models_cmd(as_json: bool) -> None:
+    """Show the live available model pool joined with the capability registry."""
+    load_harness_env()
+    pool = build_model_pool(
+        ollama_models=detect_local_ollama_models(),
+        lmstudio_models=detect_local_lmstudio_models(),
+        load_env=False,
+    )
+    caps = build_pool_capabilities(pool, probe_ollama=True)
+    if as_json:
+        payload = {
+            **pool.to_dict(),
+            "capabilities": [c.to_dict() for c in caps],
+        }
+        click.echo(json.dumps(payload, indent=2))
+        return
+    _print_models_registry(Console(), pool, probe_ollama=True, caps=caps)
 
 
 @main.command("init")

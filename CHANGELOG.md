@@ -5,6 +5,11 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Added
+- **Available Model Pool, Provider Health & Capability Registry (M9 Steps 1–2):**
+  - Added `ModelPool`, `build_model_pool()`, `detect_local_lmstudio_models()` (`/v1/models` with 1.5s timeout), and `ProviderHealthTracker` in `agent/factory.py`; fixed all 4 gaps in `list_available_models()` (loads `~/.maverick/.env` first, adds `default_model` only when its provider is available, returns an empty pool instead of `DEFAULT_MODELS` when nothing is configured, and probes LM Studio).
+  - Added `classify_provider_error()` in `evals/replay.py` (reusing `classify_error_message`) and `ProviderUnavailable` trace events in `harness/events.py` + `HarnessRunner`: 401/403 drops a provider for the session with one notice/event until a new key is saved, and 429/5xx pauses it for ~30s before automatic recovery; refreshed the pool on key save, `/model`, and start-of-turn cheap local probes.
+  - Added read-only `agent/capabilities.py` (`ModelCapabilities`, `get_model_capabilities()`, `build_pool_capabilities()`, Ollama `/api/show` capability probing) wrapping `context_window_for_model` and `prices.toml` without duplicating either table, reporting `"unknown"` for unrecognized models.
+  - Wired the live pool across `cli.py` (`mel models`, `mel doctor` **Models** row & `--models`, immediate `NO_MODEL_AVAILABLE_ERROR` on empty pool), `tui/app.py` (`/models`, `/model`, `/status`), `server/app.py` (`/api/health`, `/api/models`, `/api/settings/providers`), Web UI (`ModelSelect` showing unavailable provider reasons; rebuilt static bundle), and `acp/server.py`.
 - **Markdown Worker Profiles & Tighten-Only Enforcement (M8):**
   - Shipped the 4 built-in workers (`build`, `plan`, `explore`, `reviewer`) as Markdown files under `src/maverick_harness/agents/builtin/*.md` with byte-identical prompts (preserving M18 prefix fingerprints) and packaged them in the wheel.
   - Added `agents/workers.py` parsing YAML-subset front matter (`name`, `description`, `tools`, `model`, `permission_mode`, `max_steps`, `can_delegate`, `read_only`) and Markdown system-prompt bodies with 3-level precedence (`<repo>/.maverick/workers/` > `~/.maverick/workers/` > built-ins). Invalid files emit one warning and are skipped without crashing Mel.

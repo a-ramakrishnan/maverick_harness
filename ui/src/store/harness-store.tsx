@@ -26,6 +26,7 @@ export interface HarnessState {
   traceSummaries: boolean;
   defaultModel: string;
   models: string[];
+  unavailableProviders?: Record<string, string>;
   allowApiAutoApprove: boolean;
   connectionError: string | null;
 }
@@ -47,6 +48,7 @@ function initialState(): HarnessState {
     traceSummaries: false,
     defaultModel: mockModels[0] ?? "",
     models: mockModels,
+    unavailableProviders: {},
     allowApiAutoApprove: api.USE_MOCK_DATA,
     connectionError: null,
   };
@@ -126,12 +128,12 @@ export class HarnessStore {
         terminalSessions,
         events: { ...s.events, ...eventsMap },
         defaultModel: health.default_model || s.defaultModel,
-        models:
-          health.models && health.models.length > 0
-            ? health.models
-            : health.default_model
-              ? [health.default_model]
-              : s.models,
+        models: Array.isArray(health.models)
+          ? health.models
+          : health.default_model
+            ? [health.default_model]
+            : s.models,
+        unavailableProviders: health.unavailable_providers ?? {},
         allowApiAutoApprove: health.allow_api_auto_approve,
         permissionMode:
           !health.allow_api_auto_approve && s.permissionMode === "full_access"

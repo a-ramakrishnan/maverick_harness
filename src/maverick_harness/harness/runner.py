@@ -31,6 +31,12 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RunUsage
 
+from maverick_harness.agent.factory import (
+    ModelPool,
+    ProviderHealthTracker,
+    build_model_pool,
+    parse_model_spec,
+)
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import (
     from_pydantic_messages,
@@ -73,6 +79,7 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     HarnessEvent,
     ModelRequestStats,
+    ProviderUnavailable,
     RepeatedCall,
     RulePinned,
     RunError,
@@ -548,6 +555,7 @@ class HarnessRunner:
         surface: str = "",
         session_id: str = "",
         budget_tracker: BudgetTracker | None = None,
+        provider_health: ProviderHealthTracker | None = None,
     ) -> None:
         self._agent = agent
         self._lock = asyncio.Lock()
@@ -574,6 +582,10 @@ class HarnessRunner:
         self.last_verify_status: str = ""
         self._missing_verify_tools_noted: set[str] = set()
         self._unattended_auto_verify_noted: set[str] = set()
+        self.provider_health: ProviderHealthTracker = (
+            provider_health if provider_health is not None else ProviderHealthTracker()
+        )
+        self.model_pool: ModelPool | None = None
         if context_window is not None:
             self._agent.context_window = context_window
         if max_context_tokens is not None:
@@ -593,6 +605,59 @@ class HarnessRunner:
         self._todo_carryover_pending: bool = False
         self._todo_step_count: int = 0
         self._todo_tool_call_count: int = 0
+
+    def refresh_pool(self, *, probe_timeout: float = 0.35) -> ModelPool:
+        """Refresh the live model pool (with a cheap local Ollama/LM Studio probe)."""
+        pool = build_model_pool(
+            default_model=self.agent.model_spec,
+            health=self.provider_health,
+            load_env=False,
+            probe_timeout=probe_timeout,
+        )
+        self.model_pool = pool
+        return pool
+
+    def _record_provider_error(
+        self, exc: Exception, msg: str
+    ) -> ProviderUnavailable | None:
+        """Classify a provider error into session health and return a trace event if newly unavailable."""
+        status_code = getattr(exc, "status_code", None)
+        if not isinstance(status_code, int):
+            resp = getattr(exc, "response", None)
+            resp_code = getattr(resp, "status_code", None)
+            status_code = resp_code if isinstance(resp_code, int) else None
+        try:
+            provider, _ = parse_model_spec(self.agent.model_spec)
+        except ValueError:
+            return None
+        ev = self.provider_health.record_error(provider, msg, status_code=status_code)
+        if ev is None:
+            return None
+        if self.model_pool is not None:
+            self.model_pool = build_model_pool(
+                default_model=self.agent.model_spec,
+                ollama_models=[
+                    s.split(":", 1)[1]
+                    for s in self.model_pool.models_by_provider.get("ollama", ())
+                    if ":" in s
+                ],
+                lmstudio_models=[
+                    s.split(":", 1)[1]
+                    for s in self.model_pool.models_by_provider.get("lmstudio", ())
+                    if ":" in s
+                ],
+                health=self.provider_health,
+                load_env=False,
+            )
+        if not ev.first_notice:
+            return None
+        return ProviderUnavailable(
+            provider=ev.provider,
+            reason=ev.reason,
+            action=ev.action,
+            pause_seconds=ev.pause_seconds,
+            model_spec=self.agent.model_spec,
+        )
 
     def sync_todos_from_history(self) -> list[TodoItem]:
         """Rebuild ``self.todos`` from ``self.agent.message_history`` (after resume/revert)."""
@@ -1443,6 +1508,12 @@ class HarnessRunner:
                         self.agent.record_provenance
                     )
 
+            if not self.is_subagent:
+                try:
+                    await asyncio.to_thread(self.refresh_pool, probe_timeout=0.35)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
             if self._last_request_model_spec != self.agent.model_spec:
                 self._last_request_input_tokens = 0
                 self._last_request_cache_read_tokens = 0
@@ -2154,6 +2225,9 @@ class HarnessRunner:
                 if not self.is_subagent:
                     self.budget_tracker.finish_turn()
                 msg = str(e)
+                unavail_ev = self._record_provider_error(e, msg)
+                if unavail_ev is not None:
+                    yield unavail_ev
                 lower = msg.lower()
                 kind = (
                     "refusal"

@@ -24,10 +24,12 @@ from pydantic_ai.messages import ModelMessage
 
 from maverick_harness.agent.factory import (
     DEFAULT_MODEL,
+    GLOBAL_PROVIDER_HEALTH,
     SUPPORTED_PROVIDERS,
+    build_model_pool,
     default_traces_dir,
+    detect_local_lmstudio_models,
     detect_local_ollama_models,
-    list_available_models,
     mask_secret,
     save_env_key,
 )
@@ -1287,12 +1289,17 @@ def create_app(
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         loaded_workers = load_worker_catalog(server_workspace_root)
+        pool = build_model_pool(default_model or None)
         return {
             "status": "ok",
             "agents": sorted(loaded_workers.workers),
             "providers": list(SUPPORTED_PROVIDERS),
             "default_model": default_model,
-            "models": list_available_models(default_model),
+            "models": pool.all_models,
+            "models_by_provider": {
+                k: list(v) for k, v in pool.models_by_provider.items()
+            },
+            "unavailable_providers": dict(pool.unavailable_providers),
             "allow_api_auto_approve": allow_api_auto_approve,
         }
 
@@ -1320,9 +1327,14 @@ def create_app(
 
     @app.get("/api/models")
     async def get_models() -> dict[str, Any]:
+        pool = build_model_pool(default_model or None)
         return {
             "default_model": default_model,
-            "models": list_available_models(default_model),
+            "models": pool.all_models,
+            "models_by_provider": {
+                k: list(v) for k, v in pool.models_by_provider.items()
+            },
+            "unavailable_providers": dict(pool.unavailable_providers),
         }
 
     def _provider_settings_snapshot() -> dict[str, Any]:
@@ -1332,28 +1344,43 @@ def create_app(
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
         ollama_models = detect_local_ollama_models(ollama_url)
+        lmstudio_models = detect_local_lmstudio_models(lmstudio_url)
+        pool = build_model_pool(
+            default_model or None,
+            ollama_models=ollama_models,
+            lmstudio_models=lmstudio_models,
+            load_env=False,
+        )
         return {
             "openai": {
                 "configured": bool(openai_key),
                 "masked_key": mask_secret(openai_key),
+                "unavailable_reason": pool.unavailable_providers.get("openai"),
             },
             "anthropic": {
                 "configured": bool(anthropic_key),
                 "masked_key": mask_secret(anthropic_key),
+                "unavailable_reason": pool.unavailable_providers.get("anthropic"),
             },
             "openrouter": {
                 "configured": bool(openrouter_key),
                 "masked_key": mask_secret(openrouter_key),
+                "unavailable_reason": pool.unavailable_providers.get("openrouter"),
             },
             "ollama": {
                 "configured": bool(ollama_models),
                 "base_url": ollama_url,
                 "detected_models": ollama_models,
+                "unavailable_reason": pool.unavailable_providers.get("ollama"),
             },
             "lmstudio": {
-                "configured": bool(os.getenv("LMSTUDIO_BASE_URL")),
+                "configured": bool(lmstudio_models),
                 "base_url": lmstudio_url,
+                "detected_models": lmstudio_models,
+                "unavailable_reason": pool.unavailable_providers.get("lmstudio"),
             },
+            "models": pool.all_models,
+            "unavailable_providers": dict(pool.unavailable_providers),
         }
 
     @app.get("/api/settings/providers")
@@ -1362,20 +1389,29 @@ def create_app(
 
     @app.post("/api/settings/providers")
     async def update_provider_settings(req: ProviderSettingsUpdate) -> dict[str, Any]:
-        updates: list[tuple[str, str]] = []
+        updates: list[tuple[str, str, str]] = []
         if req.openai_api_key and req.openai_api_key.strip():
-            updates.append(("OPENAI_API_KEY", req.openai_api_key.strip()))
+            updates.append(("OPENAI_API_KEY", req.openai_api_key.strip(), "openai"))
         if req.anthropic_api_key and req.anthropic_api_key.strip():
-            updates.append(("ANTHROPIC_API_KEY", req.anthropic_api_key.strip()))
+            updates.append(
+                ("ANTHROPIC_API_KEY", req.anthropic_api_key.strip(), "anthropic")
+            )
         if req.openrouter_api_key and req.openrouter_api_key.strip():
-            updates.append(("OPENROUTER_API_KEY", req.openrouter_api_key.strip()))
+            updates.append(
+                ("OPENROUTER_API_KEY", req.openrouter_api_key.strip(), "openrouter")
+            )
         if req.ollama_base_url and req.ollama_base_url.strip():
-            updates.append(("OLLAMA_BASE_URL", req.ollama_base_url.strip()))
+            updates.append(("OLLAMA_BASE_URL", req.ollama_base_url.strip(), "ollama"))
         if req.lmstudio_base_url and req.lmstudio_base_url.strip():
-            updates.append(("LMSTUDIO_BASE_URL", req.lmstudio_base_url.strip()))
+            updates.append(
+                ("LMSTUDIO_BASE_URL", req.lmstudio_base_url.strip(), "lmstudio")
+            )
         saved_path: Path | None = None
-        for key_name, val in updates:
+        for key_name, val, prov in updates:
             os.environ[key_name] = val
+            GLOBAL_PROVIDER_HEALTH.clear_provider(prov)
+            for live_sess in sessions.values():
+                live_sess.runner.provider_health.clear_provider(prov)
             if req.save_to_env:
                 saved_path = save_env_key(key_name, val)
         snapshot = _provider_settings_snapshot()

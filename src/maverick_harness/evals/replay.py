@@ -86,6 +86,95 @@ def classify_error_message(message: str) -> str:
     return "runtime_error"
 
 
+def _extract_http_status_code(message: str) -> int | None:
+    """Best-effort extraction of an HTTP status code (401/403/429/5xx) from error text."""
+    import re
+
+    for pat in (
+        r"\bstatus[_\s-]*code\s*[:=]\s*(\d{3})\b",
+        r"\bhttp\s*(?:error|status)?\s*[:=]?\s*(\d{3})\b",
+        r"\berror\s+code\s*[:=]\s*(\d{3})\b",
+        r"\b(401|403|429|500|502|503|504|529)\b",
+    ):
+        m = re.search(pat, message, flags=re.IGNORECASE)
+        if m:
+            code = int(m.group(1))
+            if 400 <= code <= 599:
+                return code
+    return None
+
+
+def classify_provider_error(
+    message: str,
+    *,
+    status_code: int | None = None,
+) -> tuple[str, int | None]:
+    """Classify a provider/model error for M9 health tracking, reusing ``classify_error_message``.
+
+    Returns ``(kind, http_status_or_none)`` where ``kind`` is one of:
+    - ``"auth_error"`` (HTTP 401/403 or invalid API key -> drop provider for session)
+    - ``"rate_limit"`` (HTTP 429 / rate limit -> pause provider ~30s)
+    - ``"server_error"`` (HTTP 5xx / overloaded -> pause provider ~30s)
+    - otherwise the base kind from :func:`classify_error_message`.
+    """
+    base = classify_error_message(message)
+    if base in {
+        "policy_refusal",
+        "max_steps_exceeded",
+        "doom_loop",
+        "model_unreachable",
+    }:
+        return base, status_code
+
+    lower = message.lower()
+    code = (
+        status_code if status_code is not None else _extract_http_status_code(message)
+    )
+
+    if code in {401, 403} or any(
+        marker in lower
+        for marker in (
+            "authenticationerror",
+            "authentication_error",
+            "invalid x-api-key",
+            "invalid api key",
+            "incorrect api key",
+            "permissiondeniederror",
+            "unauthorized",
+        )
+    ):
+        return "auth_error", code if code in {401, 403} else 401
+
+    if code == 429 or any(
+        marker in lower
+        for marker in (
+            "ratelimiterror",
+            "rate_limit_error",
+            "rate limit",
+            "too many requests",
+        )
+    ):
+        return "rate_limit", 429
+
+    if (code is not None and 500 <= code <= 599) or any(
+        marker in lower
+        for marker in (
+            "internalservererror",
+            "internal server error",
+            "service unavailable",
+            "bad gateway",
+            "gateway timeout",
+            "overloaded_error",
+            "overloaded",
+        )
+    ):
+        return "server_error", code if (
+            code is not None and 500 <= code <= 599
+        ) else 500
+
+    return base, code
+
+
 class TraceAnalysis(BaseModel):
     """Structured diagnostic summary extracted from a JSONL trace file."""
 
