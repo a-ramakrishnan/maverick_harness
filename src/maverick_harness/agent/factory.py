@@ -47,6 +47,7 @@ DEFAULT_OPENAI_MODELS: tuple[str, ...] = (
 DEFAULT_ANTHROPIC_MODELS: tuple[str, ...] = (
     DEFAULT_ANTHROPIC_MODEL,
     "anthropic:claude-sonnet-5-5",
+    "anthropic:claude-haiku-5-5",
 )
 DEFAULT_OPENROUTER_MODELS: tuple[str, ...] = (
     DEFAULT_OPENROUTER_MODEL,

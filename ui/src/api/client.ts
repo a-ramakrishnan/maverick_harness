@@ -611,6 +611,15 @@ export type HarnessEvent =
       issues?: TraceIssue[];
     }
   | {
+      event_type: "ProviderUnavailable";
+      ts: string;
+      provider: string;
+      reason: string;
+      action: "dropped" | "paused";
+      pause_seconds?: number | null;
+      model_spec?: string;
+    }
+  | {
       event_type: "RunError";
       ts: string;
       message: string;

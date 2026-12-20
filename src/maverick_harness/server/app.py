@@ -25,6 +25,7 @@ from pydantic_ai.messages import ModelMessage
 from maverick_harness.agent.factory import (
     DEFAULT_MODEL,
     GLOBAL_PROVIDER_HEALTH,
+    NO_MODEL_AVAILABLE_ERROR,
     SUPPORTED_PROVIDERS,
     build_model_pool,
     default_traces_dir,
@@ -1230,6 +1231,7 @@ def create_app(
                     seed_session_id=stored.session_id,
                     cache_ttl=agent.cache_ttl,
                 ),
+                provider_health=GLOBAL_PROVIDER_HEALTH,
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1484,6 +1486,13 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail=f"Unknown agent '{req.agent_name}'."
             )
+        resolved_model = (req.model_spec or default_model or "").strip()
+        if not resolved_model:
+            live_pool = build_model_pool()
+            if live_pool.all_models:
+                resolved_model = live_pool.all_models[0]
+            else:
+                raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
         session_id = f"sess-{uuid.uuid4().hex[:8]}"
         session_ref: list[_ManagedSession] = []
         wt_info: WorktreeInfo | None = None
@@ -1545,7 +1554,7 @@ def create_app(
         try:
             agent = _build_session_agent(
                 req.agent_name,
-                model_spec=req.model_spec or default_model,
+                model_spec=resolved_model,
                 max_steps_override=req.max_steps,
                 policy=policy,
                 approver=approver_cb,
@@ -1616,6 +1625,7 @@ def create_app(
                 budget_tracker=_make_budget_tracker(
                     session_root, cache_ttl=agent.cache_ttl
                 ),
+                provider_health=GLOBAL_PROVIDER_HEALTH,
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(

@@ -58,6 +58,9 @@ def _clear_all_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "OLLAMA_BASE_URL",
         "LMSTUDIO_BASE_URL",
     ):
+        # Ensure monkeypatch tracks the key's pre-test absence even if code under
+        # test later populates os.environ via load_harness_env() / settings API.
+        monkeypatch.setenv(key, "")
         monkeypatch.delenv(key, raising=False)
 
 
@@ -592,11 +595,155 @@ def test_cli_models_and_doctor_models_output(
     r_doc = runner.invoke(cli_main, ["doctor", "--no-mcp", "--models"])
     assert r_doc.exit_code == 0, r_doc.output
     assert "Models" in r_doc.output
-    assert "anthropic=2" in r_doc.output
+    assert "anthropic=3" in r_doc.output
     assert "no OPENAI_API_KEY" in r_doc.output
     assert "Available Models" in r_doc.output
 
     # build_pool_capabilities helper
     pool = build_model_pool(ollama_models=[], lmstudio_models=[])
+    assert "anthropic:claude-haiku-5-5" in pool.all_models
     caps = build_pool_capabilities(pool, probe_ollama=False)
     assert [c.model_spec for c in caps] == pool.all_models
+
+
+def test_f66_error_classifier_ignores_bare_numbers_like_max_tokens_500() -> None:
+    from maverick_harness.evals.replay import classify_provider_error
+
+    for benign in (
+        "Invalid parameter: max_tokens=500 is below minimum",
+        "ValueError: expected <= 500 bytes, got 502",
+        "line 403 column 401 syntax error",
+        "budget limit 429 tokens exceeded",
+    ):
+        kind, code = classify_provider_error(benign)
+        assert kind == "runtime_error", f"unexpected {kind} for {benign!r}"
+        assert code is None
+
+    health = ProviderHealthTracker()
+    assert health.record_error("openai", "Invalid parameter: max_tokens=500") is None
+    assert health.is_available("openai")
+
+    # Real HTTP / SDK status errors still classify accurately
+    assert classify_provider_error("HTTP 500 Internal Server Error") == (
+        "server_error",
+        500,
+    )
+    assert classify_provider_error("HTTP/1.1 503 Service Unavailable") == (
+        "server_error",
+        503,
+    )
+    assert classify_provider_error("status_code: 429, body: slow down") == (
+        "rate_limit",
+        429,
+    )
+    assert classify_provider_error("Error code: 401 - invalid x-api-key") == (
+        "auth_error",
+        401,
+    )
+    assert classify_provider_error("401 unauthorized") == ("auth_error", 401)
+    assert classify_provider_error("Provider returned 502") == ("server_error", 502)
+
+
+def test_f67_server_create_session_empty_pool_returns_clear_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_all_provider_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_ollama_models",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_lmstudio_models",
+        lambda *_a, **_kw: [],
+    )
+
+    app = create_app(
+        api_token="tok-empty",
+        default_model="",
+        default_workspace_root=tmp_path,
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-empty"}
+
+    r = client.post("/api/sessions", headers=headers, json={})
+    assert r.status_code == 400
+    assert r.json()["detail"] == NO_MODEL_AVAILABLE_ERROR
+
+
+def test_f68_web_session_401_drop_visible_in_models_health_and_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_all_provider_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-bad-session")
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_ollama_models",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_lmstudio_models",
+        lambda *_a, **_kw: [],
+    )
+
+    class _Fake401(RuntimeError):
+        status_code = 401
+
+    def _raise_401(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        raise _Fake401("Error code: 401 - invalid x-api-key")
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(_raise_401),
+    )
+
+    app = create_app(
+        api_token="tok-f68",
+        default_model=DEFAULT_ANTHROPIC_MODEL,
+        default_workspace_root=tmp_path,
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-f68"}
+
+    r_sess = client.post(
+        "/api/sessions",
+        headers=headers,
+        json={"model_spec": DEFAULT_ANTHROPIC_MODEL},
+    )
+    assert r_sess.status_code == 200, r_sess.text
+    sid = r_sess.json()["session_id"]
+
+    with client.stream(
+        "POST",
+        f"/api/sessions/{sid}/turns",
+        headers=headers,
+        json={"prompt": "trigger 401"},
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        body = "".join(stream_resp.iter_text())
+    assert "ProviderUnavailable" in body
+
+    # /api/models, /api/health, and /api/settings/providers all reflect the 401 drop
+    for ep in ("/api/models", "/api/health", "/api/settings/providers"):
+        resp = client.get(ep, headers=headers)
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["models"] == [], ep
+        assert (
+            "401 earlier this session" in payload["unavailable_providers"]["anthropic"]
+        ), ep
+
+    # Saving a new key restores anthropic across all endpoints
+    r_save = client.post(
+        "/api/settings/providers",
+        headers=headers,
+        json={"anthropic_api_key": "sk-ant-restored"},
+    )
+    assert r_save.status_code == 200
+    r_models_after = client.get("/api/models", headers=headers)
+    assert "anthropic:claude-haiku-5-5" in r_models_after.json()["models"]
+    assert "anthropic" not in r_models_after.json()["unavailable_providers"]

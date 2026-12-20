@@ -92,9 +92,11 @@ def _extract_http_status_code(message: str) -> int | None:
 
     for pat in (
         r"\bstatus[_\s-]*code\s*[:=]\s*(\d{3})\b",
-        r"\bhttp\s*(?:error|status)?\s*[:=]?\s*(\d{3})\b",
+        r"\bhttp(?:/\d+(?:\.\d+)?)?\s*(?:error|status)?\s*[:=]?\s*(\d{3})\b",
         r"\berror\s+code\s*[:=]\s*(\d{3})\b",
-        r"\b(401|403|429|500|502|503|504|529)\b",
+        r"\bstatus\s*[:=]\s*(401|403|429|500|502|503|504|529)\b",
+        r"^\s*(401|403|429|500|502|503|504|529)\b",
+        r"\b(?:returned|response|error|failed\s+with)\s*[:=(]?\s*(401|403|429|500|502|503|504|529)\b",
     ):
         m = re.search(pat, message, flags=re.IGNORECASE)
         if m:

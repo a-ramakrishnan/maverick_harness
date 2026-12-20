@@ -161,6 +161,28 @@ export class HarnessStore {
             this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
             continue;
           }
+          if (ev.event_type === "ProviderUnavailable") {
+            this.set((s) => ({
+              ...s,
+              models: s.models.filter((m) => !m.startsWith(`${ev.provider}:`)),
+              unavailableProviders: {
+                ...(s.unavailableProviders ?? {}),
+                [ev.provider]: ev.reason,
+              },
+            }));
+            if (!api.USE_MOCK_DATA) {
+              void api
+                .getHealth()
+                .then((h) => {
+                  this.set((s) => ({
+                    ...s,
+                    models: h.models ?? s.models,
+                    unavailableProviders: h.unavailable_providers ?? {},
+                  }));
+                })
+                .catch(() => undefined);
+            }
+          }
           this.append(id, ev);
         }
       } catch (error) {
