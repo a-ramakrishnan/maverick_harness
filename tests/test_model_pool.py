@@ -535,6 +535,14 @@ def test_server_saving_provider_key_clears_dropped_state(
         "maverick_harness.agent.factory.detect_local_lmstudio_models",
         lambda *_a, **_kw: [],
     )
+    monkeypatch.setattr(
+        "maverick_harness.server.app.detect_local_ollama_models",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.server.app.detect_local_lmstudio_models",
+        lambda *_a, **_kw: [],
+    )
 
     GLOBAL_PROVIDER_HEALTH.record_error("anthropic", "401 bad key", status_code=401)
     app = create_app(
@@ -685,6 +693,14 @@ def test_f68_web_session_401_drop_visible_in_models_health_and_settings(
     )
     monkeypatch.setattr(
         "maverick_harness.agent.factory.detect_local_lmstudio_models",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.server.app.detect_local_ollama_models",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.server.app.detect_local_lmstudio_models",
         lambda *_a, **_kw: [],
     )
 
