@@ -134,15 +134,29 @@ export interface HealthInfo {
   providers: string[];
   default_model: string;
   models?: string[];
+  models_by_provider?: Record<string, string[]>;
+  unavailable_providers?: Record<string, string>;
   allow_api_auto_approve: boolean;
 }
 
 export interface ProviderSettings {
-  openai: { configured: boolean; masked_key: string };
-  anthropic: { configured: boolean; masked_key: string };
-  openrouter: { configured: boolean; masked_key: string };
-  ollama: { configured: boolean; base_url: string; detected_models: string[] };
-  lmstudio: { configured: boolean; base_url: string };
+  openai: { configured: boolean; masked_key: string; unavailable_reason?: string | null };
+  anthropic: { configured: boolean; masked_key: string; unavailable_reason?: string | null };
+  openrouter: { configured: boolean; masked_key: string; unavailable_reason?: string | null };
+  ollama: {
+    configured: boolean;
+    base_url: string;
+    detected_models: string[];
+    unavailable_reason?: string | null;
+  };
+  lmstudio: {
+    configured: boolean;
+    base_url: string;
+    detected_models?: string[];
+    unavailable_reason?: string | null;
+  };
+  models?: string[];
+  unavailable_providers?: Record<string, string>;
 }
 
 export interface ProviderSettingsUpdate {
@@ -595,6 +609,15 @@ export type HarnessEvent =
       note: string;
       severity: "warn" | "error";
       issues?: TraceIssue[];
+    }
+  | {
+      event_type: "ProviderUnavailable";
+      ts: string;
+      provider: string;
+      reason: string;
+      action: "dropped" | "paused";
+      pause_seconds?: number | null;
+      model_spec?: string;
     }
   | {
       event_type: "RunError";

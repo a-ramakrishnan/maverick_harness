@@ -231,6 +231,16 @@ class CacheBreak(BaseModel):
     detail: str = ""
 
 
+class ProviderUnavailable(BaseModel):
+    """Emitted when a provider is dropped (401/403) or paused (429/5xx) during a session (M9)."""
+
+    provider: str
+    reason: str
+    action: Literal["dropped", "paused"]
+    pause_seconds: float | None = None
+    model_spec: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -264,5 +274,6 @@ HarnessEvent = (
     | AssistantTextDelta
     | AssistantReply
     | ContextCompacted
+    | ProviderUnavailable
     | RunError
 )

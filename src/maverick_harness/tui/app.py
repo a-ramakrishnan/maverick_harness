@@ -13,9 +13,9 @@ from rich.panel import Panel
 from rich.table import Table
 
 from maverick_harness.agent.factory import (
+    build_model_pool,
     check_ollama_context_mismatch,
     estimate_cost_usd,
-    list_available_models,
 )
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agents.delegate import build_agent_from_spec
@@ -46,6 +46,7 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     ModelRequestStats,
     PermissionDecision,
+    ProviderUnavailable,
     RepeatedCall,
     RulePinned,
     RunError,
@@ -563,6 +564,23 @@ async def run_tui(
                     cache_write_tokens=total_cache_write,
                     model_spec=runner.agent.model_spec,
                 )
+                status_pool = build_model_pool(
+                    runner.agent.model_spec, health=runner.provider_health
+                )
+                pool_avail_parts = [
+                    f"{prov} ({len(specs)})"
+                    for prov, specs in status_pool.models_by_provider.items()
+                ]
+                pool_unavail_parts = [
+                    f"{prov}: {reason}"
+                    for prov, reason in status_pool.unavailable_providers.items()
+                ]
+                pool_summary = (
+                    ", ".join(pool_avail_parts) if pool_avail_parts else "(empty)"
+                )
+                if pool_unavail_parts:
+                    pool_summary += f" · unavailable: {'; '.join(pool_unavail_parts)}"
+                pool_line = f"\n[dim]Model pool:[/dim] {rich_escape(pool_summary)}"
                 console.print(
                     Panel.fit(
                         f"[dim]Session:[/dim] {active_session_id}   "
@@ -579,6 +597,7 @@ async def run_tui(
                         f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
                         f"[dim]Trace:[/dim] {trace_text}\n"
                         f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
+                        f"{pool_line}"
                         f"{budget_line}"
                         f"{verify_line}"
                         f"{mcp_block}"
@@ -839,7 +858,11 @@ async def run_tui(
                 )
                 continue
             if user_input == "/models" or user_input == "/model":
-                avail = list_available_models(runner.agent.model_spec)
+                pool = build_model_pool(
+                    runner.agent.model_spec, health=runner.provider_health
+                )
+                runner.model_pool = pool
+                avail = pool.all_models
                 tbl = Table(title="Available Models")
                 tbl.add_column("Provider", style="bold")
                 tbl.add_column("Model Spec")
@@ -851,6 +874,11 @@ async def run_tui(
                     )
                     tbl.add_row(prov, spec, active)
                 console.print(tbl)
+                if pool.unavailable_providers:
+                    unavail_txt = "; ".join(
+                        f"{p}: {r}" for p, r in pool.unavailable_providers.items()
+                    )
+                    console.print(f"[dim]Unavailable: {rich_escape(unavail_txt)}[/dim]")
                 example = avail[0] if avail else runner.agent.model_spec
                 console.print(
                     f"[dim]Switch anytime with: /model <provider:model> (e.g. /model {example})[/dim]"
@@ -929,6 +957,7 @@ async def run_tui(
                 except (ValueError, RuntimeError) as e:
                     console.print(f"[bold red]Cannot switch model:[/bold red] {e}")
                     continue
+                runner.refresh_pool()
                 _save_current_session()
                 note = (
                     f" (sanitized {stripped} provider-specific part(s))"
@@ -1387,6 +1416,11 @@ async def run_tui(
                             )
                         status_active[0] = True
                         status.start()
+                    elif isinstance(event, ProviderUnavailable):
+                        console.print(
+                            f"  [yellow]⚠ Provider '{rich_escape(event.provider)}' "
+                            f"{event.action}:[/yellow] [dim]{rich_escape(event.reason)}[/dim]"
+                        )
                     elif isinstance(event, RunError):
                         elapsed_ms = (
                             event.duration_ms

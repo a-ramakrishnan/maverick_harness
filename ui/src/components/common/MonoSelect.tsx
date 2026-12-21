@@ -6,6 +6,7 @@ export interface MonoOption {
   value: string;
   label?: string;
   description?: string;
+  title?: string;
   disabled?: boolean;
 }
 
@@ -41,6 +42,7 @@ export function MonoSelect({
             key={o.value}
             value={o.value}
             disabled={o.disabled}
+            title={o.title ?? o.description}
             className="font-mono text-xs"
           >
             <span>{o.label ?? o.value}</span>
@@ -60,8 +62,17 @@ export function ModelSelect(props: {
   className?: string;
   label?: string;
 }) {
-  const { models } = useHarnessState();
+  const { models, unavailableProviders } = useHarnessState();
   const list = props.value && !models.includes(props.value) ? [props.value, ...models] : models;
-  const options = list.map((value) => ({ value }));
+  const options: MonoOption[] = list.map((value) => ({ value }));
+  for (const [provider, reason] of Object.entries(unavailableProviders ?? {})) {
+    options.push({
+      value: `__unavailable__${provider}`,
+      label: `${provider} (unavailable)`,
+      description: reason,
+      title: `${provider}: ${reason}`,
+      disabled: true,
+    });
+  }
   return <MonoSelect label={props.label ?? "Model"} options={options} {...props} />;
 }

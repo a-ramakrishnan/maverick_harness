@@ -27,7 +27,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from maverick_harness.agent.factory import DEFAULT_MODEL, list_available_models
+from maverick_harness.agent.factory import DEFAULT_MODEL, build_model_pool
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agents.delegate import build_agent_from_spec
@@ -63,6 +63,7 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     CacheBreak,
     ContextCompacted,
+    ProviderUnavailable,
     RepeatedCall,
     RulePinned,
     RunError,
@@ -684,7 +685,8 @@ class MelAcpAgent:
         self, sess: _AcpSession
     ) -> list[s.SessionConfigOptionSelect]:
         current_model = sess.runner.agent.model_spec
-        models = list_available_models(current_model)
+        pool = build_model_pool(current_model, health=sess.runner.provider_health)
+        models = pool.all_models
         return [
             s.SessionConfigOptionSelect(
                 id="model",
@@ -1664,6 +1666,15 @@ class MelAcpAgent:
                             description=event.message,
                         ),
                     )
+                elif isinstance(event, ProviderUnavailable):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning",
+                            title=f"Provider {event.provider} {event.action}",
+                            description=event.reason,
+                        ),
+                    )
                 elif isinstance(event, CacheBreak):
                     await self._send_update(
                         sess.session_id,
@@ -1878,6 +1889,22 @@ class MelAcpAgent:
                 enabled=sess.runner.verify_enabled,
             )
             reply += f"\nVerify: {verify_line}"
+            status_pool = build_model_pool(
+                sess.runner.agent.model_spec, health=sess.runner.provider_health
+            )
+            avail_txt = (
+                ", ".join(
+                    f"{p} ({len(ms)})"
+                    for p, ms in status_pool.models_by_provider.items()
+                )
+                or "(empty)"
+            )
+            unavail_txt = "; ".join(
+                f"{p}: {r}" for p, r in status_pool.unavailable_providers.items()
+            )
+            reply += f"\nModel pool: {avail_txt}" + (
+                f" | unavailable: {unavail_txt}" if unavail_txt else ""
+            )
         elif cmd == "/budget":
             _, reply = apply_budget_slash_command(sess.runner.budget_tracker, arg)
         elif cmd == "/verify":
@@ -1942,14 +1969,24 @@ class MelAcpAgent:
             )
         elif cmd == "/model":
             if not arg:
-                models = list_available_models(sess.runner.agent.model_spec)
+                pool = build_model_pool(
+                    sess.runner.agent.model_spec, health=sess.runner.provider_health
+                )
+                sess.runner.model_pool = pool
+                models = pool.all_models
                 reply = (
                     f"Current model: {sess.runner.agent.model_spec}\n"
-                    f"Available: {', '.join(models)}"
+                    f"Available: {', '.join(models) if models else '(none)'}"
                 )
+                if pool.unavailable_providers:
+                    unavail = "; ".join(
+                        f"{p}: {r}" for p, r in pool.unavailable_providers.items()
+                    )
+                    reply += f"\nUnavailable: {unavail}"
             else:
                 try:
                     sess.runner.agent.switch_model(arg)
+                    sess.runner.refresh_pool()
                     await self._send_update(
                         sess.session_id,
                         s.ConfigOptionUpdate(
