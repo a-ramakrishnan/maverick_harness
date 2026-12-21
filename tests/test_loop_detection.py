@@ -766,6 +766,7 @@ def test_analyze_trace_prefers_run_error_kind_and_counts_repeats() -> None:
 def test_eval_cli_prints_repeats_column(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     suite_file = tmp_path / "mini_loop_evals.json"
     case = EvalCase(
         id="mini-repeat",

@@ -909,8 +909,11 @@ def test_cli_telemetry_commands_doctor_and_web_api_security(
     )
 
 
-def test_turn_path_nonfatal_on_unwritable_db_and_fast_overhead(tmp_path: Path) -> None:
+def test_turn_path_nonfatal_on_unwritable_db_and_fast_overhead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A turn still finishes cleanly when telemetry DB cannot be written, and indexing is fast."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     ws = tmp_path / "ws"
     ws.mkdir()
     trace_path = tmp_path / "traces" / "20261218-120000-build.jsonl"

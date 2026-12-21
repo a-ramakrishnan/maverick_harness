@@ -806,7 +806,10 @@ def test_web_ui_provenance_approval_card_and_allow_until_changed(
         assert store.get_approvals(sid, surface="web") == {}
 
 
-def test_zed_acp_provenance_card_and_allow_until_changed(tmp_path: Path) -> None:
+def test_zed_acp_provenance_card_and_allow_until_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     ws = tmp_path / "ws"
     ws.mkdir()
     prov_db = tmp_path / "provenance.db"
