@@ -1829,7 +1829,7 @@ wheels = [
 
 [[package]]
 name = "maverick-harness"
-version = "0.9.1"
+version = "0.10.0"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },
