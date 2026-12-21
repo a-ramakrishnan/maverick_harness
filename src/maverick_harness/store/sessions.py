@@ -378,15 +378,24 @@ class SessionStore:
     """Thread-safe SQLite store for Mel Harness sessions, UI events, and transcripts."""
 
     def __init__(
-        self, db_path: Path | None = None, *, exclusive_lock: bool = False
+        self,
+        db_path: Path | None = None,
+        *,
+        exclusive_lock: bool = False,
+        shared_lock: bool = False,
     ) -> None:
+        if exclusive_lock and shared_lock:
+            raise ValueError("Cannot acquire both exclusive_lock and shared_lock.")
         self.db_path = (db_path or default_sessions_db_path()).expanduser().resolve()
         self._exclusive_lock = exclusive_lock
+        self._shared_lock = shared_lock
         self._lock = threading.Lock()
         self._lock_fd: int | None = None
         _ensure_secure_db_file(self.db_path)
         if exclusive_lock:
-            self.acquire_lock()
+            self.acquire_lock(shared=False)
+        elif shared_lock:
+            self.acquire_lock(shared=True)
         try:
             self._init_schema()
         except Exception:
@@ -397,8 +406,8 @@ class SessionStore:
     def lock_path(self) -> Path:
         return Path(f"{self.db_path}.lock")
 
-    def acquire_lock(self) -> None:
-        """Acquire a non-blocking exclusive process lock on <db_path>.lock."""
+    def acquire_lock(self, *, shared: bool = False) -> None:
+        """Acquire a non-blocking process lock on <db_path>.lock (exclusive or shared)."""
         if self._lock_fd is not None:
             return
         if _fcntl is None:  # pragma: no cover - Windows
@@ -408,8 +417,9 @@ class SessionStore:
             )
             return
         fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        mode = _fcntl.LOCK_SH if shared else _fcntl.LOCK_EX
         try:
-            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            _fcntl.flock(fd, mode | _fcntl.LOCK_NB)
         except OSError as e:
             os.close(fd)
             if e.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}:

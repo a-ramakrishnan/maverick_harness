@@ -87,6 +87,11 @@ def _resolve_glob(
     return base, rel_pattern
 
 
+def _decode_universal_newlines(raw_bytes: bytes) -> str:
+    """Decode UTF-8 bytes with universal-newline translation matching ``Path.read_text()``."""
+    return raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _apply_edit_text(
     content: str, old_text: str, new_text: str, path: str
 ) -> tuple[str | None, str | None]:
@@ -121,6 +126,25 @@ def _apply_edit_text(
             ),
         )
     return content.replace(old_text, new_text, 1), None
+
+
+def _read_and_apply_edit(
+    target: Path,
+    path: str,
+    old_text: str,
+    new_text: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Read ``target`` and apply Mel's exact single-match edit.
+
+    Shared by both ``edit_file`` and ``build_file_edit_preview`` so previews
+    always match what the real tool writes (including CRLF files).
+    Returns ``(original, updated, error)``.
+    """
+    if not target.exists():
+        return None, None, f"Error: file not found: {path}"
+    original = _decode_universal_newlines(target.read_bytes())
+    updated, err = _apply_edit_text(original, old_text, new_text, path)
+    return original, updated, err
 
 
 def build_file_edit_preview(
@@ -240,7 +264,7 @@ def build_file_edit_preview(
                 "reason": "Binary file; preview unavailable.",
             }
         try:
-            original_text = raw_bytes.decode("utf-8")
+            original_text = _decode_universal_newlines(raw_bytes)
         except UnicodeDecodeError:
             return {
                 **base_info,
@@ -311,7 +335,9 @@ def build_file_edit_preview(
             "proposed": None,
             "error": "Missing or invalid 'old_text'/'new_text' arguments.",
         }
-    updated, err = _apply_edit_text(original_text, old_text, new_text, raw_path)
+    original_from_edit, updated, err = _read_and_apply_edit(
+        target, raw_path, old_text, new_text
+    )
     if err is not None or updated is None:
         return {
             **base_info,
@@ -320,6 +346,9 @@ def build_file_edit_preview(
             "proposed": None,
             "error": err or "Edit did not apply.",
         }
+    original_text = (
+        original_from_edit if original_from_edit is not None else original_text
+    )
     if "\x00" in updated[:8192]:
         return {
             **base_info,
@@ -433,11 +462,7 @@ def make_file_tools(
         )
         if isinstance(target, str):
             return target
-        if not target.exists():
-            return f"Error: file not found: {path}"
-
-        content = target.read_text(encoding="utf-8")
-        updated, err = _apply_edit_text(content, old_text, new_text, path)
+        _orig, updated, err = _read_and_apply_edit(target, path, old_text, new_text)
         if err is not None or updated is None:
             return err or f"Error: could not edit {path}."
 

@@ -803,10 +803,15 @@ def create_app(
 
     effective_db_lock = acquire_db_lock and not session_locks
     store = session_store or SessionStore(
-        db_path=sessions_db_path, exclusive_lock=effective_db_lock
+        db_path=sessions_db_path,
+        exclusive_lock=effective_db_lock,
+        shared_lock=session_locks,
     )
-    if session_store is not None and effective_db_lock:
-        store.acquire_lock()
+    if session_store is not None:
+        if effective_db_lock:
+            store.acquire_lock(shared=False)
+        elif session_locks:
+            store.acquire_lock(shared=True)
     session_lock_mgr: SessionLockManager | None = (
         SessionLockManager(session_locks_dir_for_db(store.db_path))
         if session_locks

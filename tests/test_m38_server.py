@@ -132,6 +132,7 @@ def test_plain_serve_still_takes_full_database_lock(
     monkeypatch.setenv("OPENAI_API_KEY", "sk-m38-db")
     db_path = tmp_path / "sessions.db"
 
+    # Order 1: plain server first -> blocks another plain server AND a --session-locks server
     app1 = create_app(
         api_token="tok-1",
         default_model="openai:gpt-4o",
@@ -141,7 +142,7 @@ def test_plain_serve_still_takes_full_database_lock(
         trace_sessions=False,
     )
     try:
-        with pytest.raises(DatabaseLockedError):
+        with pytest.raises(DatabaseLockedError, match="Another Mel server"):
             create_app(
                 api_token="tok-2",
                 default_model="openai:gpt-4o",
@@ -150,8 +151,55 @@ def test_plain_serve_still_takes_full_database_lock(
                 mcp_enabled=False,
                 trace_sessions=False,
             )
+        with pytest.raises(DatabaseLockedError, match="Another Mel server"):
+            create_app(
+                api_token="tok-shared",
+                default_model="openai:gpt-4o",
+                default_workspace_root=tmp_path,
+                sessions_db_path=db_path,
+                session_locks=True,
+                mcp_enabled=False,
+                trace_sessions=False,
+            )
     finally:
         app1.state.session_store.close()
+
+    # Order 2: --session-locks server first -> blocks a plain server, while allowing a 2nd --session-locks server
+    app_shared1 = create_app(
+        api_token="tok-s1",
+        default_model="openai:gpt-4o",
+        default_workspace_root=tmp_path,
+        sessions_db_path=db_path,
+        session_locks=True,
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+    app_shared2 = None
+    try:
+        with pytest.raises(DatabaseLockedError, match="Another Mel server"):
+            create_app(
+                api_token="tok-plain",
+                default_model="openai:gpt-4o",
+                default_workspace_root=tmp_path,
+                sessions_db_path=db_path,
+                mcp_enabled=False,
+                trace_sessions=False,
+            )
+        app_shared2 = create_app(
+            api_token="tok-s2",
+            default_model="openai:gpt-4o",
+            default_workspace_root=tmp_path,
+            sessions_db_path=db_path,
+            session_locks=True,
+            mcp_enabled=False,
+            trace_sessions=False,
+        )
+    finally:
+        app_shared1.state.release_all_session_locks()
+        app_shared1.state.session_store.close()
+        if app_shared2 is not None:
+            app_shared2.state.release_all_session_locks()
+            app_shared2.state.session_store.close()
 
 
 def test_cli_serve_forwards_session_locks_and_plain_default(
@@ -471,7 +519,45 @@ def test_file_edit_preview_matches_real_write_and_edit_tools_and_handles_edge_ca
     assert prev_escape["proposed"] is None
     assert "escapes" in prev_escape["error"].lower()
 
-    # 7. Non-write/edit tools return None
+    # 7. CRLF files: preview matches real edit_file byte-for-byte both for
+    #    multi-line old_text using '\n' and for single-line edits on a CRLF file.
+    crlf_multi = tmp_path / "crlf_multi.py"
+    crlf_multi.write_bytes(b"line1 = 1\r\nline2 = 2\r\nline3 = 3\r\n")
+    prev_crlf_multi = build_file_edit_preview(
+        "edit_file",
+        {
+            "path": "crlf_multi.py",
+            "old_text": "line1 = 1\nline2 = 2",
+            "new_text": "line1 = 10\nline2 = 20",
+        },
+        workspace_root=tmp_path,
+    )
+    assert prev_crlf_multi is not None
+    assert "error" not in prev_crlf_multi
+    assert prev_crlf_multi["proposed"] == "line1 = 10\nline2 = 20\nline3 = 3\n"
+    res_multi = real_edit(
+        path="crlf_multi.py",
+        old_text="line1 = 1\nline2 = 2",
+        new_text="line1 = 10\nline2 = 20",
+    )
+    assert "Successfully edited" in res_multi
+    assert crlf_multi.read_bytes() == prev_crlf_multi["proposed"].encode("utf-8")
+
+    crlf_single = tmp_path / "crlf_single.py"
+    crlf_single.write_bytes(b"a = 1\r\nb = 2\r\n")
+    prev_crlf_single = build_file_edit_preview(
+        "edit_file",
+        {"path": "crlf_single.py", "old_text": "a = 1", "new_text": "a = 99"},
+        workspace_root=tmp_path,
+    )
+    assert prev_crlf_single is not None
+    assert "error" not in prev_crlf_single
+    assert prev_crlf_single["proposed"] == "a = 99\nb = 2\n"
+    res_single = real_edit(path="crlf_single.py", old_text="a = 1", new_text="a = 99")
+    assert "Successfully edited" in res_single
+    assert crlf_single.read_bytes() == prev_crlf_single["proposed"].encode("utf-8")
+
+    # 8. Non-write/edit tools return None
     assert (
         build_file_edit_preview(
             "run_bash", {"command": "echo hi"}, workspace_root=tmp_path
