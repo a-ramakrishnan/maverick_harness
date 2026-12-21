@@ -627,6 +627,7 @@ def create_app(
     allow_api_auto_approve: bool = False,
     default_model: str = DEFAULT_MODEL,
     default_context_window: int | None = None,
+    default_max_context_tokens: int | None = None,
     default_compaction_target: int | None = None,
     default_summarizer: HistorySummarizer | None = None,
     default_trace_summaries: bool = False,
@@ -1672,6 +1673,11 @@ def create_app(
             if req.context_window is not None
             else default_context_window
         )
+        effective_max_context = (
+            req.max_context_tokens
+            if req.max_context_tokens is not None
+            else default_max_context_tokens
+        )
         effective_target = (
             req.compaction_target_tokens
             if req.compaction_target_tokens is not None
@@ -1699,12 +1705,12 @@ def create_app(
             worktree_repo_root=wt_info.repo_root if wt_info is not None else None,
             worktree_branch=wt_info.branch_name if wt_info is not None else "",
             context_window=effective_window,
-            max_context_tokens=req.max_context_tokens,
+            max_context_tokens=effective_max_context,
             compaction_target_tokens=effective_target,
             trace_summaries=effective_trace_summaries,
             runner=HarnessRunner(
                 agent,
-                max_context_tokens=req.max_context_tokens,
+                max_context_tokens=effective_max_context,
                 context_window=effective_window,
                 compaction_target_tokens=effective_target,
                 verify_command=verify_command,
@@ -1919,6 +1925,11 @@ def create_app(
             if stored.context_window is not None
             else default_context_window
         )
+        effective_max_context = (
+            stored.max_context_tokens
+            if stored.max_context_tokens is not None
+            else default_max_context_tokens
+        )
         effective_target = (
             stored.compaction_target_tokens
             if stored.compaction_target_tokens is not None
@@ -1951,12 +1962,12 @@ def create_app(
             max_steps_override=stored.max_steps,
             workspace_root=session_root,
             context_window=effective_window,
-            max_context_tokens=stored.max_context_tokens,
+            max_context_tokens=effective_max_context,
             compaction_target_tokens=effective_target,
             trace_summaries=agent.trace_summaries,
             runner=HarnessRunner(
                 agent,
-                max_context_tokens=stored.max_context_tokens,
+                max_context_tokens=effective_max_context,
                 context_window=effective_window,
                 compaction_target_tokens=effective_target,
                 verify_command=verify_command,

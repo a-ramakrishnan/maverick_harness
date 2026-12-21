@@ -276,6 +276,8 @@ async def _run_headless(
             elif isinstance(event, ContextCompacted):
                 if stats is not None:
                     stats["compactions"] = stats.get("compactions", 0) + 1
+                if event.note:
+                    click.echo(f"[context] {event.note}", err=True)
             elif isinstance(event, AssistantReply):
                 if stats is not None:
                     stats["turns"] = stats.get("turns", 0) + 1
@@ -2105,6 +2107,15 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     help="Override the model's context window size in tokens (used for compaction thresholds).",
 )
 @click.option(
+    "--max-context-tokens",
+    type=int,
+    default=None,
+    help=(
+        "Absolute context cap in tokens: triggers compaction at this limit on any "
+        "model and disables automatic switching to a bigger-window model."
+    ),
+)
+@click.option(
     "--compaction-target",
     type=int,
     default=None,
@@ -2177,6 +2188,7 @@ def main(
     read_only: bool,
     max_steps: int | None,
     context_window: int | None,
+    max_context_tokens: int | None,
     compaction_target: int | None,
     token_counter: str,
     summarizer_model: str | None,
@@ -2366,6 +2378,7 @@ def main(
                 allow_api_auto_approve=allow_api_auto_approve,
                 default_model=serve_default_model,
                 default_context_window=context_window,
+                default_max_context_tokens=max_context_tokens,
                 default_compaction_target=compaction_target,
                 default_summarizer=summarizer,
                 default_trace_summaries=trace_summaries,
@@ -2784,6 +2797,7 @@ def main(
                     autonomous=True,
                     catalog=loaded_workers.workers,
                     context_window=context_window,
+                    max_context_tokens=max_context_tokens,
                     compaction_target_tokens=compaction_target,
                     summarizer=(
                         summarizer
@@ -2981,6 +2995,7 @@ def main(
                 autonomous=False,
                 catalog=loaded_workers.workers,
                 context_window=context_window,
+                max_context_tokens=max_context_tokens,
                 compaction_target_tokens=compaction_target,
                 summarizer=(
                     summarizer
@@ -3266,6 +3281,15 @@ def replay_cmd(
     help="Override context window size in tokens.",
 )
 @click.option(
+    "--max-context-tokens",
+    type=int,
+    default=None,
+    help=(
+        "Absolute context cap in tokens: triggers compaction at this limit on any "
+        "model and disables automatic switching to a bigger-window model."
+    ),
+)
+@click.option(
     "--yes",
     "-y",
     "ignored_yes",
@@ -3356,6 +3380,7 @@ def acp_cmd(
     sandbox_type: str,
     docker_image: str,
     context_window: int | None,
+    max_context_tokens: int | None,
     ignored_yes: bool,
     ignored_auto_approve: bool,
     mcp_config: Path | None,
@@ -3448,6 +3473,7 @@ def acp_cmd(
             sandbox_type=cast(Literal["local", "docker"], sandbox_type),
             docker_image=docker_image,
             context_window=context_window,
+            max_context_tokens=max_context_tokens,
             startup_notice=notice,
             mcp_config_path=mcp_config,
             mcp_enabled=not no_mcp,
