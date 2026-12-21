@@ -136,11 +136,15 @@ from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.store.sessions import (
+    SessionLock,
+    SessionLockedError,
+    SessionLockManager,
     SessionStore,
     StoredCheckpoint,
     StoredSession,
     deserialize_messages,
     serialize_messages,
+    session_locks_dir_for_db,
 )
 from maverick_harness.store.tui_sessions import (
     DamagedSessionError,
@@ -170,7 +174,10 @@ from maverick_harness.telemetry.store import (
     get_session_usage_totals,
     refresh_index,
 )
-from maverick_harness.tools.files import validate_workspace_root
+from maverick_harness.tools.files import (
+    build_file_edit_preview,
+    validate_workspace_root,
+)
 from maverick_harness.tools.todo import format_todo_list
 from maverick_harness.vcs.checkpoints import (
     CheckpointError,
@@ -199,6 +206,7 @@ from maverick_harness.vcs.worktree import (
     remove_session_worktree,
 )
 
+API_VERSION = 1
 ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_SESSION_EVENTS = 500
 MAX_QUEUED_PROMPTS = 20
@@ -471,6 +479,7 @@ class SessionInfo(BaseModel):
     verify_status: str = ""
     todos: list[dict[str, Any]] = []
     budget: dict[str, Any] | None = None
+    locked_by_other: bool = False
 
 
 @dataclass
@@ -526,6 +535,7 @@ class _ManagedSession:
     last_saved_len: int = 0
     mcp_session: McpSession | None = None
     tracer: TraceLogger | None = None
+    session_lock: SessionLock | None = None
     checks_enabled: bool = True
 
     def queued_list(self) -> list[dict[str, str]]:
@@ -640,6 +650,7 @@ def create_app(
     provenance_db_path: Path | None = None,
     provenance_check: ProvenanceCheckSetting | None = None,
     acquire_db_lock: bool = True,
+    session_locks: bool = False,
     mcp_config_path: Path | None = None,
     mcp_enabled: bool = True,
     mcp_client_overrides: Mapping[str, Any] | None = None,
@@ -715,6 +726,12 @@ def create_app(
                 mcp_warnings_shown.add(warning)
                 print(f"[warning] {warning}", file=sys.stderr)
 
+    def _release_all_session_locks() -> None:
+        for managed in list(sessions.values()):
+            if managed.session_lock is not None:
+                managed.session_lock.release()
+                managed.session_lock = None
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
@@ -723,6 +740,11 @@ def create_app(
             for managed in list(sessions.values()):
                 if managed.mcp_session is not None:
                     await managed.mcp_session.aclose()
+                with suppress(Exception):
+                    managed.runner.agent.close()
+                if managed.session_lock is not None:
+                    managed.session_lock.release()
+                    managed.session_lock = None
 
     try:
         app_version = _package_version("maverick-harness")
@@ -779,12 +801,28 @@ def create_app(
         allow_headers=["Authorization", "Content-Type"],
     )
 
+    effective_db_lock = acquire_db_lock and not session_locks
     store = session_store or SessionStore(
-        db_path=sessions_db_path, exclusive_lock=acquire_db_lock
+        db_path=sessions_db_path,
+        exclusive_lock=effective_db_lock,
+        shared_lock=session_locks,
     )
-    if session_store is not None and acquire_db_lock:
-        store.acquire_lock()
+    if session_store is not None:
+        if effective_db_lock:
+            store.acquire_lock(shared=False)
+        elif session_locks:
+            store.acquire_lock(shared=True)
+    session_lock_mgr: SessionLockManager | None = (
+        SessionLockManager(session_locks_dir_for_db(store.db_path))
+        if session_locks
+        else None
+    )
     app.state.session_store = store
+    app.state.session_locks = session_locks
+    app.state.session_lock_manager = session_lock_mgr
+    app.state.release_all_session_locks = _release_all_session_locks
+    app.state.api_version = API_VERSION
+    app.state.app_version = app_version
     app.state.hydrating_locks = hydrating_locks
     app.state.mcp_config_path = mcp_config_path
     app.state.mcp_enabled = mcp_enabled
@@ -806,8 +844,13 @@ def create_app(
         except OSError:
             pass
     # Mark any turns interrupted by an unclean shutdown/crash before this server started.
+    # In shared per-session lock mode, skip sessions actively locked by another window.
     for _crashed in store.list_sessions():
         if _crashed.status in {"running", "awaiting_approval"}:
+            if session_lock_mgr is not None and session_lock_mgr.is_locked(
+                _crashed.session_id
+            ):
+                continue
             _crashed_events = store.load_events(_crashed.session_id)
             _dropped_queue = _extract_dropped_queue(_crashed_events)
             _max_seq = store.max_event_seq(_crashed.session_id)
@@ -984,11 +1027,17 @@ def create_app(
             return "full_access" if allow_api_auto_approve else "supervised"
         return stored.permission_mode
 
-    def _stored_to_info(stored: StoredSession) -> SessionInfo:
+    def _stored_to_info(
+        stored: StoredSession, *, locked_by_other: bool = False
+    ) -> SessionInfo:
         status: Literal["idle", "running", "awaiting_approval", "error"] = (
-            "idle"
-            if stored.status in {"running", "awaiting_approval"}
-            else stored.status
+            stored.status
+            if locked_by_other
+            else (
+                "idle"
+                if stored.status in {"running", "awaiting_approval"}
+                else stored.status
+            )
         )
         effective_mode = _effective_stored_mode(stored)
         return SessionInfo(
@@ -1022,6 +1071,7 @@ def create_app(
             compactions=stored.compactions,
             stripped_parts=0,
             checkpoints=[c.turn for c in store.list_checkpoints(stored.session_id)],
+            locked_by_other=locked_by_other,
         )
 
     def _resolve_workspace_root(raw: str | None) -> Path:
@@ -1084,6 +1134,15 @@ def create_app(
                 record["provenance"] = [
                     m.to_dict() for m in eval_res.provenance_matches
                 ]
+            if tool_name in {"write_file", "edit_file"}:
+                preview = build_file_edit_preview(
+                    tool_name,
+                    args,
+                    workspace_root=sess.workspace_root,
+                    allow_outside_workspace=policy.container_mode,
+                )
+                if preview is not None:
+                    record["preview"] = preview
             redacted_record = _record_and_persist_event(sess, record)
             _persist_session(
                 sess,
@@ -1115,6 +1174,12 @@ def create_app(
         return approve
 
     async def _hydrate_session(stored: StoredSession) -> _ManagedSession:
+        sess_lock: SessionLock | None = None
+        if session_lock_mgr is not None:
+            try:
+                sess_lock = session_lock_mgr.acquire(stored.session_id)
+            except SessionLockedError as e:
+                raise HTTPException(status_code=409, detail=str(e)) from e
         raw_root = Path(stored.workspace_root).expanduser().resolve()
         if raw_root == server_workspace_root and server_workspace_root.is_dir():
             session_root = server_workspace_root
@@ -1122,6 +1187,8 @@ def create_app(
             try:
                 session_root = validate_workspace_root(stored.workspace_root)
             except ValueError as e:
+                if sess_lock is not None:
+                    sess_lock.release()
                 raise HTTPException(
                     status_code=400,
                     detail=f"Saved session workspace_root is unavailable: {e}",
@@ -1183,6 +1250,8 @@ def create_app(
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
             sandbox.close()
+            if sess_lock is not None:
+                sess_lock.release()
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         agent.trace_summaries = stored.trace_summaries
@@ -1253,6 +1322,7 @@ def create_app(
                 session_id=stored.session_id,
                 existing_trace_path=stored.trace_path,
             ),
+            session_lock=sess_lock,
         )
         sess.runner.seed_resumed_cache(
             model_spec=stored.model_spec,
@@ -1363,6 +1433,9 @@ def create_app(
         pool = build_model_pool(default_model or None)
         return {
             "status": "ok",
+            "version": app_version,
+            "api_version": API_VERSION,
+            "session_locks": session_locks,
             "agents": sorted(loaded_workers.workers),
             "providers": list(SUPPORTED_PROVIDERS),
             "default_model": default_model,
@@ -1510,18 +1583,47 @@ def create_app(
         }
 
     @app.get("/api/sessions", response_model=list[SessionInfo])
-    async def list_sessions() -> list[SessionInfo]:
+    async def list_sessions(
+        workspace_root: str | None = Query(default=None),
+    ) -> list[SessionInfo]:
+        filter_norm: str | None = None
+        if workspace_root is not None and workspace_root.strip():
+            # Pure string normalization (no filesystem syscalls on user input).
+            filter_norm = os.path.normpath(workspace_root.strip())
+
+        def _matches_workspace(info_ws: str) -> bool:
+            if filter_norm is None:
+                return True
+            if not info_ws:
+                return False
+            candidates = {os.path.normpath(info_ws)}
+            with suppress(OSError):
+                candidates.add(os.path.normpath(str(Path(info_ws).resolve())))
+            return filter_norm in candidates
+
         result: list[SessionInfo] = []
         seen: set[str] = set()
         for stored in store.list_sessions():
             seen.add(stored.session_id)
             live = sessions.get(stored.session_id)
-            result.append(
-                live.to_info() if live is not None else _stored_to_info(stored)
-            )
+            if live is not None:
+                info = live.to_info()
+            else:
+                locked = (
+                    session_lock_mgr.is_locked(stored.session_id)
+                    if session_lock_mgr is not None
+                    else False
+                )
+                info = _stored_to_info(stored, locked_by_other=locked)
+            if not _matches_workspace(info.workspace_root):
+                continue
+            result.append(info)
         for sid, live in sessions.items():
             if sid not in seen:
-                result.append(live.to_info())
+                info = live.to_info()
+                if not _matches_workspace(info.workspace_root):
+                    continue
+                result.append(info)
         return result
 
     @app.get("/api/sessions/{session_id}", response_model=SessionInfo)
@@ -1583,6 +1685,12 @@ def create_app(
             else:
                 raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
         session_id = f"sess-{uuid.uuid4().hex[:8]}"
+        sess_lock: SessionLock | None = None
+        if session_lock_mgr is not None:
+            try:
+                sess_lock = session_lock_mgr.acquire(session_id)
+            except SessionLockedError as e:
+                raise HTTPException(status_code=409, detail=str(e)) from e
         session_ref: list[_ManagedSession] = []
         wt_info: WorktreeInfo | None = None
         if req.use_worktree:
@@ -1594,6 +1702,8 @@ def create_app(
             try:
                 wt_info = create_session_worktree(session_root, session_id)
             except (WorktreeError, ValueError) as e:
+                if sess_lock is not None:
+                    sess_lock.release()
                 raise HTTPException(status_code=400, detail=str(e)) from e
             rel = session_root.resolve().relative_to(wt_info.repo_root.resolve())
             session_root = (wt_info.worktree_path / rel).resolve()
@@ -1604,6 +1714,8 @@ def create_app(
                         wt_info.worktree_path,
                         branch_name=wt_info.branch_name,
                     )
+                if sess_lock is not None:
+                    sess_lock.release()
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -1666,6 +1778,8 @@ def create_app(
                     )
                 except WorktreeError:
                     pass
+            if sess_lock is not None:
+                sess_lock.release()
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         effective_window = (
@@ -1727,6 +1841,7 @@ def create_app(
                 agent_name=agent.agent_name,
                 session_id=session_id,
             ),
+            session_lock=sess_lock,
         )
         session_ref.append(sess)
         sessions[session_id] = sess
@@ -1811,6 +1926,12 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         new_session_id = f"sess-{uuid.uuid4().hex[:8]}"
+        sess_lock: SessionLock | None = None
+        if session_lock_mgr is not None:
+            try:
+                sess_lock = session_lock_mgr.acquire(new_session_id)
+            except SessionLockedError as e:
+                raise HTTPException(status_code=409, detail=str(e)) from e
         session_ref: list[_ManagedSession] = []
         session_root = server_workspace_root
         # Safe-restore rule: full_access is never restored automatically; allowed_tools is empty.
@@ -1841,6 +1962,8 @@ def create_app(
         try:
             sandbox = _make_sandbox(sandbox_type, session_root)
         except RuntimeError as e:
+            if sess_lock is not None:
+                sess_lock.release()
             raise HTTPException(status_code=400, detail=str(e)) from e
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
@@ -1986,6 +2109,7 @@ def create_app(
                 agent_name=agent.agent_name,
                 session_id=new_session_id,
             ),
+            session_lock=sess_lock,
             turns=stored.turns,
             input_tokens=stored.input_tokens,
             output_tokens=stored.output_tokens,
@@ -2196,6 +2320,34 @@ def create_app(
         _persist_session(sess)
         return sess.to_info(stripped_parts=stripped)
 
+    @app.post("/api/sessions/{session_id}/release")
+    async def release_session(session_id: str) -> dict[str, str]:
+        """Unload an idle session from this server and release its per-session lock."""
+        sess = sessions.get(session_id)
+        if sess is None:
+            if store.get_session(session_id) is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Session '{session_id}' not found."
+                )
+            return {"released": session_id}
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot release a session while a turn is running.",
+            )
+        sessions.pop(session_id, None)
+        for fut in sess.pending_approvals.values():
+            if not fut.done():
+                fut.set_result(ApprovalReply(decision="deny", decided_by="user_web"))
+        if sess.mcp_session is not None:
+            await sess.mcp_session.aclose()
+        sess.runner.agent.close()
+        if sess.session_lock is not None:
+            sess.session_lock.release()
+            sess.session_lock = None
+        hydrating_locks.pop(session_id, None)
+        return {"released": session_id}
+
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, str]:
         sess = sessions.get(session_id)
@@ -2203,6 +2355,15 @@ def create_app(
         if sess is None and stored is None:
             raise HTTPException(
                 status_code=404, detail=f"Session '{session_id}' not found."
+            )
+        if (
+            sess is None
+            and session_lock_mgr is not None
+            and session_lock_mgr.is_locked(session_id)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Session '{session_id}' is already open in another window.",
             )
         if sess is not None and sess.active_turn:
             raise HTTPException(
@@ -2265,8 +2426,13 @@ def create_app(
             if sess.mcp_session is not None:
                 await sess.mcp_session.aclose()
             sess.runner.agent.close()
+            if sess.session_lock is not None:
+                sess.session_lock.release()
+                sess.session_lock = None
         hydrating_locks.pop(session_id, None)
         store.delete_session(session_id)
+        if session_lock_mgr is not None:
+            session_lock_mgr.unlink_if_unused(session_id)
         if provenance_store is not None:
             with suppress(Exception):
                 provenance_store.delete_session(session_id, surface="web")

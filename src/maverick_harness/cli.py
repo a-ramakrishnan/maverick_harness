@@ -2098,7 +2098,34 @@ def _run_init(console: Console, env_file: Path | None = None) -> int:
     default=8420,
     show_default=True,
     type=int,
-    help="Port to bind when using --serve.",
+    help="Port to bind when using --serve (0 picks a free ephemeral port).",
+)
+@click.option(
+    "--ready-json",
+    "ready_json",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --serve, emit a single JSON ready line (port, pid, version, api_version; "
+        "no token) on stdout, route logs to stderr, and do not open a browser."
+    ),
+)
+@click.option(
+    "--session-locks",
+    "session_locks",
+    is_flag=True,
+    default=False,
+    help=(
+        "With --serve, share sessions.db across windows using per-session locks "
+        "(HTTP 409 when a session is already open in another window)."
+    ),
+)
+@click.option(
+    "--parent-pid",
+    "parent_pid",
+    type=int,
+    default=None,
+    help="With --serve, exit cleanly when the given parent PID terminates.",
 )
 @click.option(
     "--context-window",
@@ -2227,6 +2254,9 @@ def main(
     doctor: bool,
     host: str,
     port: int,
+    ready_json: bool,
+    session_locks: bool,
+    parent_pid: int | None,
     allow_api_auto_approve: bool,
     mcp_config: Path | None,
     no_mcp: bool,
@@ -2361,17 +2391,38 @@ def main(
     if serve:
         import uvicorn
 
-        from maverick_harness.server.app import create_app, get_static_ui_dir
+        from maverick_harness.server.app import (
+            API_VERSION,
+            create_app,
+            get_static_ui_dir,
+        )
+        from maverick_harness.server.lifecycle import (
+            ReadyNotifyingServer,
+            bind_listen_socket,
+            emit_ready_json,
+            stderr_uvicorn_log_config,
+            watch_parent_pid,
+        )
         from maverick_harness.store.sessions import DatabaseLockedError
 
+        if parent_pid is not None and parent_pid <= 0:
+            raise click.UsageError("--parent-pid must be a positive integer.")
+
+        use_lifecycle_server = ready_json or port == 0 or parent_pid is not None
+        listen_sock: socket.socket | None = None
+        bound_port = port
         try:
-            _check_port_available(host, port)
-        except RuntimeError as e:
+            if use_lifecycle_server:
+                listen_sock, bound_port = bind_listen_socket(host, port)
+            else:
+                _check_port_available(host, port)
+        except (RuntimeError, ValueError) as e:
             click.echo(f"[error] {e}", err=True)
             sys.exit(1)
 
+        serve_console = Console(stderr=True) if ready_json else console
         serve_default_model = _resolve_startup_model(
-            model, interactive=False, console=console, allow_empty=True
+            model, interactive=False, console=serve_console, allow_empty=True
         )
         try:
             app = create_app(
@@ -2382,6 +2433,8 @@ def main(
                 default_compaction_target=compaction_target,
                 default_summarizer=summarizer,
                 default_trace_summaries=trace_summaries,
+                acquire_db_lock=not session_locks,
+                session_locks=session_locks,
                 mcp_config_path=mcp_config,
                 mcp_enabled=not no_mcp,
                 trace_sessions=not no_trace,
@@ -2394,56 +2447,106 @@ def main(
                 cache_ttl=cache_ttl,
             )
         except DatabaseLockedError as e:
+            if listen_sock is not None:
+                listen_sock.close()
             click.echo(f"[error] {e}", err=True)
             sys.exit(1)
-        has_static_ui = get_static_ui_dir() is not None
-        if has_static_ui:
-            ui_url = f"http://{host}:{port}/#token={app.state.api_token}"
-            console.print(
-                f"[bold cyan]Mel Control Plane & Web UI:[/bold cyan] http://{host}:{port}\n"
-                f"[bold yellow]Bearer Token:[/bold yellow] {app.state.api_token}\n"
-                f"[bold green]One-click Web UI:[/bold green] {ui_url}"
-            )
-        else:
-            ui_url = f"http://localhost:5173/#token={app.state.api_token}"
-            console.print(
-                f"[bold cyan]Mel Control Plane API:[/bold cyan] http://{host}:{port}\n"
-                f"[bold yellow]Bearer Token:[/bold yellow] {app.state.api_token}\n"
-                f"[bold green]Dev Web UI:[/bold green] {ui_url}\n"
-                "[dim]Tip: run `cd ui && npm run build:static` to serve the Web UI directly on this port.[/dim]"
-            )
+
         ui_proc: subprocess.Popen[bytes] | None = None
-        should_open = (has_static_ui and not no_browser) or (
-            open_browser and not no_browser
-        )
-        if should_open:
-            if not has_static_ui:
-                ui_dir = Path.cwd() / "ui"
-                npm_bin = shutil.which("npm")
-                if npm_bin and (ui_dir / "node_modules").is_dir():
-                    ui_proc = subprocess.Popen(
-                        [npm_bin, "run", "dev"],
-                        cwd=ui_dir,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    console.print(
-                        "[dim]Starting Web UI dev server in ui/ (Ctrl+C stops both)...[/dim]"
-                    )
-                elif ui_dir.is_dir():
-                    console.print(
-                        "[yellow]ui/node_modules not found; run `cd ui && npm install` first.[/yellow]"
-                    )
+        if not ready_json:
+            has_static_ui = get_static_ui_dir() is not None
+            if has_static_ui:
+                ui_url = f"http://{host}:{bound_port}/#token={app.state.api_token}"
+                console.print(
+                    f"[bold cyan]Mel Control Plane & Web UI:[/bold cyan] http://{host}:{bound_port}\n"
+                    f"[bold yellow]Bearer Token:[/bold yellow] {app.state.api_token}\n"
+                    f"[bold green]One-click Web UI:[/bold green] {ui_url}"
+                )
+            else:
+                ui_url = f"http://localhost:5173/#token={app.state.api_token}"
+                console.print(
+                    f"[bold cyan]Mel Control Plane API:[/bold cyan] http://{host}:{bound_port}\n"
+                    f"[bold yellow]Bearer Token:[/bold yellow] {app.state.api_token}\n"
+                    f"[bold green]Dev Web UI:[/bold green] {ui_url}\n"
+                    "[dim]Tip: run `cd ui && npm run build:static` to serve the Web UI directly on this port.[/dim]"
+                )
+            should_open = (has_static_ui and not no_browser) or (
+                open_browser and not no_browser
+            )
+            if should_open:
+                if not has_static_ui:
+                    ui_dir = Path.cwd() / "ui"
+                    npm_bin = shutil.which("npm")
+                    if npm_bin and (ui_dir / "node_modules").is_dir():
+                        ui_proc = subprocess.Popen(
+                            [npm_bin, "run", "dev"],
+                            cwd=ui_dir,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        console.print(
+                            "[dim]Starting Web UI dev server in ui/ (Ctrl+C stops both)...[/dim]"
+                        )
+                    elif ui_dir.is_dir():
+                        console.print(
+                            "[yellow]ui/node_modules not found; run `cd ui && npm install` first.[/yellow]"
+                        )
 
-            def _open_later() -> None:
-                time.sleep(1.0 if has_static_ui else 1.5)
-                webbrowser.open(ui_url)
+                def _open_later() -> None:
+                    time.sleep(1.0 if has_static_ui else 1.5)
+                    webbrowser.open(ui_url)
 
-            threading.Thread(target=_open_later, daemon=True).start()
+                threading.Thread(target=_open_later, daemon=True).start()
+
+        watcher_stop: threading.Event | None = None
         try:
-            uvicorn.run(app, host=host, port=port)
+            if not use_lifecycle_server:
+                uvicorn.run(app, host=host, port=bound_port)
+            else:
+
+                def _on_ready(actual_port: int) -> None:
+                    if ready_json:
+                        emit_ready_json(
+                            host=host,
+                            port=actual_port,
+                            pid=os.getpid(),
+                            version=str(getattr(app.state, "app_version", app.version)),
+                            api_version=int(
+                                getattr(app.state, "api_version", API_VERSION)
+                            ),
+                        )
+
+                uv_config = (
+                    uvicorn.Config(
+                        app,
+                        host=host,
+                        port=bound_port,
+                        log_config=stderr_uvicorn_log_config(),
+                    )
+                    if ready_json
+                    else uvicorn.Config(app, host=host, port=bound_port)
+                )
+                uv_server = ReadyNotifyingServer(uv_config, on_ready=_on_ready)
+                if parent_pid is not None:
+
+                    def _shutdown_on_parent_exit() -> None:
+                        uv_server.should_exit = True
+
+                    watcher_stop, _ = watch_parent_pid(
+                        parent_pid, _shutdown_on_parent_exit
+                    )
+                uv_server.run(
+                    sockets=[listen_sock] if listen_sock is not None else None
+                )
         finally:
+            if watcher_stop is not None:
+                watcher_stop.set()
+            with suppress(Exception):
+                app.state.release_all_session_locks()
             app.state.session_store.close()
+            if listen_sock is not None:
+                with suppress(OSError):
+                    listen_sock.close()
             if ui_proc is not None and ui_proc.poll() is None:
                 ui_proc.terminate()
                 try:

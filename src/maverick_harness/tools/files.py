@@ -1,10 +1,12 @@
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from maverick_harness.context.diagnostics import check_file_diagnostics
 
 MAX_OUTPUT_CHARS = 12_000
+PREVIEW_MAX_BYTES = 256 * 1024  # 256 KiB cap for write/edit approval previews (M38)
 IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
 SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
 SECRET_NAMES = {"id_rsa", "id_ed25519", "credentials.json"}
@@ -83,6 +85,307 @@ def _resolve_glob(
     if not base.exists():
         return f"Error: directory not found for glob pattern: '{pattern}'."
     return base, rel_pattern
+
+
+def _detect_line_ending(raw_text: str) -> str:
+    """Return ``'\\r\\n'`` when ``raw_text`` uses CRLF line endings, else ``'\\n'``."""
+    return "\r\n" if "\r\n" in raw_text else "\n"
+
+
+def _apply_edit_text(
+    content: str, old_text: str, new_text: str, path: str
+) -> tuple[str | None, str | None]:
+    """Apply Mel's exact single-match replacement logic, returning ``(updated, error)``."""
+    count = content.count(old_text)
+    if count == 0:
+        first_line = next(
+            (ln.strip() for ln in old_text.splitlines() if ln.strip()), ""
+        )
+        hint = ""
+        if first_line:
+            near_lines = [
+                str(i)
+                for i, ln in enumerate(content.splitlines(), start=1)
+                if first_line in ln
+            ][:5]
+            if near_lines:
+                hint = f" Similar text found near line(s): {', '.join(near_lines)}."
+        return (
+            None,
+            (
+                f"Error: old_text not found in {path}.{hint} "
+                "Use read_file to inspect exact lines before retrying."
+            ),
+        )
+    if count > 1:
+        return (
+            None,
+            (
+                f"Error: old_text matched {count} times in {path}. "
+                "Include more surrounding lines so the match is unique."
+            ),
+        )
+    return content.replace(old_text, new_text, 1), None
+
+
+def _read_and_apply_edit(
+    target: Path,
+    path: str,
+    old_text: str,
+    new_text: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Read ``target`` and apply Mel's exact single-match edit, preserving CRLF/LF (F76).
+
+    Shared by both ``edit_file`` and ``build_file_edit_preview`` so previews
+    always match what the real tool writes byte-for-byte.
+    Returns ``(original, updated, error)``.
+    """
+    if not target.exists():
+        return None, None, f"Error: file not found: {path}"
+    raw_text = target.read_bytes().decode("utf-8")
+    eol = _detect_line_ending(raw_text)
+    normalized = raw_text.replace("\r\n", "\n")
+    old_norm = old_text.replace("\r\n", "\n")
+    new_norm = new_text.replace("\r\n", "\n")
+    updated_norm, err = _apply_edit_text(normalized, old_norm, new_norm, path)
+    if err is not None or updated_norm is None:
+        return raw_text, None, err
+    updated = updated_norm.replace("\n", "\r\n") if eol == "\r\n" else updated_norm
+    return raw_text, updated, None
+
+
+def build_file_edit_preview(
+    tool_name: str,
+    args: Mapping[str, Any],
+    *,
+    workspace_root: Path,
+    allow_outside_workspace: bool = False,
+    max_bytes: int = PREVIEW_MAX_BYTES,
+) -> dict[str, Any] | None:
+    """Build a size-capped diff preview for ``write_file`` / ``edit_file`` approvals (M38).
+
+    Uses the exact same path-resolution and edit-application logic as the real
+    ``write_file`` and ``edit_file`` tools so the proposed text matches what the
+    tool will write on approval.
+    """
+    if tool_name not in {"write_file", "edit_file"}:
+        return None
+    raw_path = args.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return {
+            "path": "",
+            "is_new": False,
+            "is_binary": False,
+            "too_large": False,
+            "truncated": False,
+            "max_bytes": max_bytes,
+            "original": None,
+            "proposed": None,
+            "error": "Missing or invalid file path.",
+        }
+
+    root = workspace_root.resolve()
+    target = _resolve_path(
+        raw_path,
+        allow_outside_workspace=allow_outside_workspace,
+        workspace_root=root,
+    )
+    if isinstance(target, str):
+        return {
+            "path": raw_path,
+            "is_new": False,
+            "is_binary": False,
+            "too_large": False,
+            "truncated": False,
+            "max_bytes": max_bytes,
+            "original": None,
+            "proposed": None,
+            "error": target,
+        }
+
+    display_path = (
+        target.relative_to(root).as_posix()
+        if target.is_relative_to(root)
+        else str(target)
+    )
+    base_info: dict[str, Any] = {
+        "path": display_path,
+        "absolute_path": str(target),
+        "is_new": not target.exists(),
+        "is_binary": False,
+        "too_large": False,
+        "truncated": False,
+        "max_bytes": max_bytes,
+    }
+
+    if target.exists() and target.is_dir():
+        return {
+            **base_info,
+            "original": None,
+            "proposed": None,
+            "error": f"Error: '{raw_path}' is a directory.",
+        }
+
+    is_new = not target.exists()
+    original_text = ""
+    original_bytes = 0
+    if not is_new:
+        try:
+            file_size = target.stat().st_size
+        except OSError as e:
+            return {
+                **base_info,
+                "original": None,
+                "proposed": None,
+                "error": f"Error reading {raw_path}: {e}",
+            }
+        original_bytes = file_size
+        if file_size > max_bytes:
+            return {
+                **base_info,
+                "too_large": True,
+                "truncated": True,
+                "original_bytes": file_size,
+                "original": None,
+                "proposed": None,
+                "reason": (
+                    f"Existing file exceeds preview limit ({file_size} > {max_bytes} bytes)."
+                ),
+            }
+        try:
+            raw_bytes = target.read_bytes()
+        except OSError as e:
+            return {
+                **base_info,
+                "original": None,
+                "proposed": None,
+                "error": f"Error reading {raw_path}: {e}",
+            }
+        if b"\x00" in raw_bytes[:8192]:
+            return {
+                **base_info,
+                "is_binary": True,
+                "original_bytes": len(raw_bytes),
+                "original": None,
+                "proposed": None,
+                "reason": "Binary file; preview unavailable.",
+            }
+        try:
+            original_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return {
+                **base_info,
+                "is_binary": True,
+                "original_bytes": len(raw_bytes),
+                "original": None,
+                "proposed": None,
+                "reason": "Binary or non-UTF-8 file; preview unavailable.",
+            }
+
+    if tool_name == "write_file":
+        content = args.get("content")
+        if not isinstance(content, str):
+            return {
+                **base_info,
+                "original_bytes": original_bytes,
+                "original": None,
+                "proposed": None,
+                "error": "Missing or invalid 'content' argument.",
+            }
+        if "\x00" in content[:8192]:
+            return {
+                **base_info,
+                "is_binary": True,
+                "original_bytes": original_bytes,
+                "original": None,
+                "proposed": None,
+                "reason": "Proposed content appears binary; preview unavailable.",
+            }
+        proposed_bytes = len(content.encode("utf-8"))
+        if proposed_bytes > max_bytes:
+            return {
+                **base_info,
+                "too_large": True,
+                "truncated": True,
+                "original_bytes": original_bytes,
+                "proposed_bytes": proposed_bytes,
+                "original": None,
+                "proposed": None,
+                "reason": (
+                    f"Proposed content exceeds preview limit ({proposed_bytes} > {max_bytes} bytes)."
+                ),
+            }
+        return {
+            **base_info,
+            "original_bytes": original_bytes,
+            "proposed_bytes": proposed_bytes,
+            "original": original_text,
+            "proposed": content,
+        }
+
+    # tool_name == "edit_file"
+    if is_new:
+        return {
+            **base_info,
+            "original_bytes": 0,
+            "original": None,
+            "proposed": None,
+            "error": f"Error: file not found: {raw_path}",
+        }
+    old_text = args.get("old_text")
+    new_text = args.get("new_text")
+    if not isinstance(old_text, str) or not isinstance(new_text, str):
+        return {
+            **base_info,
+            "original_bytes": original_bytes,
+            "original": None,
+            "proposed": None,
+            "error": "Missing or invalid 'old_text'/'new_text' arguments.",
+        }
+    original_from_edit, updated, err = _read_and_apply_edit(
+        target, raw_path, old_text, new_text
+    )
+    if err is not None or updated is None:
+        return {
+            **base_info,
+            "original_bytes": original_bytes,
+            "original": None,
+            "proposed": None,
+            "error": err or "Edit did not apply.",
+        }
+    original_text = (
+        original_from_edit if original_from_edit is not None else original_text
+    )
+    if "\x00" in updated[:8192]:
+        return {
+            **base_info,
+            "is_binary": True,
+            "original_bytes": original_bytes,
+            "original": None,
+            "proposed": None,
+            "reason": "Proposed content appears binary; preview unavailable.",
+        }
+    proposed_bytes = len(updated.encode("utf-8"))
+    if proposed_bytes > max_bytes:
+        return {
+            **base_info,
+            "too_large": True,
+            "truncated": True,
+            "original_bytes": original_bytes,
+            "proposed_bytes": proposed_bytes,
+            "original": None,
+            "proposed": None,
+            "reason": (
+                f"Proposed file exceeds preview limit ({proposed_bytes} > {max_bytes} bytes)."
+            ),
+        }
+    return {
+        **base_info,
+        "original_bytes": original_bytes,
+        "proposed_bytes": proposed_bytes,
+        "original": original_text,
+        "proposed": updated,
+    }
 
 
 def make_file_tools(
@@ -166,36 +469,11 @@ def make_file_tools(
         )
         if isinstance(target, str):
             return target
-        if not target.exists():
-            return f"Error: file not found: {path}"
+        _orig, updated, err = _read_and_apply_edit(target, path, old_text, new_text)
+        if err is not None or updated is None:
+            return err or f"Error: could not edit {path}."
 
-        content = target.read_text(encoding="utf-8")
-        count = content.count(old_text)
-        if count == 0:
-            first_line = next(
-                (ln.strip() for ln in old_text.splitlines() if ln.strip()), ""
-            )
-            hint = ""
-            if first_line:
-                near_lines = [
-                    str(i)
-                    for i, ln in enumerate(content.splitlines(), start=1)
-                    if first_line in ln
-                ][:5]
-                if near_lines:
-                    hint = f" Similar text found near line(s): {', '.join(near_lines)}."
-            return (
-                f"Error: old_text not found in {path}.{hint} "
-                "Use read_file to inspect exact lines before retrying."
-            )
-        if count > 1:
-            return (
-                f"Error: old_text matched {count} times in {path}. "
-                "Include more surrounding lines so the match is unique."
-            )
-
-        updated = content.replace(old_text, new_text, 1)
-        target.write_text(updated, encoding="utf-8")
+        target.write_bytes(updated.encode("utf-8"))
         diag = check_file_diagnostics(target)
         msg = f"Successfully edited {path}"
         return f"{msg}\n⚠️ Diagnostics:\n{diag}" if diag else msg
