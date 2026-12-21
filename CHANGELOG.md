@@ -4,6 +4,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21
+
 ### Added
 - **Role Routing, Fallback & Capability Filter (M9 Steps 3–5):**
   - Added `agent/routing.py` reading `[models]` (`main`, `explore`, `plan`, `reviewer`, `summarizer`, `fallback` — each a string or ordered list) from `~/.maverick/config.toml` and `<repo>/.maverick/config.toml` (repo overrides user key-by-key, ignoring bad entries with one warning). Worker `.md` front matter `model:` now also accepts an ordered list.
@@ -25,6 +27,11 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 - **Build-Fallback Verification (F60, F63–F64):**
   - When no `--verify` flag and no `<repo>/.maverick/verify.toml` are configured and files change during a turn, `harness/verify.py` auto-detects a single standard build check without installing anything: `CMakeLists.txt` (temp-dir configure & build), Gradle (`compileJava`), `Cargo.toml` (`cargo build`), `go.mod` (`GOTOOLCHAIN=local go build ./...`), `package.json` with a real `scripts.test` (`npm test`), or changed `.py` files (`py_compile` into a temporary pycache prefix).
   - Runs with 1 fix attempt by default (F63), gates repo-controlled build commands (`cmake`, Gradle, `cargo`, `npm`) through the active permission policy via structured `check_permission_async` (F64: asks in `supervised`/`auto_edits`, allowed in `full_access`, enforces hard floors & M11 provenance, and prints the skip reason on headless `[verify]` lines when unattended or declined; pure compile checks `py_compile` and `GOTOOLCHAIN=local go build` stay trusted), skips with a single `skipped_missing_tool` note when the build tool is not installed, and can be disabled via `[verify] auto = false` in `~/.maverick/config.toml` or `<repo>/.maverick/config.toml`.
+
+### Fixed
+- **Markdown workers & build fallback (F61–F65):** Warned on unknown tool names in `mel workers show` and `mel doctor` (F61), filtered delegated MCP toolsets by worker `tools` allow-lists (F62), capped build-fallback verification at 1 fix attempt by default (F63), returned structured permission reasons with printed headless skip notes and `GOTOOLCHAIN=local` for Go builds (F64), and gated `delegate_task` on worker `tools` allow-lists (F65).
+- **Model pool & provider health (F66–F69):** Tightened HTTP status error matching in `classify_provider_error` so arbitrary numbers such as `max_tokens=500` do not pause providers (F66), returned `NO_MODEL_AVAILABLE_ERROR` on empty-pool `mel serve` session creation (F67), updated the shared server health tracker so Web UI reflects per-session 401 drops (F68), and added `claude-haiku-5-5` to the built-in Anthropic model list (F69).
+- **Role routing, context switch & explicit-model preservation (F70–F71):** Resolved per-session workspace `[models].main` in `mel serve` `POST /api/sessions` (F70), limited context-window auto-upgrade candidates to `[models].main` and `[models].fallback` before same-provider pool models and triggered upgrades at the 75% compaction threshold so upgrades fire before compaction (F71), and preserved explicitly chosen models, resumed threads/sessions, and MCP rebuild models across CLI, TUI, Web UI (`server/app.py`), and Zed ACP (`acp/server.py`) while keeping agent switches on role routing.
 
 ## [0.9.1] - 2026-12-19
 
