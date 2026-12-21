@@ -12,6 +12,7 @@ import errno
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
@@ -19,7 +20,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 
 try:
     import fcntl as _fcntl
@@ -41,6 +42,122 @@ DEFAULT_MAX_STORED_EVENTS = 500
 
 class DatabaseLockedError(RuntimeError):
     """Raised when another Mel server already holds the exclusive lock on sessions.db."""
+
+
+class SessionLockedError(RuntimeError):
+    """Raised when a session is already open in another Mel window/server."""
+
+
+_SAFE_SESSION_LOCK_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def session_locks_dir_for_db(db_path: Path) -> Path:
+    """Return the per-session lock directory next to ``db_path``."""
+    return db_path.expanduser().resolve().parent / "session_locks"
+
+
+class SessionLock:
+    """Exclusive non-blocking per-session advisory file lock (M38)."""
+
+    def __init__(self, session_id: str, lock_path: Path, fd: int | None) -> None:
+        self.session_id = session_id
+        self.lock_path = lock_path
+        self._fd = fd
+
+    @property
+    def active(self) -> bool:
+        return self._fd is not None
+
+    def release(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            if _fcntl is not None:
+                with suppress(OSError):
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(fd)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+    def __del__(self) -> None:
+        with suppress(OSError, AttributeError):
+            self.release()
+
+
+class SessionLockManager:
+    """Per-session non-blocking advisory lock manager for shared ``sessions.db`` (M38)."""
+
+    def __init__(self, locks_dir: Path) -> None:
+        self.locks_dir = locks_dir.expanduser().resolve()
+
+    def _lock_path(self, session_id: str) -> Path:
+        safe = _SAFE_SESSION_LOCK_ID_RE.sub("_", session_id).strip("._") or "session"
+        return self.locks_dir / f"{safe}.lock"
+
+    def _ensure_dir(self) -> None:
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            with suppress(OSError):
+                os.chmod(self.locks_dir, 0o700)
+
+    def acquire(self, session_id: str) -> SessionLock:
+        """Acquire an exclusive lock for ``session_id`` or raise ``SessionLockedError``."""
+        self._ensure_dir()
+        lock_path = self._lock_path(session_id)
+        if _fcntl is None:  # pragma: no cover - Windows
+            return SessionLock(session_id, lock_path, None)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name == "posix":
+            with suppress(OSError):
+                os.chmod(lock_path, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}:
+                raise SessionLockedError(
+                    f"Session '{session_id}' is already open in another window."
+                ) from exc
+            raise
+        with suppress(OSError):
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return SessionLock(session_id, lock_path, fd)
+
+    def is_locked(self, session_id: str) -> bool:
+        """Return True if an exclusive lock is currently held for ``session_id``."""
+        if _fcntl is None:  # pragma: no cover - Windows
+            return False
+        lock_path = self._lock_path(session_id)
+        if not lock_path.exists():
+            return False
+        try:
+            fd = os.open(lock_path, os.O_RDWR)
+        except OSError:
+            return False
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except OSError as exc:
+            return exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
+        else:
+            with suppress(OSError):
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+            return False
+        finally:
+            with suppress(OSError):
+                os.close(fd)
+
+    def unlink_if_unused(self, session_id: str) -> None:
+        """Remove a lock file once no process holds it."""
+        lock_path = self._lock_path(session_id)
+        with suppress(OSError):
+            if lock_path.exists() and not self.is_locked(session_id):
+                lock_path.unlink()
 
 
 def _utc_now() -> str:
@@ -264,6 +381,7 @@ class SessionStore:
         self, db_path: Path | None = None, *, exclusive_lock: bool = False
     ) -> None:
         self.db_path = (db_path or default_sessions_db_path()).expanduser().resolve()
+        self._exclusive_lock = exclusive_lock
         self._lock = threading.Lock()
         self._lock_fd: int | None = None
         _ensure_secure_db_file(self.db_path)
@@ -323,12 +441,16 @@ class SessionStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA journal_mode = DELETE")
+            conn.execute("PRAGMA busy_timeout = 10000")
+            conn.execute(
+                "PRAGMA journal_mode = DELETE"
+                if self._exclusive_lock
+                else "PRAGMA journal_mode = WAL"
+            )
             yield conn
             conn.commit()
         except Exception:
@@ -336,6 +458,12 @@ class SessionStore:
             raise
         finally:
             conn.close()
+            if os.name == "posix" and not self._exclusive_lock:
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(f"{self.db_path}{suffix}")
+                    if sidecar.exists():
+                        with suppress(OSError):
+                            os.chmod(sidecar, 0o600)
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:

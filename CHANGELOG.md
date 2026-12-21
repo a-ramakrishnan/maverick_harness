@@ -4,6 +4,12 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Added
+- **VS Code Server Support (M38 Phase 1):**
+  - Added `--ready-json` (single JSON ready line with `host`, `port`, `pid`, `version`, `api_version` on stdout and no token; routes logs to stderr and skips browser launch), `--port 0` atomic ephemeral port binding, and `--parent-pid` clean shutdown monitoring (`server/lifecycle.py`, `cli.py`).
+  - Added `--session-locks` / `session_locks=True` shared-DB mode (`SessionLockManager` in `store/sessions.py`, SQLite WAL mode) so multiple editor windows share `sessions.db` with per-session locks (returning HTTP 409 when a session is open in another window, marking `locked_by_other` in `GET /api/sessions`, skipping locked sessions during crash recovery, and adding `POST /api/sessions/{id}/release` + `?workspace_root=` filtering), while plain `--serve` retains the full database lock.
+  - Added size-capped `build_file_edit_preview()` in `tools/files.py` (sharing Mel's exact `write_file`/`edit_file` logic and handling new files, edits, oversized files, binary files, and blocked paths) attached to `ApprovalRequired` events, and exposed `api_version`, `version`, and `session_locks` on `GET /api/health`.
+
 ## [0.10.1] - 2026-12-21
 
 ### Fixed
