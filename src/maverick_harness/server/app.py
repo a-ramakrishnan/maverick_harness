@@ -1581,10 +1581,24 @@ def create_app(
     async def list_sessions(
         workspace_root: str | None = Query(default=None),
     ) -> list[SessionInfo]:
-        filter_root: Path | None = None
+        filter_norm: str | None = None
         if workspace_root is not None and workspace_root.strip():
+            # Pure string normalization (no filesystem syscalls on user input).
+            filter_norm = os.path.normpath(workspace_root.strip())
+
+        def _matches_workspace(info_ws: str) -> bool:
+            if filter_norm is None:
+                return True
+            if not info_ws:
+                return False
+            candidates = {os.path.normpath(info_ws)}
             with suppress(OSError):
-                filter_root = Path(workspace_root).expanduser().resolve()
+                resolved_ws = os.path.normpath(str(Path(info_ws).resolve()))
+                candidates.add(resolved_ws)
+                if resolved_ws.startswith("/private/var/"):
+                    candidates.add(resolved_ws.removeprefix("/private"))
+            return filter_norm in candidates
+
         result: list[SessionInfo] = []
         seen: set[str] = set()
         for stored in store.list_sessions():
@@ -1599,24 +1613,14 @@ def create_app(
                     else False
                 )
                 info = _stored_to_info(stored, locked_by_other=locked)
-            if filter_root is not None:
-                try:
-                    info_root = Path(info.workspace_root).expanduser().resolve()
-                except OSError:
-                    continue
-                if info_root != filter_root:
-                    continue
+            if not _matches_workspace(info.workspace_root):
+                continue
             result.append(info)
         for sid, live in sessions.items():
             if sid not in seen:
                 info = live.to_info()
-                if filter_root is not None:
-                    try:
-                        info_root = Path(info.workspace_root).expanduser().resolve()
-                    except OSError:
-                        continue
-                    if info_root != filter_root:
-                        continue
+                if not _matches_workspace(info.workspace_root):
+                    continue
                 result.append(info)
         return result
 
