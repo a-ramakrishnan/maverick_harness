@@ -1598,10 +1598,7 @@ def create_app(
                 return False
             candidates = {os.path.normpath(info_ws)}
             with suppress(OSError):
-                resolved_ws = os.path.normpath(str(Path(info_ws).resolve()))
-                candidates.add(resolved_ws)
-                if resolved_ws.startswith("/private/var/"):
-                    candidates.add(resolved_ws.removeprefix("/private"))
+                candidates.add(os.path.normpath(str(Path(info_ws).resolve())))
             return filter_norm in candidates
 
         result: list[SessionInfo] = []

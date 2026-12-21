@@ -519,8 +519,9 @@ def test_file_edit_preview_matches_real_write_and_edit_tools_and_handles_edge_ca
     assert prev_escape["proposed"] is None
     assert "escapes" in prev_escape["error"].lower()
 
-    # 7. CRLF files: preview matches real edit_file byte-for-byte both for
-    #    multi-line old_text using '\n' and for single-line edits on a CRLF file.
+    # 7. CRLF files (F76): edit_file preserves CRLF line endings and preview matches
+    #    real edit_file byte-for-byte both for multi-line old_text using '\n' and for
+    #    single-line edits on a CRLF file (while LF files remain LF).
     crlf_multi = tmp_path / "crlf_multi.py"
     crlf_multi.write_bytes(b"line1 = 1\r\nline2 = 2\r\nline3 = 3\r\n")
     prev_crlf_multi = build_file_edit_preview(
@@ -534,13 +535,15 @@ def test_file_edit_preview_matches_real_write_and_edit_tools_and_handles_edge_ca
     )
     assert prev_crlf_multi is not None
     assert "error" not in prev_crlf_multi
-    assert prev_crlf_multi["proposed"] == "line1 = 10\nline2 = 20\nline3 = 3\n"
+    assert prev_crlf_multi["original"] == "line1 = 1\r\nline2 = 2\r\nline3 = 3\r\n"
+    assert prev_crlf_multi["proposed"] == "line1 = 10\r\nline2 = 20\r\nline3 = 3\r\n"
     res_multi = real_edit(
         path="crlf_multi.py",
         old_text="line1 = 1\nline2 = 2",
         new_text="line1 = 10\nline2 = 20",
     )
     assert "Successfully edited" in res_multi
+    assert crlf_multi.read_bytes() == b"line1 = 10\r\nline2 = 20\r\nline3 = 3\r\n"
     assert crlf_multi.read_bytes() == prev_crlf_multi["proposed"].encode("utf-8")
 
     crlf_single = tmp_path / "crlf_single.py"
@@ -552,9 +555,11 @@ def test_file_edit_preview_matches_real_write_and_edit_tools_and_handles_edge_ca
     )
     assert prev_crlf_single is not None
     assert "error" not in prev_crlf_single
-    assert prev_crlf_single["proposed"] == "a = 99\nb = 2\n"
+    assert prev_crlf_single["original"] == "a = 1\r\nb = 2\r\n"
+    assert prev_crlf_single["proposed"] == "a = 99\r\nb = 2\r\n"
     res_single = real_edit(path="crlf_single.py", old_text="a = 1", new_text="a = 99")
     assert "Successfully edited" in res_single
+    assert crlf_single.read_bytes() == b"a = 99\r\nb = 2\r\n"
     assert crlf_single.read_bytes() == prev_crlf_single["proposed"].encode("utf-8")
 
     # 8. Non-write/edit tools return None

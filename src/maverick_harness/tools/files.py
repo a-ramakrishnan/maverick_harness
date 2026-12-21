@@ -87,9 +87,9 @@ def _resolve_glob(
     return base, rel_pattern
 
 
-def _decode_universal_newlines(raw_bytes: bytes) -> str:
-    """Decode UTF-8 bytes with universal-newline translation matching ``Path.read_text()``."""
-    return raw_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+def _detect_line_ending(raw_text: str) -> str:
+    """Return ``'\\r\\n'`` when ``raw_text`` uses CRLF line endings, else ``'\\n'``."""
+    return "\r\n" if "\r\n" in raw_text else "\n"
 
 
 def _apply_edit_text(
@@ -134,17 +134,24 @@ def _read_and_apply_edit(
     old_text: str,
     new_text: str,
 ) -> tuple[str | None, str | None, str | None]:
-    """Read ``target`` and apply Mel's exact single-match edit.
+    """Read ``target`` and apply Mel's exact single-match edit, preserving CRLF/LF (F76).
 
     Shared by both ``edit_file`` and ``build_file_edit_preview`` so previews
-    always match what the real tool writes (including CRLF files).
+    always match what the real tool writes byte-for-byte.
     Returns ``(original, updated, error)``.
     """
     if not target.exists():
         return None, None, f"Error: file not found: {path}"
-    original = _decode_universal_newlines(target.read_bytes())
-    updated, err = _apply_edit_text(original, old_text, new_text, path)
-    return original, updated, err
+    raw_text = target.read_bytes().decode("utf-8")
+    eol = _detect_line_ending(raw_text)
+    normalized = raw_text.replace("\r\n", "\n")
+    old_norm = old_text.replace("\r\n", "\n")
+    new_norm = new_text.replace("\r\n", "\n")
+    updated_norm, err = _apply_edit_text(normalized, old_norm, new_norm, path)
+    if err is not None or updated_norm is None:
+        return raw_text, None, err
+    updated = updated_norm.replace("\n", "\r\n") if eol == "\r\n" else updated_norm
+    return raw_text, updated, None
 
 
 def build_file_edit_preview(
@@ -264,7 +271,7 @@ def build_file_edit_preview(
                 "reason": "Binary file; preview unavailable.",
             }
         try:
-            original_text = _decode_universal_newlines(raw_bytes)
+            original_text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
             return {
                 **base_info,
@@ -466,7 +473,7 @@ def make_file_tools(
         if err is not None or updated is None:
             return err or f"Error: could not edit {path}."
 
-        target.write_text(updated, encoding="utf-8")
+        target.write_bytes(updated.encode("utf-8"))
         diag = check_file_diagnostics(target)
         msg = f"Successfully edited {path}"
         return f"{msg}\n⚠️ Diagnostics:\n{diag}" if diag else msg
