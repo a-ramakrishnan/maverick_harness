@@ -107,6 +107,7 @@ class ContextCompacted(BaseModel):
     summary_text: str = ""
     agent_name: str = ""
     still_over_budget: bool = False
+    note: str = ""
 
 
 class PermissionDecision(BaseModel):

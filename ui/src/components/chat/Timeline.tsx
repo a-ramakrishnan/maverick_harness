@@ -608,6 +608,7 @@ export function TimelineCard({
           {who}Context compacted{item.decision_source ? ` (${item.decision_source})` : ""}:{" "}
           {item.before_messages} → {item.after_messages} msgs (~{formatTokens(item.tokens_before)} →
           ~{formatTokens(item.tokens_after)} tokens){stageSummary} · Pinned rules preserved
+          {item.note ? ` · ${item.note}` : ""}
         </Pill>
       );
     }

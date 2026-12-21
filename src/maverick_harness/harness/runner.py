@@ -112,6 +112,7 @@ from maverick_harness.harness.verify import (
     VerifyConfigError,
     check_verify_tool_available,
     detect_fallback_verify,
+    detect_python_fallback_verify,
     format_verify_failure_note,
     is_missing_tool_result,
     resolve_verify_auto_enabled,
@@ -640,6 +641,7 @@ class HarnessRunner:
         self.last_verify_status: str = ""
         self._missing_verify_tools_noted: set[str] = set()
         self._unattended_auto_verify_noted: set[str] = set()
+        self._max_context_cap_noted: bool = False
         self.provider_health: ProviderHealthTracker = (
             provider_health if provider_health is not None else ProviderHealthTracker()
         )
@@ -713,6 +715,10 @@ class HarnessRunner:
     ) -> ContextUpgradeChoice | None:
         """Return a larger-window model choice when main context crosses the compaction threshold."""
         if self.is_subagent:
+            return None
+        # F72: an explicit --max-context-tokens cap triggers compaction on any model,
+        # so switching to a bigger model wouldn't avoid it — keep compacting instead.
+        if self.agent.max_context_tokens is not None:
             return None
         cur_window = self.agent.effective_context_window()
         if cur_window <= 0:
@@ -1031,23 +1037,62 @@ class HarnessRunner:
             raise
 
         if fb_spec is not None and is_missing_tool_result(vres, fb_spec.required_tool):
-            self.last_verify_status = "skipped_missing_tool"
-            if fb_spec.required_tool not in self._missing_verify_tools_noted:
-                self._missing_verify_tools_noted.add(fb_spec.required_tool)
-                yield VerifyFinished(
-                    command=vres.command,
-                    status="skipped_missing_tool",
-                    exit_code=vres.exit_code,
-                    duration_ms=vres.duration_ms,
-                    output_preview=(
-                        f"Skipped auto-verify ({fb_spec.kind}): "
-                        f"'{fb_spec.required_tool}' is not installed."
-                    ),
-                    attempt=attempt,
+            # F73 Rule 2: if a non-Python fallback fails because its tool is missing
+            # and some .py/.pyi files changed, run the trusted Python check on those
+            # files once instead of skipping.
+            py_fb: FallbackVerifySpec | None = None
+            if fb_spec.kind != "python":
+                changed_files = self._collect_turn_changed_files(
+                    list(mutated_paths), turn_start_snapshot
                 )
-            outcome_ref["action"] = "break"
-            outcome_ref["status"] = "skipped_missing_tool"
-            return
+                cand = detect_python_fallback_verify(
+                    self.agent.workspace_root,
+                    changed_files=changed_files,
+                    timeout_seconds=self.verify_timeout_seconds,
+                    max_fix_attempts=self.verify_max_fix_attempts,
+                )
+                if (
+                    cand is not None
+                    and check_verify_tool_available(
+                        cand.required_tool, self.agent.sandbox
+                    )
+                    is not False
+                ):
+                    py_fb = cand
+            if py_fb is not None:
+                self._missing_verify_tools_noted.add(fb_spec.required_tool)
+                cfg = py_fb.config
+                fb_spec = py_fb
+                yield VerifyStarted(command=cfg.command, attempt=attempt)
+                try:
+                    vres = await asyncio.to_thread(
+                        run_verify_command,
+                        cfg,
+                        self.agent.sandbox,
+                        workspace_root=self.agent.workspace_root,
+                    )
+                except asyncio.CancelledError:
+                    self.agent.sandbox.cancel_running()
+                    self.agent.message_history = turn_messages
+                    raise
+            if is_missing_tool_result(vres, fb_spec.required_tool):
+                self.last_verify_status = "skipped_missing_tool"
+                if fb_spec.required_tool not in self._missing_verify_tools_noted:
+                    self._missing_verify_tools_noted.add(fb_spec.required_tool)
+                    yield VerifyFinished(
+                        command=vres.command,
+                        status="skipped_missing_tool",
+                        exit_code=vres.exit_code,
+                        duration_ms=vres.duration_ms,
+                        output_preview=(
+                            f"Skipped auto-verify ({fb_spec.kind}): "
+                            f"'{fb_spec.required_tool}' is not installed."
+                        ),
+                        attempt=attempt,
+                    )
+                outcome_ref["action"] = "break"
+                outcome_ref["status"] = "skipped_missing_tool"
+                return
 
         yield VerifyFinished(
             command=vres.command,
@@ -1393,6 +1438,17 @@ class HarnessRunner:
             self._last_request_message_count = 0
             self.budget_tracker.invalidate_prompt_cache(self.agent.model_spec)
             self.cache_tracker.mark_compacted()
+            cap_note = ""
+            if (
+                not self.is_subagent
+                and self.agent.max_context_tokens is not None
+                and not self._max_context_cap_noted
+            ):
+                self._max_context_cap_noted = True
+                cap_note = (
+                    f"Compacting at your --max-context-tokens "
+                    f"{self.agent.max_context_tokens}; automatic model switching is off."
+                )
             event = ContextCompacted(
                 before_messages=before_count,
                 after_messages=len(compacted),
@@ -1407,6 +1463,7 @@ class HarnessRunner:
                 summary_text=report.summary_text,
                 agent_name=self.agent.agent_name,
                 still_over_budget=report.still_over_budget,
+                note=cap_note,
             )
             result_msgs = to_pydantic_messages(compacted)
         else:
@@ -1877,7 +1934,24 @@ class HarnessRunner:
             if fb is None:
                 return None, None, "", None
             avail = check_verify_tool_available(fb.required_tool, self.agent.sandbox)
-            if avail is False:
+            if avail is False or fb.required_tool in self._missing_verify_tools_noted:
+                # F73 Rule 2: when a non-Python fallback tool is missing and some
+                # .py/.pyi files changed, fall back to trusted Python py_compile.
+                if fb.kind != "python":
+                    py_fb = detect_python_fallback_verify(
+                        self.agent.workspace_root,
+                        changed_files=changed_files,
+                        timeout_seconds=self.verify_timeout_seconds,
+                        max_fix_attempts=self.verify_max_fix_attempts,
+                    )
+                    if (
+                        py_fb is not None
+                        and check_verify_tool_available(
+                            py_fb.required_tool, self.agent.sandbox
+                        )
+                        is not False
+                    ):
+                        return py_fb.config, py_fb, "", None
                 self.last_verify_status = "skipped_missing_tool"
                 if fb.required_tool not in self._missing_verify_tools_noted:
                     self._missing_verify_tools_noted.add(fb.required_tool)

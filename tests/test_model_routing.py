@@ -1222,3 +1222,127 @@ def test_normal_run_without_models_config_preserves_model_fingerprint_and_cost(
     assert len(replies) == 1
     expected_cost = estimate_cost_usd(DEFAULT_ANTHROPIC_MODEL, 2_000, 200, 0)
     assert replies[0].cost_usd == pytest.approx(expected_cost)
+
+
+def test_f72_explicit_max_context_tokens_compacts_with_one_note_and_no_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F72: explicit max_context_tokens is an absolute cap — compact, do not switch,
+    emit the note once per session, and keep normal 75% switching when unset."""
+    from click.testing import CliRunner
+
+    from maverick_harness.cli import main as cli_main
+
+    _clear_all_provider_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-f72")
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_ollama_models",
+        lambda *_a, **_kw: ["qwen3.5:9b"],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_lmstudio_models",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart("ok")])
+        ),
+    )
+
+    repo_cfg = tmp_path / ".maverick" / "config.toml"
+    repo_cfg.parent.mkdir(parents=True, exist_ok=True)
+    repo_cfg.write_text(
+        '[models]\nfallback = ["anthropic:claude-sonnet-5-5"]\n',
+        encoding="utf-8",
+    )
+
+    # ~16K tokens across 8 messages (> 12K explicit cap, < 24K 75% of 32K window)
+    history_16k = [
+        ModelRequest(parts=[UserPromptPart(content="A" * 8_000)]),
+        ModelResponse(parts=[TextPart(content="B" * 8_000)]),
+        ModelRequest(parts=[UserPromptPart(content="C" * 8_000)]),
+        ModelResponse(parts=[TextPart(content="D" * 8_000)]),
+        ModelRequest(parts=[UserPromptPart(content="E" * 8_000)]),
+        ModelResponse(parts=[TextPart(content="F" * 8_000)]),
+        ModelRequest(parts=[UserPromptPart(content="G" * 8_000)]),
+        ModelResponse(parts=[TextPart(content="H" * 8_000)]),
+    ]
+
+    # 1. Cap set (max_context_tokens=12_000): compacts, does NOT switch, emits note ONCE
+    agent_cap = build_agent_from_spec(
+        "build",
+        model_spec="ollama:qwen3.5:9b",
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        workspace_root=tmp_path,
+        max_context_tokens=12_000,
+    )
+    agent_cap.message_history = list(history_16k)
+    runner_cap = HarnessRunner(agent_cap)
+
+    ev1 = asyncio.run(_collect(runner_cap.run_turn("first turn")))
+    assert agent_cap.model_spec == "ollama:qwen3.5:9b"
+    assert not any(isinstance(ev, ModelSwitch) for ev in ev1)
+    comp1 = [ev for ev in ev1 if isinstance(ev, ContextCompacted)]
+    assert len(comp1) == 1
+    assert (
+        comp1[0].note
+        == "Compacting at your --max-context-tokens 12000; automatic model switching is off."
+    )
+
+    # Turn 2: grow history past 12K (even past 75% of 32K = 24K!) -> still compacts,
+    # still no switch, and the note must NOT repeat.
+    agent_cap.message_history = [
+        ModelRequest(parts=[UserPromptPart(content="X" * 14_000)]),
+        ModelResponse(parts=[TextPart(content="Y" * 14_000)]),
+        ModelRequest(parts=[UserPromptPart(content="Z" * 14_000)]),
+        ModelResponse(parts=[TextPart(content="W" * 14_000)]),
+        ModelRequest(parts=[UserPromptPart(content="P" * 14_000)]),
+        ModelResponse(parts=[TextPart(content="Q" * 14_000)]),
+        ModelRequest(parts=[UserPromptPart(content="R" * 14_000)]),
+        ModelResponse(parts=[TextPart(content="S" * 14_000)]),
+    ]
+    ev2 = asyncio.run(_collect(runner_cap.run_turn("second turn")))
+    assert agent_cap.model_spec == "ollama:qwen3.5:9b"
+    assert not any(isinstance(ev, ModelSwitch) for ev in ev2)
+    comp2 = [ev for ev in ev2 if isinstance(ev, ContextCompacted)]
+    assert len(comp2) == 1
+    assert comp2[0].note == ""
+    agent_cap.close()
+
+    # 2. No cap: without max_context_tokens, Mel still switches at 75% (~28K on 32K)
+    history_28k = [
+        ModelRequest(parts=[UserPromptPart(content="A" * 14_000)]),
+        ModelResponse(parts=[TextPart(content="B" * 14_000)]),
+        ModelRequest(parts=[UserPromptPart(content="C" * 14_000)]),
+        ModelResponse(parts=[TextPart(content="D" * 14_000)]),
+        ModelRequest(parts=[UserPromptPart(content="E" * 14_000)]),
+        ModelResponse(parts=[TextPart(content="F" * 14_000)]),
+        ModelRequest(parts=[UserPromptPart(content="G" * 14_000)]),
+        ModelResponse(parts=[TextPart(content="H" * 14_000)]),
+    ]
+    agent_nocap = build_agent_from_spec(
+        "build",
+        model_spec="ollama:qwen3.5:9b",
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        workspace_root=tmp_path,
+    )
+    agent_nocap.message_history = list(history_28k)
+    runner_nocap = HarnessRunner(agent_nocap)
+    ev_nc = asyncio.run(_collect(runner_nocap.run_turn("next question")))
+    assert agent_nocap.model_spec == "anthropic:claude-sonnet-5-5"
+    switches = [ev for ev in ev_nc if isinstance(ev, ModelSwitch)]
+    assert len(switches) == 1
+    assert switches[0].reason == "context_window"
+    assert not any(isinstance(ev, ContextCompacted) for ev in ev_nc)
+    agent_nocap.close()
+
+    # 3. CLI help mentions --max-context-tokens disables switching to a bigger model
+    cli_res = CliRunner().invoke(cli_main, ["--help"])
+    assert cli_res.exit_code == 0
+    assert "--max-context-tokens" in cli_res.output
+    assert "bigger" in cli_res.output.lower()
+    acp_res = CliRunner().invoke(cli_main, ["acp", "--help"])
+    assert acp_res.exit_code == 0
+    assert "--max-context-tokens" in acp_res.output

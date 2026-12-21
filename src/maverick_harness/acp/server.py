@@ -402,6 +402,7 @@ class MelAcpAgent:
         sandbox_type: Literal["local", "docker"] = "local",
         docker_image: str = DEFAULT_DOCKER_IMAGE,
         context_window: int | None = None,
+        max_context_tokens: int | None = None,
         agent_builder: AgentBuilder | None = None,
         startup_notice: str | None = None,
         acp_db_path: Path | None = None,
@@ -429,6 +430,7 @@ class MelAcpAgent:
         self._sandbox_type: Literal["local", "docker"] = sandbox_type
         self._docker_image = docker_image
         self._context_window = context_window
+        self._max_context_tokens = max_context_tokens
         self._agent_builder = agent_builder or build_agent_from_spec
         self._startup_notice = startup_notice
         self._notice_sent = False
@@ -787,6 +789,7 @@ class MelAcpAgent:
         system_prompt_override: str | None = None,
         catalog: dict[str, Any] | None = None,
         model_override_explicit: bool | None = None,
+        max_context_tokens: int | None = None,
         **kwargs: Any,
     ) -> CodingAgent:
         extra: dict[str, Any] = {}
@@ -804,6 +807,10 @@ class MelAcpAgent:
             "model_override_explicit"
         ):
             extra["model_override_explicit"] = model_override_explicit
+        if max_context_tokens is not None and self._builder_accepts_kwarg(
+            "max_context_tokens"
+        ):
+            extra["max_context_tokens"] = max_context_tokens
         return self._agent_builder(agent_name, **extra, **kwargs)
 
     async def _open_session(
@@ -875,6 +882,7 @@ class MelAcpAgent:
                 workspace_root=workspace_root,
                 autonomous=False,
                 context_window=self._context_window,
+                max_context_tokens=self._max_context_tokens,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=system_prompt_override,
@@ -911,6 +919,7 @@ class MelAcpAgent:
         runner = HarnessRunner(
             agent,
             context_window=self._context_window,
+            max_context_tokens=self._max_context_tokens,
             stream_text=True,
             verify_command=self._verify_command,
             surface="zed",
@@ -1460,6 +1469,7 @@ class MelAcpAgent:
                     workspace_root=sess.workspace_root,
                     autonomous=False,
                     context_window=old_agent.context_window,
+                    max_context_tokens=old_agent.max_context_tokens,
                     mcp_session=sess.mcp_session,
                     cache_ttl=old_agent.cache_ttl,
                     catalog=loaded_workers.workers,
@@ -1612,6 +1622,8 @@ class MelAcpAgent:
                         f"{event.before_messages} -> {event.after_messages} msgs "
                         f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens)"
                     )
+                    if event.note:
+                        desc = f"{desc} — {event.note}"
                     await self._send_update(
                         sess.session_id,
                         s.SessionUpdateNotice(
@@ -2186,6 +2198,7 @@ class MelAcpAgent:
                         workspace_root=sess.workspace_root,
                         autonomous=False,
                         context_window=old_agent.context_window,
+                        max_context_tokens=old_agent.max_context_tokens,
                         mcp_session=sess.mcp_session,
                         model_override_explicit=True,
                     )
@@ -2286,6 +2299,7 @@ async def run_acp_stdio(
     sandbox_type: Literal["local", "docker"] = "local",
     docker_image: str = DEFAULT_DOCKER_IMAGE,
     context_window: int | None = None,
+    max_context_tokens: int | None = None,
     agent_builder: AgentBuilder | None = None,
     startup_notice: str | None = None,
     acp_db_path: Path | None = None,
@@ -2313,6 +2327,7 @@ async def run_acp_stdio(
         sandbox_type=sandbox_type,
         docker_image=docker_image,
         context_window=context_window,
+        max_context_tokens=max_context_tokens,
         agent_builder=agent_builder,
         startup_notice=startup_notice,
         acp_db_path=acp_db_path,

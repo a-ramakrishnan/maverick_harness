@@ -1362,6 +1362,10 @@ async def run_tui(
                             f"{event.before_messages} -> {event.after_messages} msgs "
                             f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
                         )
+                        if event.note:
+                            console.print(
+                                f"  [dim]Note: {rich_escape(event.note)}[/dim]"
+                            )
                         status_active[0] = True
                         status.start()
                     elif isinstance(event, RepeatedCall):

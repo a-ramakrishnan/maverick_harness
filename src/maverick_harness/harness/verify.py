@@ -577,10 +577,25 @@ def _npm_has_test_script(package_json: Path) -> bool:
     return not ("no test specified" in lower and "exit 1" in lower)
 
 
+_PYTHON_FILE_SUFFIXES: tuple[str, ...] = (".py", ".pyi")
+
+
+def _all_changed_files_are_python(changed_files: Sequence[str]) -> bool:
+    """Return True when ``changed_files`` is non-empty and every entry is ``.py`` or ``.pyi``."""
+    seen_any = False
+    for raw in changed_files:
+        if not raw or not isinstance(raw, str):
+            continue
+        seen_any = True
+        if Path(raw).suffix.lower() not in _PYTHON_FILE_SUFFIXES:
+            return False
+    return seen_any
+
+
 def _normalize_changed_python_files(
     root: Path, changed_files: Sequence[str]
 ) -> list[str]:
-    """Return sorted relative paths of existing changed ``.py`` files inside ``root``."""
+    """Return sorted relative paths of existing changed ``.py``/``.pyi`` files inside ``root``."""
     resolved_root = root.resolve()
     rel_paths: set[str] = set()
     for raw in changed_files:
@@ -593,9 +608,50 @@ def _normalize_changed_python_files(
             rel = resolved.relative_to(resolved_root)
         except (OSError, ValueError):
             continue
-        if resolved.suffix == ".py" and resolved.is_file():
+        if resolved.suffix.lower() in _PYTHON_FILE_SUFFIXES and resolved.is_file():
             rel_paths.add(rel.as_posix())
     return sorted(rel_paths)
+
+
+def detect_python_fallback_verify(
+    workspace_root: Path,
+    *,
+    changed_files: Sequence[str] = (),
+    timeout_seconds: int | None = None,
+    max_fix_attempts: int | None = None,
+) -> FallbackVerifySpec | None:
+    """Build the trusted Python ``py_compile`` fallback verify spec for changed ``.py``/``.pyi`` files."""
+    root = workspace_root.resolve()
+    py_files = _normalize_changed_python_files(root, changed_files)
+    if not py_files:
+        return None
+    eff_timeout = _validate_timeout(timeout_seconds, source_label="verify.auto")
+    eff_attempts = _validate_max_fix_attempts(
+        DEFAULT_FALLBACK_VERIFY_MAX_FIX_ATTEMPTS
+        if max_fix_attempts is None
+        else max_fix_attempts,
+        source_label="verify.auto",
+    )
+    quoted = " ".join(shlex.quote(p) for p in py_files)
+    command = (
+        "tmpd=$(mktemp -d) && trap 'rm -rf \"$tmpd\"' EXIT && "
+        f'PYTHONPYCACHEPREFIX="$tmpd" python3 -m py_compile {quoted}'
+    )
+    cfg = VerifyConfig(
+        command=command,
+        timeout_seconds=eff_timeout,
+        max_fix_attempts=eff_attempts,
+        source="auto",
+        config_path=None,
+        fingerprint="",
+        trusted=True,
+    )
+    return FallbackVerifySpec(
+        kind="python",
+        command=command,
+        required_tool="python3",
+        config=cfg,
+    )
 
 
 def detect_fallback_verify(
@@ -605,9 +661,11 @@ def detect_fallback_verify(
     timeout_seconds: int | None = None,
     max_fix_attempts: int | None = None,
 ) -> FallbackVerifySpec | None:
-    """Detect a single standard build-fallback command when no verify.toml exists (F60).
+    """Detect a single standard build-fallback command when no verify.toml exists (F60/F73).
 
-    Detects from standard project files only and never installs anything:
+    If every changed file is ``.py`` or ``.pyi``, always returns the trusted Python
+    ``py_compile`` check regardless of other repo marker files (F73 Rule 1).
+    Otherwise detects from standard project files without installing anything:
     CMakeLists.txt -> Gradle -> Cargo.toml -> go.mod -> npm test -> Python changed files.
     """
     root = workspace_root.resolve()
@@ -618,6 +676,18 @@ def detect_fallback_verify(
         else max_fix_attempts,
         source_label="verify.auto",
     )
+
+    # F73 Rule 1: if every changed file is .py/.pyi, prefer the trusted Python check
+    # whatever marker files (e.g. package.json) exist in the repo.
+    if _all_changed_files_are_python(changed_files):
+        py_fb = detect_python_fallback_verify(
+            root,
+            changed_files=changed_files,
+            timeout_seconds=eff_timeout,
+            max_fix_attempts=eff_attempts,
+        )
+        if py_fb is not None:
+            return py_fb
 
     kind: FallbackVerifyKind | None = None
     command = ""
@@ -658,15 +728,12 @@ def detect_fallback_verify(
         required_tool = "npm"
         command = "npm test"
     else:
-        py_files = _normalize_changed_python_files(root, changed_files)
-        if py_files:
-            kind = "python"
-            required_tool = "python3"
-            quoted = " ".join(shlex.quote(p) for p in py_files)
-            command = (
-                "tmpd=$(mktemp -d) && trap 'rm -rf \"$tmpd\"' EXIT && "
-                f'PYTHONPYCACHEPREFIX="$tmpd" python3 -m py_compile {quoted}'
-            )
+        return detect_python_fallback_verify(
+            root,
+            changed_files=changed_files,
+            timeout_seconds=eff_timeout,
+            max_fix_attempts=eff_attempts,
+        )
 
     if kind is None:
         return None

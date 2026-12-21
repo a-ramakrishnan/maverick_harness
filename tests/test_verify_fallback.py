@@ -787,3 +787,289 @@ def test_f64_public_check_permission_async_and_headless_verify_note(
         "Skipped auto-verify (npm): requires approval in auto_edits mode"
         in cli_res.output
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. F73: Python-only edits prefer py_compile over repo markers (e.g. npm),
+#    and missing-tool fallback runs py_compile on changed .py/.pyi files once.
+# ---------------------------------------------------------------------------
+
+
+def test_f73_python_only_edits_use_python_check_and_non_py_keeps_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    # Mixed Python + package.json repo (setup.py + package.json with real test script)
+    repo = tmp_path / "py_and_npm"
+    repo.mkdir()
+    (repo / "setup.py").write_text("from setuptools import setup\nsetup(name='x')\n")
+    (repo / "package.json").write_text(
+        json.dumps({"name": "x", "scripts": {"test": "node --test"}}),
+        encoding="utf-8",
+    )
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "types.pyi").write_text("x: int\n", encoding="utf-8")
+    (repo / "a.js").write_text("console.log(1);\n", encoding="utf-8")
+
+    # 1. Only .py changed -> Python check, NOT npm
+    fb_py = detect_fallback_verify(repo, changed_files=["a.py"])
+    assert fb_py is not None
+    assert fb_py.kind == "python"
+    assert fb_py.required_tool == "python3"
+    assert fb_py.config.trusted is True
+    assert "py_compile" in fb_py.command
+    assert "a.py" in fb_py.command
+
+    # .py + .pyi changed -> Python check, NOT npm
+    fb_pyi = detect_fallback_verify(repo, changed_files=["a.py", "types.pyi"])
+    assert fb_pyi is not None
+    assert fb_pyi.kind == "python"
+    assert "a.py" in fb_pyi.command
+    assert "types.pyi" in fb_pyi.command
+
+    # 2. Only a.js changed -> npm (still untrusted / gated by permission policy)
+    fb_js = detect_fallback_verify(repo, changed_files=["a.js"])
+    assert fb_js is not None
+    assert fb_js.kind == "npm"
+    assert fb_js.command == "npm test"
+    assert fb_js.config.trusted is False
+
+    # 3. Both a.py and a.js changed -> npm is primary choice
+    fb_both = detect_fallback_verify(repo, changed_files=["a.py", "a.js"])
+    assert fb_both is not None
+    assert fb_both.kind == "npm"
+    assert fb_both.config.trusted is False
+
+    # 4. Go, Rust, CMake, and Gradle repos still detect as before on their own files
+    go_dir = tmp_path / "go_repo"
+    go_dir.mkdir()
+    (go_dir / "go.mod").write_text("module example.com/demo\n")
+    (go_dir / "main.go").write_text("package main\n")
+    assert detect_fallback_verify(go_dir, changed_files=["main.go"]).kind == "go"  # type: ignore[union-attr]
+
+    rust_dir = tmp_path / "rust_repo"
+    rust_dir.mkdir()
+    (rust_dir / "Cargo.toml").write_text('[package]\nname = "demo"\n')
+    (rust_dir / "lib.rs").write_text("pub fn f() {}\n")
+    assert detect_fallback_verify(rust_dir, changed_files=["lib.rs"]).kind == "cargo"  # type: ignore[union-attr]
+
+    cmake_dir = tmp_path / "cmake_repo"
+    cmake_dir.mkdir()
+    (cmake_dir / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.10)\n")
+    (cmake_dir / "main.cpp").write_text("int main() { return 0; }\n")
+    assert detect_fallback_verify(cmake_dir, changed_files=["main.cpp"]).kind == "cmake"  # type: ignore[union-attr]
+
+    gradle_dir = tmp_path / "gradle_repo"
+    gradle_dir.mkdir()
+    (gradle_dir / "build.gradle").write_text("plugins { id 'java' }\n")
+    (gradle_dir / "App.java").write_text("class App {}\n")
+    assert (
+        detect_fallback_verify(gradle_dir, changed_files=["App.java"]).kind == "gradle"  # type: ignore[union-attr]
+    )
+
+
+def test_f73_runner_js_still_gated_django_py_only_runs_python_and_missing_npm_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil as _shutil
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    # Django-style repo: setup.py + package.json with test script
+    repo = tmp_path / "django_style"
+    repo.mkdir()
+    (repo / "setup.py").write_text("from setuptools import setup\nsetup(name='dj')\n")
+    marker = repo / "npm_marker.txt"
+    (repo / "package.json").write_text(
+        json.dumps({"name": "dj", "scripts": {"test": f"touch {marker}"}}),
+        encoding="utf-8",
+    )
+
+    # Case 1 (Django-style): npm is missing AND only views.py changed ->
+    # runs py_compile on views.py (trusted, no skipped_missing_tool, no npm prompt)
+    real_which = _shutil.which
+    monkeypatch.setattr(
+        "maverick_harness.harness.verify.shutil.which",
+        lambda tool: None if tool == "npm" else real_which(tool),
+    )
+
+    step1 = {"n": 0}
+
+    def _edit_py_only(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.function_tools and step1["n"] == 0:
+            step1["n"] = 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={
+                            "path": "views.py",
+                            "content": "def index():\n    return 200\n",
+                        },
+                        tool_call_id="c_py",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Updated views.py.")])
+
+    agent1 = _make_scripted_agent(repo, _edit_py_only, mode="auto_edits", approver=None)
+    runner1 = HarnessRunner(agent1)
+    ev1 = asyncio.run(_collect(runner1.run_turn("Edit views.py")))
+    agent1.close()
+
+    started1 = [e for e in ev1 if isinstance(e, VerifyStarted)]
+    finished1 = [e for e in ev1 if isinstance(e, VerifyFinished)]
+    assert len(started1) == 1
+    assert "py_compile" in started1[0].command
+    assert "views.py" in started1[0].command
+    assert len(finished1) == 1
+    assert finished1[0].status == "passed"
+    assert (
+        next(e for e in ev1 if isinstance(e, AssistantReply)).verify_status == "passed"
+    )
+    assert not marker.exists()
+
+    # Case 2: change only a.js (with npm available in sandbox) -> npm is still gated by policy
+    step2 = {"n": 0}
+
+    def _edit_js_only(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if info.function_tools and step2["n"] == 0:
+            step2["n"] = 1
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "a.js", "content": "export const v = 1;\n"},
+                        tool_call_id="c_js",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Updated a.js.")])
+
+    sb_npm = _FakeNpmSandbox(repo, marker)
+    agent2 = _make_scripted_agent(
+        repo, _edit_js_only, sandbox=sb_npm, mode="auto_edits", approver=None
+    )
+    runner2 = HarnessRunner(agent2)
+    ev2 = asyncio.run(_collect(runner2.run_turn("Edit a.js")))
+    agent2.close()
+
+    assert not marker.exists()
+    assert "npm test" not in sb_npm.ran_commands
+    fin2 = [e for e in ev2 if isinstance(e, VerifyFinished)]
+    assert len(fin2) == 1
+    assert fin2[0].status == "not_approved"
+    assert "auto-verify (npm)" in fin2[0].output_preview
+
+    # Case 3a (Rule 2 runtime exit 127): change BOTH a.py and a.js in non-local sandbox
+    # where `npm` returns exit 127 -> falls back once to Python py_compile on a.py only!
+    class _MissingNpmRunPySandbox(SandboxBackend):
+        def __init__(self, workspace_root: Path) -> None:
+            self.workspace_root = workspace_root
+            self.local = LocalSandbox(workspace_root=workspace_root)
+            self.commands: list[str] = []
+
+        def run(
+            self,
+            command: str,
+            *,
+            workdir: str = ".",
+            timeout_seconds: int = 30,
+        ) -> CommandResult:
+            self.commands.append(command)
+            if command == "npm test":
+                return CommandResult(
+                    stdout="",
+                    stderr="/bin/sh: 1: npm: not found\n",
+                    exit_code=127,
+                    timed_out=False,
+                )
+            return self.local.run(
+                command, workdir=workdir, timeout_seconds=timeout_seconds
+            )
+
+    repo_both = tmp_path / "both_repo"
+    repo_both.mkdir()
+    (repo_both / "setup.py").write_text(
+        "from setuptools import setup\nsetup(name='b')\n"
+    )
+    (repo_both / "package.json").write_text(
+        json.dumps({"name": "b", "scripts": {"test": "node --test"}}),
+        encoding="utf-8",
+    )
+
+    def _make_both_handler() -> Any:
+        st = {"n": 0}
+
+        def _h(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if info.function_tools and st["n"] == 0:
+                st["n"] = 1
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="write_file",
+                            args={"path": "a.py", "content": "y = 42\n"},
+                            tool_call_id="cb_py",
+                        ),
+                        ToolCallPart(
+                            tool_name="write_file",
+                            args={"path": "a.js", "content": "export const y = 42;\n"},
+                            tool_call_id="cb_js",
+                        ),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content="Updated a.py and a.js.")])
+
+        return _h
+
+    sb_both = _MissingNpmRunPySandbox(repo_both)
+    agent3a = _make_scripted_agent(
+        repo_both, _make_both_handler(), sandbox=sb_both, mode="full_access"
+    )
+    runner3a = HarnessRunner(agent3a)
+    ev3a = asyncio.run(_collect(runner3a.run_turn("Edit a.py and a.js")))
+    agent3a.close()
+
+    verify_cmds = [c for c in sb_both.commands if not c.startswith("git ")]
+    assert verify_cmds[0] == "npm test"
+    assert len(verify_cmds) == 2
+    assert "py_compile" in verify_cmds[1]
+    assert "a.py" in verify_cmds[1]
+    assert "a.js" not in verify_cmds[1]
+    fin3a = [e for e in ev3a if isinstance(e, VerifyFinished)]
+    assert len(fin3a) == 1
+    assert fin3a[0].status == "passed"
+    assert (
+        next(e for e in ev3a if isinstance(e, AssistantReply)).verify_status == "passed"
+    )
+
+    # Case 3b (LocalSandbox with shutil.which('npm') == None): change both a.py and a.js ->
+    # falls back directly to Python py_compile on a.py only and passes!
+    repo_local = tmp_path / "both_local"
+    repo_local.mkdir()
+    (repo_local / "setup.py").write_text(
+        "from setuptools import setup\nsetup(name='l')\n"
+    )
+    (repo_local / "package.json").write_text(
+        json.dumps({"name": "l", "scripts": {"test": "node --test"}}),
+        encoding="utf-8",
+    )
+    agent3b = _make_scripted_agent(
+        repo_local, _make_both_handler(), mode="auto_edits", approver=None
+    )
+    runner3b = HarnessRunner(agent3b)
+    ev3b = asyncio.run(_collect(runner3b.run_turn("Edit a.py and a.js")))
+    agent3b.close()
+
+    st3b = [e for e in ev3b if isinstance(e, VerifyStarted)]
+    fin3b = [e for e in ev3b if isinstance(e, VerifyFinished)]
+    assert len(st3b) == 1
+    assert "py_compile" in st3b[0].command
+    assert "a.py" in st3b[0].command
+    assert "a.js" not in st3b[0].command
+    assert len(fin3b) == 1
+    assert fin3b[0].status == "passed"
+    assert (
+        next(e for e in ev3b if isinstance(e, AssistantReply)).verify_status == "passed"
+    )
