@@ -3459,6 +3459,7 @@ def acp_cmd(
             max_turn_tokens=max_turn_tokens,
             max_session_tokens=max_session_tokens,
             cache_ttl=cache_ttl,
+            model_override_explicit=(model is not None),
         )
     )
 

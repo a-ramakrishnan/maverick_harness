@@ -1060,6 +1060,122 @@ def test_f70_server_session_respects_its_own_workspace_models_main(
     assert r_patch.json()["model_spec"] == "anthropic:claude-opus-5-5"
 
 
+def test_acp_explicit_model_loaded_thread_and_mcp_rebuild_preserve_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acp import schema as acp_schema
+
+    from maverick_harness.acp.server import MelAcpAgent
+    from tests.fixtures.mcp_fixture import (
+        CountingFastMCPTransport,
+        make_fixture_mcp_server,
+    )
+
+    _clear_all_provider_env(monkeypatch)
+    _stub_no_local_servers(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-acp")
+
+    ws = tmp_path / "acp_repo"
+    (ws / ".maverick").mkdir(parents=True)
+    (ws / ".maverick" / "config.toml").write_text(
+        "[models]\n"
+        'main = "anthropic:claude-haiku-5-5"\n'
+        'plan = "anthropic:claude-sonnet-5-5"\n',
+        encoding="utf-8",
+    )
+    (ws / ".maverick" / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "proj_demo": {
+                        "command": "echo",
+                        "args": ["hi"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    acp_db = tmp_path / "acp.db"
+    fake_transport = CountingFastMCPTransport(make_fixture_mcp_server())
+
+    class _FakeConn:
+        async def session_update(self, **_kw: Any) -> None:
+            return None
+
+        async def request_permission(self, **_kw: Any) -> Any:
+            return acp_schema.RequestPermissionResponse(
+                outcome=acp_schema.AllowedOutcome(
+                    outcome="selected", option_id="approve"
+                )
+            )
+
+    async def _run() -> None:
+        # 1. Explicit --model beats repo's [models].main
+        acp_explicit = MelAcpAgent(
+            default_model="anthropic:claude-opus-5-5",
+            model_override_explicit=True,
+            mcp_enabled=True,
+            mcp_client_overrides={"proj_demo": fake_transport},
+            trace_sessions=False,
+            acp_db_path=acp_db,
+        )
+        acp_explicit.on_connect(_FakeConn())  # type: ignore[arg-type]
+        resp_new = await acp_explicit.new_session(cwd=str(ws))
+        sess = acp_explicit._sessions[resp_new.session_id]
+        assert sess.runner.agent.model_spec == "anthropic:claude-opus-5-5"
+
+        # 2. Project MCP approval rebuild actually rebuilds the agent AND keeps opus (not haiku)
+        agent_before_rebuild = sess.runner.agent
+        await acp_explicit._maybe_prompt_project_mcp(sess)
+        assert sess.runner.agent is not agent_before_rebuild
+        assert sess.runner.agent.model_spec == "anthropic:claude-opus-5-5"
+
+        # Persist the opus session so we can load it into a fresh MelAcpAgent
+        await acp_explicit._persist_session(sess)
+        saved_sid = sess.session_id
+
+        # 3. Switching to another agent (plan) still uses role routing (plan = sonnet)
+        await acp_explicit.set_config_option(
+            config_id="agent", session_id=saved_sid, value="plan"
+        )
+        assert sess.runner.agent.model_spec == "anthropic:claude-sonnet-5-5"
+        sess.runner.agent.close()
+
+        # Re-save opus record cleanly before testing load_session
+        # (Use a second saved opus session so the persisted model is opus.)
+        resp_opus2 = await acp_explicit.new_session(cwd=str(ws))
+        sess2 = acp_explicit._sessions[resp_opus2.session_id]
+        assert sess2.runner.agent.model_spec == "anthropic:claude-opus-5-5"
+        await acp_explicit._persist_session(sess2)
+        opus2_sid = sess2.session_id
+        sess2.runner.agent.close()
+
+        # 4. Fresh MelAcpAgent WITHOUT explicit --model:
+        #    - new_session uses repo's [models].main (haiku)
+        #    - load_session keeps the stored model (opus)
+        acp_default = MelAcpAgent(
+            default_model="anthropic:claude-sonnet-5-5",
+            model_override_explicit=False,
+            mcp_enabled=False,
+            trace_sessions=False,
+            acp_db_path=acp_db,
+        )
+        acp_default.on_connect(_FakeConn())  # type: ignore[arg-type]
+
+        resp_auto = await acp_default.new_session(cwd=str(ws))
+        sess_auto = acp_default._sessions[resp_auto.session_id]
+        assert sess_auto.runner.agent.model_spec == "anthropic:claude-haiku-5-5"
+        sess_auto.runner.agent.close()
+
+        await acp_default.load_session(cwd=str(ws), session_id=opus2_sid)
+        sess_loaded = acp_default._sessions[opus2_sid]
+        assert sess_loaded.runner.agent.model_spec == "anthropic:claude-opus-5-5"
+        sess_loaded.runner.agent.close()
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # 4. No change to normal runs when no [models] config exists
 # ---------------------------------------------------------------------------
