@@ -167,6 +167,38 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
             />
           </div>
 
+          {settings?.roles && settings.roles.length > 0 && (
+            <div className="space-y-1.5 rounded-md border border-border/70 bg-muted/20 p-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-foreground">Role Routing</span>
+                {settings.fallback && settings.fallback.length > 0 && (
+                  <span className="font-mono text-[10px] text-muted-foreground">
+                    fallback: {settings.fallback.join(", ")}
+                  </span>
+                )}
+              </div>
+              <div className="space-y-1">
+                {settings.roles.map((r) => (
+                  <div
+                    key={r.role}
+                    className="flex items-baseline justify-between gap-2 font-mono text-[11px]"
+                    title={
+                      r.skipped.length > 0
+                        ? r.skipped.map((s) => `skipped ${s.model_spec}: ${s.reason}`).join("; ")
+                        : undefined
+                    }
+                  >
+                    <span className="text-muted-foreground">{r.role}</span>
+                    <span className="truncate text-foreground">
+                      {r.model_spec || "(none)"}{" "}
+                      <span className="text-[10px] text-muted-foreground">({r.source})</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <label className="flex items-center gap-2 pt-1 text-xs text-muted-foreground">
             <input
               type="checkbox"

@@ -119,8 +119,12 @@ class CodingAgent:
         self.pending_provenance: list[ProvenanceRecorded] = []
         self.subagent_repeated_calls: list[Any] = []
         self.subagent_budget_warnings: list[Any] = []
+        self.subagent_model_request_stats: list[Any] = []
+        self.subagent_model_switches: list[Any] = []
         self.worker_warnings: list[str] = []
+        self.routing_warnings: list[str] = []
         self.budget_tracker: Any = None
+        self.provider_health: Any = None
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
         if self.policy.provenance_tracker is None:
             self.policy.provenance_tracker = ProvenanceTracker(
@@ -408,13 +412,16 @@ class CodingAgent:
             self.effective_context_window(model_spec) * DEFAULT_COMPACTION_TARGET_RATIO
         )
 
-    def switch_model(self, new_model_spec: str) -> int:
+    def switch_model(
+        self, new_model_spec: str, *, compact_if_needed: bool = True
+    ) -> int:
         """Hot-swap the active LLM mid-session without losing conversation history.
 
         Validates and creates the new model before mutating state so invalid specs
         or missing keys leave the current session intact. Sanitizes provider-specific
         metadata on any model change and compacts history if switching down to a
-        smaller-context model. Returns the number of stripped ThinkingPart blocks.
+        smaller-context model (unless ``compact_if_needed=False``). Returns the
+        number of stripped ThinkingPart blocks.
         """
         provider_name, model_name = parse_model_spec(new_model_spec)
         normalized = f"{provider_name}:{model_name}"
@@ -425,29 +432,32 @@ class CodingAgent:
         if self.message_history and normalized != self.model_spec:
             transcript = from_pydantic_messages(self.message_history)
             sanitized, stripped = sanitize_history_for_model_switch(transcript)
-            overhead = self.measured_overhead_tokens()
-            before_msgs = len(sanitized)
-            before_tok = estimate_tokens(sanitized, overhead_tokens=overhead)
-            compacted, report = maybe_compact_with_report(
-                sanitized,
-                max_tokens=self.effective_max_context_tokens(normalized),
-                target_tokens=self.effective_compaction_target_tokens(normalized),
-                overhead_tokens=overhead,
-                store=self.output_store,
-                git_changed_files=self.detect_git_changed_files,
-                summarizer=self.summarizer,
-                include_summary_text=self.trace_summaries,
-            )
-            if report.did_compact:
-                after_tok = estimate_tokens(compacted, overhead_tokens=overhead)
-                self.last_compaction = (
-                    before_msgs,
-                    len(compacted),
-                    before_tok,
-                    after_tok,
+            if compact_if_needed:
+                overhead = self.measured_overhead_tokens()
+                before_msgs = len(sanitized)
+                before_tok = estimate_tokens(sanitized, overhead_tokens=overhead)
+                compacted, report = maybe_compact_with_report(
+                    sanitized,
+                    max_tokens=self.effective_max_context_tokens(normalized),
+                    target_tokens=self.effective_compaction_target_tokens(normalized),
+                    overhead_tokens=overhead,
+                    store=self.output_store,
+                    git_changed_files=self.detect_git_changed_files,
+                    summarizer=self.summarizer,
+                    include_summary_text=self.trace_summaries,
                 )
-                self.last_compaction_report = report
-                self.message_history = to_pydantic_messages(compacted)
+                if report.did_compact:
+                    after_tok = estimate_tokens(compacted, overhead_tokens=overhead)
+                    self.last_compaction = (
+                        before_msgs,
+                        len(compacted),
+                        before_tok,
+                        after_tok,
+                    )
+                    self.last_compaction_report = report
+                    self.message_history = to_pydantic_messages(compacted)
+                else:
+                    self.message_history = to_pydantic_messages(sanitized)
             else:
                 self.message_history = to_pydantic_messages(sanitized)
         self._agent.model = new_model

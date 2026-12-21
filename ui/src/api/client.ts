@@ -128,6 +128,19 @@ export interface ApprovalSubmitResult {
   allowed_tools?: string[];
 }
 
+export interface RoleSkippedCandidate {
+  model_spec: string;
+  reason: string;
+  source?: string;
+}
+
+export interface RoleResolutionInfo {
+  role: string;
+  model_spec: string;
+  source: string;
+  skipped: RoleSkippedCandidate[];
+}
+
 export interface HealthInfo {
   status: string;
   agents: AgentName[];
@@ -136,6 +149,9 @@ export interface HealthInfo {
   models?: string[];
   models_by_provider?: Record<string, string[]>;
   unavailable_providers?: Record<string, string>;
+  roles?: RoleResolutionInfo[];
+  fallback?: string[];
+  routing_warnings?: string[];
   allow_api_auto_approve: boolean;
 }
 
@@ -157,6 +173,9 @@ export interface ProviderSettings {
   };
   models?: string[];
   unavailable_providers?: Record<string, string>;
+  roles?: RoleResolutionInfo[];
+  fallback?: string[];
+  routing_warnings?: string[];
 }
 
 export interface ProviderSettingsUpdate {
@@ -557,6 +576,7 @@ export type HarnessEvent =
       reason:
         | "compaction"
         | "model_switch"
+        | "model_fallback"
         | "agent_switch"
         | "prompt_changed"
         | "tools_changed"
@@ -618,6 +638,15 @@ export type HarnessEvent =
       action: "dropped" | "paused";
       pause_seconds?: number | null;
       model_spec?: string;
+    }
+  | {
+      event_type: "ModelSwitch";
+      ts: string;
+      from_model: string;
+      to_model: string;
+      reason: "fallback" | "return_to_main" | "context_window";
+      detail?: string;
+      error_kind?: string;
     }
   | {
       event_type: "RunError";

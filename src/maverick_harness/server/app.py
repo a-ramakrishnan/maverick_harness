@@ -36,6 +36,13 @@ from maverick_harness.agent.factory import (
 )
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
+from maverick_harness.agent.routing import (
+    CapabilityRequirement,
+    load_models_config,
+    resolve_all_roles,
+    resolve_role_model,
+)
+from maverick_harness.agent.summarizer import make_llm_summarizer
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.context.compaction import (
@@ -853,6 +860,7 @@ def create_app(
         cache_ttl: str | None = None,
         system_prompt_override: str | None = None,
         catalog: dict[str, Any] | None = None,
+        model_override_explicit: bool | None = None,
         **kwargs: Any,
     ) -> CodingAgent:
         extra: dict[str, Any] = {}
@@ -866,6 +874,10 @@ def create_app(
             extra["system_prompt_override"] = system_prompt_override
         if catalog is not None and _builder_accepts_kwarg("catalog"):
             extra["catalog"] = catalog
+        if model_override_explicit is not None and _builder_accepts_kwarg(
+            "model_override_explicit"
+        ):
+            extra["model_override_explicit"] = model_override_explicit
         return builder(agent_name, **extra, **kwargs)
 
     def _make_session_tracer(
@@ -1165,6 +1177,7 @@ def create_app(
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=resumed_prompt,
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
@@ -1172,7 +1185,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         agent.trace_summaries = stored.trace_summaries
-        agent.summarizer = default_summarizer
+        agent.summarizer = _resolve_session_summarizer(session_root, agent.model_spec)
         if trace_sessions:
             agent.output_store.rebind_session_dir(
                 session_outputs_dir(
@@ -1288,6 +1301,61 @@ def create_app(
                 status_code=404, detail=f"Session '{session_id}' not found."
             )
 
+    def _resolve_session_summarizer(
+        session_root: Path, main_model: str
+    ) -> HistorySummarizer | None:
+        if default_summarizer is not None:
+            return default_summarizer
+        cfg = load_models_config(session_root)
+        if not cfg.candidates_for_role("summarizer"):
+            return None
+        pool = build_model_pool(
+            health=GLOBAL_PROVIDER_HEALTH,
+            probe_timeout=0.35,
+        )
+        res = resolve_role_model(
+            "summarizer",
+            pool=pool,
+            main_model=main_model,
+            config=cfg,
+            req=CapabilityRequirement(requires_tools=False),
+        )
+        return make_llm_summarizer(res.model_spec) if res.model_spec else None
+
+    def _roles_snapshot(pool: Any) -> dict[str, Any]:
+        cfg = load_models_config(server_workspace_root)
+        loaded_workers = load_worker_catalog(server_workspace_root)
+        worker_models_by_role: dict[str, tuple[str, ...]] = {}
+        for role_name in ("explore", "plan", "reviewer"):
+            spec = loaded_workers.workers.get(role_name)
+            if spec is not None and (spec.model_candidates or spec.model_override):
+                worker_models_by_role[role_name] = (
+                    spec.model_candidates
+                    if spec.model_candidates
+                    else ((spec.model_override,) if spec.model_override else ())
+                )
+        build_spec = loaded_workers.workers.get("build")
+        if build_spec is not None and (
+            build_spec.model_candidates or build_spec.model_override
+        ):
+            worker_models_by_role["main"] = (
+                build_spec.model_candidates
+                if build_spec.model_candidates
+                else ((build_spec.model_override,) if build_spec.model_override else ())
+            )
+        roles = resolve_all_roles(
+            pool=pool,
+            main_model=default_model or (pool.all_models[0] if pool.all_models else ""),
+            config=cfg,
+            worker_models_by_role=worker_models_by_role,
+            probe_ollama=False,
+        )
+        return {
+            "roles": [r.to_dict() for r in roles],
+            "fallback": list(cfg.fallback),
+            "routing_warnings": list(cfg.warnings),
+        }
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         loaded_workers = load_worker_catalog(server_workspace_root)
@@ -1302,6 +1370,7 @@ def create_app(
                 k: list(v) for k, v in pool.models_by_provider.items()
             },
             "unavailable_providers": dict(pool.unavailable_providers),
+            **_roles_snapshot(pool),
             "allow_api_auto_approve": allow_api_auto_approve,
         }
 
@@ -1337,6 +1406,7 @@ def create_app(
                 k: list(v) for k, v in pool.models_by_provider.items()
             },
             "unavailable_providers": dict(pool.unavailable_providers),
+            **_roles_snapshot(pool),
         }
 
     def _provider_settings_snapshot() -> dict[str, Any]:
@@ -1383,6 +1453,7 @@ def create_app(
             },
             "models": pool.all_models,
             "unavailable_providers": dict(pool.unavailable_providers),
+            **_roles_snapshot(pool),
         }
 
     @app.get("/api/settings/providers")
@@ -1486,7 +1557,24 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail=f"Unknown agent '{req.agent_name}'."
             )
-        resolved_model = (req.model_spec or default_model or "").strip()
+        resolved_model = (req.model_spec or "").strip()
+        if not resolved_model:
+            session_cfg = load_models_config(session_root)
+            if session_cfg.source_for_key(
+                "main"
+            ) == "repo" and session_cfg.candidates_for_role("main"):
+                live_pool = build_model_pool(health=GLOBAL_PROVIDER_HEALTH)
+                if not live_pool.is_empty:
+                    main_res = resolve_role_model(
+                        "main",
+                        pool=live_pool,
+                        main_model=default_model or "",
+                        config=session_cfg,
+                        req=CapabilityRequirement(requires_tools=True),
+                    )
+                    resolved_model = main_res.model_spec
+        if not resolved_model:
+            resolved_model = (default_model or "").strip()
         if not resolved_model:
             live_pool = build_model_pool()
             if live_pool.all_models:
@@ -1563,6 +1651,7 @@ def create_app(
                 autonomous=False,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
+                model_override_explicit=bool(req.model_spec and req.model_spec.strip()),
             )
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
@@ -1594,7 +1683,7 @@ def create_app(
             else default_trace_summaries
         )
         agent.trace_summaries = effective_trace_summaries
-        agent.summarizer = default_summarizer
+        agent.summarizer = _resolve_session_summarizer(session_root, agent.model_spec)
         if trace_sessions:
             agent.output_store.rebind_session_dir(
                 session_outputs_dir("web", session_id, base_dir=resolved_outputs_dir),
@@ -1794,6 +1883,7 @@ def create_app(
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=resumed_prompt,
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as first_err:
             if target_model != default_model:
@@ -1835,7 +1925,7 @@ def create_app(
             else default_compaction_target
         )
         agent.trace_summaries = stored.trace_summaries or default_trace_summaries
-        agent.summarizer = default_summarizer
+        agent.summarizer = _resolve_session_summarizer(session_root, agent.model_spec)
         if trace_sessions:
             dst_out = session_outputs_dir(
                 "web", new_session_id, base_dir=resolved_outputs_dir
@@ -2082,7 +2172,9 @@ def create_app(
             new_agent.max_context_tokens = sess.max_context_tokens
             new_agent.compaction_target_tokens = sess.compaction_target_tokens
             new_agent.trace_summaries = bool(sess.trace_summaries)
-            new_agent.summarizer = default_summarizer
+            new_agent.summarizer = _resolve_session_summarizer(
+                sess.workspace_root, new_agent.model_spec
+            )
             if old_agent.output_store.is_disk_backed:
                 new_agent.output_store.rebind_session_dir(
                     old_agent.output_store.session_dir,
@@ -2610,6 +2702,7 @@ def create_app(
                 workspace_root=sess.workspace_root,
                 autonomous=False,
                 mcp_session=sess.mcp_session,
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as e:
             new_sandbox.close()

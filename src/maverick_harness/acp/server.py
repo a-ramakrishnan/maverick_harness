@@ -30,6 +30,10 @@ from pydantic_ai.messages import (
 from maverick_harness.agent.factory import DEFAULT_MODEL, build_model_pool
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
+from maverick_harness.agent.routing import (
+    load_models_config,
+    resolve_all_roles,
+)
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.commands import TUI_COMMANDS
@@ -63,6 +67,7 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     CacheBreak,
     ContextCompacted,
+    ModelSwitch,
     ProviderUnavailable,
     RepeatedCall,
     RulePinned,
@@ -416,8 +421,10 @@ class MelAcpAgent:
         max_turn_tokens: int | None = None,
         max_session_tokens: int | None = None,
         cache_ttl: str | None = None,
+        model_override_explicit: bool = False,
     ) -> None:
         self._default_model = default_model
+        self._model_override_explicit = model_override_explicit
         self._agent_name = agent_name
         self._sandbox_type: Literal["local", "docker"] = sandbox_type
         self._docker_image = docker_image
@@ -779,6 +786,7 @@ class MelAcpAgent:
         cache_ttl: str | None = None,
         system_prompt_override: str | None = None,
         catalog: dict[str, Any] | None = None,
+        model_override_explicit: bool | None = None,
         **kwargs: Any,
     ) -> CodingAgent:
         extra: dict[str, Any] = {}
@@ -792,6 +800,10 @@ class MelAcpAgent:
             extra["system_prompt_override"] = system_prompt_override
         if catalog is not None and self._builder_accepts_kwarg("catalog"):
             extra["catalog"] = catalog
+        if model_override_explicit is not None and self._builder_accepts_kwarg(
+            "model_override_explicit"
+        ):
+            extra["model_override_explicit"] = model_override_explicit
         return self._agent_builder(agent_name, **extra, **kwargs)
 
     async def _open_session(
@@ -804,6 +816,7 @@ class MelAcpAgent:
         mcp_servers: list[Any] | None = None,
         existing_trace_path: str = "",
         system_prompt_override: str | None = None,
+        model_override_explicit: bool | None = None,
     ) -> _AcpSession:
         session_ref: list[_AcpSession] = []
         sandbox = self._make_sandbox(workspace_root)
@@ -865,6 +878,11 @@ class MelAcpAgent:
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=system_prompt_override,
+                model_override_explicit=(
+                    self._model_override_explicit
+                    if model_override_explicit is None
+                    else model_override_explicit
+                ),
             )
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
@@ -964,6 +982,7 @@ class MelAcpAgent:
             workspace_root,
             self._default_model,
             mcp_servers=mcp_servers,
+            model_override_explicit=self._model_override_explicit,
         )
         self._schedule_post_open_updates(sess)
         return s.NewSessionResponse(
@@ -1085,6 +1104,7 @@ class MelAcpAgent:
                 mcp_servers=mcp_servers,
                 existing_trace_path=resume_trace_path,
                 system_prompt_override=resumed_prompt,
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError, acp.RequestError):
             if target_model != self._default_model:
@@ -1096,6 +1116,7 @@ class MelAcpAgent:
                     mcp_servers=mcp_servers,
                     existing_trace_path=resume_trace_path,
                     system_prompt_override=resumed_prompt,
+                    model_override_explicit=True,
                 )
             else:
                 raise
@@ -1675,6 +1696,15 @@ class MelAcpAgent:
                             description=event.reason,
                         ),
                     )
+                elif isinstance(event, ModelSwitch):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning",
+                            title=f"Model switched: {event.from_model} \u2192 {event.to_model}",
+                            description=event.detail or event.reason,
+                        ),
+                    )
                 elif isinstance(event, CacheBreak):
                     await self._send_update(
                         sess.session_id,
@@ -1905,6 +1935,18 @@ class MelAcpAgent:
             reply += f"\nModel pool: {avail_txt}" + (
                 f" | unavailable: {unavail_txt}" if unavail_txt else ""
             )
+            status_cfg = load_models_config(sess.workspace_root)
+            status_roles = resolve_all_roles(
+                pool=status_pool,
+                main_model=sess.runner.agent.model_spec,
+                config=status_cfg,
+                cli_main_override=sess.runner.agent.model_spec,
+                probe_ollama=False,
+            )
+            role_txt = ", ".join(f"{r.role}={r.model_spec}" for r in status_roles)
+            if status_cfg.fallback:
+                role_txt += f" | fallback={', '.join(status_cfg.fallback)}"
+            reply += f"\nRoles: {role_txt}"
         elif cmd == "/budget":
             _, reply = apply_budget_slash_command(sess.runner.budget_tracker, arg)
         elif cmd == "/verify":
@@ -2145,6 +2187,7 @@ class MelAcpAgent:
                         autonomous=False,
                         context_window=old_agent.context_window,
                         mcp_session=sess.mcp_session,
+                        model_override_explicit=True,
                     )
                 except (ValueError, RuntimeError) as e:
                     new_sandbox.close()
@@ -2257,6 +2300,7 @@ async def run_acp_stdio(
     max_turn_tokens: int | None = None,
     max_session_tokens: int | None = None,
     cache_ttl: str | None = None,
+    model_override_explicit: bool = False,
 ) -> None:
     """Run MelAcpAgent over stdio with strict stdout isolation (all logs -> stderr)."""
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
@@ -2283,6 +2327,7 @@ async def run_acp_stdio(
         max_turn_tokens=max_turn_tokens,
         max_session_tokens=max_session_tokens,
         cache_ttl=cache_ttl,
+        model_override_explicit=model_override_explicit,
     )
     try:
         await acp.run_agent(

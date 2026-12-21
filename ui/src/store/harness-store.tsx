@@ -27,6 +27,8 @@ export interface HarnessState {
   defaultModel: string;
   models: string[];
   unavailableProviders?: Record<string, string>;
+  roles?: api.RoleResolutionInfo[];
+  fallbackModels?: string[];
   allowApiAutoApprove: boolean;
   connectionError: string | null;
 }
@@ -49,6 +51,8 @@ function initialState(): HarnessState {
     defaultModel: mockModels[0] ?? "",
     models: mockModels,
     unavailableProviders: {},
+    roles: [],
+    fallbackModels: [],
     allowApiAutoApprove: api.USE_MOCK_DATA,
     connectionError: null,
   };
@@ -134,6 +138,8 @@ export class HarnessStore {
             ? [health.default_model]
             : s.models,
         unavailableProviders: health.unavailable_providers ?? {},
+        roles: health.roles ?? s.roles ?? [],
+        fallbackModels: health.fallback ?? s.fallbackModels ?? [],
         allowApiAutoApprove: health.allow_api_auto_approve,
         permissionMode:
           !health.allow_api_auto_approve && s.permissionMode === "full_access"
@@ -160,6 +166,9 @@ export class HarnessStore {
           if (ev.event_type === "QueueUpdated") {
             this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
             continue;
+          }
+          if (ev.event_type === "ModelSwitch") {
+            this.updateInfo(id, (i) => ({ ...i, model_spec: ev.to_model }));
           }
           if (ev.event_type === "ProviderUnavailable") {
             this.set((s) => ({

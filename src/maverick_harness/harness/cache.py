@@ -20,6 +20,7 @@ CacheTtl = Literal["5m", "1h", "off"]
 CacheBreakReason = Literal[
     "compaction",
     "model_switch",
+    "model_fallback",
     "agent_switch",
     "prompt_changed",
     "tools_changed",
@@ -272,10 +273,15 @@ class CacheBreakTracker:
         self.last_request_ts: float | None = None
         self.ever_saw_cache: bool = False
         self._compacted_since_last: bool = False
+        self._fallback_switch_since_last: bool = False
 
     def mark_compacted(self) -> None:
         """Record that history compaction happened before the next model request."""
         self._compacted_since_last = True
+
+    def mark_model_fallback(self) -> None:
+        """Record that Mel switched to a fallback model before the next request (M9)."""
+        self._fallback_switch_since_last = True
 
     def reset(self) -> None:
         """Reset all tracked cache state (e.g. on ``/clear``)."""
@@ -291,6 +297,7 @@ class CacheBreakTracker:
         self.last_request_ts = None
         self.ever_saw_cache = False
         self._compacted_since_last = False
+        self._fallback_switch_since_last = False
 
     def seed_from_resumed_session(
         self,
@@ -340,6 +347,8 @@ class CacheBreakTracker:
 
         compacted = self._compacted_since_last
         self._compacted_since_last = False
+        fallback_switch = self._fallback_switch_since_last
+        self._fallback_switch_since_last = False
 
         detection: CacheBreakDetection | None = None
         has_prior = self.request_count > 0
@@ -372,7 +381,12 @@ class CacheBreakTracker:
             dropped = compacted or (
                 prior_had_cache_material
                 and (
-                    (cr_t == 0 and in_t >= 1024)
+                    (
+                        fallback_switch
+                        and bool(self.last_model_spec)
+                        and model_spec != self.last_model_spec
+                    )
+                    or (cr_t == 0 and in_t >= 1024)
                     or (
                         self.last_cache_read_tokens > 0
                         and cr_t < int(self.last_cache_read_tokens * 0.5)
@@ -395,8 +409,16 @@ class CacheBreakTracker:
                         else "Conversation compacted; prefix rebuilt"
                     )
                 elif self.last_model_spec and model_spec != self.last_model_spec:
-                    reason = "model_switch"
-                    detail = f"Model switched ({self.last_model_spec} -> {model_spec})"
+                    if fallback_switch:
+                        reason = "model_fallback"
+                        detail = (
+                            f"Model fallback ({self.last_model_spec} -> {model_spec})"
+                        )
+                    else:
+                        reason = "model_switch"
+                        detail = (
+                            f"Model switched ({self.last_model_spec} -> {model_spec})"
+                        )
                 elif self.last_agent_name and agent_name != self.last_agent_name:
                     reason = "agent_switch"
                     detail = f"Agent switched ({self.last_agent_name} -> {agent_name})"

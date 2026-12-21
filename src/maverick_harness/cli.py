@@ -45,6 +45,12 @@ from maverick_harness.agent.factory import (
     save_env_key,
 )
 from maverick_harness.agent.pricing import load_price_table
+from maverick_harness.agent.routing import (
+    CapabilityRequirement,
+    load_models_config,
+    resolve_all_roles,
+    resolve_role_model,
+)
 from maverick_harness.agent.summarizer import make_llm_summarizer
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.agents.workers import load_worker_catalog, unknown_worker_tools
@@ -106,6 +112,7 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     CacheBreak,
     ContextCompacted,
+    ModelSwitch,
     ProviderUnavailable,
     RunError,
     ToolCallStarted,
@@ -258,6 +265,12 @@ async def _run_headless(
             elif isinstance(event, ProviderUnavailable):
                 click.echo(
                     f"[provider] {event.provider} {event.action}: {event.reason}",
+                    err=True,
+                )
+            elif isinstance(event, ModelSwitch):
+                reason_txt = event.detail or event.reason
+                click.echo(
+                    f"[model] {event.from_model} \u2192 {event.to_model}: {reason_txt}",
                     err=True,
                 )
             elif isinstance(event, ContextCompacted):
@@ -775,8 +788,9 @@ def _resolve_startup_model(
     interactive: bool,
     console: Console,
     allow_empty: bool = False,
+    workspace_root: Path | None = None,
 ) -> str:
-    """Resolve the startup model: explicit flag -> available pool -> interactive onboarding."""
+    """Resolve the startup model: explicit flag -> [models].main -> available pool -> interactive."""
     load_harness_env()
     if explicit_model:
         return explicit_model
@@ -789,18 +803,40 @@ def _resolve_startup_model(
         load_env=False,
     )
 
+    cfg = load_models_config(workspace_root or Path.cwd())
+    for warn in cfg.warnings:
+        click.echo(f"[warning] {warn}", err=True)
+
+    pool_default = ""
     if "openai" in pool.models_by_provider:
-        return DEFAULT_MODEL
-    if "anthropic" in pool.models_by_provider:
-        return DEFAULT_ANTHROPIC_MODEL
-    if "openrouter" in pool.models_by_provider:
-        return DEFAULT_OPENROUTER_MODEL
+        pool_default = DEFAULT_MODEL
+    elif "anthropic" in pool.models_by_provider:
+        pool_default = DEFAULT_ANTHROPIC_MODEL
+    elif "openrouter" in pool.models_by_provider:
+        pool_default = DEFAULT_OPENROUTER_MODEL
 
     local_default: str | None = (
         f"ollama:{ollama_models[0]}"
         if ollama_models
         else (f"lmstudio:{lmstudio_models[0]}" if lmstudio_models else None)
     )
+    fallback_main = pool_default or local_default or ""
+
+    if cfg.candidates_for_role("main") and not pool.is_empty:
+        main_res = resolve_role_model(
+            "main",
+            pool=pool,
+            main_model=fallback_main,
+            config=cfg,
+            req=CapabilityRequirement(requires_tools=True),
+        )
+        for skip in main_res.skipped:
+            click.echo(f"[warning] Role 'main' {skip.format()}", err=True)
+        if main_res.model_spec:
+            return main_res.model_spec
+
+    if pool_default:
+        return pool_default
 
     if interactive:
         if local_default:
@@ -1153,6 +1189,66 @@ def _print_models_registry(
         console.print(
             f"[dim]Unavailable providers: {rich_escape('; '.join(parts))}[/dim]"
         )
+
+    cwd_root = Path.cwd()
+    cfg = load_models_config(cwd_root)
+    loaded_workers = load_worker_catalog(cwd_root)
+    worker_models_by_role: dict[str, tuple[str, ...]] = {}
+    for role_name in ("explore", "plan", "reviewer"):
+        spec = loaded_workers.workers.get(role_name)
+        if spec is not None and (spec.model_candidates or spec.model_override):
+            worker_models_by_role[role_name] = (
+                spec.model_candidates
+                if spec.model_candidates
+                else ((spec.model_override,) if spec.model_override else ())
+            )
+    build_spec = loaded_workers.workers.get("build")
+    if build_spec is not None and (
+        build_spec.model_candidates or build_spec.model_override
+    ):
+        worker_models_by_role["main"] = (
+            build_spec.model_candidates
+            if build_spec.model_candidates
+            else ((build_spec.model_override,) if build_spec.model_override else ())
+        )
+    pool_default = (
+        DEFAULT_MODEL
+        if "openai" in pool.models_by_provider
+        else (
+            DEFAULT_ANTHROPIC_MODEL
+            if "anthropic" in pool.models_by_provider
+            else (
+                DEFAULT_OPENROUTER_MODEL
+                if "openrouter" in pool.models_by_provider
+                else (pool.all_models[0] if pool.all_models else "")
+            )
+        )
+    )
+    role_resolutions = resolve_all_roles(
+        pool=pool,
+        main_model=pool_default,
+        config=cfg,
+        worker_models_by_role=worker_models_by_role,
+        probe_ollama=False,
+    )
+    role_tbl = Table(title="Roles", padding=(0, 1))
+    role_tbl.add_column("Role", style="bold", no_wrap=True)
+    role_tbl.add_column("Model", overflow="fold")
+    role_tbl.add_column("Source", no_wrap=True)
+    role_tbl.add_column("Skipped", overflow="fold")
+    for r in role_resolutions:
+        skip_txt = "; ".join(s.format() for s in r.skipped) if r.skipped else "–"
+        role_tbl.add_row(
+            r.role,
+            rich_escape(r.model_spec or "(none)"),
+            r.source,
+            rich_escape(skip_txt),
+        )
+    console.print(role_tbl)
+    if cfg.fallback:
+        console.print(f"[dim]Fallback: {rich_escape(', '.join(cfg.fallback))}[/dim]")
+    for warn in cfg.warnings:
+        console.print(f"[yellow]Config warning:[/yellow] {rich_escape(warn)}")
 
 
 def _run_doctor(
@@ -2689,15 +2785,27 @@ def main(
                     catalog=loaded_workers.workers,
                     context_window=context_window,
                     compaction_target_tokens=compaction_target,
-                    summarizer=summarizer,
+                    summarizer=(
+                        summarizer
+                        if summarizer is not None
+                        else _resolve_configured_summarizer(
+                            summarizer_model,
+                            workspace_root=cwd,
+                            main_model=resolved_model,
+                        )
+                    ),
                     trace_summaries=trace_summaries,
                     mcp_session=mcp_session,
                     cache_ttl=effective_cache_ttl,
                     system_prompt_override=resumed_prompt,
-                    model_override_explicit=(model is not None),
+                    model_override_explicit=(
+                        model is not None or resumed_session is not None
+                    ),
                 )
                 for w_warn in agent.worker_warnings:
                     click.echo(f"[warning] {w_warn}", err=True)
+                for r_warn in agent.routing_warnings:
+                    click.echo(f"[warning] {r_warn}", err=True)
                 if effective_trace is not None:
                     base_out = default_outputs_dir()
                     try:
@@ -2874,15 +2982,27 @@ def main(
                 catalog=loaded_workers.workers,
                 context_window=context_window,
                 compaction_target_tokens=compaction_target,
-                summarizer=summarizer,
+                summarizer=(
+                    summarizer
+                    if summarizer is not None
+                    else _resolve_configured_summarizer(
+                        summarizer_model,
+                        workspace_root=cwd,
+                        main_model=resolved_model,
+                    )
+                ),
                 trace_summaries=trace_summaries,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=resumed_prompt,
-                model_override_explicit=(model is not None),
+                model_override_explicit=(
+                    model is not None or resumed_session is not None
+                ),
             )
             for w_warn in agent.worker_warnings:
                 console.print(f"[yellow]Warning:[/yellow] {rich_escape(w_warn)}")
+            for r_warn in agent.routing_warnings:
+                console.print(f"[yellow]Warning:[/yellow] {rich_escape(r_warn)}")
             if resumed_session is not None:
                 restore_history_onto_agent(agent, resumed_session)
             resolved_budget = load_budget_config(
@@ -2965,6 +3085,31 @@ def doctor_cmd(mcp_config: Path | None, no_mcp: bool, show_models: bool) -> None
     )
 
 
+def _resolve_configured_summarizer(
+    cli_summarizer_model: str | None,
+    *,
+    workspace_root: Path,
+    main_model: str,
+) -> HistorySummarizer | None:
+    """Resolve summarizer from ``--summarizer-model`` or ``[models].summarizer``."""
+    if cli_summarizer_model:
+        return make_llm_summarizer(cli_summarizer_model)
+    cfg = load_models_config(workspace_root)
+    if not cfg.candidates_for_role("summarizer"):
+        return None
+    pool = build_model_pool(probe_timeout=0.35)
+    res = resolve_role_model(
+        "summarizer",
+        pool=pool,
+        main_model=main_model,
+        config=cfg,
+        req=CapabilityRequirement(requires_tools=False),
+    )
+    for skip in res.skipped:
+        click.echo(f"[warning] Role 'summarizer' {skip.format()}", err=True)
+    return make_llm_summarizer(res.model_spec) if res.model_spec else None
+
+
 @main.command("models")
 @click.option(
     "--json",
@@ -2983,9 +3128,33 @@ def models_cmd(as_json: bool) -> None:
     )
     caps = build_pool_capabilities(pool, probe_ollama=True)
     if as_json:
+        cwd_root = Path.cwd()
+        cfg = load_models_config(cwd_root)
+        pool_default = (
+            DEFAULT_MODEL
+            if "openai" in pool.models_by_provider
+            else (
+                DEFAULT_ANTHROPIC_MODEL
+                if "anthropic" in pool.models_by_provider
+                else (
+                    DEFAULT_OPENROUTER_MODEL
+                    if "openrouter" in pool.models_by_provider
+                    else (pool.all_models[0] if pool.all_models else "")
+                )
+            )
+        )
+        roles = resolve_all_roles(
+            pool=pool,
+            main_model=pool_default,
+            config=cfg,
+            probe_ollama=False,
+        )
         payload = {
             **pool.to_dict(),
             "capabilities": [c.to_dict() for c in caps],
+            "roles": [r.to_dict() for r in roles],
+            "fallback": list(cfg.fallback),
+            "config_warnings": list(cfg.warnings),
         }
         click.echo(json.dumps(payload, indent=2))
         return
@@ -3290,6 +3459,7 @@ def acp_cmd(
             max_turn_tokens=max_turn_tokens,
             max_session_tokens=max_session_tokens,
             cache_ttl=cache_ttl,
+            model_override_explicit=(model is not None),
         )
     )
 

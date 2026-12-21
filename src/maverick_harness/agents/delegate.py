@@ -6,9 +6,19 @@ from typing import Any
 
 from pydantic_ai.toolsets import AbstractToolset
 
-from maverick_harness.agent.factory import DEFAULT_MODEL
+from maverick_harness.agent.factory import (
+    DEFAULT_MODEL,
+    ProviderHealthTracker,
+    build_model_pool,
+)
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.prompts import build_system_prompt
+from maverick_harness.agent.routing import (
+    MODEL_ROLES,
+    CapabilityRequirement,
+    load_models_config,
+    resolve_role_model,
+)
 from maverick_harness.agents.catalog import (
     AgentSpec,
     format_subagent_catalog,
@@ -23,6 +33,8 @@ from maverick_harness.harness.events import (
     AssistantReply,
     BudgetWarning,
     ContextCompacted,
+    ModelRequestStats,
+    ModelSwitch,
     PermissionDecision,
     RepeatedCall,
     RunError,
@@ -85,14 +97,21 @@ def make_delegate_tool(
     parent_budget_tracker: (
         BudgetTracker | Callable[[], BudgetTracker | None] | None
     ) = None,
+    parent_provider_health: (
+        ProviderHealthTracker | Callable[[], ProviderHealthTracker | None] | None
+    ) = None,
     cache_ttl: CacheTtl | str | Callable[[], CacheTtl] | None = None,
     on_usage: Callable[[int, int, int, int], None] | None = None,
     on_compaction: Callable[[ContextCompacted], None] | None = None,
     on_decision: Callable[[PermissionDecision], None] | None = None,
     on_repeated_call: Callable[[RepeatedCall], None] | None = None,
     on_budget_warning: Callable[[BudgetWarning], None] | None = None,
+    on_model_request_stats: Callable[[ModelRequestStats], None] | None = None,
+    on_model_switch: Callable[[ModelSwitch], None] | None = None,
+    on_routing_warning: Callable[[str], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
     """Create an async `delegate_task(agent_name, task)` tool bound to a catalog & runtime config."""
+    seen_routing_warnings: set[str] = set()
 
     def _resolve_opt_int(val: int | Callable[[], int | None] | None) -> int | None:
         return val() if callable(val) else val
@@ -217,8 +236,47 @@ def make_delegate_tool(
             else OutputStore()
         )
         resolved_cache_ttl = cache_ttl() if callable(cache_ttl) else cache_ttl
+        resolved_parent_health = (
+            parent_provider_health()
+            if callable(parent_provider_health)
+            else parent_provider_health
+        )
+        worker_models: tuple[str, ...] = (
+            spec.model_candidates
+            if spec.model_candidates
+            else ((spec.model_override,) if spec.model_override else ())
+        )
+        models_cfg = load_models_config(effective_root)
+        for cfg_warn in models_cfg.warnings:
+            if cfg_warn not in seen_routing_warnings:
+                seen_routing_warnings.add(cfg_warn)
+                logger.warning(cfg_warn)
+                if on_routing_warning is not None:
+                    on_routing_warning(cfg_warn)
+        sub_model_spec = resolved_default
+        if worker_models or models_cfg.candidates_for_role(spec.name):
+            sub_pool = build_model_pool(
+                health=resolved_parent_health,
+                probe_timeout=0.35,
+            )
+            role_res = resolve_role_model(
+                spec.name,
+                pool=sub_pool,
+                main_model=resolved_default,
+                config=models_cfg,
+                worker_models=worker_models,
+                req=CapabilityRequirement(requires_tools=True),
+            )
+            sub_model_spec = role_res.model_spec or resolved_default
+            for skip in role_res.skipped:
+                warn_msg = f"Role '{spec.name}' {skip.format()}"
+                if warn_msg not in seen_routing_warnings:
+                    seen_routing_warnings.add(warn_msg)
+                    logger.warning(warn_msg)
+                    if on_routing_warning is not None:
+                        on_routing_warning(warn_msg)
         subagent = CodingAgent(
-            model_spec=spec.model_override or resolved_default,
+            model_spec=sub_model_spec,
             read_only=spec.read_only,
             max_steps=spec.max_steps,
             policy=sub_policy,
@@ -250,6 +308,7 @@ def make_delegate_tool(
             subagent,
             is_subagent=True,
             budget_tracker=resolved_parent_budget,
+            provider_health=resolved_parent_health,
         )
         in_tok = out_tok = cache_tok = reqs = 0
         reply_text: str | None = None
@@ -269,6 +328,12 @@ def make_delegate_tool(
                 elif isinstance(event, BudgetWarning):
                     if on_budget_warning is not None:
                         on_budget_warning(event)
+                elif isinstance(event, ModelRequestStats):
+                    if on_model_request_stats is not None:
+                        on_model_request_stats(event)
+                elif isinstance(event, ModelSwitch):
+                    if on_model_switch is not None:
+                        on_model_switch(event)
                 elif isinstance(event, ToolCallFinished):
                     in_tok = max(in_tok, event.input_tokens)
                     out_tok = max(out_tok, event.output_tokens)
@@ -360,13 +425,46 @@ def build_agent_from_spec(
     effective_max_steps = (
         max_steps_override if max_steps_override is not None else spec.max_steps
     )
-    effective_model = (
-        model_spec if model_override_explicit else (spec.model_override or model_spec)
-    )
+    worker_warnings: list[str] = []
+    routing_warnings: list[str] = []
+    if model_override_explicit:
+        effective_model = model_spec
+    else:
+        worker_models = (
+            spec.model_candidates
+            if spec.model_candidates
+            else ((spec.model_override,) if spec.model_override else ())
+        )
+        role_key = "main" if spec.name == "build" else spec.name
+        models_cfg = load_models_config(effective_root)
+        for cfg_warn in models_cfg.warnings:
+            if cfg_warn not in routing_warnings:
+                logger.warning(cfg_warn)
+                routing_warnings.append(cfg_warn)
+        has_role_cfg = role_key in MODEL_ROLES and bool(
+            models_cfg.candidates_for_role(role_key)
+        )
+        if worker_models or has_role_cfg:
+            pool = build_model_pool(probe_timeout=0.35)
+            role_res = resolve_role_model(
+                role_key,
+                pool=pool,
+                main_model=model_spec,
+                config=models_cfg,
+                worker_models=worker_models,
+                req=CapabilityRequirement(requires_tools=True),
+            )
+            effective_model = role_res.model_spec or model_spec
+            for skip in role_res.skipped:
+                warn_msg = f"Role '{role_key}' {skip.format()}"
+                if warn_msg not in routing_warnings:
+                    logger.warning(warn_msg)
+                    routing_warnings.append(warn_msg)
+        else:
+            effective_model = model_spec
     effective_policy = policy or build_policy(
         auto_approve=False, workspace_root=effective_root
     )
-    worker_warnings: list[str] = []
     effective_mode, mode_warn = tighten_permission_mode(
         effective_policy.mode, spec.permission_mode, worker_name=spec.name
     )
@@ -388,6 +486,8 @@ def build_agent_from_spec(
     sub_decisions: list[PermissionDecision] = []
     sub_repeated_calls: list[RepeatedCall] = []
     sub_budget_warnings: list[BudgetWarning] = []
+    sub_model_request_stats: list[ModelRequestStats] = []
+    sub_model_switches: list[ModelSwitch] = []
     parent_ref: list[CodingAgent] = []
 
     def _record_sub_usage(in_tok: int, out_tok: int, cache_tok: int, reqs: int) -> None:
@@ -407,6 +507,16 @@ def build_agent_from_spec(
 
     def _record_sub_budget_warning(ev: BudgetWarning) -> None:
         sub_budget_warnings.append(ev)
+
+    def _record_sub_model_request_stats(ev: ModelRequestStats) -> None:
+        sub_model_request_stats.append(ev)
+
+    def _record_sub_model_switch(ev: ModelSwitch) -> None:
+        sub_model_switches.append(ev)
+
+    def _record_routing_warning(msg: str) -> None:
+        if msg not in routing_warnings:
+            routing_warnings.append(msg)
 
     def _current_parent_model() -> str:
         return parent_ref[0].model_spec if parent_ref else effective_model
@@ -474,12 +584,18 @@ def build_agent_from_spec(
                 parent_budget_tracker=(
                     lambda: parent_ref[0].budget_tracker if parent_ref else None
                 ),
+                parent_provider_health=(
+                    lambda: parent_ref[0].provider_health if parent_ref else None
+                ),
                 cache_ttl=lambda: parent_ref[0].cache_ttl if parent_ref else "5m",
                 on_usage=_record_sub_usage,
                 on_compaction=_record_sub_compaction,
                 on_decision=_record_sub_decision,
                 on_repeated_call=_record_sub_repeated_call,
                 on_budget_warning=_record_sub_budget_warning,
+                on_model_request_stats=_record_sub_model_request_stats,
+                on_model_switch=_record_sub_model_switch,
+                on_routing_warning=_record_routing_warning,
             )
         )
 
@@ -511,9 +627,12 @@ def build_agent_from_spec(
     )
     parent_ref.append(agent)
     agent.worker_warnings = worker_warnings
+    agent.routing_warnings = routing_warnings
     agent.subagent_usage = sub_usage
     agent.subagent_compactions = sub_compactions
     agent.subagent_decisions = sub_decisions
     agent.subagent_repeated_calls = sub_repeated_calls
     agent.subagent_budget_warnings = sub_budget_warnings
+    agent.subagent_model_request_stats = sub_model_request_stats
+    agent.subagent_model_switches = sub_model_switches
     return agent

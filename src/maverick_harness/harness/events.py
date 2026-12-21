@@ -231,6 +231,19 @@ class CacheBreak(BaseModel):
     detail: str = ""
 
 
+ModelSwitchReason = Literal["fallback", "return_to_main", "context_window"]
+
+
+class ModelSwitch(BaseModel):
+    """Emitted when Mel automatically switches models (M9 fallback, return, or context window)."""
+
+    from_model: str
+    to_model: str
+    reason: ModelSwitchReason
+    detail: str = ""
+    error_kind: str = ""
+
+
 class ProviderUnavailable(BaseModel):
     """Emitted when a provider is dropped (401/403) or paused (429/5xx) during a session (M9)."""
 
@@ -274,6 +287,7 @@ HarnessEvent = (
     | AssistantTextDelta
     | AssistantReply
     | ContextCompacted
+    | ModelSwitch
     | ProviderUnavailable
     | RunError
 )
