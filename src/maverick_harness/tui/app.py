@@ -18,6 +18,10 @@ from maverick_harness.agent.factory import (
     estimate_cost_usd,
 )
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
+from maverick_harness.agent.routing import (
+    load_models_config,
+    resolve_all_roles,
+)
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.commands import TUI_COMMANDS
@@ -45,6 +49,7 @@ from maverick_harness.harness.events import (
     CacheBreak,
     ContextCompacted,
     ModelRequestStats,
+    ModelSwitch,
     PermissionDecision,
     ProviderUnavailable,
     RepeatedCall,
@@ -581,6 +586,20 @@ async def run_tui(
                 if pool_unavail_parts:
                     pool_summary += f" · unavailable: {'; '.join(pool_unavail_parts)}"
                 pool_line = f"\n[dim]Model pool:[/dim] {rich_escape(pool_summary)}"
+                status_cfg = load_models_config(runner.agent.workspace_root)
+                status_roles = resolve_all_roles(
+                    pool=status_pool,
+                    main_model=runner.agent.model_spec,
+                    config=status_cfg,
+                    cli_main_override=runner.agent.model_spec,
+                    probe_ollama=False,
+                )
+                role_map_txt = ", ".join(
+                    f"{r.role}={r.model_spec}" for r in status_roles
+                )
+                if status_cfg.fallback:
+                    role_map_txt += f" · fallback={', '.join(status_cfg.fallback)}"
+                roles_line = f"\n[dim]Roles:[/dim] {rich_escape(role_map_txt)}"
                 console.print(
                     Panel.fit(
                         f"[dim]Session:[/dim] {active_session_id}   "
@@ -598,6 +617,7 @@ async def run_tui(
                         f"[dim]Trace:[/dim] {trace_text}\n"
                         f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
                         f"{pool_line}"
+                        f"{roles_line}"
                         f"{budget_line}"
                         f"{verify_line}"
                         f"{mcp_block}"
@@ -1420,6 +1440,12 @@ async def run_tui(
                         console.print(
                             f"  [yellow]⚠ Provider '{rich_escape(event.provider)}' "
                             f"{event.action}:[/yellow] [dim]{rich_escape(event.reason)}[/dim]"
+                        )
+                    elif isinstance(event, ModelSwitch):
+                        reason_txt = event.detail or event.reason
+                        console.print(
+                            f"  [yellow][model] {rich_escape(event.from_model)} \u2192 "
+                            f"{rich_escape(event.to_model)}: {rich_escape(reason_txt)}[/yellow]"
                         )
                     elif isinstance(event, RunError):
                         elapsed_ms = (

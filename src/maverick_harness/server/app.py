@@ -36,6 +36,13 @@ from maverick_harness.agent.factory import (
 )
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
+from maverick_harness.agent.routing import (
+    CapabilityRequirement,
+    load_models_config,
+    resolve_all_roles,
+    resolve_role_model,
+)
+from maverick_harness.agent.summarizer import make_llm_summarizer
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.context.compaction import (
@@ -1172,7 +1179,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         agent.trace_summaries = stored.trace_summaries
-        agent.summarizer = default_summarizer
+        agent.summarizer = _resolve_session_summarizer(session_root, agent.model_spec)
         if trace_sessions:
             agent.output_store.rebind_session_dir(
                 session_outputs_dir(
@@ -1288,6 +1295,61 @@ def create_app(
                 status_code=404, detail=f"Session '{session_id}' not found."
             )
 
+    def _resolve_session_summarizer(
+        session_root: Path, main_model: str
+    ) -> HistorySummarizer | None:
+        if default_summarizer is not None:
+            return default_summarizer
+        cfg = load_models_config(session_root)
+        if not cfg.candidates_for_role("summarizer"):
+            return None
+        pool = build_model_pool(
+            health=GLOBAL_PROVIDER_HEALTH,
+            probe_timeout=0.35,
+        )
+        res = resolve_role_model(
+            "summarizer",
+            pool=pool,
+            main_model=main_model,
+            config=cfg,
+            req=CapabilityRequirement(requires_tools=False),
+        )
+        return make_llm_summarizer(res.model_spec) if res.model_spec else None
+
+    def _roles_snapshot(pool: Any) -> dict[str, Any]:
+        cfg = load_models_config(server_workspace_root)
+        loaded_workers = load_worker_catalog(server_workspace_root)
+        worker_models_by_role: dict[str, tuple[str, ...]] = {}
+        for role_name in ("explore", "plan", "reviewer"):
+            spec = loaded_workers.workers.get(role_name)
+            if spec is not None and (spec.model_candidates or spec.model_override):
+                worker_models_by_role[role_name] = (
+                    spec.model_candidates
+                    if spec.model_candidates
+                    else ((spec.model_override,) if spec.model_override else ())
+                )
+        build_spec = loaded_workers.workers.get("build")
+        if build_spec is not None and (
+            build_spec.model_candidates or build_spec.model_override
+        ):
+            worker_models_by_role["main"] = (
+                build_spec.model_candidates
+                if build_spec.model_candidates
+                else ((build_spec.model_override,) if build_spec.model_override else ())
+            )
+        roles = resolve_all_roles(
+            pool=pool,
+            main_model=default_model or (pool.all_models[0] if pool.all_models else ""),
+            config=cfg,
+            worker_models_by_role=worker_models_by_role,
+            probe_ollama=False,
+        )
+        return {
+            "roles": [r.to_dict() for r in roles],
+            "fallback": list(cfg.fallback),
+            "routing_warnings": list(cfg.warnings),
+        }
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         loaded_workers = load_worker_catalog(server_workspace_root)
@@ -1302,6 +1364,7 @@ def create_app(
                 k: list(v) for k, v in pool.models_by_provider.items()
             },
             "unavailable_providers": dict(pool.unavailable_providers),
+            **_roles_snapshot(pool),
             "allow_api_auto_approve": allow_api_auto_approve,
         }
 
@@ -1337,6 +1400,7 @@ def create_app(
                 k: list(v) for k, v in pool.models_by_provider.items()
             },
             "unavailable_providers": dict(pool.unavailable_providers),
+            **_roles_snapshot(pool),
         }
 
     def _provider_settings_snapshot() -> dict[str, Any]:
@@ -1383,6 +1447,7 @@ def create_app(
             },
             "models": pool.all_models,
             "unavailable_providers": dict(pool.unavailable_providers),
+            **_roles_snapshot(pool),
         }
 
     @app.get("/api/settings/providers")
@@ -1594,7 +1659,7 @@ def create_app(
             else default_trace_summaries
         )
         agent.trace_summaries = effective_trace_summaries
-        agent.summarizer = default_summarizer
+        agent.summarizer = _resolve_session_summarizer(session_root, agent.model_spec)
         if trace_sessions:
             agent.output_store.rebind_session_dir(
                 session_outputs_dir("web", session_id, base_dir=resolved_outputs_dir),
@@ -1835,7 +1900,7 @@ def create_app(
             else default_compaction_target
         )
         agent.trace_summaries = stored.trace_summaries or default_trace_summaries
-        agent.summarizer = default_summarizer
+        agent.summarizer = _resolve_session_summarizer(session_root, agent.model_spec)
         if trace_sessions:
             dst_out = session_outputs_dir(
                 "web", new_session_id, base_dir=resolved_outputs_dir
@@ -2082,7 +2147,9 @@ def create_app(
             new_agent.max_context_tokens = sess.max_context_tokens
             new_agent.compaction_target_tokens = sess.compaction_target_tokens
             new_agent.trace_summaries = bool(sess.trace_summaries)
-            new_agent.summarizer = default_summarizer
+            new_agent.summarizer = _resolve_session_summarizer(
+                sess.workspace_root, new_agent.model_spec
+            )
             if old_agent.output_store.is_disk_backed:
                 new_agent.output_store.rebind_session_dir(
                     old_agent.output_store.session_dir,

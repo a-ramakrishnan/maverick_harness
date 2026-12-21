@@ -102,6 +102,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   ModelRequestStats: "neutral",
   CacheBreak: "warning",
   MelNote: "neutral",
+  ModelSwitch: "warning",
   ProviderUnavailable: "warning",
   RunError: "danger",
 };
@@ -163,6 +164,8 @@ function summarize(ev: HarnessEvent): string {
       return `[${ev.reason}] ${ev.detail}`;
     case "MelNote":
       return ev.message;
+    case "ModelSwitch":
+      return `${ev.from_model} → ${ev.to_model} (${ev.reason})${ev.detail ? `: ${ev.detail}` : ""}`;
     case "ProviderUnavailable":
       return `${ev.provider} ${ev.action}: ${ev.reason}`;
     case "RunError":

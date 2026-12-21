@@ -17,6 +17,7 @@ class AgentSpec(BaseModel):
     max_steps: int = 15
     can_delegate: bool = False
     model_override: str | None = None
+    model_candidates: tuple[str, ...] = ()
     tools: tuple[str, ...] | None = None
     permission_mode: PermissionMode | None = None
     source: WorkerSource = "builtin"

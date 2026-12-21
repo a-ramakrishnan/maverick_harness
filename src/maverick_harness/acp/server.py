@@ -30,6 +30,10 @@ from pydantic_ai.messages import (
 from maverick_harness.agent.factory import DEFAULT_MODEL, build_model_pool
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
+from maverick_harness.agent.routing import (
+    load_models_config,
+    resolve_all_roles,
+)
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.commands import TUI_COMMANDS
@@ -63,6 +67,7 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     CacheBreak,
     ContextCompacted,
+    ModelSwitch,
     ProviderUnavailable,
     RepeatedCall,
     RulePinned,
@@ -1675,6 +1680,15 @@ class MelAcpAgent:
                             description=event.reason,
                         ),
                     )
+                elif isinstance(event, ModelSwitch):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning",
+                            title=f"Model switched: {event.from_model} \u2192 {event.to_model}",
+                            description=event.detail or event.reason,
+                        ),
+                    )
                 elif isinstance(event, CacheBreak):
                     await self._send_update(
                         sess.session_id,
@@ -1905,6 +1919,18 @@ class MelAcpAgent:
             reply += f"\nModel pool: {avail_txt}" + (
                 f" | unavailable: {unavail_txt}" if unavail_txt else ""
             )
+            status_cfg = load_models_config(sess.workspace_root)
+            status_roles = resolve_all_roles(
+                pool=status_pool,
+                main_model=sess.runner.agent.model_spec,
+                config=status_cfg,
+                cli_main_override=sess.runner.agent.model_spec,
+                probe_ollama=False,
+            )
+            role_txt = ", ".join(f"{r.role}={r.model_spec}" for r in status_roles)
+            if status_cfg.fallback:
+                role_txt += f" | fallback={', '.join(status_cfg.fallback)}"
+            reply += f"\nRoles: {role_txt}"
         elif cmd == "/budget":
             _, reply = apply_budget_slash_command(sess.runner.budget_tracker, arg)
         elif cmd == "/verify":

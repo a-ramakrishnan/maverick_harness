@@ -42,6 +42,14 @@ from maverick_harness.agent.pydantic_adapter import (
     from_pydantic_messages,
     to_pydantic_messages,
 )
+from maverick_harness.agent.routing import (
+    CapabilityRequirement,
+    ContextUpgradeChoice,
+    check_candidate_fits,
+    load_models_config,
+    select_context_upgrade_model,
+    select_fallback_model,
+)
 from maverick_harness.context.compaction import (
     CHARS_PER_TOKEN,
     DEFAULT_KEEP_RECENT,
@@ -79,6 +87,7 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     HarnessEvent,
     ModelRequestStats,
+    ModelSwitch,
     ProviderUnavailable,
     RepeatedCall,
     RulePinned,
@@ -490,6 +499,41 @@ def repair_dangling_tool_calls(
     return repaired
 
 
+def _collect_processed_call_ids(history: Sequence[ModelMessage]) -> set[str]:
+    """Return tool_call_ids already present in ``history`` before the current turn."""
+    ids: set[str] = set()
+    for msg in history:
+        if isinstance(msg, ModelRequest):
+            for part in msg.parts:
+                if isinstance(part, ToolReturnPart) and part.tool_call_id:
+                    ids.add(part.tool_call_id)
+        elif isinstance(msg, ModelResponse):
+            for part in msg.parts:
+                if isinstance(part, ToolCallPart) and part.tool_call_id:
+                    ids.add(part.tool_call_id)
+    return ids
+
+
+async def _stream_request_deltas(
+    node: Any, run_ctx: Any, emitted_text_flag: list[bool]
+) -> AsyncIterator[AssistantTextDelta]:
+    """Stream text deltas from a ModelRequestNode, separating multi-step replies."""
+    async with node.stream(run_ctx) as request_stream:
+        first_in_request = True
+        async for ev in request_stream:
+            text = ""
+            if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart):
+                text = ev.part.content
+            elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta):
+                text = ev.delta.content_delta
+            if text:
+                if first_in_request and emitted_text_flag[0]:
+                    text = "\n\n" + text
+                first_in_request = False
+                emitted_text_flag[0] = True
+                yield AssistantTextDelta(text=text)
+
+
 class _ContextLimitExceeded(Exception):
     """Internal signal raised by the history processor when history cannot fit."""
 
@@ -532,6 +576,19 @@ class _BudgetExceeded(Exception):
         super().__init__(
             f"Budget exceeded ({breach.scope} {breach.dimension}: {breach.spent} / {breach.limit})"
         )
+
+
+class _ContextWindowUpgrade(Exception):
+    """Internal signal raised when main context exceeds current model's window and a bigger model fits."""
+
+    def __init__(
+        self,
+        choice: ContextUpgradeChoice,
+        messages: list[ModelMessage],
+    ) -> None:
+        self.choice = choice
+        self.messages = list(messages)
+        super().__init__(choice.format_detail())
 
 
 class HarnessRunner:
@@ -585,7 +642,13 @@ class HarnessRunner:
         self.provider_health: ProviderHealthTracker = (
             provider_health if provider_health is not None else ProviderHealthTracker()
         )
+        self._agent.provider_health = self.provider_health
         self.model_pool: ModelPool | None = None
+        self.primary_model_spec: str = agent.model_spec
+        self._last_known_model_spec: str = agent.model_spec
+        self._on_fallback: bool = False
+        self._fallback_trigger_kind: str = ""
+        self._fallback_source_provider: str = ""
         if context_window is not None:
             self._agent.context_window = context_window
         if max_context_tokens is not None:
@@ -617,15 +680,470 @@ class HarnessRunner:
         self.model_pool = pool
         return pool
 
-    def _record_provider_error(
+    def _current_pool(self, *, probe_timeout: float = 0.35) -> ModelPool:
+        """Return an up-to-date ModelPool reflecting current provider health."""
+        if self.model_pool is not None:
+            return build_model_pool(
+                default_model=self.agent.model_spec,
+                ollama_models=[
+                    s.split(":", 1)[1]
+                    for s in self.model_pool.models_by_provider.get("ollama", ())
+                    if ":" in s
+                ],
+                lmstudio_models=[
+                    s.split(":", 1)[1]
+                    for s in self.model_pool.models_by_provider.get("lmstudio", ())
+                    if ":" in s
+                ],
+                health=self.provider_health,
+                load_env=False,
+            )
+        return self.refresh_pool(probe_timeout=probe_timeout)
+
+    def _reset_request_token_tracking(self) -> None:
+        self._last_request_input_tokens = 0
+        self._last_request_cache_read_tokens = 0
+        self._last_request_estimated_input = 0
+        self._last_request_message_count = 0
+        self._last_request_model_spec = self.agent.model_spec
+
+    def _find_context_upgrade(
+        self, messages: Sequence[ModelMessage]
+    ) -> ContextUpgradeChoice | None:
+        """Return a larger-window model choice when main context exceeds the active window."""
+        if self.is_subagent:
+            return None
+        cur_window = self.agent.effective_context_window()
+        if cur_window <= 0:
+            return None
+        transcript = from_pydantic_messages(list(messages))
+        est_tokens = estimate_tokens(
+            transcript, overhead_tokens=self._overhead_tokens()
+        )
+        effective_ctx = max(est_tokens, self._last_request_input_tokens)
+        if effective_ctx <= cur_window:
+            return None
+        pool = self._current_pool()
+        choice, _skipped = select_context_upgrade_model(
+            current_model=self.agent.model_spec,
+            current_window=cur_window,
+            context_tokens=effective_ctx,
+            pool=pool,
+            workspace_root=self.agent.workspace_root,
+            requires_tools=bool(self.agent.frozen_tool_names),
+        )
+        return choice
+
+    def _apply_context_upgrade(self, choice: ContextUpgradeChoice) -> ModelSwitch:
+        """Switch the main agent to ``choice.target_model`` without compacting."""
+        old_model = self.agent.model_spec
+        if (
+            self.agent.context_window is not None
+            and self.agent.context_window < choice.target_window
+        ):
+            self.agent.context_window = None
+        self.agent.switch_model(choice.target_model, compact_if_needed=False)
+        self.primary_model_spec = self.agent.model_spec
+        self._last_known_model_spec = self.agent.model_spec
+        self._on_fallback = False
+        self._fallback_trigger_kind = ""
+        self._fallback_source_provider = ""
+        self.budget_tracker.invalidate_prompt_cache(old_model)
+        self._reset_request_token_tracking()
+        return ModelSwitch(
+            from_model=old_model,
+            to_model=self.agent.model_spec,
+            reason="context_window",
+            detail=choice.format_detail(),
+        )
+
+    def _maybe_return_to_main_model(self, user_prompt: str) -> ModelSwitch | None:
+        """At turn start, return from a fallback to the primary model once healthy again."""
+        if self.is_subagent or not self._on_fallback:
+            return None
+        target = self.primary_model_spec
+        if not target or target == self.agent.model_spec:
+            self._on_fallback = False
+            return None
+        pool = self._current_pool()
+        probe_msgs: list[ModelMessage] = list(self.agent.message_history)
+        if user_prompt:
+            probe_msgs.append(ModelRequest(parts=[UserPromptPart(content=user_prompt)]))
+        est_tokens = estimate_tokens(
+            from_pydantic_messages(probe_msgs),
+            overhead_tokens=self._overhead_tokens(),
+        )
+        fits, _reason, _cap = check_candidate_fits(
+            target,
+            pool=pool,
+            req=CapabilityRequirement(
+                min_context_tokens=est_tokens,
+                requires_tools=bool(self.agent.frozen_tool_names),
+            ),
+        )
+        if not fits:
+            return None
+        old_model = self.agent.model_spec
+        try:
+            self.agent.switch_model(target)
+        except Exception:  # noqa: BLE001
+            return None
+        try:
+            prov, _ = parse_model_spec(target)
+        except ValueError:
+            prov = "main provider"
+        self._on_fallback = False
+        self._fallback_trigger_kind = ""
+        self._fallback_source_provider = ""
+        self._last_known_model_spec = self.agent.model_spec
+        self.budget_tracker.invalidate_prompt_cache(old_model)
+        self._reset_request_token_tracking()
+        return ModelSwitch(
+            from_model=old_model,
+            to_model=self.agent.model_spec,
+            reason="return_to_main",
+            detail=f"{prov} healthy again; returning to main model",
+        )
+
+    def _try_fallback_switch(
+        self,
+        *,
+        err_kind: str,
+        next_history: list[ModelMessage],
+        next_prompt: str | None,
+        run_all_msgs_before_error: list[ModelMessage],
+        completed_returns: dict[str, ToolReturnPart],
+    ) -> tuple[ModelSwitch, list[ModelMessage], str | None] | None:
+        """Attempt a configured ``[models].fallback`` switch on 401/403/429/5xx."""
+        if err_kind not in {"auth_error", "rate_limit", "server_error"}:
+            return None
+        models_cfg = load_models_config(self.agent.workspace_root)
+        if not models_cfg.fallback:
+            return None
+        fb_pool = self._current_pool()
+        if len(run_all_msgs_before_error) > len(next_history):
+            retry_history: list[ModelMessage] = repair_dangling_tool_calls(
+                run_all_msgs_before_error,
+                completed_returns=completed_returns,
+            )
+            retry_prompt: str | None = None
+        else:
+            retry_history = list(next_history)
+            retry_prompt = next_prompt
+        est_msgs = list(retry_history)
+        if retry_prompt:
+            est_msgs.append(ModelRequest(parts=[UserPromptPart(content=retry_prompt)]))
+        est_tok = estimate_tokens(
+            from_pydantic_messages(est_msgs),
+            overhead_tokens=self._overhead_tokens(),
+        )
+        fb_target, _fb_skipped = select_fallback_model(
+            current_model=self.agent.model_spec,
+            pool=fb_pool,
+            config=models_cfg,
+            req=CapabilityRequirement(
+                min_context_tokens=est_tok,
+                requires_tools=bool(self.agent.frozen_tool_names),
+            ),
+        )
+        if fb_target is None:
+            return None
+        old_model = self.agent.model_spec
+        try:
+            failed_provider, _ = parse_model_spec(old_model)
+        except ValueError:
+            failed_provider = "provider"
+        self.agent.message_history = list(retry_history)
+        self.agent.switch_model(fb_target)
+        self.cache_tracker.mark_model_fallback()
+        self.budget_tracker.invalidate_prompt_cache(old_model)
+        self._on_fallback = True
+        self._fallback_trigger_kind = err_kind
+        self._fallback_source_provider = failed_provider
+        self._last_known_model_spec = self.agent.model_spec
+        self._reset_request_token_tracking()
+        switch_ev = ModelSwitch(
+            from_model=old_model,
+            to_model=self.agent.model_spec,
+            reason="fallback",
+            detail=f"{failed_provider} {err_kind}; switched to fallback",
+            error_kind=err_kind,
+        )
+        return switch_ev, list(self.agent.message_history), retry_prompt
+
+    async def _prepare_turn_model_and_pool(
+        self, user_prompt: str
+    ) -> ModelSwitch | None:
+        """Reset turn-start trackers, sync manual switches, refresh pool, and return to main."""
+        if self.agent.policy.provenance_tracker is not None:
+            self.agent.policy.provenance_tracker.invalidate_snapshot_cache()
+            if self.agent.policy.provenance_tracker._on_record is None:
+                self.agent.policy.provenance_tracker.set_on_record(
+                    self.agent.record_provenance
+                )
+        if self.agent.model_spec != self._last_known_model_spec:
+            self.primary_model_spec = self.agent.model_spec
+            self._last_known_model_spec = self.agent.model_spec
+            self._on_fallback = False
+            self._fallback_trigger_kind = ""
+            self._fallback_source_provider = ""
+        if not self.is_subagent:
+            try:
+                await asyncio.to_thread(self.refresh_pool, probe_timeout=0.35)
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return_switch_ev = self._maybe_return_to_main_model(user_prompt)
+        if self._last_request_model_spec != self.agent.model_spec:
+            self._reset_request_token_tracking()
+        return return_switch_ev
+
+    def _maybe_pre_turn_context_upgrade(self, user_prompt: str) -> ModelSwitch | None:
+        """Before turn compaction, upgrade the main model if context exceeds its window."""
+        if self.is_subagent:
+            return None
+        pre_ctx_msgs: list[ModelMessage] = list(self.agent.message_history)
+        if user_prompt:
+            pre_ctx_msgs.append(
+                ModelRequest(parts=[UserPromptPart(content=user_prompt)])
+            )
+        pre_upgrade = self._find_context_upgrade(pre_ctx_msgs)
+        if pre_upgrade is None:
+            return None
+        try:
+            return self._apply_context_upgrade(pre_upgrade)
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _stream_call_tools_node(
+        self,
+        node: Any,
+        run: Any,
+        *,
+        todo_call_args: dict[str, Any],
+        bash_pre_snapshots: dict[str, str | None],
+        bash_workspace_changed: dict[str, bool | None],
+        completed_returns: dict[str, ToolReturnPart],
+        pending_repeated_calls: list[RepeatedCall],
+        run_usage: RunUsage,
+        turn_tool_calls_ref: list[int],
+        mutated_in_turn_ref: list[bool],
+    ) -> AsyncIterator[HarnessEvent]:
+        """Stream one CallToolsNode with M11 provenance pre-registration."""
+        prov_tracker = self.agent.policy.provenance_tracker
+        if prov_tracker is not None and not self.agent.read_only:
+            _preregister_pending_writes(prov_tracker, node)
+        try:
+            async with node.stream(run.ctx) as stream:
+                async for event in stream:
+                    if isinstance(event, FunctionToolCallEvent):
+                        turn_tool_calls_ref[0] += 1
+                        yield self._process_tool_call_event(
+                            event,
+                            todo_call_args=todo_call_args,
+                            bash_pre_snapshots=bash_pre_snapshots,
+                            all_messages=list(run.all_messages()),
+                        )
+                    elif isinstance(event, FunctionToolResultEvent):
+                        res_events, did_mutate = self._process_tool_result_event(
+                            event,
+                            prov_tracker=prov_tracker,
+                            pending_repeated_calls=pending_repeated_calls,
+                            bash_pre_snapshots=bash_pre_snapshots,
+                            bash_workspace_changed=bash_workspace_changed,
+                            completed_returns=completed_returns,
+                            todo_call_args=todo_call_args,
+                            run_usage=run_usage,
+                            all_messages=list(run.all_messages()),
+                            turn_tool_calls=turn_tool_calls_ref[0],
+                        )
+                        if did_mutate:
+                            mutated_in_turn_ref[0] = True
+                        for ev in res_events:
+                            yield ev
+        finally:
+            if prov_tracker is not None:
+                prov_tracker.clear_pending_writes()
+
+    async def _run_verify_after_reply(
+        self,
+        *,
+        verify_attempt_ref: list[int],
+        turn_start_snapshot: str | None,
+        mutated_in_turn: bool,
+        mutated_paths: list[str],
+        turn_messages: list[ModelMessage],
+        pending_budget_warnings: list[BudgetWarning],
+        pending_cache_events: list[HarnessEvent],
+        outcome_ref: dict[str, Any],
+    ) -> AsyncIterator[HarnessEvent]:
+        """Run M5/F60 verify-before-finishing after a model reply.
+
+        Populates ``outcome_ref`` with ``{"action": "break" | "retry", "status": str, "fix_req": ModelRequest | None}``.
+        """
+        cfg, fb_spec, gate_status, gate_event = self._check_verify_gate(
+            verify_attempt=verify_attempt_ref[0],
+            turn_start_snapshot=turn_start_snapshot,
+            mutated_in_turn=mutated_in_turn,
+            mutated_paths=mutated_paths,
+        )
+        if gate_event is not None:
+            yield gate_event
+        if cfg is None:
+            outcome_ref["action"] = "break"
+            outcome_ref["status"] = gate_status
+            return
+
+        if fb_spec is not None and not cfg.trusted:
+            allowed, deny_ev = await self._authorize_auto_verify(
+                cfg=cfg,
+                fb_spec=fb_spec,
+                verify_attempt=verify_attempt_ref[0],
+            )
+            for ev in self._drain_pending_events(
+                pending_budget_warnings=pending_budget_warnings,
+                pending_cache_events=pending_cache_events,
+                include_compactions=False,
+            ):
+                yield ev
+            if not allowed:
+                if deny_ev is not None:
+                    yield deny_ev
+                outcome_ref["action"] = "break"
+                outcome_ref["status"] = "not_approved"
+                return
+
+        verify_attempt_ref[0] += 1
+        attempt = verify_attempt_ref[0]
+        yield VerifyStarted(command=cfg.command, attempt=attempt)
+        try:
+            vres = await asyncio.to_thread(
+                run_verify_command,
+                cfg,
+                self.agent.sandbox,
+                workspace_root=self.agent.workspace_root,
+            )
+        except asyncio.CancelledError:
+            self.agent.sandbox.cancel_running()
+            self.agent.message_history = turn_messages
+            raise
+
+        if fb_spec is not None and is_missing_tool_result(vres, fb_spec.required_tool):
+            self.last_verify_status = "skipped_missing_tool"
+            if fb_spec.required_tool not in self._missing_verify_tools_noted:
+                self._missing_verify_tools_noted.add(fb_spec.required_tool)
+                yield VerifyFinished(
+                    command=vres.command,
+                    status="skipped_missing_tool",
+                    exit_code=vres.exit_code,
+                    duration_ms=vres.duration_ms,
+                    output_preview=(
+                        f"Skipped auto-verify ({fb_spec.kind}): "
+                        f"'{fb_spec.required_tool}' is not installed."
+                    ),
+                    attempt=attempt,
+                )
+            outcome_ref["action"] = "break"
+            outcome_ref["status"] = "skipped_missing_tool"
+            return
+
+        yield VerifyFinished(
+            command=vres.command,
+            status=vres.status,
+            exit_code=vres.exit_code,
+            duration_ms=vres.duration_ms,
+            output_preview=vres.output_preview,
+            attempt=attempt,
+        )
+
+        if vres.status in {"passed", "timeout"}:
+            self.last_verify_status = vres.status
+            outcome_ref["action"] = "break"
+            outcome_ref["status"] = vres.status
+            return
+
+        if attempt <= cfg.max_fix_attempts:
+            note_text = format_verify_failure_note(
+                command=vres.command,
+                exit_code=vres.exit_code,
+                output=vres.output,
+                attempt=attempt,
+                max_attempts=cfg.max_fix_attempts,
+            )
+            outcome_ref["action"] = "retry"
+            outcome_ref["fix_req"] = ModelRequest(
+                parts=[
+                    SystemPromptPart(content=note_text),
+                    UserPromptPart(
+                        content="Fix the verify failure reported by Mel above."
+                    ),
+                ]
+            )
+            return
+
+        self.last_verify_status = "verify_failed"
+        outcome_ref["action"] = "break"
+        outcome_ref["status"] = "verify_failed"
+
+    def _finalize_budget_breach_error(
+        self,
+        be: _BudgetExceeded,
+        *,
+        completed_returns: dict[str, ToolReturnPart],
+        mutated_paths: list[str],
+        turn_start_snapshot: str | None,
+        mutated_in_turn: bool,
+        duration_ms: int,
+        run_usage: RunUsage,
+    ) -> RunError:
+        """Reconcile history and construct the RunError when a turn hits its budget limit."""
+        if be.messages is not None:
+            self.agent.message_history = repair_dangling_tool_calls(
+                be.messages,
+                completed_returns=completed_returns,
+                cancel_message="Stopped: budget limit reached.",
+            )
+        changed_files = self._collect_turn_changed_files(
+            mutated_paths, turn_start_snapshot
+        )
+        verify_skipped = (
+            not self.is_subagent
+            and not self.agent.read_only
+            and self.verify_enabled
+            and bool(changed_files or mutated_in_turn)
+            and self._is_verify_configured_for_changes()
+        )
+        stop_msg = self.budget_tracker.format_breach_message(
+            be.breach,
+            changed_files=changed_files,
+            verify_skipped=verify_skipped,
+        )
+        if not self.is_subagent:
+            self.budget_tracker.finish_turn()
+        return self._build_turn_error(
+            message=stop_msg,
+            kind="budget_exceeded",
+            duration_ms=duration_ms,
+            run_usage=run_usage,
+        )
+
+    def _extract_error_status_and_kind(
         self, exc: Exception, msg: str
-    ) -> ProviderUnavailable | None:
-        """Classify a provider error into session health and return a trace event if newly unavailable."""
+    ) -> tuple[int | None, str]:
+        from maverick_harness.evals.replay import classify_provider_error
+
         status_code = getattr(exc, "status_code", None)
         if not isinstance(status_code, int):
             resp = getattr(exc, "response", None)
             resp_code = getattr(resp, "status_code", None)
             status_code = resp_code if isinstance(resp_code, int) else None
+        kind, _code = classify_provider_error(msg, status_code=status_code)
+        return status_code, kind
+
+    def _record_provider_error(
+        self, exc: Exception, msg: str
+    ) -> ProviderUnavailable | None:
+        """Classify a provider error into session health and return a trace event if newly unavailable."""
+        status_code, _kind = self._extract_error_status_and_kind(exc, msg)
         try:
             provider, _ = parse_model_spec(self.agent.model_spec)
         except ValueError:
@@ -1029,8 +1547,6 @@ class HarnessRunner:
                     model_spec=self.agent.model_spec,
                 )
             )
-        if self.is_subagent:
-            return
         self.last_request_at = datetime.now(UTC).isoformat()
         prefix_hash, prompt_hash, tools_hash = self.agent.prefix_fingerprint()
         req_idx = self.cache_tracker.request_count + 1
@@ -1051,6 +1567,9 @@ class HarnessRunner:
                 cost_usd=call_cost,
             )
         )
+        if self.is_subagent:
+            self.cache_tracker.request_count += 1
+            return
         brk = self.cache_tracker.observe_request(
             model_spec=self.agent.model_spec,
             agent_name=self.agent.agent_name,
@@ -1120,6 +1639,10 @@ class HarnessRunner:
         if pending_cache_events is not None:
             while pending_cache_events:
                 events.append(pending_cache_events.pop(0))
+        while self.agent.subagent_model_request_stats:
+            events.append(self.agent.subagent_model_request_stats.pop(0))
+        while self.agent.subagent_model_switches:
+            events.append(self.agent.subagent_model_switches.pop(0))
         if include_budget:
             if pending_budget_warnings is not None:
                 while pending_budget_warnings:
@@ -1491,6 +2014,8 @@ class HarnessRunner:
             self.agent.subagent_decisions.clear()
             self.agent.subagent_repeated_calls.clear()
             self.agent.subagent_budget_warnings.clear()
+            self.agent.subagent_model_request_stats.clear()
+            self.agent.subagent_model_switches.clear()
             self.agent.late_tool_results.clear()
 
             def _sync_budget_usage() -> None:
@@ -1501,25 +2026,7 @@ class HarnessRunner:
                     pending_cache_events=pending_cache_events,
                 )
 
-            if self.agent.policy.provenance_tracker is not None:
-                self.agent.policy.provenance_tracker.invalidate_snapshot_cache()
-                if self.agent.policy.provenance_tracker._on_record is None:
-                    self.agent.policy.provenance_tracker.set_on_record(
-                        self.agent.record_provenance
-                    )
-
-            if not self.is_subagent:
-                try:
-                    await asyncio.to_thread(self.refresh_pool, probe_timeout=0.35)
-                except Exception:  # noqa: BLE001, S110
-                    pass
-
-            if self._last_request_model_spec != self.agent.model_spec:
-                self._last_request_input_tokens = 0
-                self._last_request_cache_read_tokens = 0
-                self._last_request_estimated_input = 0
-                self._last_request_message_count = 0
-                self._last_request_model_spec = self.agent.model_spec
+            return_switch_ev = await self._prepare_turn_model_and_pool(user_prompt)
 
             yield TurnStarted(
                 prompt=user_prompt,
@@ -1531,6 +2038,8 @@ class HarnessRunner:
                 cache_ttl=self.agent.cache_ttl,
                 prefix_hash=self.agent.prefix_fingerprint()[0],
             )
+            if return_switch_ev is not None:
+                yield return_switch_ev
 
             tel_warn = self.budget_tracker.consume_telemetry_warning()
             if tel_warn:
@@ -1590,6 +2099,12 @@ class HarnessRunner:
                     self.agent.message_history
                 )
 
+            # M9 Step 5 (Decision 6): if main model's window is smaller than the
+            # current context, switch to a bigger-window model instead of compacting.
+            pre_upgrade_ev = self._maybe_pre_turn_context_upgrade(user_prompt)
+            if pre_upgrade_ev is not None:
+                yield pre_upgrade_ev
+
             # Between-turn compaction pass before starting the model loop
             try:
                 if self.agent.message_history:
@@ -1632,16 +2147,7 @@ class HarnessRunner:
                 else None
             )
             mutated_in_turn = False
-            processed_call_ids: set[str] = set()
-            for msg in pre_turn_history:
-                if isinstance(msg, ModelRequest):
-                    for part in msg.parts:
-                        if isinstance(part, ToolReturnPart) and part.tool_call_id:
-                            processed_call_ids.add(part.tool_call_id)
-                elif isinstance(msg, ModelResponse):
-                    for part in msg.parts:
-                        if isinstance(part, ToolCallPart) and part.tool_call_id:
-                            processed_call_ids.add(part.tool_call_id)
+            processed_call_ids = _collect_processed_call_ids(pre_turn_history)
 
             def _check_repeats_in_messages(
                 messages: list[ModelMessage],
@@ -1692,6 +2198,12 @@ class HarnessRunner:
                         _budget_warning_from_notice(notice, self.agent.model_spec)
                     )
                     inject_80_model_note_pending = True
+
+                # M9 Step 5 (Decision 6): upgrade main model if context exceeds window
+                # before falling back to compaction.
+                mid_upgrade = self._find_context_upgrade(checked)
+                if mid_upgrade is not None:
+                    raise _ContextWindowUpgrade(mid_upgrade, checked)
 
                 processed, ev = self._compact_history(
                     checked,
@@ -1754,25 +2266,32 @@ class HarnessRunner:
             decision_ctx_token = ACTIVE_DECISION_CONTEXT.set(
                 (self.agent.record_decision, self.agent.agent_name)
             )
+            recorded_provider_error_exc: Exception | None = None
             try:
                 next_history, next_prompt = self._prepare_turn_input(user_prompt)
-                emitted_text = False
-                verify_attempt = 0
+                emitted_text_flag = [False]
+                verify_attempt_ref = [0]
                 final_reply_text: str | None = None
                 final_verify_status = ""
                 todo_call_args: dict[str, Any] = {}
-                turn_tool_calls = 0
+                turn_tool_calls_ref = [0]
+                mutated_in_turn_ref = [mutated_in_turn]
+                fallback_retried_for_request = False
 
                 while True:
                     self.agent._history_processor = _mid_turn_processor
-                    async with self.agent._agent.iter(
-                        next_prompt,
-                        message_history=next_history,
-                        usage_limits=limits,
-                        usage=run_usage,
-                    ) as run:
-                        try:
+                    run_all_msgs_before_error: list[ModelMessage] = []
+                    active_run: Any = None
+                    try:
+                        async with self.agent._agent.iter(
+                            next_prompt,
+                            message_history=next_history,
+                            usage_limits=limits,
+                            usage=run_usage,
+                        ) as run:
+                            active_run = run
                             async for node in run:
+                                run_all_msgs_before_error = list(run.all_messages())
                                 for ev in self._drain_pending_events(
                                     pending_compactions=pending_compactions,
                                     pending_repeated_calls=pending_repeated_calls,
@@ -1781,6 +2300,7 @@ class HarnessRunner:
                                 ):
                                     yield ev
                                 if Agent.is_call_tools_node(node):
+                                    fallback_retried_for_request = False
                                     _sync_budget_usage()
                                     for ev in self._drain_pending_events(
                                         pending_budget_warnings=pending_budget_warnings,
@@ -1802,92 +2322,86 @@ class HarnessRunner:
                                         raise _BudgetExceeded(
                                             node_breach, list(run.all_messages())
                                         )
-                                    # M11: pre-register same-step write_file/edit_file calls BEFORE
-                                    # pydantic-ai dispatches tool calls concurrently, so any same-step
-                                    # run_bash waits for the writes to land and record provenance first.
-                                    prov_tracker = self.agent.policy.provenance_tracker
-                                    if (
-                                        prov_tracker is not None
-                                        and not self.agent.read_only
+                                    async for tool_ev in self._stream_call_tools_node(
+                                        node,
+                                        run,
+                                        todo_call_args=todo_call_args,
+                                        bash_pre_snapshots=bash_pre_snapshots,
+                                        bash_workspace_changed=bash_workspace_changed,
+                                        completed_returns=completed_returns,
+                                        pending_repeated_calls=pending_repeated_calls,
+                                        run_usage=run_usage,
+                                        turn_tool_calls_ref=turn_tool_calls_ref,
+                                        mutated_in_turn_ref=mutated_in_turn_ref,
                                     ):
-                                        _preregister_pending_writes(prov_tracker, node)
-                                    try:
-                                        async with node.stream(run.ctx) as stream:
-                                            async for event in stream:
-                                                if isinstance(
-                                                    event, FunctionToolCallEvent
-                                                ):
-                                                    turn_tool_calls += 1
-                                                    yield self._process_tool_call_event(
-                                                        event,
-                                                        todo_call_args=todo_call_args,
-                                                        bash_pre_snapshots=bash_pre_snapshots,
-                                                        all_messages=list(
-                                                            run.all_messages()
-                                                        ),
-                                                    )
-                                                elif isinstance(
-                                                    event, FunctionToolResultEvent
-                                                ):
-                                                    res_events, did_mutate = (
-                                                        self._process_tool_result_event(
-                                                            event,
-                                                            prov_tracker=prov_tracker,
-                                                            pending_repeated_calls=pending_repeated_calls,
-                                                            bash_pre_snapshots=bash_pre_snapshots,
-                                                            bash_workspace_changed=bash_workspace_changed,
-                                                            completed_returns=completed_returns,
-                                                            todo_call_args=todo_call_args,
-                                                            run_usage=run_usage,
-                                                            all_messages=list(
-                                                                run.all_messages()
-                                                            ),
-                                                            turn_tool_calls=turn_tool_calls,
-                                                        )
-                                                    )
-                                                    if did_mutate:
-                                                        mutated_in_turn = True
-                                                    for ev in res_events:
-                                                        yield ev
-                                    finally:
-                                        if prov_tracker is not None:
-                                            prov_tracker.clear_pending_writes()
+                                        yield tool_ev
+                                    if mutated_in_turn_ref[0]:
+                                        mutated_in_turn = True
                                 elif (
                                     self.stream_text
                                     and Agent.is_model_request_node(node)
                                     and _can_stream(self.agent.model)
                                 ):
-                                    async with node.stream(run.ctx) as request_stream:
-                                        first_in_request = True
-                                        async for ev in request_stream:
-                                            text = ""
-                                            if isinstance(
-                                                ev, PartStartEvent
-                                            ) and isinstance(ev.part, TextPart):
-                                                text = ev.part.content
-                                            elif isinstance(
-                                                ev, PartDeltaEvent
-                                            ) and isinstance(ev.delta, TextPartDelta):
-                                                text = ev.delta.content_delta
-                                            if text:
-                                                if first_in_request and emitted_text:
-                                                    text = "\n\n" + text
-                                                first_in_request = False
-                                                emitted_text = True
-                                                yield AssistantTextDelta(text=text)
-                        except UsageLimitExceeded:
-                            _check_repeats_in_messages(list(run.all_messages()))
-                            raise
-                        except asyncio.CancelledError:
-                            self.agent.sandbox.cancel_running()
-                            self.agent.message_history = _reconcile_cancelled_messages(
-                                run.all_messages(),
-                                pre_turn_len=pre_turn_len,
-                                pre_turn_history=pre_turn_history,
+                                    async for delta_ev in _stream_request_deltas(
+                                        node, run.ctx, emitted_text_flag
+                                    ):
+                                        yield delta_ev
+                    except UsageLimitExceeded:
+                        if active_run is not None:
+                            _check_repeats_in_messages(list(active_run.all_messages()))
+                        raise
+                    except asyncio.CancelledError:
+                        self.agent.sandbox.cancel_running()
+                        partial_msgs = (
+                            active_run.all_messages()
+                            if active_run is not None
+                            else run_all_msgs_before_error
+                        )
+                        self.agent.message_history = _reconcile_cancelled_messages(
+                            partial_msgs,
+                            pre_turn_len=pre_turn_len,
+                            pre_turn_history=pre_turn_history,
+                            completed_returns=completed_returns,
+                            late=self.agent.late_tool_results,
+                        )
+                        raise
+                    except _ContextWindowUpgrade as upg:
+                        self.agent.message_history = list(upg.messages)
+                        yield self._apply_context_upgrade(upg.choice)
+                        next_history = list(self.agent.message_history)
+                        next_prompt = None
+                        continue
+                    except (
+                        _DoomLoopDetected,
+                        _BudgetExceeded,
+                        _ContextLimitExceeded,
+                        ContentFilterError,
+                    ):
+                        raise
+                    except Exception as req_exc:
+                        _sync_budget_usage()
+                        req_msg = str(req_exc)
+                        _code, err_kind = self._extract_error_status_and_kind(
+                            req_exc, req_msg
+                        )
+                        unavail_ev = self._record_provider_error(req_exc, req_msg)
+                        recorded_provider_error_exc = req_exc
+                        if unavail_ev is not None:
+                            yield unavail_ev
+                        if not fallback_retried_for_request:
+                            fb_result = self._try_fallback_switch(
+                                err_kind=err_kind,
+                                next_history=next_history,
+                                next_prompt=next_prompt,
+                                run_all_msgs_before_error=run_all_msgs_before_error,
                                 completed_returns=completed_returns,
-                                late=self.agent.late_tool_results,
                             )
-                            raise
+                            if fb_result is not None:
+                                switch_ev, next_history, next_prompt = fb_result
+                                fallback_retried_for_request = True
+                                yield switch_ev
+                                continue
+                        raise
 
                     cur_cumulative = run_usage.input_tokens or 0
                     cur_cumulative_cache = run_usage.cache_read_tokens or 0
@@ -1936,121 +2450,25 @@ class HarnessRunner:
                     final_reply_text = str(run.result.output)
 
                     # M5 / F60: verify-before-finishing hook (editable non-subagent turns only).
-                    cfg, fb_spec, gate_status, gate_event = self._check_verify_gate(
-                        verify_attempt=verify_attempt,
+                    verify_outcome: dict[str, Any] = {}
+                    async for v_ev in self._run_verify_after_reply(
+                        verify_attempt_ref=verify_attempt_ref,
                         turn_start_snapshot=turn_start_snapshot,
                         mutated_in_turn=mutated_in_turn,
                         mutated_paths=mutated_paths,
-                    )
-                    if gate_event is not None:
-                        yield gate_event
-                    if cfg is None:
-                        if gate_status:
-                            final_verify_status = gate_status
-                        break
-
-                    # F60 security gate: repo-controlled auto-verify commands
-                    # (cmake, gradle, cargo, npm) must go through the permission
-                    # policy just like `run_bash`.
-                    if fb_spec is not None and not cfg.trusted:
-                        allowed, deny_ev = await self._authorize_auto_verify(
-                            cfg=cfg,
-                            fb_spec=fb_spec,
-                            verify_attempt=verify_attempt,
-                        )
-                        for ev in self._drain_pending_events(
-                            pending_budget_warnings=pending_budget_warnings,
-                            pending_cache_events=pending_cache_events,
-                            include_compactions=False,
-                        ):
-                            yield ev
-                        if not allowed:
-                            final_verify_status = "not_approved"
-                            if deny_ev is not None:
-                                yield deny_ev
-                            break
-
-                    verify_attempt += 1
-                    yield VerifyStarted(command=cfg.command, attempt=verify_attempt)
-                    try:
-                        vres = await asyncio.to_thread(
-                            run_verify_command,
-                            cfg,
-                            self.agent.sandbox,
-                            workspace_root=self.agent.workspace_root,
-                        )
-                    except asyncio.CancelledError:
-                        self.agent.sandbox.cancel_running()
-                        self.agent.message_history = turn_messages
-                        raise
-
-                    if fb_spec is not None and is_missing_tool_result(
-                        vres, fb_spec.required_tool
+                        turn_messages=turn_messages,
+                        pending_budget_warnings=pending_budget_warnings,
+                        pending_cache_events=pending_cache_events,
+                        outcome_ref=verify_outcome,
                     ):
-                        final_verify_status = "skipped_missing_tool"
-                        self.last_verify_status = "skipped_missing_tool"
-                        if (
-                            fb_spec.required_tool
-                            not in self._missing_verify_tools_noted
-                        ):
-                            self._missing_verify_tools_noted.add(fb_spec.required_tool)
-                            yield VerifyFinished(
-                                command=vres.command,
-                                status="skipped_missing_tool",
-                                exit_code=vres.exit_code,
-                                duration_ms=vres.duration_ms,
-                                output_preview=(
-                                    f"Skipped auto-verify ({fb_spec.kind}): "
-                                    f"'{fb_spec.required_tool}' is not installed."
-                                ),
-                                attempt=verify_attempt,
-                            )
-                        break
-
-                    yield VerifyFinished(
-                        command=vres.command,
-                        status=vres.status,
-                        exit_code=vres.exit_code,
-                        duration_ms=vres.duration_ms,
-                        output_preview=vres.output_preview,
-                        attempt=verify_attempt,
-                    )
-
-                    if vres.status == "passed":
-                        final_verify_status = "passed"
-                        self.last_verify_status = "passed"
-                        break
-
-                    if vres.status == "timeout":
-                        final_verify_status = "timeout"
-                        self.last_verify_status = "timeout"
-                        break
-
-                    # Failed verify: retry up to cfg.max_fix_attempts times in the same turn.
-                    if verify_attempt <= cfg.max_fix_attempts:
-                        note_text = format_verify_failure_note(
-                            command=vres.command,
-                            exit_code=vres.exit_code,
-                            output=vres.output,
-                            attempt=verify_attempt,
-                            max_attempts=cfg.max_fix_attempts,
-                        )
-                        fix_req = ModelRequest(
-                            parts=[
-                                SystemPromptPart(content=note_text),
-                                UserPromptPart(
-                                    content="Fix the verify failure reported by Mel above."
-                                ),
-                            ]
-                        )
-                        next_history = [*turn_messages, fix_req]
+                        yield v_ev
+                    if verify_outcome.get("action") == "retry":
+                        next_history = [*turn_messages, verify_outcome["fix_req"]]
                         self.agent.message_history = next_history
                         next_prompt = None
                         continue
-
-                    # Fix attempts exhausted: keep the reply with verify_failed status (no RunError).
-                    final_verify_status = "verify_failed"
-                    self.last_verify_status = "verify_failed"
+                    if verify_outcome.get("status"):
+                        final_verify_status = str(verify_outcome["status"])
                     break
 
                 if final_reply_text is not None:
@@ -2094,34 +2512,12 @@ class HarnessRunner:
                     pending_cache_events=pending_cache_events,
                 ):
                     yield ev
-
-                if be.messages is not None:
-                    self.agent.message_history = repair_dangling_tool_calls(
-                        be.messages,
-                        completed_returns=completed_returns,
-                        cancel_message="Stopped: budget limit reached.",
-                    )
-
-                changed_files = self._collect_turn_changed_files(
-                    mutated_paths, turn_start_snapshot
-                )
-                verify_skipped = (
-                    not self.is_subagent
-                    and not self.agent.read_only
-                    and self.verify_enabled
-                    and bool(changed_files or mutated_in_turn)
-                    and self._is_verify_configured_for_changes()
-                )
-                stop_msg = self.budget_tracker.format_breach_message(
-                    be.breach,
-                    changed_files=changed_files,
-                    verify_skipped=verify_skipped,
-                )
-                if not self.is_subagent:
-                    self.budget_tracker.finish_turn()
-                yield self._build_turn_error(
-                    message=stop_msg,
-                    kind="budget_exceeded",
+                yield self._finalize_budget_breach_error(
+                    be,
+                    completed_returns=completed_returns,
+                    mutated_paths=mutated_paths,
+                    turn_start_snapshot=turn_start_snapshot,
+                    mutated_in_turn=mutated_in_turn,
                     duration_ms=_elapsed_ms(),
                     run_usage=run_usage,
                 )
@@ -2225,9 +2621,10 @@ class HarnessRunner:
                 if not self.is_subagent:
                     self.budget_tracker.finish_turn()
                 msg = str(e)
-                unavail_ev = self._record_provider_error(e, msg)
-                if unavail_ev is not None:
-                    yield unavail_ev
+                if e is not recorded_provider_error_exc:
+                    unavail_ev = self._record_provider_error(e, msg)
+                    if unavail_ev is not None:
+                        yield unavail_ev
                 lower = msg.lower()
                 kind = (
                     "refusal"

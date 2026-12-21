@@ -356,12 +356,30 @@ def parse_worker_markdown(
         raise WorkerParseError("'tools' must be a list of tool name strings.")
 
     raw_model = meta.get("model")
+    model_override: str | None
+    model_candidates: tuple[str, ...]
     if raw_model is None:
         model_override = None
+        model_candidates = ()
     elif isinstance(raw_model, str) and raw_model.strip():
         model_override = raw_model.strip()
+        model_candidates = (model_override,)
+    elif isinstance(raw_model, list):
+        deduped_models: list[str] = []
+        for item in raw_model:
+            if not isinstance(item, str) or not item.strip():
+                raise WorkerParseError(
+                    "'model' list must contain non-empty 'provider:model' strings."
+                )
+            m_str = item.strip()
+            if m_str not in deduped_models:
+                deduped_models.append(m_str)
+        if not deduped_models:
+            raise WorkerParseError("'model' must be a non-empty string, list, or null.")
+        model_override = deduped_models[0]
+        model_candidates = tuple(deduped_models)
     else:
-        raise WorkerParseError("'model' must be a non-empty string or null.")
+        raise WorkerParseError("'model' must be a non-empty string, list, or null.")
 
     raw_mode = meta.get("permission_mode")
     permission_mode: PermissionMode | None
@@ -415,6 +433,7 @@ def parse_worker_markdown(
         max_steps=max_steps,
         can_delegate=can_delegate,
         model_override=model_override,
+        model_candidates=model_candidates,
         tools=tools,
         permission_mode=permission_mode,
         source=source,

@@ -255,6 +255,7 @@ def test_subagent_different_model_compaction_and_verify_fix_all_counted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-budget-test")
     clear_price_table_cache()
     ws = tmp_path / "ws"
     ws.mkdir()
