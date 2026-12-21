@@ -52,6 +52,7 @@ from maverick_harness.agent.routing import (
 )
 from maverick_harness.context.compaction import (
     CHARS_PER_TOKEN,
+    DEFAULT_COMPACTION_RATIO,
     DEFAULT_KEEP_RECENT,
     LATEST_TOOL_RESULT_MAX_CHARS,
     MAX_PINNED_RULES,
@@ -710,24 +711,26 @@ class HarnessRunner:
     def _find_context_upgrade(
         self, messages: Sequence[ModelMessage]
     ) -> ContextUpgradeChoice | None:
-        """Return a larger-window model choice when main context exceeds the active window."""
+        """Return a larger-window model choice when main context crosses the compaction threshold."""
         if self.is_subagent:
             return None
         cur_window = self.agent.effective_context_window()
         if cur_window <= 0:
             return None
+        compaction_threshold = int(cur_window * DEFAULT_COMPACTION_RATIO)
         transcript = from_pydantic_messages(list(messages))
         est_tokens = estimate_tokens(
             transcript, overhead_tokens=self._overhead_tokens()
         )
         effective_ctx = max(est_tokens, self._last_request_input_tokens)
-        if effective_ctx <= cur_window:
+        if effective_ctx <= compaction_threshold:
             return None
         pool = self._current_pool()
         choice, _skipped = select_context_upgrade_model(
             current_model=self.agent.model_spec,
             current_window=cur_window,
             context_tokens=effective_ctx,
+            trigger_tokens=compaction_threshold,
             pool=pool,
             workspace_root=self.agent.workspace_root,
             requires_tools=bool(self.agent.frozen_tool_names),

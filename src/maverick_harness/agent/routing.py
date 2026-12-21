@@ -26,6 +26,7 @@ from maverick_harness.agent.factory import (
     parse_model_spec,
 )
 from maverick_harness.agent.pricing import PriceTable, load_price_table
+from maverick_harness.context.compaction import DEFAULT_COMPACTION_RATIO
 from maverick_harness.harness.cache import (
     default_user_config_path,
     project_config_path,
@@ -100,6 +101,17 @@ class ModelsConfig:
     @property
     def has_any(self) -> bool:
         return bool(self.roles or self.fallback)
+
+    def main_and_fallback_models(self) -> list[str]:
+        """Return unique configured ``main`` and ``fallback`` models in priority order (F71)."""
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for group in (self.roles.get("main", ()), self.fallback):
+            for spec in group:
+                if spec not in seen:
+                    seen.add(spec)
+                    ordered.append(spec)
+        return ordered
 
     def all_configured_models(self) -> list[str]:
         """Return all unique configured models in priority order (main, fallback, other roles)."""
@@ -542,12 +554,24 @@ class ContextUpgradeChoice:
     current_window: int
     context_tokens: int
     source: Literal["config", "same_provider"]
+    trigger_tokens: int | None = None
     skipped: tuple[SkippedCandidate, ...] = ()
 
     def format_detail(self) -> str:
+        if self.context_tokens > self.current_window:
+            return (
+                f"context {format_context_k(self.context_tokens)} exceeds the "
+                f"{format_context_k(self.current_window)} window"
+            )
+        trig = (
+            self.trigger_tokens
+            if self.trigger_tokens is not None
+            else int(self.current_window * DEFAULT_COMPACTION_RATIO)
+        )
         return (
             f"context {format_context_k(self.context_tokens)} exceeds the "
-            f"{format_context_k(self.current_window)} window"
+            f"{format_context_k(trig)} compaction threshold "
+            f"({format_context_k(self.current_window)} window)"
         )
 
 
@@ -559,19 +583,26 @@ def select_context_upgrade_model(
     pool: ModelPool,
     config: ModelsConfig | None = None,
     workspace_root: Path | None = None,
+    trigger_tokens: int | None = None,
     requires_tools: bool = True,
     requires_vision: bool = False,
     probe_ollama: bool = False,
     price_table: PriceTable | None = None,
 ) -> tuple[ContextUpgradeChoice | None, list[SkippedCandidate]]:
-    """Find a larger-window model when ``context_tokens > current_window`` (Decision 6).
+    """Find a larger-window model when context crosses the compaction threshold (Decision 6).
 
     Safeguard:
-    1. Configured ``[models]`` entries first (may cross providers only if configured).
+    1. Configured ``[models].main`` and ``[models].fallback`` entries first (F71; may cross
+       providers only if configured).
     2. Same-provider models in ``pool`` next.
     Never automatically moves local -> cloud or across providers unless configured.
     """
-    if context_tokens <= current_window:
+    threshold = (
+        trigger_tokens
+        if (trigger_tokens is not None and trigger_tokens > 0)
+        else current_window
+    )
+    if context_tokens <= threshold:
         return None, []
 
     cfg = config if config is not None else load_models_config(workspace_root)
@@ -584,8 +615,8 @@ def select_context_upgrade_model(
     ordered_candidates: list[tuple[str, Literal["config", "same_provider"]]] = []
     seen: set[str] = {current_model}
 
-    # 1. Configured [models] entries first
-    for spec in cfg.all_configured_models():
+    # 1. Configured [models].main and [models].fallback entries first (F71)
+    for spec in cfg.main_and_fallback_models():
         if spec not in seen:
             seen.add(spec)
             ordered_candidates.append((spec, "config"))
@@ -612,6 +643,21 @@ def select_context_upgrade_model(
             price_table=tbl,
         )
         if fits and cap is not None and cap.context_window > current_window:
+            # When switching proactively before compaction, ensure the target model's
+            # own compaction threshold won't immediately compact the same context.
+            target_trigger = int(cap.context_window * DEFAULT_COMPACTION_RATIO)
+            if context_tokens <= current_window and target_trigger < context_tokens:
+                skipped.append(
+                    SkippedCandidate(
+                        model_spec=spec,
+                        reason=(
+                            f"compaction threshold {format_context_k(target_trigger)} "
+                            f"< {format_context_k(context_tokens)} context"
+                        ),
+                        source=src,
+                    )
+                )
+                continue
             return (
                 ContextUpgradeChoice(
                     target_model=spec,
@@ -619,6 +665,7 @@ def select_context_upgrade_model(
                     current_window=current_window,
                     context_tokens=context_tokens,
                     source=src,
+                    trigger_tokens=threshold,
                     skipped=tuple(skipped),
                 ),
                 skipped,

@@ -860,6 +860,167 @@ def test_runner_switches_main_model_on_context_exceeded_else_compacts(
     agent_b.close()
 
 
+def test_context_upgrade_triggers_at_85_percent_before_compaction_and_ignores_explore_f71(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At ~85-88% of a 32K window (~28K tokens), Mel switches instead of compacting,
+    and F71 ensures explore/summarizer entries are never promoted to main."""
+    _clear_all_provider_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-88pct")
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_ollama_models",
+        lambda *_a, **_kw: ["qwen3.5:9b"],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_local_lmstudio_models",
+        lambda *_a, **_kw: [],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart("ok")])
+        ),
+    )
+
+    # ~27K-28K tokens (~85-88% of 32K window: above 24K compaction trigger, below 32K full window)
+    near_limit_history = [
+        ModelRequest(parts=[UserPromptPart(content="A" * 13_500)]),
+        ModelResponse(parts=[TextPart(content="B" * 13_500)]),
+        ModelRequest(parts=[UserPromptPart(content="C" * 13_500)]),
+        ModelResponse(parts=[TextPart(content="D" * 13_500)]),
+        ModelRequest(parts=[UserPromptPart(content="E" * 13_500)]),
+        ModelResponse(parts=[TextPart(content="F" * 13_500)]),
+        ModelRequest(parts=[UserPromptPart(content="G" * 13_500)]),
+        ModelResponse(parts=[TextPart(content="H" * 13_500)]),
+    ]
+
+    # F71: only explore & summarizer configured -> must NOT promote them to main; compacts instead
+    repo_cfg = tmp_path / ".maverick" / "config.toml"
+    repo_cfg.parent.mkdir(parents=True, exist_ok=True)
+    repo_cfg.write_text(
+        "[models]\n"
+        'explore = "anthropic:claude-haiku-5-5"\n'
+        'summarizer = "anthropic:claude-haiku-5-5"\n',
+        encoding="utf-8",
+    )
+    agent_f71 = build_agent_from_spec(
+        "build",
+        model_spec="ollama:qwen3.5:9b",
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        workspace_root=tmp_path,
+    )
+    agent_f71.message_history = list(near_limit_history)
+    runner_f71 = HarnessRunner(agent_f71)
+    ev_f71 = asyncio.run(_collect(runner_f71.run_turn("next question")))
+    assert agent_f71.model_spec == "ollama:qwen3.5:9b"
+    assert not any(isinstance(ev, ModelSwitch) for ev in ev_f71)
+    assert any(isinstance(ev, ContextCompacted) for ev in ev_f71)
+    agent_f71.close()
+
+    # With fallback configured, ~85-88% context switches BEFORE compaction runs (no compaction!)
+    repo_cfg.write_text(
+        "[models]\n"
+        'explore = "anthropic:claude-haiku-5-5"\n'
+        'fallback = ["anthropic:claude-sonnet-5-5"]\n',
+        encoding="utf-8",
+    )
+    agent_sw = build_agent_from_spec(
+        "build",
+        model_spec="ollama:qwen3.5:9b",
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        workspace_root=tmp_path,
+    )
+    agent_sw.message_history = list(near_limit_history)
+    runner_sw = HarnessRunner(agent_sw)
+    ev_sw = asyncio.run(_collect(runner_sw.run_turn("next question")))
+    assert agent_sw.model_spec == "anthropic:claude-sonnet-5-5"
+    switches = [ev for ev in ev_sw if isinstance(ev, ModelSwitch)]
+    assert len(switches) == 1
+    assert switches[0].reason == "context_window"
+    assert "compaction threshold" in switches[0].detail
+    assert not any(isinstance(ev, ContextCompacted) for ev in ev_sw)
+    agent_sw.close()
+
+    # Mid-turn growth: starts below 24K (~20K), tool output pushes context to ~27K (85%) -> switches mid-turn, no compaction!
+    big_file = tmp_path / "big.txt"
+    big_file.write_text(("Z" * 120 + "\n") * 200, encoding="utf-8")  # ~6K tokens
+    step = [0]
+
+    def _mid_turn_model(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        step[0] += 1
+        if step[0] == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "big.txt"},
+                        tool_call_id="rf-big",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("finished on bigger model")])
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(_mid_turn_model),
+    )
+    agent_mid = build_agent_from_spec(
+        "build",
+        model_spec="ollama:qwen3.5:9b",
+        policy=PermissionPolicy(mode="full_access", workspace_root=tmp_path),
+        workspace_root=tmp_path,
+    )
+    agent_mid.message_history = [
+        ModelRequest(parts=[UserPromptPart(content="M" * 40_000)]),
+        ModelResponse(parts=[TextPart(content="N" * 40_000)]),
+    ]  # ~20K tokens (< 24K trigger at turn start)
+    runner_mid = HarnessRunner(agent_mid)
+    ev_mid = asyncio.run(_collect(runner_mid.run_turn("read big.txt")))
+    assert agent_mid.model_spec == "anthropic:claude-sonnet-5-5"
+    mid_switches = [ev for ev in ev_mid if isinstance(ev, ModelSwitch)]
+    assert len(mid_switches) == 1
+    assert mid_switches[0].reason == "context_window"
+    assert step[0] == 2
+    assert not any(isinstance(ev, ContextCompacted) for ev in ev_mid)
+    agent_mid.close()
+
+
+def test_f70_server_session_respects_its_own_workspace_models_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_all_provider_env(monkeypatch)
+    _stub_no_local_servers(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-f70")
+
+    server_ws = tmp_path / "server_root"
+    server_ws.mkdir()
+    other_ws = tmp_path / "repo_b"
+    (other_ws / ".maverick").mkdir(parents=True)
+    (other_ws / ".maverick" / "config.toml").write_text(
+        '[models]\nmain = "anthropic:claude-haiku-5-5"\n',
+        encoding="utf-8",
+    )
+
+    app = create_app(
+        api_token="tok-f70",
+        default_model="anthropic:claude-opus-5-5",
+        default_workspace_root=server_ws,
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-f70"}
+
+    r = client.post(
+        "/api/sessions",
+        headers=headers,
+        json={"workspace_root": str(other_ws)},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["model_spec"] == "anthropic:claude-haiku-5-5"
+
+
 # ---------------------------------------------------------------------------
 # 4. No change to normal runs when no [models] config exists
 # ---------------------------------------------------------------------------

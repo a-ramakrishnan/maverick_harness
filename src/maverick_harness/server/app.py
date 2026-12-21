@@ -1551,7 +1551,24 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail=f"Unknown agent '{req.agent_name}'."
             )
-        resolved_model = (req.model_spec or default_model or "").strip()
+        resolved_model = (req.model_spec or "").strip()
+        if not resolved_model:
+            session_cfg = load_models_config(session_root)
+            if session_cfg.source_for_key(
+                "main"
+            ) == "repo" and session_cfg.candidates_for_role("main"):
+                live_pool = build_model_pool(health=GLOBAL_PROVIDER_HEALTH)
+                if not live_pool.is_empty:
+                    main_res = resolve_role_model(
+                        "main",
+                        pool=live_pool,
+                        main_model=default_model or "",
+                        config=session_cfg,
+                        req=CapabilityRequirement(requires_tools=True),
+                    )
+                    resolved_model = main_res.model_spec
+        if not resolved_model:
+            resolved_model = (default_model or "").strip()
         if not resolved_model:
             live_pool = build_model_pool()
             if live_pool.all_models:
