@@ -2798,7 +2798,9 @@ def main(
                     mcp_session=mcp_session,
                     cache_ttl=effective_cache_ttl,
                     system_prompt_override=resumed_prompt,
-                    model_override_explicit=(model is not None),
+                    model_override_explicit=(
+                        model is not None or resumed_session is not None
+                    ),
                 )
                 for w_warn in agent.worker_warnings:
                     click.echo(f"[warning] {w_warn}", err=True)
@@ -2993,7 +2995,9 @@ def main(
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=resumed_prompt,
-                model_override_explicit=(model is not None),
+                model_override_explicit=(
+                    model is not None or resumed_session is not None
+                ),
             )
             for w_warn in agent.worker_warnings:
                 console.print(f"[yellow]Warning:[/yellow] {rich_escape(w_warn)}")

@@ -776,6 +776,7 @@ async def run_tui(
                         output_store=runner.agent.output_store,
                         cache_ttl=runner.agent.cache_ttl,
                         system_prompt_override=resumed_prompt,
+                        model_override_explicit=True,
                     )
                     for warn in runner.agent.worker_warnings:
                         console.print(f"[yellow]Warning: {warn}[/yellow]")

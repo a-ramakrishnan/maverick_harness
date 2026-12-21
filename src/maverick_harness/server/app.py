@@ -860,6 +860,7 @@ def create_app(
         cache_ttl: str | None = None,
         system_prompt_override: str | None = None,
         catalog: dict[str, Any] | None = None,
+        model_override_explicit: bool | None = None,
         **kwargs: Any,
     ) -> CodingAgent:
         extra: dict[str, Any] = {}
@@ -873,6 +874,10 @@ def create_app(
             extra["system_prompt_override"] = system_prompt_override
         if catalog is not None and _builder_accepts_kwarg("catalog"):
             extra["catalog"] = catalog
+        if model_override_explicit is not None and _builder_accepts_kwarg(
+            "model_override_explicit"
+        ):
+            extra["model_override_explicit"] = model_override_explicit
         return builder(agent_name, **extra, **kwargs)
 
     def _make_session_tracer(
@@ -1172,6 +1177,7 @@ def create_app(
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=resumed_prompt,
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
@@ -1645,6 +1651,7 @@ def create_app(
                 autonomous=False,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
+                model_override_explicit=bool(req.model_spec and req.model_spec.strip()),
             )
         except (ValueError, RuntimeError) as e:
             await mcp_session.aclose()
@@ -1876,6 +1883,7 @@ def create_app(
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 system_prompt_override=resumed_prompt,
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as first_err:
             if target_model != default_model:
@@ -2694,6 +2702,7 @@ def create_app(
                 workspace_root=sess.workspace_root,
                 autonomous=False,
                 mcp_session=sess.mcp_session,
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as e:
             new_sandbox.close()

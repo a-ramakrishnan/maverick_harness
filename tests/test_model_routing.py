@@ -1006,19 +1006,58 @@ def test_f70_server_session_respects_its_own_workspace_models_main(
         api_token="tok-f70",
         default_model="anthropic:claude-opus-5-5",
         default_workspace_root=server_ws,
+        sessions_db_path=tmp_path / "sessions.db",
+        acquire_db_lock=False,
         mcp_enabled=False,
         trace_sessions=False,
     )
     client = TestClient(app, base_url="http://127.0.0.1:8420")
     headers = {"Authorization": "Bearer tok-f70"}
 
-    r = client.post(
+    # 1. With no model_spec, the workspace's [models].main is used
+    r_auto = client.post(
         "/api/sessions",
         headers=headers,
         json={"workspace_root": str(other_ws)},
     )
-    assert r.status_code == 200, r.text
-    assert r.json()["model_spec"] == "anthropic:claude-haiku-5-5"
+    assert r_auto.status_code == 200, r_auto.text
+    assert r_auto.json()["model_spec"] == "anthropic:claude-haiku-5-5"
+
+    # 2. An explicit model_spec beats the repo's [models].main
+    r_explicit = client.post(
+        "/api/sessions",
+        headers=headers,
+        json={
+            "workspace_root": str(other_ws),
+            "model_spec": "anthropic:claude-opus-5-5",
+        },
+    )
+    assert r_explicit.status_code == 200, r_explicit.text
+    assert r_explicit.json()["model_spec"] == "anthropic:claude-opus-5-5"
+    saved_sid = r_explicit.json()["session_id"]
+
+    # 3. Restoring a saved session in a new server keeps the model it was saved with
+    app2 = create_app(
+        api_token="tok-f70",
+        default_model="anthropic:claude-sonnet-5-5",
+        default_workspace_root=server_ws,
+        sessions_db_path=tmp_path / "sessions.db",
+        acquire_db_lock=False,
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+    client2 = TestClient(app2, base_url="http://127.0.0.1:8420")
+    r_restored = client2.get(f"/api/sessions/{saved_sid}", headers=headers)
+    assert r_restored.status_code == 200, r_restored.text
+    assert r_restored.json()["model_spec"] == "anthropic:claude-opus-5-5"
+    # Trigger full session hydration (rebuilding agent from stored record) and verify model sticks
+    r_patch = client2.patch(
+        f"/api/sessions/{saved_sid}",
+        headers=headers,
+        json={"title": "Restored opus session"},
+    )
+    assert r_patch.status_code == 200, r_patch.text
+    assert r_patch.json()["model_spec"] == "anthropic:claude-opus-5-5"
 
 
 # ---------------------------------------------------------------------------
