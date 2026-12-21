@@ -1447,7 +1447,7 @@ class HarnessRunner:
                 self._max_context_cap_noted = True
                 cap_note = (
                     f"Compacting at your --max-context-tokens "
-                    f"{self.agent.max_context_tokens}; bigger model not used."
+                    f"{self.agent.max_context_tokens}; automatic model switching is off."
                 )
             event = ContextCompacted(
                 before_messages=before_count,

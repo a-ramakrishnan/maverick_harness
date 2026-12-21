@@ -1288,7 +1288,7 @@ def test_f72_explicit_max_context_tokens_compacts_with_one_note_and_no_switch(
     assert len(comp1) == 1
     assert (
         comp1[0].note
-        == "Compacting at your --max-context-tokens 12000; bigger model not used."
+        == "Compacting at your --max-context-tokens 12000; automatic model switching is off."
     )
 
     # Turn 2: grow history past 12K (even past 75% of 32K = 24K!) -> still compacts,

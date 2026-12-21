@@ -5,7 +5,7 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 ## [Unreleased]
 
 ### Fixed
-- **Explicit `--max-context-tokens` cap keeps compaction (F72):** Added `--max-context-tokens` on `mel` and `mel acp` (wired through TUI, headless, `--serve`, and ACP); when set, `_find_context_upgrade` skips automatic bigger-window switching so compaction runs at the cap, emitting a one-time session note (`Compacting at your --max-context-tokens N; bigger model not used.`) on the first `ContextCompacted` event.
+- **Explicit `--max-context-tokens` cap keeps compaction (F72):** Added `--max-context-tokens` on `mel` and `mel acp` (wired through TUI, headless, `--serve`, and ACP); when set, `_find_context_upgrade` skips automatic bigger-window switching so compaction runs at the cap, emitting a one-time session note (`Compacting at your --max-context-tokens N; automatic model switching is off.`) on the first `ContextCompacted` event.
 - **Python fallback verification in mixed repos (F73):** `detect_fallback_verify` now prefers the trusted Python `py_compile` check whenever every changed file is `.py`/`.pyi` regardless of repo markers (such as `package.json` in Django/Python repos), and `HarnessRunner` falls back once to `py_compile` on changed `.py`/`.pyi` files when a non-Python fallback tool is missing (`is_missing_tool_result` or absent locally) instead of skipping.
 
 ## [0.10.0] - 2026-12-21
