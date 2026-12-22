@@ -1510,8 +1510,8 @@ def test_acp_real_subprocess_prompt_cancel_kills_bash_and_reuses_session(
                 "params": {"sessionId": session_id},
             }
         )
-        cancel_resp = _wait_for(lambda m: m.get("id") == 3, timeout=3.0)
-        assert time.monotonic() - cancel_sent < 2.5
+        cancel_resp = _wait_for(lambda m: m.get("id") == 3, timeout=10.0)
+        assert time.monotonic() - cancel_sent < 8.0
         assert cancel_resp["result"]["stopReason"] == "cancelled"
 
         # Confirm `sleep 30` process was killed

@@ -88,15 +88,45 @@ def _resolve_glob(
 
 
 def _detect_line_ending(raw_text: str) -> str:
-    """Return ``'\\r\\n'`` when ``raw_text`` uses CRLF line endings, else ``'\\n'``."""
-    return "\r\n" if "\r\n" in raw_text else "\n"
+    """Return the file's dominant line ending (``'\\r\\n'`` if more CRLF than LF, else ``'\\n'``)."""
+    crlf_count = raw_text.count("\r\n")
+    lf_count = raw_text.count("\n") - crlf_count
+    return "\r\n" if crlf_count > lf_count else "\n"
+
+
+def _first_line_ending(text: str) -> str | None:
+    """Return the first line ending in ``text`` (``'\\r\\n'`` or ``'\\n'``), or None."""
+    idx = text.find("\n")
+    if idx == -1:
+        return None
+    return "\r\n" if idx > 0 and text[idx - 1] == "\r" else "\n"
+
+
+def _line_ending_for_match(raw_text: str, start: int, end: int) -> str:
+    """Choose the line ending for replacement text at ``raw_text[start:end]`` (F77).
+
+    Priority:
+    1. First line ending inside the matched text.
+    2. Ending of the line the match sits on.
+    3. Dominant line ending of the file (``'\\n'`` if none).
+    """
+    inside = _first_line_ending(raw_text[start:end])
+    if inside is not None:
+        return inside
+    nl = raw_text.find("\n", end)
+    if nl != -1:
+        return "\r\n" if nl > 0 and raw_text[nl - 1] == "\r" else "\n"
+    return _detect_line_ending(raw_text)
 
 
 def _apply_edit_text(
     content: str, old_text: str, new_text: str, path: str
 ) -> tuple[str | None, str | None]:
-    """Apply Mel's exact single-match replacement logic, returning ``(updated, error)``."""
-    count = content.count(old_text)
+    """Apply Mel's exact single-match edit without disturbing line endings outside the match (F77)."""
+    old_parts = old_text.replace("\r\n", "\n").split("\n")
+    pattern = re.compile(r"\r?\n".join(re.escape(part) for part in old_parts))
+    matches = list(pattern.finditer(content))
+    count = len(matches)
     if count == 0:
         first_line = next(
             (ln.strip() for ln in old_text.splitlines() if ln.strip()), ""
@@ -125,7 +155,13 @@ def _apply_edit_text(
                 "Include more surrounding lines so the match is unique."
             ),
         )
-    return content.replace(old_text, new_text, 1), None
+    match = matches[0]
+    eol = _line_ending_for_match(content, match.start(), match.end())
+    replacement = new_text.replace("\r\n", "\n")
+    if eol == "\r\n":
+        replacement = replacement.replace("\n", "\r\n")
+    updated = content[: match.start()] + replacement + content[match.end() :]
+    return updated, None
 
 
 def _read_and_apply_edit(
@@ -134,7 +170,7 @@ def _read_and_apply_edit(
     old_text: str,
     new_text: str,
 ) -> tuple[str | None, str | None, str | None]:
-    """Read ``target`` and apply Mel's exact single-match edit, preserving CRLF/LF (F76).
+    """Read ``target`` and apply Mel's exact single-match edit, preserving CRLF/LF (F76/F77).
 
     Shared by both ``edit_file`` and ``build_file_edit_preview`` so previews
     always match what the real tool writes byte-for-byte.
@@ -143,14 +179,9 @@ def _read_and_apply_edit(
     if not target.exists():
         return None, None, f"Error: file not found: {path}"
     raw_text = target.read_bytes().decode("utf-8")
-    eol = _detect_line_ending(raw_text)
-    normalized = raw_text.replace("\r\n", "\n")
-    old_norm = old_text.replace("\r\n", "\n")
-    new_norm = new_text.replace("\r\n", "\n")
-    updated_norm, err = _apply_edit_text(normalized, old_norm, new_norm, path)
-    if err is not None or updated_norm is None:
+    updated, err = _apply_edit_text(raw_text, old_text, new_text, path)
+    if err is not None or updated is None:
         return raw_text, None, err
-    updated = updated_norm.replace("\n", "\r\n") if eol == "\r\n" else updated_norm
     return raw_text, updated, None
 
 

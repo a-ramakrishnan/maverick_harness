@@ -557,33 +557,54 @@ def test_verify_cancel_kills_running_command(
             )
         return ModelResponse(parts=[TextPart(content="Done.")])
 
+    marker = tmp_path / "verify_started.txt"
     agent = _make_scripted_agent(tmp_path, _edit_once)
     runner = HarnessRunner(
         agent,
-        verify_command="python3 -c 'import time; time.sleep(30)'",
+        verify_command=(
+            'python3 -c "from pathlib import Path; import time; '
+            f"Path('{marker.name}').write_text('running'); time.sleep(30)\""
+        ),
         verify_timeout_seconds=30,
     )
 
     async def _run_and_cancel() -> bool:
         saw_started = False
+        canceller: asyncio.Task[None] | None = None
+
+        async def _cancel_once_spawned() -> None:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not marker.exists() and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            task.cancel()
 
         async def _consume() -> None:
-            nonlocal saw_started
+            nonlocal saw_started, canceller
             async for ev in runner.run_turn("Edit c.txt"):
                 if isinstance(ev, VerifyStarted):
                     saw_started = True
-                    # Give subprocess a moment to spawn, then cancel the task
-                    await asyncio.sleep(0.15)
-                    task.cancel()
+                    # Schedule cancellation in a separate task so run_turn actually
+                    # resumes and spawns the verify subprocess before cancel fires.
+                    canceller = asyncio.create_task(_cancel_once_spawned())
 
         task = asyncio.create_task(_consume())
         with pytest.raises(asyncio.CancelledError):
             await task
+        if canceller is not None:
+            await canceller
         return saw_started
 
+    import time as _time
+
+    t0 = _time.monotonic()
     saw = asyncio.run(_run_and_cancel())
+    elapsed = _time.monotonic() - t0
     agent.close()
     assert saw is True
+    assert marker.exists()
+    assert elapsed < 10.0, (
+        f"Cancel did not kill running verify command ({elapsed:.1f}s)"
+    )
 
 
 def test_verify_executes_inside_agents_sandbox(

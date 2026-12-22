@@ -1243,28 +1243,61 @@ def test_89_connect_runs_servers_in_parallel_and_preserves_collision_order() -> 
 
     from tests.fixtures.mcp_fixture import CountingFastMCPTransport
 
-    class SlowFastMCPTransport(CountingFastMCPTransport):
-        def __init__(self, server: Any, delay: float) -> None:
+    in_flight = 0
+    max_in_flight = 0
+    all_three_in_flight = asyncio.Event()
+    fast_connected = asyncio.Event()
+    connect_order: list[str] = []
+
+    class OverlapFastMCPTransport(CountingFastMCPTransport):
+        def __init__(
+            self,
+            server: Any,
+            *,
+            name: str,
+            join_barrier: bool = False,
+            wait_for_fast: bool = False,
+            signal_fast: bool = False,
+        ) -> None:
             super().__init__(server)
-            self._delay = delay
+            self._name = name
+            self._join_barrier = join_barrier
+            self._wait_for_fast = wait_for_fast
+            self._signal_fast = signal_fast
 
         @asynccontextmanager
         async def connect_session(self, **session_kwargs: Any) -> Any:
-            await asyncio.sleep(self._delay)
+            nonlocal in_flight, max_in_flight
+            if self._join_barrier:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                if in_flight >= 3:
+                    all_three_in_flight.set()
+                try:
+                    await asyncio.wait_for(all_three_in_flight.wait(), timeout=5.0)
+                    if self._wait_for_fast:
+                        await asyncio.wait_for(fast_connected.wait(), timeout=5.0)
+                finally:
+                    in_flight -= 1
             async with super().connect_session(**session_kwargs) as sess:
+                connect_order.append(self._name)
+                if self._signal_fast:
+                    fast_connected.set()
                 yield sess
 
     srv_first, _ = make_collision_mcp_server("srv_a", ["shared", "only_a"])
     srv_second, _ = make_collision_mcp_server("srv_b", ["shared", "only_b"])
-    # srv_a is slower than srv_b, yet appears first in config.
-    t_first = SlowFastMCPTransport(srv_first, delay=0.35)
-    t_second = SlowFastMCPTransport(srv_second, delay=0.35)
+    # srv_a, srv_b, and s_a must all overlap inside connect_session simultaneously.
+    t_first = OverlapFastMCPTransport(srv_first, name="srv_a", join_barrier=True)
+    t_second = OverlapFastMCPTransport(srv_second, name="srv_b", join_barrier=True)
     # Also test colliding names where server 1 ("s_a" + "b_x" -> "s_a_b_x")
-    # is slower than server 2 ("s" + "a_b_x" -> "s_a_b_x").
+    # finishes connecting strictly AFTER server 2 ("s" + "a_b_x" -> "s_a_b_x").
     srv_col1, _ = make_collision_mcp_server("s_a", ["b_x"])
     srv_col2, _ = make_collision_mcp_server("s", ["a_b_x"])
-    t_col1 = SlowFastMCPTransport(srv_col1, delay=0.35)
-    t_col2 = SlowFastMCPTransport(srv_col2, delay=0.05)
+    t_col1 = OverlapFastMCPTransport(
+        srv_col1, name="s_a", join_barrier=True, wait_for_fast=True
+    )
+    t_col2 = OverlapFastMCPTransport(srv_col2, name="s", signal_fast=True)
 
     entries = [
         _ready_entry("srv_a"),
@@ -1274,8 +1307,7 @@ def test_89_connect_runs_servers_in_parallel_and_preserves_collision_order() -> 
     ]
     policy = PermissionPolicy(mode="full_access")
 
-    async def _run() -> tuple[float, list[Any]]:
-        t0 = time.monotonic()
+    async def _run() -> list[Any]:
         async with McpSession(
             entries,
             policy=policy,
@@ -1286,17 +1318,17 @@ def test_89_connect_runs_servers_in_parallel_and_preserves_collision_order() -> 
                 "s": t_col2,
             },
         ) as mcp_sess:
-            elapsed = time.monotonic() - t0
-            return elapsed, mcp_sess.status()
+            return mcp_sess.status()
 
-    elapsed, statuses = asyncio.run(_run())
-    # Serial would be >= 0.35 + 0.35 + 0.35 + 0.05 = 1.10s; parallel finishes around 0.35s.
-    assert elapsed < 0.85, (
-        f"Expected parallel MCP connect (<0.85s), took {elapsed:.2f}s"
+    statuses = asyncio.run(_run())
+    # All three barriered servers must have overlapped concurrently (F78: no wall-clock flake).
+    assert max_in_flight == 3, (
+        f"Expected 3 overlapping MCP connects, saw {max_in_flight}"
     )
+    assert connect_order.index("s") < connect_order.index("s_a")
     assert [s.name for s in statuses] == ["srv_a", "srv_b", "s_a", "s"]
     by_name = {s.name: s for s in statuses}
-    # Config order must determine collision winner even though "s" connected faster than "s_a".
+    # Config order must determine collision winner even though "s" connected before "s_a".
     assert by_name["s_a"].tools == ["s_a_b_x"]
     assert by_name["s"].tools == []
     assert by_name["s"].dropped_tools and "s_a_b_x" in by_name["s"].dropped_tools[0]

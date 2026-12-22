@@ -170,18 +170,25 @@ def test_server_security_auth_cors_dns_rebinding_and_auto_approve_guards(
 
 
 def test_async_gate_offloads_sync_tools_without_blocking_event_loop() -> None:
+    import threading
+
     policy = PermissionPolicy(auto_approve=False)
 
     async def always_approve(_name: str, _args: dict[str, Any]) -> bool:
         return True
 
+    both_entered = threading.Barrier(2, timeout=5.0)
+    release_tools = threading.Event()
+
     def slow_tool(label: str) -> str:
-        time.sleep(0.25)
+        # Both calls must enter concurrently in worker threads to pass the barrier.
+        both_entered.wait()
+        assert release_tools.wait(timeout=5.0), "Event loop never released sync tools"
         return label
 
     wrapped = wrap_tool_with_permission(slow_tool, policy, always_approve)
 
-    async def _run() -> tuple[list[str], float, int]:
+    async def _run() -> tuple[list[str], int]:
         ticks = 0
         stop = False
 
@@ -189,19 +196,24 @@ def test_async_gate_offloads_sync_tools_without_blocking_event_loop() -> None:
             nonlocal ticks
             while not stop:
                 ticks += 1
-                await asyncio.sleep(0.02)
+                if ticks >= 5:
+                    release_tools.set()
+                await asyncio.sleep(0.01)
 
         tick_task = asyncio.create_task(ticker())
-        t0 = time.monotonic()
-        results = await asyncio.gather(wrapped(label="A"), wrapped(label="B"))
-        elapsed = time.monotonic() - t0
-        stop = True
-        await tick_task
-        return list(results), elapsed, ticks
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(wrapped(label="A"), wrapped(label="B")),
+                timeout=5.0,
+            )
+        finally:
+            release_tools.set()
+            stop = True
+            await tick_task
+        return list(results), ticks
 
-    results, elapsed, ticks = asyncio.run(_run())
+    results, ticks = asyncio.run(_run())
     assert results == ["A", "B"]
-    assert elapsed < 0.45, f"Sync tools serialized/blocked loop: {elapsed:.2f}s"
     assert ticks >= 5, f"Event loop starved during tool execution (ticks={ticks})"
 
 
