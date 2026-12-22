@@ -39,8 +39,16 @@ export interface ServerStateSnapshot {
 
 export type SpawnFn = typeof childProcess.spawn;
 
+export class NonRetryableServerError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NonRetryableServerError";
+  }
+}
+
 const READY_TIMEOUT_MS = 30_000;
 const HEALTH_POLL_INTERVAL_MS = 15_000;
+const HEALTH_FAILURE_THRESHOLD = 3;
 const MAX_RESTART_ATTEMPTS = 5;
 const BASE_BACKOFF_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -116,7 +124,6 @@ export function findMelExecutable(
       ? path.join(os.homedir(), trimmed.slice(2))
       : trimmed;
     if (isExecutableFile(expanded)) return expanded;
-    // Allow bare command names configured by the user if on PATH
     if (!expanded.includes(path.sep) && !expanded.includes("/")) {
       const fromPath = searchPathForBinary(expanded, env);
       if (fromPath) return fromPath;
@@ -151,13 +158,22 @@ function searchPathForBinary(name: string, env: NodeJS.ProcessEnv): string | nul
   return null;
 }
 
+function detectOutdatedMelStderr(stderrTail: string): boolean {
+  return (
+    /no such option:\s*--(?:ready-json|session-locks|parent-pid)/i.test(stderrTail) ||
+    /unrecognized arguments:.*--(?:ready-json|session-locks|parent-pid)/i.test(stderrTail)
+  );
+}
+
 /**
  * Manages the lifecycle of a per-window `mel --serve` server (or attach mode).
  *
  * - Passes the bearer token exclusively via `MAVERICK_API_TOKEN` env var (never argv or logs).
- * - Uses `--port 0 --ready-json --session-locks --parent-pid <pid>`.
- * - Checks `/api/health` and `api_version` compatibility on connect.
- * - Restarts managed servers on unexpected exit with exponential backoff.
+ * - Starts with `--serve --port 0 --ready-json --session-locks --parent-pid <pid>` in `cwd`.
+ * - Checks `/api/health` and `api_version` compatibility on connect, terminating the child
+ *   and moving to `"error"` state if the initial check fails.
+ * - Requires consecutive health check failures (default 3) before restarting, and never
+ *   restarts while a turn is actively running.
  */
 export class MelServerManager {
   private readonly getConfig: () => Promise<ServerManagerConfig>;
@@ -166,15 +182,18 @@ export class MelServerManager {
   private readonly fetchImpl?: FetchLike;
   private readonly readyTimeoutMs: number;
   private readonly healthPollMs: number;
+  private readonly healthFailureThreshold: number;
   private readonly maxRestartAttempts: number;
   private readonly onStateChangeListeners = new Set<(snap: ServerStateSnapshot) => void>();
 
+  private isTurnActive: () => boolean;
   private child: childProcess.ChildProcess | null = null;
   private client: MelApiClient | null = null;
   private healthInfo: HealthInfo | null = null;
   private healthTimer: ReturnType<typeof setInterval> | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private restartAttempts = 0;
+  private consecutiveHealthFailures = 0;
   private stopping = false;
   private startPromise: Promise<MelApiClient> | null = null;
 
@@ -195,7 +214,9 @@ export class MelServerManager {
     fetchImpl?: FetchLike;
     readyTimeoutMs?: number;
     healthPollMs?: number;
+    healthFailureThreshold?: number;
     maxRestartAttempts?: number;
+    isTurnActive?: () => boolean;
   }) {
     this.getConfig = options.getConfig;
     this.logger = options.logger;
@@ -203,7 +224,14 @@ export class MelServerManager {
     this.fetchImpl = options.fetchImpl;
     this.readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
     this.healthPollMs = options.healthPollMs ?? HEALTH_POLL_INTERVAL_MS;
+    this.healthFailureThreshold =
+      options.healthFailureThreshold ?? HEALTH_FAILURE_THRESHOLD;
     this.maxRestartAttempts = options.maxRestartAttempts ?? MAX_RESTART_ATTEMPTS;
+    this.isTurnActive = options.isTurnActive ?? (() => false);
+  }
+
+  setTurnActiveChecker(checker: () => boolean): void {
+    this.isTurnActive = checker;
   }
 
   onStateChange(listener: (snap: ServerStateSnapshot) => void): () => void {
@@ -254,6 +282,7 @@ export class MelServerManager {
 
   async restart(): Promise<MelApiClient> {
     this.restartAttempts = 0;
+    this.consecutiveHealthFailures = 0;
     await this.stop();
     return this.start();
   }
@@ -273,7 +302,7 @@ export class MelServerManager {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.setState({ state: "error", error: msg, attachMode: true, baseUrl: null });
-      throw err;
+      throw new NonRetryableServerError(msg);
     }
 
     this.setState({
@@ -288,9 +317,13 @@ export class MelServerManager {
     const client = new MelApiClient(baseUrl, cfg.attachToken, this.fetchImpl);
     try {
       const health = await this.verifyHealthAndCompatibility(client);
+      if (this.stopping) {
+        throw new Error("Server start cancelled.");
+      }
       this.client = client;
       this.healthInfo = health;
       this.restartAttempts = 0;
+      this.consecutiveHealthFailures = 0;
       this.setState({
         state: "ready",
         error: null,
@@ -318,7 +351,7 @@ export class MelServerManager {
         : "Could not find the `mel` executable on PATH or in ~/.local/bin. Install Mel or set mel.executablePath.";
       this.logger.error(msg);
       this.setState({ state: "error", error: msg, attachMode: false, baseUrl: null });
-      throw new Error(msg);
+      throw new NonRetryableServerError(msg);
     }
 
     this.setState({
@@ -339,9 +372,6 @@ export class MelServerManager {
       "--parent-pid",
       String(process.pid),
     ];
-    if (cfg.workspaceRoot) {
-      args.push("--workspace", cfg.workspaceRoot);
-    }
     if (cfg.allowApiAutoApprove) {
       args.push("--allow-api-auto-approve");
     }
@@ -350,7 +380,10 @@ export class MelServerManager {
     }
 
     // Never log the bearer token; only log the binary and non-secret CLI args.
-    this.logger.info(`Starting Mel server: ${melPath} ${args.join(" ")}`);
+    this.logger.info(
+      `Starting Mel server: ${melPath} ${args.join(" ")}` +
+        (cfg.workspaceRoot ? ` (cwd=${cfg.workspaceRoot})` : ""),
+    );
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -365,24 +398,62 @@ export class MelServerManager {
     this.child = proc;
 
     const ready = await this.waitForReadyJson(proc);
+    if (this.stopping) {
+      await this.terminateChild(proc);
+      if (this.child === proc) this.child = null;
+      throw new Error("Server start cancelled.");
+    }
     if (ready.api_version !== SUPPORTED_API_VERSION) {
       await this.terminateChild(proc);
+      if (this.child === proc) this.child = null;
       const msg =
         `Incompatible Mel server api_version ${ready.api_version} ` +
         `(extension expects ${SUPPORTED_API_VERSION}; server version ${ready.version}). ` +
         "Update Mel or the VS Code extension.";
       this.logger.error(msg);
-      this.setState({ state: "error", error: msg, version: ready.version, apiVersion: ready.api_version });
-      throw new Error(msg);
+      this.setState({
+        state: "error",
+        error: msg,
+        version: ready.version,
+        apiVersion: ready.api_version,
+        pid: null,
+      });
+      throw new NonRetryableServerError(msg);
     }
 
     const baseUrl = `http://${ready.host}:${ready.port}`;
     const client = new MelApiClient(baseUrl, token, this.fetchImpl);
-    const health = await this.verifyHealthAndCompatibility(client);
+
+    let health: HealthInfo;
+    try {
+      health = await this.verifyHealthAndCompatibility(client);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`Initial health check failed (${baseUrl}): ${msg}`);
+      await this.terminateChild(proc);
+      if (this.child === proc) this.child = null;
+      this.client = null;
+      this.setState({
+        state: "error",
+        error: `Mel server failed initial health check: ${msg}`,
+        version: ready.version,
+        apiVersion: ready.api_version,
+        baseUrl: null,
+        pid: null,
+      });
+      throw err;
+    }
+
+    if (this.stopping) {
+      await this.terminateChild(proc);
+      if (this.child === proc) this.child = null;
+      throw new Error("Server start cancelled.");
+    }
 
     this.client = client;
     this.healthInfo = health;
     this.restartAttempts = 0;
+    this.consecutiveHealthFailures = 0;
     this.setState({
       state: "ready",
       error: null,
@@ -457,6 +528,7 @@ export class MelServerManager {
 
       const onError = (err: Error) => {
         finish(() => {
+          if (this.child === proc) this.child = null;
           this.setState({ state: "error", error: `Failed to spawn Mel server: ${err.message}` });
           reject(err);
         });
@@ -464,7 +536,20 @@ export class MelServerManager {
 
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
         finish(() => {
+          if (this.child === proc) this.child = null;
+          if (this.stopping) {
+            reject(new Error("Server start cancelled."));
+            return;
+          }
           const tail = stderrTail.trim();
+          if (detectOutdatedMelStderr(tail)) {
+            const msg =
+              "Your installed `mel` is too old for the VS Code extension (missing --ready-json / --session-locks). Update Mel and retry.";
+            this.logger.error(msg);
+            this.setState({ state: "error", error: msg });
+            reject(new NonRetryableServerError(msg));
+            return;
+          }
           const msg =
             `Mel server exited before ready (code=${code ?? "null"}, signal=${signal ?? "null"})` +
             (tail ? `: ${tail.split(/\r?\n/).slice(-3).join(" | ")}` : ".");
@@ -478,6 +563,7 @@ export class MelServerManager {
         finish(() => {
           const msg = `Timed out waiting ${Math.round(this.readyTimeoutMs / 1000)}s for Mel server ready line.`;
           this.logger.error(msg);
+          if (this.child === proc) this.child = null;
           void this.terminateChild(proc);
           this.setState({ state: "error", error: msg });
           reject(new Error(msg));
@@ -500,8 +586,8 @@ export class MelServerManager {
       typeof health.api_version === "number" &&
       health.api_version !== SUPPORTED_API_VERSION
     ) {
-      throw new Error(
-        `Incompatible Mel server api_version ${health.api_version} (extension expects ${SUPPORTED_API_VERSION}).`,
+      throw new NonRetryableServerError(
+        `Incompatible Mel server api_version ${health.api_version} (extension expects ${SUPPORTED_API_VERSION}). Update Mel or the VS Code extension.`,
       );
     }
     return health;
@@ -515,17 +601,42 @@ export class MelServerManager {
     }, this.healthPollMs);
   }
 
-  private async checkHealthOnce(): Promise<void> {
+  /**
+   * Perform one health poll. Exposed for testing.
+   *
+   * Requires `healthFailureThreshold` (default 3) consecutive failures before
+   * restarting, and never kills/restarts the server while a turn is active.
+   */
+  async checkHealthOnce(): Promise<void> {
     if (this.stopping || !this.client || this.snapshot.state !== "ready") return;
+    if (this.isTurnActive()) {
+      // Never kill a working server while a turn is actively running.
+      return;
+    }
     try {
       this.healthInfo = await this.verifyHealthAndCompatibility(this.client);
+      this.consecutiveHealthFailures = 0;
     } catch (err) {
       if (this.stopping) return;
+      if (this.isTurnActive()) {
+        // A turn started while this probe was in flight; do not interrupt it.
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      this.logger.error(`Health check failed: ${msg}`);
+      this.consecutiveHealthFailures += 1;
+      this.logger.error(
+        `Health check failed (${this.consecutiveHealthFailures}/${this.healthFailureThreshold}): ${msg}`,
+      );
+      if (this.consecutiveHealthFailures < this.healthFailureThreshold) {
+        return;
+      }
+      this.consecutiveHealthFailures = 0;
       if (this.snapshot.attachMode) {
         this.client = null;
-        this.setState({ state: "error", error: `Lost connection to attached Mel server: ${msg}` });
+        this.setState({
+          state: "error",
+          error: `Lost connection to attached Mel server: ${msg}`,
+        });
         this.clearHealthTimer();
       } else {
         const proc = this.child;
@@ -562,6 +673,10 @@ export class MelServerManager {
       this.restartTimer = null;
       if (this.stopping) return;
       void this.start().catch((err) => {
+        if (err instanceof NonRetryableServerError) {
+          // Do not retry permanent configuration or version errors.
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (!this.stopping && !this.snapshot.attachMode) {
           this.scheduleBackoffRestart(msg);
@@ -621,6 +736,10 @@ export class MelServerManager {
     if (proc) {
       this.logger.info("Stopping managed Mel server.");
       await this.terminateChild(proc);
+    }
+    const inflight = this.startPromise;
+    if (inflight) {
+      await inflight.catch(() => {});
     }
     this.setState({ state: "stopped", error: null, pid: null });
   }

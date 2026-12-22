@@ -12,7 +12,13 @@ const execFileAsync = promisify(childProcess.execFile);
 
 export type ChangesTreeItem =
   | { kind: "section"; id: string; label: string; description?: string }
-  | { kind: "file"; file: FileDiff; baseRef: string; sessionId: string; workspaceRoot: string }
+  | {
+      kind: "file";
+      file: FileDiff;
+      baseObject: string;
+      sessionId: string;
+      repoRoot: string;
+    }
   | { kind: "checkpoint"; checkpoint: CheckpointRecord; sessionId: string }
   | { kind: "empty"; message: string };
 
@@ -173,7 +179,7 @@ export class MelChangesTreeProvider implements vscode.TreeDataProvider<ChangesTr
           : formatChangedFileDescription(element.file);
       item.tooltip = `${element.file.path} (${element.file.status})`;
       item.resourceUri = vscode.Uri.file(
-        path.join(element.workspaceRoot, element.file.path),
+        path.join(element.repoRoot, element.file.path),
       );
       item.command = {
         command: "mel.openChangedFileDiff",
@@ -240,13 +246,14 @@ export class MelChangesTreeProvider implements vscode.TreeDataProvider<ChangesTr
           },
         ];
       }
-      const ws = this.workspaceRoot ?? "";
+      const effectiveRoot = this.diff.repo_root || this.workspaceRoot || "";
+      const baseObject = this.diff.base_object || this.diff.base_ref || "HEAD";
       return this.diff.files.map((file) => ({
         kind: "file" as const,
         file,
-        baseRef: this.diff?.base_ref ?? "HEAD",
+        baseObject,
         sessionId: this.sessionId!,
-        workspaceRoot: ws,
+        repoRoot: effectiveRoot,
       }));
     }
 
@@ -264,7 +271,7 @@ export class MelChangesTreeProvider implements vscode.TreeDataProvider<ChangesTr
   async openChangedFileDiff(
     item: Extract<ChangesTreeItem, { kind: "file" }>,
   ): Promise<void> {
-    const absPath = path.join(item.workspaceRoot, item.file.path);
+    const absPath = path.join(item.repoRoot, item.file.path);
     const rightUri = vscode.Uri.file(absPath);
 
     if (item.file.binary || item.file.secret) {
@@ -282,7 +289,7 @@ export class MelChangesTreeProvider implements vscode.TreeDataProvider<ChangesTr
     const baseText =
       item.file.status === "added"
         ? ""
-        : await readGitFileAtRef(item.workspaceRoot, item.baseRef, baseRel);
+        : await readGitFileAtRef(item.repoRoot, item.baseObject, baseRel);
     const leftUri = vscode.Uri.from({
       scheme: MEL_DIFF_SCHEME,
       path: `/base/${item.sessionId}/${item.file.path}`,

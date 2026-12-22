@@ -46,8 +46,9 @@ jobs:
           assert actual == expected, f"Tag {tag} does not match pyproject.toml version {actual}"
 
           vsc_pkg = json.loads(Path("editors/vscode/package.json").read_text(encoding="utf-8"))
-          assert vsc_pkg["version"] == expected, (
-              f"Tag {tag} does not match editors/vscode/package.json version {vsc_pkg[\"version\"]}"
+          vsc_version = vsc_pkg["version"]
+          assert vsc_version == expected, (
+              f"Tag {tag} does not match editors/vscode/package.json version {vsc_version}"
           )
 
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")

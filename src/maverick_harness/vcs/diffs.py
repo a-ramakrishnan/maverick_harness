@@ -113,6 +113,8 @@ class SessionDiff:
     scope: DiffScope
     is_git_repo: bool
     base_ref: str
+    base_object: str = ""
+    repo_root: str = ""
     truncated: bool = False
     files: list[FileDiff] = field(default_factory=list)
     raw_diff: str = ""
@@ -598,7 +600,13 @@ def compute_session_diff(
     if scope == "turn":
         cps = list_checkpoints(repo_root, session_id)
         if not cps:
-            return SessionDiff(scope=scope, is_git_repo=True, base_ref="")
+            return SessionDiff(
+                scope=scope,
+                is_git_repo=True,
+                base_ref="",
+                base_object="",
+                repo_root=str(repo_root),
+            )
         latest = cps[-1]
         if current_tree != latest.tree_sha:
             left = latest.tree_sha
@@ -614,6 +622,8 @@ def compute_session_diff(
                 scope=scope,
                 is_git_repo=True,
                 base_ref=f"checkpoint:{latest.turn}",
+                base_object=latest.tree_sha,
+                repo_root=str(repo_root),
             )
     elif scope == "uncommitted":
         head_sha = _resolve_ref(repo_root, "HEAD")
@@ -661,6 +671,8 @@ def compute_session_diff(
         scope=scope,
         is_git_repo=True,
         base_ref=base_ref,
+        base_object=left,
+        repo_root=str(repo_root),
         truncated=truncated,
         files=files,
         raw_diff=raw_diff,

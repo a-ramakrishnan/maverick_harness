@@ -64,6 +64,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private events: HarnessEvent[] = [];
   private streaming = false;
   private streamAbort: AbortController | null = null;
+  private streamPromise: Promise<void> | null = null;
   private models: string[] = [];
   private unavailableProviders: Record<string, string> = {};
   private roles: RoleResolutionInfo[] = [];
@@ -106,6 +107,10 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
 
   isReadOnly(): boolean {
     return this.readOnly;
+  }
+
+  isStreaming(): boolean {
+    return this.streaming;
   }
 
   private computeWorkspaceRoot(): string | null {
@@ -341,6 +346,9 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const client = await this.requireClient();
     if (!client) return;
 
+    if (!(await this.confirmAndStopActiveTurnForSwitch())) {
+      return;
+    }
     await this.releaseActiveSession();
     this.workspaceRoot = this.computeWorkspaceRoot();
     try {
@@ -368,6 +376,9 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const client = this.serverManager.getClient();
     if (!client) return;
     if (this.activeSessionId && this.activeSessionId !== sessionId) {
+      if (!(await this.confirmAndStopActiveTurnForSwitch())) {
+        return;
+      }
       await this.releaseActiveSession();
     }
     this.activeSessionId = sessionId;
@@ -381,19 +392,79 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.pushState();
   }
 
-  async releaseActiveSession(): Promise<void> {
-    if (this.streamAbort) {
+  private async confirmAndStopActiveTurnForSwitch(): Promise<boolean> {
+    if (!this.streaming || !this.activeSessionId) {
+      return true;
+    }
+    const title = this.activeSession?.title ?? this.activeSessionId;
+    const choice = await vscode.window.showWarningMessage(
+      `A turn is currently running in "${title}". Stop it and switch sessions?`,
+      {
+        modal: true,
+        detail:
+          "Switching sessions stops the active turn and releases this session's lock so other windows can open it.",
+      },
+      "Stop Turn & Switch",
+    );
+    if (choice !== "Stop Turn & Switch") {
+      // Snap the webview session selector back to the active session.
+      this.pushState();
+      return false;
+    }
+
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (client && sid) {
+      await client.cancelSession(sid).catch(() => {});
+    }
+    await this.waitForStreamEnd(10_000);
+    return true;
+  }
+
+  private async waitForStreamEnd(timeoutMs: number): Promise<void> {
+    const inflight = this.streamPromise;
+    if (!inflight) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        inflight.catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (this.streamAbort && this.streaming) {
       this.streamAbort.abort();
       this.streamAbort = null;
       this.streaming = false;
+      await inflight.catch(() => {});
     }
+  }
+
+  async releaseActiveSession(): Promise<void> {
     const client = this.serverManager.getClient();
     const sid = this.activeSessionId;
+    if (this.streaming && client && sid) {
+      await client.cancelSession(sid).catch(() => {});
+      await this.waitForStreamEnd(3_000);
+    }
     if (!client || !sid || this.readOnly) return;
-    try {
-      await client.releaseSession(sid);
-    } catch {
-      // Best-effort lock release
+    // Retry briefly on HTTP 409 while the server's stream finally block finishes releasing active_turn.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await client.releaseSession(sid);
+        return;
+      } catch (err) {
+        if (err instanceof MelApiError && err.status === 409 && attempt < 4) {
+          await new Promise<void>((r) => setTimeout(r, 150));
+          continue;
+        }
+        return;
+      }
     }
   }
 
@@ -614,54 +685,69 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const abort = new AbortController();
     this.streamAbort = abort;
 
+    const runStream = async (): Promise<void> => {
+      try {
+        await client.streamTurn(
+          sid,
+          prompt,
+          (ev) => {
+            if (this.activeSessionId !== sid) return;
+            this.events = [...this.events, ev];
+            if (isApprovalRequired(ev)) {
+              this.pendingApproval = ev;
+              if (this.activeSession) {
+                this.activeSession = { ...this.activeSession, status: "awaiting_approval" };
+              }
+              void this.approvalCoordinator.promptForApproval(ev, {
+                allowApiAutoApprove: this.allowApiAutoApprove,
+                onDecide: (cid, decision) => this.resolveApproval(cid, decision),
+              });
+            } else if (ev.event_type === "ApprovalResolved") {
+              const cid = typeof ev["call_id"] === "string" ? ev["call_id"] : "";
+              if (cid) this.approvalCoordinator.markResolved(cid);
+              if (this.pendingApproval?.call_id === cid) {
+                this.pendingApproval = null;
+              }
+            } else if (ev.event_type === "QueueUpdated" && Array.isArray(ev["queued"])) {
+              if (this.activeSession) {
+                this.activeSession = {
+                  ...this.activeSession,
+                  queued_prompts: ev["queued"] as SessionInfo["queued_prompts"],
+                };
+              }
+              this.pushState();
+              return;
+            }
+            this.post({ type: "event", sessionId: sid, event: ev });
+          },
+          abort.signal,
+        );
+      } catch (err) {
+        if (!abort.signal.aborted) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.pushError(msg);
+        }
+      } finally {
+        if (this.streamAbort === abort) {
+          this.streamAbort = null;
+        }
+        this.streaming = false;
+        if (this.activeSessionId === sid) {
+          await this.refreshActiveSession(client, sid).catch(() => {});
+          this.syncChangesView();
+          this.pushState();
+        }
+      }
+    };
+
+    const promise = runStream();
+    this.streamPromise = promise;
     try {
-      await client.streamTurn(
-        sid,
-        prompt,
-        (ev) => {
-          this.events = [...this.events, ev];
-          if (isApprovalRequired(ev)) {
-            this.pendingApproval = ev;
-            if (this.activeSession) {
-              this.activeSession = { ...this.activeSession, status: "awaiting_approval" };
-            }
-            void this.approvalCoordinator.promptForApproval(ev, {
-              allowApiAutoApprove: this.allowApiAutoApprove,
-              onDecide: (cid, decision) => this.resolveApproval(cid, decision),
-            });
-          } else if (ev.event_type === "ApprovalResolved") {
-            const cid = typeof ev["call_id"] === "string" ? ev["call_id"] : "";
-            if (cid) this.approvalCoordinator.markResolved(cid);
-            if (this.pendingApproval?.call_id === cid) {
-              this.pendingApproval = null;
-            }
-          } else if (ev.event_type === "QueueUpdated" && Array.isArray(ev["queued"])) {
-            if (this.activeSession) {
-              this.activeSession = {
-                ...this.activeSession,
-                queued_prompts: ev["queued"] as SessionInfo["queued_prompts"],
-              };
-            }
-            this.pushState();
-            return;
-          }
-          this.post({ type: "event", sessionId: sid, event: ev });
-        },
-        abort.signal,
-      );
-    } catch (err) {
-      if (!abort.signal.aborted) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.pushError(msg);
-      }
+      await promise;
     } finally {
-      if (this.streamAbort === abort) {
-        this.streamAbort = null;
+      if (this.streamPromise === promise) {
+        this.streamPromise = null;
       }
-      this.streaming = false;
-      await this.refreshActiveSession(client, sid).catch(() => {});
-      this.syncChangesView();
-      this.pushState();
     }
   }
 

@@ -111,8 +111,8 @@ export class MelApiClient {
     }
   }
 
-  getHealth(): Promise<HealthInfo> {
-    return this.requestJson<HealthInfo>("/api/health", { timeoutMs: 5_000 });
+  getHealth(timeoutMs = 10_000): Promise<HealthInfo> {
+    return this.requestJson<HealthInfo>("/api/health", { timeoutMs });
   }
 
   getModels(): Promise<ModelsResponse> {
@@ -174,8 +174,10 @@ export class MelApiClient {
     );
   }
 
-  releaseSession(sessionId: string): Promise<{ session_id: string; released: boolean }> {
-    return this.requestJson<{ session_id: string; released: boolean }>(
+  releaseSession(
+    sessionId: string,
+  ): Promise<{ released: string | boolean; session_id?: string }> {
+    return this.requestJson<{ released: string | boolean; session_id?: string }>(
       `/api/sessions/${encodeURIComponent(sessionId)}/release`,
       { method: "POST" },
     );
