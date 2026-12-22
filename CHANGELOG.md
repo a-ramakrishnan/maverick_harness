@@ -4,6 +4,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-22
+
 ### Added
 - **VS Code Panel for Mel (M38 Phases 1–5):**
   - **Server support (Phase 1):** Added `--ready-json` (single JSON ready line with `host`, `port`, `pid`, `version`, `api_version` on stdout and no token; routes logs to stderr and skips browser launch), `--port 0` atomic ephemeral port binding, `--parent-pid` clean shutdown monitoring (`server/lifecycle.py`, `cli.py`), `--session-locks` per-session locking (`SessionLockManager` + HTTP 409 + `locked_by_other` + `POST /api/sessions/{id}/release` + `?workspace_root=` filtering), size-capped `build_file_edit_preview()` attached to `ApprovalRequired`, and `api_version` on `GET /api/health`.

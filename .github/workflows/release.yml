@@ -82,7 +82,7 @@ jobs:
           npm --prefix ui run build:vscode
           npm --prefix editors/vscode ci
           npm --prefix editors/vscode run build:ext
-          npm --prefix editors/vscode exec -- vsce package --no-dependencies
+          (cd editors/vscode && npx vsce package --no-dependencies)
           cp editors/vscode/*.vsix dist/
           ls -lh dist/*.vsix
 
