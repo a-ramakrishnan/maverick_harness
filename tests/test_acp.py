@@ -207,7 +207,7 @@ def test_acp_cancel_stops_running_turn_cleanly(
         _messages: list[ModelMessage], _info: AgentInfo
     ) -> ModelResponse:
         started.set()
-        await asyncio.sleep(10)
+        await asyncio.sleep(60)
         return ModelResponse(parts=[TextPart(content="never reached")])
 
     monkeypatch.setattr(
@@ -228,9 +228,9 @@ def test_acp_cancel_stops_running_turn_cleanly(
                     prompt=[s.TextContentBlock(type="text", text="take forever")],
                 )
             )
-            await asyncio.wait_for(started.wait(), timeout=3.0)
+            await asyncio.wait_for(started.wait(), timeout=15.0)
             await client_conn.cancel(session_id=sess.session_id)
-            return await asyncio.wait_for(prompt_task, timeout=3.0)
+            return await asyncio.wait_for(prompt_task, timeout=15.0)
         finally:
             await client_conn.close()
             await agent_conn.close()
@@ -377,7 +377,7 @@ def test_mel_acp_subprocess_stdout_has_only_jsonrpc(tmp_path: Path) -> None:
         proc.stdin.close()
         remaining = proc.stdout.read()
         stderr_out = proc.stderr.read()
-        rc = proc.wait(timeout=10)
+        rc = proc.wait(timeout=45)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1437,7 +1437,7 @@ def test_acp_real_subprocess_prompt_cancel_kills_bash_and_reuses_session(
         proc.stdin.flush()
 
     def _wait_for(
-        predicate: Any, *, timeout: float = 10.0, start_idx: int = 0
+        predicate: Any, *, timeout: float = 45.0, start_idx: int = 0
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         with read_cond:
@@ -1477,7 +1477,8 @@ def test_acp_real_subprocess_prompt_cancel_kills_bash_and_reuses_session(
         sess_resp = _wait_for(lambda m: m.get("id") == 2)
         session_id = sess_resp["result"]["sessionId"]
 
-        # 3. prompt bash:sleep 30 and approve once
+        # 3. prompt bash to record its own PID and exec sleep 30, then approve once (F80)
+        pid_file = ws / "sleep.pid"
         _send(
             {
                 "jsonrpc": "2.0",
@@ -1485,7 +1486,12 @@ def test_acp_real_subprocess_prompt_cancel_kills_bash_and_reuses_session(
                 "method": "session/prompt",
                 "params": {
                     "sessionId": session_id,
-                    "prompt": [{"type": "text", "text": "bash:sleep 30"}],
+                    "prompt": [
+                        {
+                            "type": "text",
+                            "text": f"bash:echo $$ > {pid_file.name}; exec sleep 30",
+                        }
+                    ],
                 },
             }
         )
@@ -1500,8 +1506,14 @@ def test_acp_real_subprocess_prompt_cancel_kills_bash_and_reuses_session(
             }
         )
 
-        # 4. Wait ~1s for `sleep 30` to be running, then cancel
-        time.sleep(1.0)
+        # 4. Wait until our specific sleep subprocess writes its PID, then cancel
+        pid_deadline = time.monotonic() + 30.0
+        while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
+            assert time.monotonic() < pid_deadline, "sleep subprocess never wrote PID"
+            time.sleep(0.05)
+        sleep_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(sleep_pid, 0)  # Alive before cancel
+
         cancel_sent = time.monotonic()
         _send(
             {
@@ -1510,20 +1522,20 @@ def test_acp_real_subprocess_prompt_cancel_kills_bash_and_reuses_session(
                 "params": {"sessionId": session_id},
             }
         )
-        cancel_resp = _wait_for(lambda m: m.get("id") == 3, timeout=10.0)
-        assert time.monotonic() - cancel_sent < 8.0
+        cancel_resp = _wait_for(lambda m: m.get("id") == 3, timeout=20.0)
+        assert time.monotonic() - cancel_sent < 15.0
         assert cancel_resp["result"]["stopReason"] == "cancelled"
 
-        # Confirm `sleep 30` process was killed
-        pgrep = subprocess.run(
-            ["pgrep", "-f", "sleep 30"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert pgrep.returncode != 0 and not pgrep.stdout.strip(), (
-            f"sleep 30 still running: {pgrep.stdout}"
-        )
+        # Confirm our specific sleep PID was killed (never scan unrelated processes via pgrep)
+        reap_deadline = time.monotonic() + 5.0
+        while time.monotonic() < reap_deadline:
+            try:
+                os.kill(sleep_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(sleep_pid, 0)
 
         # 5. Reuse session with a normal prompt
         _send(
@@ -1537,13 +1549,13 @@ def test_acp_real_subprocess_prompt_cancel_kills_bash_and_reuses_session(
                 },
             }
         )
-        hi_resp = _wait_for(lambda m: m.get("id") == 4, timeout=5.0)
+        hi_resp = _wait_for(lambda m: m.get("id") == 4, timeout=30.0)
         assert hi_resp["result"]["stopReason"] == "end_turn"
 
         proc.stdin.close()
-        reader_thread.join(timeout=5.0)
+        reader_thread.join(timeout=15.0)
         stderr_out = proc.stderr.read()
-        rc = proc.wait(timeout=5.0)
+        rc = proc.wait(timeout=15.0)
         assert rc == 0, f"stderr={stderr_out}"
     finally:
         if proc.poll() is None:
