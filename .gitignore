@@ -86,3 +86,10 @@ ui/node_modules/
 ui/.output/
 ui/dist/
 ui/.env.local
+
+# VS Code extension (editors/vscode/)
+editors/vscode/node_modules/
+editors/vscode/dist/
+editors/vscode/media/webview.js
+editors/vscode/media/webview.css
+editors/vscode/*.vsix

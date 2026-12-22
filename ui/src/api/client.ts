@@ -91,6 +91,17 @@ export interface PolicyEvaluatorEntry {
   detail: string;
 }
 
+export interface FileEditPreview {
+  path: string;
+  is_new: boolean;
+  is_binary: boolean;
+  too_large: boolean;
+  truncated?: boolean;
+  original: string | null;
+  proposed: string | null;
+  error?: string;
+}
+
 export interface ProvenanceMatchInfo {
   path: string;
   display_path: string;
@@ -143,6 +154,9 @@ export interface RoleResolutionInfo {
 
 export interface HealthInfo {
   status: string;
+  version?: string;
+  api_version?: number;
+  session_locks?: boolean;
   agents: AgentName[];
   providers: string[];
   default_model: string;
@@ -266,6 +280,7 @@ export interface SessionInfo {
   permission_mode?: PermissionMode;
   auto_approve: boolean;
   status: "idle" | "running" | "awaiting_approval" | "error";
+  locked_by_other?: boolean;
   turns: number;
   input_tokens: number;
   output_tokens: number;
@@ -514,6 +529,7 @@ export type HarnessEvent =
       once_only?: boolean;
       policy_source?: string;
       provenance?: ProvenanceMatchInfo[];
+      preview?: FileEditPreview | null;
     }
   | {
       event_type: "ContextCompacted";

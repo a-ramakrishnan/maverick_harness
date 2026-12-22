@@ -1,0 +1,44 @@
+@import "../styles.css";
+
+/* Map VS Code workbench colors onto Mel tokens when running inside a VS Code webview. */
+body.vscode-dark,
+body.vscode-high-contrast,
+body.vscode-light {
+  background: var(--vscode-sideBar-background, var(--background));
+  color: var(--vscode-foreground, var(--foreground));
+  font-family: var(--vscode-font-family, var(--font-sans));
+  margin: 0;
+  padding: 0;
+}
+
+body.vscode-dark,
+body.vscode-high-contrast {
+  --background: var(--vscode-sideBar-background, oklch(0.18 0.005 260));
+  --foreground: var(--vscode-foreground, oklch(0.92 0.004 260));
+  --card: var(--vscode-editor-background, oklch(0.21 0.005 260));
+  --card-foreground: var(--vscode-foreground, oklch(0.92 0.004 260));
+  --popover: var(--vscode-dropdown-background, var(--card));
+  --popover-foreground: var(--vscode-dropdown-foreground, var(--foreground));
+  --muted: var(--vscode-input-background, oklch(0.24 0.005 260));
+  --muted-foreground: var(--vscode-descriptionForeground, oklch(0.7 0.008 260));
+  --border: var(--vscode-panel-border, oklch(0.32 0.006 260));
+  --input: var(--vscode-input-border, var(--border));
+}
+
+body.vscode-light {
+  --background: var(--vscode-sideBar-background, oklch(0.975 0.002 255));
+  --foreground: var(--vscode-foreground, oklch(0.245 0.008 260));
+  --card: var(--vscode-editor-background, oklch(1 0 0));
+  --card-foreground: var(--vscode-foreground, oklch(0.245 0.008 260));
+  --popover: var(--vscode-dropdown-background, var(--card));
+  --popover-foreground: var(--vscode-dropdown-foreground, var(--foreground));
+  --border: var(--vscode-panel-border, oklch(0.9 0.004 255));
+  --input: var(--vscode-input-border, var(--border));
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+}

@@ -1,0 +1,776 @@
+import * as crypto from "node:crypto";
+import * as vscode from "vscode";
+
+import { MelApiClient, MelApiError } from "./apiClient";
+import { MelChangesTreeProvider } from "./changesView";
+import { ApprovalCoordinator } from "./diffApproval";
+import { MelServerManager } from "./serverManager";
+import {
+  ApprovalDecision,
+  ApprovalRequiredEvent,
+  ExtensionToWebviewMessage,
+  HarnessEvent,
+  PanelSnapshot,
+  PermissionMode,
+  RoleResolutionInfo,
+  SessionInfo,
+  WebviewToExtensionMessage,
+  WorkerInfo,
+} from "./types";
+import { resolveWorkspaceRealPath } from "./workspace";
+
+function isApprovalRequired(ev: HarnessEvent): ev is ApprovalRequiredEvent {
+  return ev.event_type === "ApprovalRequired";
+}
+
+function findLastPendingApproval(events: HarnessEvent[]): ApprovalRequiredEvent | null {
+  const resolved = new Set<string>();
+  for (const ev of events) {
+    if (ev.event_type === "ApprovalResolved" && typeof ev["call_id"] === "string") {
+      resolved.add(ev["call_id"]);
+    }
+  }
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev && isApprovalRequired(ev) && !resolved.has(ev.call_id)) {
+      return ev;
+    }
+  }
+  return null;
+}
+
+/**
+ * WebviewViewProvider for the `mel.chatView` side panel.
+ *
+ * All HTTP calls and the Bearer token stay inside the extension host.
+ * The webview receives only sanitized state snapshots and streamed events.
+ */
+export class MelPanelProvider implements vscode.WebviewViewProvider {
+  static readonly viewType = "mel.chatView";
+
+  private readonly extensionUri: vscode.Uri;
+  private readonly serverManager: MelServerManager;
+  private readonly changesProvider: MelChangesTreeProvider;
+  private readonly approvalCoordinator: ApprovalCoordinator;
+  private readonly showLogs: () => void;
+
+  private view: vscode.WebviewView | null = null;
+  private workspaceRoot: string | null = null;
+  private sessions: SessionInfo[] = [];
+  private activeSessionId: string | null = null;
+  private activeSession: SessionInfo | null = null;
+  private readOnly = false;
+  private readOnlyReason: string | null = null;
+  private events: HarnessEvent[] = [];
+  private streaming = false;
+  private streamAbort: AbortController | null = null;
+  private models: string[] = [];
+  private unavailableProviders: Record<string, string> = {};
+  private roles: RoleResolutionInfo[] = [];
+  private workers: WorkerInfo[] = [];
+  private allowApiAutoApprove = false;
+  private pendingApproval: ApprovalRequiredEvent | null = null;
+  private notice: string | null = null;
+  private unsubscribeServerState: (() => void) | null = null;
+
+  constructor(options: {
+    extensionUri: vscode.Uri;
+    serverManager: MelServerManager;
+    changesProvider: MelChangesTreeProvider;
+    approvalCoordinator: ApprovalCoordinator;
+    showLogs: () => void;
+  }) {
+    this.extensionUri = options.extensionUri;
+    this.serverManager = options.serverManager;
+    this.changesProvider = options.changesProvider;
+    this.approvalCoordinator = options.approvalCoordinator;
+    this.showLogs = options.showLogs;
+    this.workspaceRoot = this.computeWorkspaceRoot();
+
+    this.unsubscribeServerState = this.serverManager.onStateChange((snap) => {
+      this.pushState();
+      if (snap.state === "ready") {
+        void this.refreshAll();
+      }
+    });
+  }
+
+  getWorkspaceRoot(): string | null {
+    this.workspaceRoot = this.computeWorkspaceRoot();
+    return this.workspaceRoot;
+  }
+
+  getActiveSession(): SessionInfo | null {
+    return this.activeSession;
+  }
+
+  isReadOnly(): boolean {
+    return this.readOnly;
+  }
+
+  private computeWorkspaceRoot(): string | null {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) return null;
+    return resolveWorkspaceRealPath(folder.uri.fsPath);
+  }
+
+  resolveWebviewView(webviewView: vscode.WebviewView): void {
+    this.view = webviewView;
+    webviewView.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, "media")],
+    };
+    webviewView.webview.html = this.buildWebviewHtml(webviewView.webview);
+
+    webviewView.webview.onDidReceiveMessage((msg: WebviewToExtensionMessage) => {
+      void this.handleMessage(msg);
+    });
+
+    webviewView.onDidDispose(() => {
+      if (this.view === webviewView) {
+        this.view = null;
+      }
+    });
+
+    // Ensure the server is running as soon as the user opens the Mel sidebar.
+    void this.ensureConnectedAndLoaded();
+  }
+
+  private buildWebviewHtml(webview: vscode.Webview): string {
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const scriptUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.extensionUri, "media", "webview.js"),
+    );
+    const styleUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.extensionUri, "media", "webview.css"),
+    );
+
+    // Strict CSP: no connect-src at all — the webview never talks to HTTP directly.
+    const csp = [
+      `default-src 'none'`,
+      `img-src ${webview.cspSource} data:`,
+      `font-src ${webview.cspSource}`,
+      `style-src ${webview.cspSource} 'unsafe-inline'`,
+      `script-src 'nonce-${nonce}'`,
+    ].join("; ");
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="${csp}" />
+  <link rel="stylesheet" href="${styleUri.toString()}" />
+  <title>Mel</title>
+</head>
+<body>
+  <div id="root"></div>
+  <script nonce="${nonce}" src="${scriptUri.toString()}"></script>
+</body>
+</html>`;
+  }
+
+  private post(msg: ExtensionToWebviewMessage): void {
+    if (!this.view) return;
+    void this.view.webview.postMessage(msg);
+  }
+
+  private getSnapshot(): PanelSnapshot {
+    const srv = this.serverManager.getState();
+    return {
+      serverState: srv.state,
+      serverError: srv.error,
+      serverVersion: srv.version,
+      attachMode: srv.attachMode,
+      workspaceRoot: this.workspaceRoot,
+      sessions: this.sessions,
+      activeSessionId: this.activeSessionId,
+      activeSession: this.activeSession,
+      readOnly: this.readOnly,
+      readOnlyReason: this.readOnlyReason,
+      events: this.events,
+      streaming: this.streaming,
+      models: this.models,
+      unavailableProviders: this.unavailableProviders,
+      roles: this.roles,
+      workers: this.workers,
+      allowApiAutoApprove: this.allowApiAutoApprove,
+      pendingApproval: this.pendingApproval,
+      notice: this.notice,
+    };
+  }
+
+  private pushState(): void {
+    this.post({ type: "state", snapshot: this.getSnapshot() });
+  }
+
+  private pushError(message: string): void {
+    this.post({ type: "error", message });
+  }
+
+  async ensureConnectedAndLoaded(): Promise<void> {
+    this.pushState();
+    try {
+      await this.serverManager.start();
+      await this.refreshAll();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.pushError(msg);
+      this.pushState();
+    }
+  }
+
+  async refreshAll(): Promise<void> {
+    const client = this.serverManager.getClient();
+    if (!client) {
+      this.pushState();
+      return;
+    }
+
+    this.workspaceRoot = this.computeWorkspaceRoot();
+    try {
+      const [healthRes, modelsRes, workersRes, sessionsRes] = await Promise.allSettled([
+        client.getHealth(),
+        client.getModels(),
+        client.getWorkers(),
+        client.listSessions(this.workspaceRoot),
+      ]);
+
+      if (healthRes.status === "fulfilled") {
+        this.allowApiAutoApprove = Boolean(healthRes.value.allow_api_auto_approve);
+        this.models = healthRes.value.models ?? this.models;
+        this.unavailableProviders = healthRes.value.unavailable_providers ?? {};
+        this.roles = healthRes.value.roles ?? [];
+      }
+      if (modelsRes.status === "fulfilled") {
+        this.models = modelsRes.value.models ?? this.models;
+        this.unavailableProviders = modelsRes.value.unavailable_providers ?? {};
+        this.roles = modelsRes.value.roles ?? [];
+      }
+      if (workersRes.status === "fulfilled") {
+        this.workers = workersRes.value.workers ?? [];
+      }
+      if (sessionsRes.status === "fulfilled") {
+        this.sessions = sessionsRes.value;
+      }
+
+      if (
+        this.activeSessionId &&
+        !this.sessions.some((s) => s.session_id === this.activeSessionId)
+      ) {
+        this.activeSessionId = null;
+        this.activeSession = null;
+        this.events = [];
+        this.readOnly = false;
+        this.readOnlyReason = null;
+      }
+
+      if (!this.activeSessionId && this.sessions.length > 0) {
+        const preferred =
+          this.sessions.find((s) => !s.locked_by_other) ?? this.sessions[0]!;
+        await this.selectSession(preferred.session_id);
+        return;
+      }
+
+      if (this.activeSessionId) {
+        await this.refreshActiveSession(client, this.activeSessionId);
+      }
+
+      this.syncChangesView();
+      this.pushState();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.pushError(msg);
+    }
+  }
+
+  private async refreshActiveSession(
+    client: MelApiClient,
+    sessionId: string,
+  ): Promise<void> {
+    try {
+      const info = await client.getSession(sessionId);
+      const events = await client.getSessionEvents(sessionId);
+      this.activeSession = info;
+      this.events = events;
+      this.readOnly = false;
+      this.readOnlyReason = null;
+      this.pendingApproval = findLastPendingApproval(events);
+      this.upsertSessionList(info);
+    } catch (err) {
+      if (err instanceof MelApiError && err.status === 409) {
+        // Session is locked by another VS Code window -> open read-only!
+        const listEntry =
+          this.sessions.find((s) => s.session_id === sessionId) ?? null;
+        const events = await client.getSessionEvents(sessionId).catch(() => []);
+        this.activeSession = listEntry
+          ? { ...listEntry, locked_by_other: true }
+          : null;
+        this.events = events;
+        this.readOnly = true;
+        this.readOnlyReason =
+          err.detail || "This session is open in another window and is read-only here.";
+        this.pendingApproval = null;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  private upsertSessionList(info: SessionInfo): void {
+    const idx = this.sessions.findIndex((s) => s.session_id === info.session_id);
+    if (idx === -1) {
+      this.sessions = [info, ...this.sessions];
+    } else {
+      const next = [...this.sessions];
+      next[idx] = info;
+      this.sessions = next;
+    }
+  }
+
+  private syncChangesView(): void {
+    const client = this.serverManager.getClient();
+    const ws = this.activeSession?.workspace_root ?? this.workspaceRoot;
+    this.changesProvider.setContext(client, this.activeSessionId, ws);
+  }
+
+  async createSession(options?: {
+    agent_name?: string;
+    model_spec?: string;
+  }): Promise<void> {
+    const client = await this.requireClient();
+    if (!client) return;
+
+    await this.releaseActiveSession();
+    this.workspaceRoot = this.computeWorkspaceRoot();
+    try {
+      const created = await client.createSession({
+        workspace_root: this.workspaceRoot ?? undefined,
+        agent_name: options?.agent_name,
+        model_spec: options?.model_spec,
+      });
+      this.activeSessionId = created.session_id;
+      this.activeSession = created;
+      this.events = [];
+      this.readOnly = false;
+      this.readOnlyReason = null;
+      this.pendingApproval = null;
+      this.notice = null;
+      this.upsertSessionList(created);
+      this.syncChangesView();
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async selectSession(sessionId: string): Promise<void> {
+    const client = this.serverManager.getClient();
+    if (!client) return;
+    if (this.activeSessionId && this.activeSessionId !== sessionId) {
+      await this.releaseActiveSession();
+    }
+    this.activeSessionId = sessionId;
+    this.notice = null;
+    try {
+      await this.refreshActiveSession(client, sessionId);
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+    this.syncChangesView();
+    this.pushState();
+  }
+
+  async releaseActiveSession(): Promise<void> {
+    if (this.streamAbort) {
+      this.streamAbort.abort();
+      this.streamAbort = null;
+      this.streaming = false;
+    }
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      await client.releaseSession(sid);
+    } catch {
+      // Best-effort lock release
+    }
+  }
+
+  async revertTurn(turn: number): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+
+    const confirm = await vscode.window.showWarningMessage(
+      `Revert workspace and conversation to turn ${turn}?`,
+      { modal: true, detail: "Files changed after this turn will be restored from the checkpoint." },
+      "Revert",
+    );
+    if (confirm !== "Revert") return;
+
+    try {
+      const res = await client.revertTurn(sid, turn, false);
+      this.applyRevertResult(res);
+    } catch (err) {
+      if (err instanceof MelApiError && err.status === 409) {
+        const forcePick = await vscode.window.showWarningMessage(
+          `Outside file changes detected before revert to turn ${turn}. Force revert?`,
+          { modal: true, detail: err.detail },
+          "Force Revert",
+        );
+        if (forcePick !== "Force Revert") return;
+        try {
+          const res = await client.revertTurn(sid, turn, true);
+          this.applyRevertResult(res);
+        } catch (forceErr) {
+          this.pushError(forceErr instanceof Error ? forceErr.message : String(forceErr));
+        }
+      } else {
+        this.pushError(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  private applyRevertResult(res: {
+    session: SessionInfo;
+    events: HarnessEvent[];
+    reverted_to_turn: number;
+  }): void {
+    this.activeSession = res.session;
+    this.events = res.events;
+    this.pendingApproval = null;
+    this.upsertSessionList(res.session);
+    this.syncChangesView();
+    this.pushState();
+    void vscode.window.showInformationMessage(
+      `Reverted Mel session to turn ${res.reverted_to_turn}.`,
+    );
+  }
+
+  async resolveApproval(callId: string, decision: ApprovalDecision): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid) return;
+    try {
+      const res = await client.resolveApproval(sid, callId, decision);
+      this.approvalCoordinator.markResolved(callId);
+      if (this.pendingApproval?.call_id === callId) {
+        this.pendingApproval = null;
+      }
+      if (this.activeSession && res.permission_mode) {
+        this.activeSession = {
+          ...this.activeSession,
+          permission_mode: res.permission_mode,
+          auto_approve: Boolean(res.auto_approve),
+        };
+      }
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async openApprovalDiff(callId: string): Promise<void> {
+    const approval =
+      this.approvalCoordinator.getPendingApproval(callId) ??
+      (this.pendingApproval?.call_id === callId ? this.pendingApproval : undefined);
+    if (!approval) {
+      void vscode.window.showInformationMessage("No pending file edit preview for that approval.");
+      return;
+    }
+    const issue = await this.approvalCoordinator.openDiffForApproval(approval);
+    if (issue) {
+      void vscode.window.showWarningMessage(issue);
+    }
+  }
+
+  private async requireClient(): Promise<MelApiClient | null> {
+    const existing = this.serverManager.getClient();
+    if (existing) return existing;
+    try {
+      return await this.serverManager.start();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
+
+  private async handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
+    switch (msg.type) {
+      case "ready":
+        this.pushState();
+        if (this.serverManager.getState().state === "ready") {
+          await this.refreshAll();
+        }
+        return;
+
+      case "refresh":
+        await this.refreshAll();
+        return;
+
+      case "restartServer":
+        try {
+          await this.serverManager.restart();
+          await this.refreshAll();
+        } catch (err) {
+          this.pushError(err instanceof Error ? err.message : String(err));
+        }
+        return;
+
+      case "showLogs":
+        this.showLogs();
+        return;
+
+      case "createSession":
+        await this.createSession({
+          agent_name: msg.agent_name,
+          model_spec: msg.model_spec,
+        });
+        return;
+
+      case "selectSession":
+        await this.selectSession(msg.sessionId);
+        return;
+
+      case "sendPrompt":
+        await this.sendPrompt(msg.prompt);
+        return;
+
+      case "queuePrompt":
+        await this.queuePrompt(msg.prompt);
+        return;
+
+      case "removeQueuedPrompt":
+        await this.removeQueuedPrompt(msg.queueId);
+        return;
+
+      case "steerPrompt":
+        await this.steerPrompt(msg.prompt);
+        return;
+
+      case "cancelTurn":
+        await this.cancelTurn();
+        return;
+
+      case "setModel":
+        await this.patchActiveSession({ model_spec: msg.model_spec });
+        return;
+
+      case "setAgent":
+        await this.patchActiveSession({ agent_name: msg.agent_name });
+        return;
+
+      case "setPermissionMode":
+        await this.patchActiveSession({ permission_mode: msg.permission_mode });
+        return;
+
+      case "resolveApproval":
+        await this.resolveApproval(msg.callId, msg.decision);
+        return;
+
+      case "openApprovalDiff":
+        await this.openApprovalDiff(msg.callId);
+        return;
+
+      case "verifyNow":
+        await this.runSimpleAction((c, sid) => c.verifySession(sid));
+        return;
+
+      case "compact":
+        await this.runSimpleAction((c, sid) => c.compactSession(sid));
+        return;
+
+      case "clearTodos":
+        await this.runSimpleAction((c, sid) => c.clearTodos(sid));
+        return;
+
+      case "clearTimeline":
+        await this.clearTimeline();
+        return;
+
+      case "revertTurn":
+        await this.revertTurn(msg.turn);
+        return;
+    }
+  }
+
+  private async sendPrompt(prompt: string): Promise<void> {
+    const client = await this.requireClient();
+    if (!client || this.readOnly) return;
+    if (!this.activeSessionId) {
+      await this.createSession();
+    }
+    const sid = this.activeSessionId;
+    if (!sid) return;
+
+    this.streaming = true;
+    this.notice = null;
+    if (this.activeSession) {
+      this.activeSession = { ...this.activeSession, status: "running" };
+    }
+    this.pushState();
+
+    const abort = new AbortController();
+    this.streamAbort = abort;
+
+    try {
+      await client.streamTurn(
+        sid,
+        prompt,
+        (ev) => {
+          this.events = [...this.events, ev];
+          if (isApprovalRequired(ev)) {
+            this.pendingApproval = ev;
+            if (this.activeSession) {
+              this.activeSession = { ...this.activeSession, status: "awaiting_approval" };
+            }
+            void this.approvalCoordinator.promptForApproval(ev, {
+              allowApiAutoApprove: this.allowApiAutoApprove,
+              onDecide: (cid, decision) => this.resolveApproval(cid, decision),
+            });
+          } else if (ev.event_type === "ApprovalResolved") {
+            const cid = typeof ev["call_id"] === "string" ? ev["call_id"] : "";
+            if (cid) this.approvalCoordinator.markResolved(cid);
+            if (this.pendingApproval?.call_id === cid) {
+              this.pendingApproval = null;
+            }
+          } else if (ev.event_type === "QueueUpdated" && Array.isArray(ev["queued"])) {
+            if (this.activeSession) {
+              this.activeSession = {
+                ...this.activeSession,
+                queued_prompts: ev["queued"] as SessionInfo["queued_prompts"],
+              };
+            }
+            this.pushState();
+            return;
+          }
+          this.post({ type: "event", sessionId: sid, event: ev });
+        },
+        abort.signal,
+      );
+    } catch (err) {
+      if (!abort.signal.aborted) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.pushError(msg);
+      }
+    } finally {
+      if (this.streamAbort === abort) {
+        this.streamAbort = null;
+      }
+      this.streaming = false;
+      await this.refreshActiveSession(client, sid).catch(() => {});
+      this.syncChangesView();
+      this.pushState();
+    }
+  }
+
+  private async queuePrompt(prompt: string): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const res = await client.queuePrompt(sid, prompt);
+      if (this.activeSession) {
+        this.activeSession = { ...this.activeSession, queued_prompts: res.queued };
+      }
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async removeQueuedPrompt(queueId: string): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const res = await client.removeQueuedPrompt(sid, queueId);
+      if (this.activeSession) {
+        this.activeSession = { ...this.activeSession, queued_prompts: res.queued };
+      }
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async steerPrompt(prompt: string): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      await client.steerSession(sid, prompt);
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async cancelTurn(): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid) return;
+    try {
+      await client.cancelSession(sid);
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async patchActiveSession(patch: {
+    model_spec?: string;
+    agent_name?: string;
+    permission_mode?: PermissionMode;
+  }): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const updated = await client.patchSession(sid, patch);
+      this.activeSession = updated;
+      this.upsertSessionList(updated);
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async runSimpleAction(
+    fn: (client: MelApiClient, sessionId: string) => Promise<unknown>,
+  ): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      await fn(client, sid);
+      await this.refreshActiveSession(client, sid);
+      this.syncChangesView();
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async clearTimeline(): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const updated = await client.resetSession(sid);
+      this.activeSession = updated;
+      this.events = [];
+      this.pendingApproval = null;
+      this.upsertSessionList(updated);
+      this.syncChangesView();
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.unsubscribeServerState?.();
+    this.unsubscribeServerState = null;
+    await this.releaseActiveSession();
+  }
+}
