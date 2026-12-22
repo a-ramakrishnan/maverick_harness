@@ -197,12 +197,15 @@
     "test": "vitest run",
     "package": "npm run build && npx vsce package --no-dependencies"
   },
+  "overrides": {
+    "minimatch": ">=11.0.8"
+  },
   "devDependencies": {
     "@types/node": "^22.16.5",
     "@types/vscode": "^1.85.0",
-    "@vscode/vsce": "^3.3.2",
-    "esbuild": "^0.25.2",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
     "typescript": "^5.8.3",
-    "vitest": "^3.1.1"
+    "vitest": "^5.1.2"
   }
 }
