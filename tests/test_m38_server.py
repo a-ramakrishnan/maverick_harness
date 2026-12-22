@@ -562,7 +562,149 @@ def test_file_edit_preview_matches_real_write_and_edit_tools_and_handles_edge_ca
     assert crlf_single.read_bytes() == b"a = 99\r\nb = 2\r\n"
     assert crlf_single.read_bytes() == prev_crlf_single["proposed"].encode("utf-8")
 
-    # 8. Non-write/edit tools return None
+    # 8. Mixed line endings (F77): edits never rewrite untouched lines' endings,
+    #    multi-line matches span CRLF+LF, inserted lines follow local ending, and
+    #    regex metacharacters / backslashes are treated literally.
+    mixed_one = tmp_path / "mixed_one.txt"
+    mixed_one.write_bytes(b"one\r\ntwo\nthree\n")
+    prev_mixed_one = build_file_edit_preview(
+        "edit_file",
+        {"path": "mixed_one.txt", "old_text": "three", "new_text": "THREE"},
+        workspace_root=tmp_path,
+    )
+    assert prev_mixed_one is not None
+    assert "error" not in prev_mixed_one
+    assert prev_mixed_one["proposed"] == "one\r\ntwo\nTHREE\n"
+    res_mixed_one = real_edit(path="mixed_one.txt", old_text="three", new_text="THREE")
+    assert "Successfully edited" in res_mixed_one
+    assert mixed_one.read_bytes() == b"one\r\ntwo\nTHREE\n"
+    assert mixed_one.read_bytes() == prev_mixed_one["proposed"].encode("utf-8")
+
+    # Multi-line old_text spanning a \r\n and a \n leaves surrounding lines untouched
+    mixed_span = tmp_path / "mixed_span.txt"
+    mixed_span.write_bytes(b"header\nfirst\r\nsecond\nthird\ntail\r\n")
+    prev_mixed_span = build_file_edit_preview(
+        "edit_file",
+        {
+            "path": "mixed_span.txt",
+            "old_text": "first\nsecond\nthird",
+            "new_text": "FIRST\nSECOND\nTHIRD",
+        },
+        workspace_root=tmp_path,
+    )
+    assert prev_mixed_span is not None
+    assert "error" not in prev_mixed_span
+    # First line ending inside the matched text is \r\n, while header (\n) & tail (\r\n) stay intact
+    expected_span = b"header\nFIRST\r\nSECOND\r\nTHIRD\ntail\r\n"
+    assert prev_mixed_span["proposed"].encode("utf-8") == expected_span
+    res_mixed_span = real_edit(
+        path="mixed_span.txt",
+        old_text="first\nsecond\nthird",
+        new_text="FIRST\nSECOND\nTHIRD",
+    )
+    assert "Successfully edited" in res_mixed_span
+    assert mixed_span.read_bytes() == expected_span
+
+    # Inserted lines: CRLF line inserts \r\n; LF line inserts \n;
+    # final line without trailing newline falls back to dominant file ending
+    mixed_ins = tmp_path / "mixed_ins.txt"
+    mixed_ins.write_bytes(b"win_line\r\nunix_line\n")
+    prev_ins_crlf = build_file_edit_preview(
+        "edit_file",
+        {
+            "path": "mixed_ins.txt",
+            "old_text": "win_line",
+            "new_text": "win_line\nwin_added",
+        },
+        workspace_root=tmp_path,
+    )
+    assert prev_ins_crlf is not None
+    assert prev_ins_crlf["proposed"] == "win_line\r\nwin_added\r\nunix_line\n"
+    real_edit(
+        path="mixed_ins.txt",
+        old_text="win_line",
+        new_text="win_line\nwin_added",
+    )
+    assert mixed_ins.read_bytes() == b"win_line\r\nwin_added\r\nunix_line\n"
+    assert mixed_ins.read_bytes() == prev_ins_crlf["proposed"].encode("utf-8")
+
+    prev_ins_lf = build_file_edit_preview(
+        "edit_file",
+        {
+            "path": "mixed_ins.txt",
+            "old_text": "unix_line",
+            "new_text": "unix_line\nunix_added",
+        },
+        workspace_root=tmp_path,
+    )
+    assert prev_ins_lf is not None
+    assert prev_ins_lf["proposed"] == "win_line\r\nwin_added\r\nunix_line\nunix_added\n"
+    real_edit(
+        path="mixed_ins.txt",
+        old_text="unix_line",
+        new_text="unix_line\nunix_added",
+    )
+    assert mixed_ins.read_bytes() == b"win_line\r\nwin_added\r\nunix_line\nunix_added\n"
+    assert mixed_ins.read_bytes() == prev_ins_lf["proposed"].encode("utf-8")
+
+    # Last line with no trailing newline uses dominant file ending (\r\n here)
+    dominant_crlf = tmp_path / "dominant_crlf.txt"
+    dominant_crlf.write_bytes(b"a\r\nb\r\nc\nlast")
+    prev_dom = build_file_edit_preview(
+        "edit_file",
+        {
+            "path": "dominant_crlf.txt",
+            "old_text": "last",
+            "new_text": "last\nextra",
+        },
+        workspace_root=tmp_path,
+    )
+    assert prev_dom is not None
+    assert prev_dom["proposed"] == "a\r\nb\r\nc\nlast\r\nextra"
+    real_edit(path="dominant_crlf.txt", old_text="last", new_text="last\nextra")
+    assert dominant_crlf.read_bytes() == b"a\r\nb\r\nc\nlast\r\nextra"
+    assert dominant_crlf.read_bytes() == prev_dom["proposed"].encode("utf-8")
+
+    # Special characters: regex metacharacters in old_text and literal \1 / \n in new_text
+    special_file = tmp_path / "special.txt"
+    special_file.write_bytes(b"pat = .*(foo)\r\nnext\n")
+    prev_special = build_file_edit_preview(
+        "edit_file",
+        {
+            "path": "special.txt",
+            "old_text": "pat = .*(foo)",
+            "new_text": r"pat = \1 and \n literal",
+        },
+        workspace_root=tmp_path,
+    )
+    assert prev_special is not None
+    assert "error" not in prev_special
+    assert prev_special["proposed"] == "pat = \\1 and \\n literal\r\nnext\n"
+    res_special = real_edit(
+        path="special.txt",
+        old_text="pat = .*(foo)",
+        new_text=r"pat = \1 and \n literal",
+    )
+    assert "Successfully edited" in res_special
+    assert special_file.read_bytes() == b"pat = \\1 and \\n literal\r\nnext\n"
+    assert special_file.read_bytes() == prev_special["proposed"].encode("utf-8")
+
+    # Multiple matches still return the exact ambiguity error
+    dup_file = tmp_path / "dup.txt"
+    dup_file.write_bytes(b"same\r\nsame\n")
+    prev_dup = build_file_edit_preview(
+        "edit_file",
+        {"path": "dup.txt", "old_text": "same", "new_text": "diff"},
+        workspace_root=tmp_path,
+    )
+    assert prev_dup is not None
+    assert prev_dup["proposed"] is None
+    assert "matched 2 times" in prev_dup["error"]
+    assert "matched 2 times" in real_edit(
+        path="dup.txt", old_text="same", new_text="diff"
+    )
+
+    # 9. Non-write/edit tools return None
     assert (
         build_file_edit_preview(
             "run_bash", {"command": "echo hi"}, workspace_root=tmp_path
