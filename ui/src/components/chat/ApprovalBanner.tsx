@@ -67,12 +67,14 @@ export function ApprovalBanner({
   approval,
   onDecide,
   onViewDiff,
+  onOpenPreviewDiff,
   allowSession = true,
   permissionMode,
 }: {
   approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
   onDecide: (decision: ApprovalDecision) => void;
   onViewDiff?: ((filePath: string) => void) | undefined;
+  onOpenPreviewDiff?: (() => void) | undefined;
   allowSession?: boolean;
   permissionMode?: PermissionMode | undefined;
 }) {
@@ -213,6 +215,16 @@ export function ApprovalBanner({
         >
           Deny
         </Button>
+        {isEditTool && onOpenPreviewDiff && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-8 gap-1.5 text-xs text-primary"
+            onClick={onOpenPreviewDiff}
+          >
+            <FileDiff className="size-3.5" /> Open diff
+          </Button>
+        )}
       </div>
     </section>
   );

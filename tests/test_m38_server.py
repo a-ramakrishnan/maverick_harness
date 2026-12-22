@@ -992,3 +992,86 @@ def test_real_serve_subprocess_ready_json_port_zero_no_token_and_parent_exit(
         if server_proc.poll() is None:
             server_proc.kill()
             server_proc.wait(timeout=5)
+
+
+def test_session_diff_returns_base_object_and_repo_root_from_subfolder(
+    tmp_path: Path,
+) -> None:
+    """M38 Changes view: turn diff exposes real git base_object and repo_root for subfolders."""
+    from maverick_harness.vcs.checkpoints import create_checkpoint
+    from maverick_harness.vcs.diffs import compute_session_diff
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    sub = repo / "packages" / "app"
+    sub.mkdir(parents=True)
+    target = sub / "main.py"
+    target.write_text("value = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=repo,
+        env=git_env,
+        check=True,
+        capture_output=True,
+    )
+
+    create_checkpoint(sub, "sess-sub-diff", turn=0)
+    target.write_text("value = 2\n", encoding="utf-8")
+
+    diff = compute_session_diff(sub, "sess-sub-diff", "turn")
+    assert diff.is_git_repo is True
+    assert diff.base_ref == "checkpoint:0"
+    assert diff.base_object != ""
+    assert diff.base_object != "checkpoint:0"
+    assert Path(diff.repo_root).resolve() == repo.resolve()
+    assert len(diff.files) == 1
+    assert diff.files[0].path == "packages/app/main.py"
+
+    # git show <base_object>:<rel_path> must return the exact pre-turn content
+    shown = subprocess.run(
+        ["git", "show", f"{diff.base_object}:{diff.files[0].path}"],
+        cwd=diff.repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert shown.stdout == "value = 1\n"
+
+
+def test_f83_concurrent_first_start_on_brand_new_sessions_db_does_not_crash(
+    tmp_path: Path,
+) -> None:
+    """F83: multiple --session-locks processes initializing a brand-new sessions.db at once all succeed."""
+    worker_code = (
+        "import sys; from pathlib import Path; "
+        "from maverick_harness.store.sessions import SessionStore; "
+        "p = Path(sys.argv[1]); "
+        "s = SessionStore(p, exclusive_lock=False); "
+        "assert s.schema_version() >= 1; "
+        "s.close()"
+    )
+    for trial in range(5):
+        db_path = tmp_path / f"brand_new_{trial}" / "sessions.db"
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(db_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(4)
+        ]
+        for proc in procs:
+            out, err = proc.communicate(timeout=30)
+            assert proc.returncode == 0, (
+                f"Trial {trial} crashed on concurrent DB init: stdout={out!r} stderr={err!r}"
+            )

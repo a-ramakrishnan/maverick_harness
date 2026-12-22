@@ -709,7 +709,17 @@ npx tsc --noEmit
 npx eslint .
 npm test
 npm run build
+
+# VS Code Extension (TypeScript + Webview bundle)
+cd ../editors/vscode
+npm ci
+npm run build
+npm run typecheck
+npm test
+npm run package
 ```
+
+See [editors/vscode/README.md](editors/vscode/README.md) for VS Code panel setup, attach mode, native diff approvals, and `.vsix` installation.
 
 ---
 

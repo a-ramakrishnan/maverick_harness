@@ -24,10 +24,19 @@ jobs:
       - name: Set up Python 3.12
         run: uv python install 3.12
 
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            editors/vscode/package-lock.json
+
       - name: Verify tag matches pyproject.toml and extract CHANGELOG notes
         run: |
           python3 -c '
-          import os, re, tomllib
+          import json, os, re, tomllib
           from pathlib import Path
 
           tag = os.environ["GITHUB_REF_NAME"]
@@ -35,6 +44,12 @@ jobs:
           data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
           actual = data["project"]["version"]
           assert actual == expected, f"Tag {tag} does not match pyproject.toml version {actual}"
+
+          vsc_pkg = json.loads(Path("editors/vscode/package.json").read_text(encoding="utf-8"))
+          vsc_version = vsc_pkg["version"]
+          assert vsc_version == expected, (
+              f"Tag {tag} does not match editors/vscode/package.json version {vsc_version}"
+          )
 
           changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
           pattern = re.compile(rf"^## \[{re.escape(expected)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
@@ -60,6 +75,16 @@ jobs:
           assert any(n.endswith("maverick_harness/server/static/index.html") for n in names), "Built UI missing from wheel"
           print("Verified embedded Web UI in", wheels[0])
           '
+
+      - name: Build VS Code extension (.vsix)
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build:vscode
+          npm --prefix editors/vscode ci
+          npm --prefix editors/vscode run build:ext
+          npm --prefix editors/vscode exec -- vsce package --no-dependencies
+          cp editors/vscode/*.vsix dist/
+          ls -lh dist/*.vsix
 
       - name: Create GitHub Release
         env:

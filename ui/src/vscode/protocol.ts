@@ -1,0 +1,101 @@
+import type {
+  ApprovalDecision,
+  HarnessEvent,
+  PermissionMode,
+  RoleResolutionInfo,
+  SessionInfo,
+} from "@/api/client";
+import type { TimelineEntry } from "@/lib/harness/timeline";
+
+export type ServerStateKind = "starting" | "ready" | "restarting" | "error" | "stopped";
+
+export interface WorkerInfo {
+  name: string;
+  description: string;
+  source: string;
+  read_only: boolean;
+  max_steps: number;
+  can_delegate: boolean;
+  model_override?: string | null;
+  tools?: string[] | null;
+  permission_mode?: PermissionMode | null;
+}
+
+export type ApprovalEvent = Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
+
+export interface PanelSnapshot {
+  serverState: ServerStateKind;
+  serverError: string | null;
+  serverVersion: string | null;
+  attachMode: boolean;
+  workspaceRoot: string | null;
+  sessions: SessionInfo[];
+  activeSessionId: string | null;
+  activeSession: SessionInfo | null;
+  readOnly: boolean;
+  readOnlyReason: string | null;
+  events: TimelineEntry[];
+  streaming: boolean;
+  models: string[];
+  unavailableProviders: Record<string, string>;
+  roles: RoleResolutionInfo[];
+  workers: WorkerInfo[];
+  allowApiAutoApprove: boolean;
+  pendingApproval: ApprovalEvent | null;
+  notice: string | null;
+}
+
+export type WebviewToExtensionMessage =
+  | { type: "ready" }
+  | { type: "refresh" }
+  | { type: "restartServer" }
+  | { type: "showLogs" }
+  | { type: "createSession"; agent_name?: string; model_spec?: string }
+  | { type: "selectSession"; sessionId: string }
+  | { type: "sendPrompt"; prompt: string }
+  | { type: "queuePrompt"; prompt: string }
+  | { type: "removeQueuedPrompt"; queueId: string }
+  | { type: "steerPrompt"; prompt: string }
+  | { type: "cancelTurn" }
+  | { type: "setModel"; model_spec: string }
+  | { type: "setAgent"; agent_name: string }
+  | { type: "setPermissionMode"; permission_mode: PermissionMode }
+  | { type: "resolveApproval"; callId: string; decision: ApprovalDecision }
+  | { type: "openApprovalDiff"; callId: string }
+  | { type: "verifyNow" }
+  | { type: "compact" }
+  | { type: "clearTodos" }
+  | { type: "clearTimeline" }
+  | { type: "revertTurn"; turn: number };
+
+export type ExtensionToWebviewMessage =
+  | { type: "state"; snapshot: PanelSnapshot }
+  | { type: "event"; sessionId: string; event: TimelineEntry }
+  | { type: "error"; message: string };
+
+export interface VsCodeApi {
+  postMessage(message: WebviewToExtensionMessage): void;
+  getState(): unknown;
+  setState(state: unknown): void;
+}
+
+declare global {
+  interface Window {
+    acquireVsCodeApi?: () => VsCodeApi;
+  }
+}
+
+let cachedApi: VsCodeApi | null = null;
+
+export function getVsCodeApi(): VsCodeApi {
+  if (cachedApi) return cachedApi;
+  if (typeof window !== "undefined" && typeof window.acquireVsCodeApi === "function") {
+    cachedApi = window.acquireVsCodeApi();
+    return cachedApi;
+  }
+  return {
+    postMessage: () => {},
+    getState: () => undefined,
+    setState: () => {},
+  };
+}

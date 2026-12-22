@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -450,17 +451,50 @@ class SessionStore:
             self.close()
 
     @contextmanager
+    def _init_lock(self) -> Iterator[None]:
+        """Serialize cross-process first-time DB creation and migrations (F83)."""
+        if _fcntl is None:
+            yield
+            return
+        init_lock_path = Path(f"{self.db_path}.init.lock")
+        init_lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR
+        fd = os.open(str(init_lock_path), flags, 0o600)
+        if os.name == "posix":
+            with suppress(OSError):
+                os.chmod(init_lock_path, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with suppress(OSError):
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            with suppress(OSError):
+                os.close(fd)
+
+    @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 10000")
-            conn.execute(
-                "PRAGMA journal_mode = DELETE"
-                if self._exclusive_lock
-                else "PRAGMA journal_mode = WAL"
-            )
+            desired_mode = "DELETE" if self._exclusive_lock else "WAL"
+            for attempt in range(5):
+                try:
+                    current_mode = str(
+                        conn.execute("PRAGMA journal_mode").fetchone()[0]
+                    ).upper()
+                    if current_mode != desired_mode:
+                        conn.execute(f"PRAGMA journal_mode = {desired_mode}")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" in str(exc).lower() and attempt < 4:
+                        time.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
             yield conn
             conn.commit()
         except Exception:
@@ -476,7 +510,7 @@ class SessionStore:
                             os.chmod(sidecar, 0o600)
 
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._init_lock(), self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_version (

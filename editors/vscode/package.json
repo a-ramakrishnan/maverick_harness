@@ -1,0 +1,208 @@
+{
+  "name": "mel-vscode",
+  "displayName": "Mel — Coding Agent Harness",
+  "description": "Run Mel coding agent sessions in a VS Code side panel with native diff approvals and turn revert.",
+  "version": "0.10.1",
+  "publisher": "maverick-harness",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/a-ramakrishnan/maverick_harness"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:mel.chatView",
+    "onView:mel.changesView"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mel",
+          "title": "Mel",
+          "icon": "media/mel-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "mel": [
+        {
+          "type": "webview",
+          "id": "mel.chatView",
+          "name": "Chat"
+        },
+        {
+          "id": "mel.changesView",
+          "name": "Changes"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "mel.newSession",
+        "title": "New Session",
+        "category": "Mel",
+        "icon": "$(add)"
+      },
+      {
+        "command": "mel.restartServer",
+        "title": "Restart Server",
+        "category": "Mel",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "mel.showLogs",
+        "title": "Show Server Logs",
+        "category": "Mel",
+        "icon": "$(output)"
+      },
+      {
+        "command": "mel.setAttachToken",
+        "title": "Set Attach Server Token",
+        "category": "Mel"
+      },
+      {
+        "command": "mel.clearAttachToken",
+        "title": "Clear Attach Server Token",
+        "category": "Mel"
+      },
+      {
+        "command": "mel.refreshChanges",
+        "title": "Refresh Changes",
+        "category": "Mel",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "mel.switchDiffScope",
+        "title": "Switch Diff Scope",
+        "category": "Mel",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "mel.revertLastTurn",
+        "title": "Revert Last Turn",
+        "category": "Mel",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "mel.revertCheckpoint",
+        "title": "Revert to Checkpoint",
+        "category": "Mel",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "mel.openChangedFileDiff",
+        "title": "Open File Diff",
+        "category": "Mel"
+      },
+      {
+        "command": "mel.openApprovalDiff",
+        "title": "Open Approval Diff",
+        "category": "Mel"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "mel.newSession",
+          "when": "view == mel.chatView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mel.showLogs",
+          "when": "view == mel.chatView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "mel.restartServer",
+          "when": "view == mel.chatView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "mel.refreshChanges",
+          "when": "view == mel.changesView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mel.switchDiffScope",
+          "when": "view == mel.changesView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "mel.revertLastTurn",
+          "when": "view == mel.changesView",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "mel.revertCheckpoint",
+          "when": "view == mel.changesView && viewItem == melCheckpoint",
+          "group": "inline"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Mel",
+      "properties": {
+        "mel.executablePath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Path to the `mel` executable. Leave empty to locate `mel` on PATH or in ~/.local/bin."
+        },
+        "mel.attachUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Attach to an already running local `mel --serve` URL (localhost / 127.0.0.1 only) instead of starting a managed server."
+        },
+        "mel.attachToken": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Bearer token for attach mode. Prefer running `Mel: Set Attach Server Token` to store it in VS Code SecretStorage."
+        },
+        "mel.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "machine",
+          "description": "Extra CLI flags passed to the managed `mel --serve` process (e.g. [\"--sandbox\", \"docker\"])."
+        },
+        "mel.allowApiAutoApprove": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Pass `--allow-api-auto-approve` to the managed server so full_access and session-wide tool approvals can be enabled from VS Code."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build:webview": "npm --prefix ../../ui run build:vscode",
+    "build:ext": "node esbuild.mjs",
+    "build": "npm run build:webview && npm run build:ext",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "package": "npm run build && npx vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^22.16.5",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.1"
+  }
+}

@@ -1,0 +1,378 @@
+import {
+  ApprovalDecision,
+  ApprovalSubmitResult,
+  CheckpointRecord,
+  DiffScope,
+  HarnessEvent,
+  HealthInfo,
+  ModelsResponse,
+  PermissionMode,
+  QueuedPrompt,
+  RevertResponse,
+  SessionDiff,
+  SessionInfo,
+  WorkersResponse,
+} from "./types";
+
+export class MelApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail || `HTTP ${status}`);
+    this.name = "MelApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export interface FetchLike {
+  (input: string, init?: RequestInit): Promise<Response>;
+}
+
+/**
+ * Extension-host-only HTTP + SSE client for `mel --serve`.
+ *
+ * The Bearer token lives exclusively inside this client in the VS Code
+ * extension host and is NEVER forwarded to the webview.
+ */
+export class MelApiClient {
+  private readonly baseUrl: string;
+  private readonly token: string;
+  private readonly fetchImpl: FetchLike;
+
+  constructor(baseUrl: string, token: string, fetchImpl?: FetchLike) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.token = token;
+    this.fetchImpl = fetchImpl ?? ((input, init) => fetch(input, init));
+  }
+
+  private headers(extra?: Record<string, string>): Record<string, string> {
+    const out: Record<string, string> = { ...(extra ?? {}) };
+    if (this.token) {
+      out["Authorization"] = `Bearer ${this.token}`;
+    }
+    return out;
+  }
+
+  private async requestJson<T>(
+    path: string,
+    init?: RequestInit & { timeoutMs?: number },
+  ): Promise<T> {
+    const controller = new AbortController();
+    const timeoutMs = init?.timeoutMs ?? 15_000;
+    const timer =
+      timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    const externalSignal = init?.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    try {
+      const hasBody = init?.body !== undefined;
+      const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        ...init,
+        signal: controller.signal,
+        headers: this.headers({
+          ...(hasBody ? { "Content-Type": "application/json" } : {}),
+          ...((init?.headers as Record<string, string> | undefined) ?? {}),
+        }),
+      });
+      if (!resp.ok) {
+        let detail = resp.statusText || `HTTP ${resp.status}`;
+        try {
+          const parsed = (await resp.json()) as { detail?: unknown; message?: unknown };
+          if (typeof parsed.detail === "string" && parsed.detail) {
+            detail = parsed.detail;
+          } else if (typeof parsed.message === "string" && parsed.message) {
+            detail = parsed.message;
+          }
+        } catch {
+          try {
+            const text = await resp.text();
+            if (text.trim()) detail = text.trim();
+          } catch {
+            // keep statusText
+          }
+        }
+        throw new MelApiError(resp.status, detail);
+      }
+      return (await resp.json()) as T;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  }
+
+  getHealth(timeoutMs = 10_000): Promise<HealthInfo> {
+    return this.requestJson<HealthInfo>("/api/health", { timeoutMs });
+  }
+
+  getModels(): Promise<ModelsResponse> {
+    return this.requestJson<ModelsResponse>("/api/models");
+  }
+
+  getWorkers(): Promise<WorkersResponse> {
+    return this.requestJson<WorkersResponse>("/api/workers");
+  }
+
+  listSessions(workspaceRoot?: string | null): Promise<SessionInfo[]> {
+    const qs =
+      workspaceRoot && workspaceRoot.trim()
+        ? `?workspace_root=${encodeURIComponent(workspaceRoot.trim())}`
+        : "";
+    return this.requestJson<SessionInfo[]>(`/api/sessions${qs}`);
+  }
+
+  getSession(sessionId: string): Promise<SessionInfo> {
+    return this.requestJson<SessionInfo>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+    );
+  }
+
+  getSessionEvents(sessionId: string): Promise<HarnessEvent[]> {
+    return this.requestJson<HarnessEvent[]>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/events`,
+    );
+  }
+
+  createSession(body: {
+    workspace_root?: string;
+    agent_name?: string;
+    model_spec?: string;
+    permission_mode?: PermissionMode;
+    title?: string;
+  }): Promise<SessionInfo> {
+    return this.requestJson<SessionInfo>("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  }
+
+  patchSession(
+    sessionId: string,
+    patch: {
+      model_spec?: string;
+      agent_name?: string;
+      permission_mode?: PermissionMode;
+      title?: string;
+    },
+  ): Promise<SessionInfo> {
+    return this.requestJson<SessionInfo>(
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
+  }
+
+  releaseSession(
+    sessionId: string,
+  ): Promise<{ released: string | boolean; session_id?: string }> {
+    return this.requestJson<{ released: string | boolean; session_id?: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/release`,
+      { method: "POST" },
+    );
+  }
+
+  getCheckpoints(sessionId: string): Promise<CheckpointRecord[]> {
+    return this.requestJson<CheckpointRecord[]>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints`,
+    );
+  }
+
+  getDiff(sessionId: string, scope: DiffScope = "turn"): Promise<SessionDiff> {
+    return this.requestJson<SessionDiff>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/diff?scope=${encodeURIComponent(scope)}`,
+    );
+  }
+
+  revertTurn(sessionId: string, turn: number, force = false): Promise<RevertResponse> {
+    return this.requestJson<RevertResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/revert/${turn}`,
+      {
+        method: "POST",
+        body: JSON.stringify({ force }),
+        timeoutMs: 30_000,
+      },
+    );
+  }
+
+  compactSession(sessionId: string): Promise<{ session: SessionInfo; events?: HarnessEvent[] }> {
+    return this.requestJson<{ session: SessionInfo; events?: HarnessEvent[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/compact`,
+      { method: "POST", timeoutMs: 60_000 },
+    );
+  }
+
+  resetSession(sessionId: string): Promise<SessionInfo> {
+    return this.requestJson<SessionInfo>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/reset`,
+      { method: "POST" },
+    );
+  }
+
+  verifySession(
+    sessionId: string,
+  ): Promise<{ events: HarnessEvent[]; session: SessionInfo }> {
+    return this.requestJson<{ events: HarnessEvent[]; session: SessionInfo }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/verify`,
+      { method: "POST", body: JSON.stringify({}), timeoutMs: 300_000 },
+    );
+  }
+
+  clearTodos(sessionId: string): Promise<{ session: SessionInfo; event?: HarnessEvent }> {
+    return this.requestJson<{ session: SessionInfo; event?: HarnessEvent }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/todos/clear`,
+      { method: "POST" },
+    );
+  }
+
+  resolveApproval(
+    sessionId: string,
+    callId: string,
+    decision: ApprovalDecision,
+  ): Promise<ApprovalSubmitResult> {
+    return this.requestJson<ApprovalSubmitResult>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(callId)}`,
+      {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      },
+    );
+  }
+
+  queuePrompt(
+    sessionId: string,
+    prompt: string,
+  ): Promise<{ queue_id: string; queued: QueuedPrompt[] }> {
+    return this.requestJson<{ queue_id: string; queued: QueuedPrompt[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/queue`,
+      {
+        method: "POST",
+        body: JSON.stringify({ prompt }),
+      },
+    );
+  }
+
+  removeQueuedPrompt(
+    sessionId: string,
+    queueId: string,
+  ): Promise<{ queued: QueuedPrompt[] }> {
+    return this.requestJson<{ queued: QueuedPrompt[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queueId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  steerSession(
+    sessionId: string,
+    prompt: string,
+  ): Promise<{ status: string; killed_command?: boolean }> {
+    return this.requestJson<{ status: string; killed_command?: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/steer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ prompt }),
+      },
+    );
+  }
+
+  cancelSession(sessionId: string): Promise<{ status: string }> {
+    return this.requestJson<{ status: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/cancel`,
+      { method: "POST" },
+    );
+  }
+
+  /**
+   * Stream a turn over Server-Sent Events (`POST /api/sessions/{id}/turns`).
+   */
+  async streamTurn(
+    sessionId: string,
+    prompt: string,
+    onEvent: (event: HarnessEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/turns`,
+      {
+        method: "POST",
+        headers: this.headers({
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+        }),
+        body: JSON.stringify({ prompt }),
+        signal,
+      },
+    );
+    if (!resp.ok) {
+      let detail = resp.statusText || `HTTP ${resp.status}`;
+      try {
+        const parsed = (await resp.json()) as { detail?: unknown };
+        if (typeof parsed.detail === "string" && parsed.detail) {
+          detail = parsed.detail;
+        }
+      } catch {
+        // ignore
+      }
+      throw new MelApiError(resp.status, detail);
+    }
+    if (!resp.body) {
+      return;
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const flushFrame = (frame: string) => {
+      const dataLines: string[] = [];
+      for (const rawLine of frame.split(/\r?\n/)) {
+        if (rawLine.startsWith("data:")) {
+          dataLines.push(rawLine.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) return;
+      const payload = dataLines.join("\n").trim();
+      if (!payload) return;
+      try {
+        const parsed = JSON.parse(payload) as HarnessEvent;
+        if (parsed && typeof parsed.event_type === "string") {
+          onEvent(parsed);
+        }
+      } catch {
+        // Skip malformed SSE frame
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          flushFrame(frame);
+          boundary = buffer.indexOf("\n\n");
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        flushFrame(buffer);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+}
