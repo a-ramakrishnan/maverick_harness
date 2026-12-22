@@ -388,7 +388,8 @@ describe("MelServerManager", () => {
     const oldProc = new FakeChildProcess();
     const spawnOld = (() => {
       queueMicrotask(() => {
-        oldProc.stderr.write("Error: No such option: --ready-json\n");
+        // Exact wording emitted by Click in v0.10.1 (no colon, single-quoted option)
+        oldProc.stderr.write("Error: No such option '--ready-json'\n");
         oldProc.exitCode = 2;
         oldProc.emit("exit", 2, null);
       });
@@ -410,6 +411,37 @@ describe("MelServerManager", () => {
     });
     await expect(oldMgr.start()).rejects.toSatisfy(
       (err: unknown) => err instanceof NonRetryableServerError && /Update Mel/i.test(err.message),
+    );
+
+    // F81: "Another Mel server is already using ..." is also non-retryable.
+    const lockedProc = new FakeChildProcess();
+    const spawnLocked = (() => {
+      queueMicrotask(() => {
+        lockedProc.stderr.write(
+          "Error: Another Mel server is already using /tmp/sessions.db. Stop it, or start this one with a different HOME.\n",
+        );
+        lockedProc.exitCode = 1;
+        lockedProc.emit("exit", 1, null);
+      });
+      return lockedProc as unknown as childProcess.ChildProcess;
+    }) as unknown as SpawnFn;
+
+    const lockedMgr = new MelServerManager({
+      getConfig: async () => ({
+        executablePath: fakeBin,
+        attachUrl: "",
+        attachToken: "",
+        extraArgs: [],
+        allowApiAutoApprove: false,
+        workspaceRoot: tmpDir,
+      }),
+      logger: { info: () => {}, error: () => {} },
+      spawnFn: spawnLocked,
+      healthPollMs: 0,
+    });
+    await expect(lockedMgr.start()).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof NonRetryableServerError && /Another Mel server is already using/i.test(err.message),
     );
 
     // F82: restart() while first start() is still waiting cancels cleanly and succeeds on second spawn.

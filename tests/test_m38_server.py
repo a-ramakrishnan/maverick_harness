@@ -1045,3 +1045,33 @@ def test_session_diff_returns_base_object_and_repo_root_from_subfolder(
         text=True,
     )
     assert shown.stdout == "value = 1\n"
+
+
+def test_f83_concurrent_first_start_on_brand_new_sessions_db_does_not_crash(
+    tmp_path: Path,
+) -> None:
+    """F83: multiple --session-locks processes initializing a brand-new sessions.db at once all succeed."""
+    worker_code = (
+        "import sys; from pathlib import Path; "
+        "from maverick_harness.store.sessions import SessionStore; "
+        "p = Path(sys.argv[1]); "
+        "s = SessionStore(p, exclusive_lock=False); "
+        "assert s.schema_version() >= 1; "
+        "s.close()"
+    )
+    for trial in range(5):
+        db_path = tmp_path / f"brand_new_{trial}" / "sessions.db"
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(db_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(4)
+        ]
+        for proc in procs:
+            out, err = proc.communicate(timeout=30)
+            assert proc.returncode == 0, (
+                f"Trial {trial} crashed on concurrent DB init: stdout={out!r} stderr={err!r}"
+            )

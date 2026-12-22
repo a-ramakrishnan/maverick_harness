@@ -160,9 +160,16 @@ function searchPathForBinary(name: string, env: NodeJS.ProcessEnv): string | nul
 
 function detectOutdatedMelStderr(stderrTail: string): boolean {
   return (
-    /no such option:\s*--(?:ready-json|session-locks|parent-pid)/i.test(stderrTail) ||
+    /no such option:?\s*['"]?--(?:ready-json|session-locks|parent-pid)['"]?/i.test(
+      stderrTail,
+    ) ||
     /unrecognized arguments:.*--(?:ready-json|session-locks|parent-pid)/i.test(stderrTail)
   );
+}
+
+function detectDatabaseLockedStderr(stderrTail: string): string | null {
+  const match = /Another Mel server is already using[^\r\n]*/i.exec(stderrTail);
+  return match ? match[0].trim() : null;
 }
 
 /**
@@ -548,6 +555,13 @@ export class MelServerManager {
             this.logger.error(msg);
             this.setState({ state: "error", error: msg });
             reject(new NonRetryableServerError(msg));
+            return;
+          }
+          const dbLockedMsg = detectDatabaseLockedStderr(tail);
+          if (dbLockedMsg) {
+            this.logger.error(dbLockedMsg);
+            this.setState({ state: "error", error: dbLockedMsg });
+            reject(new NonRetryableServerError(dbLockedMsg));
             return;
           }
           const msg =
