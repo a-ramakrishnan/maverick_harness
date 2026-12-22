@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import threading
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -656,12 +657,15 @@ async def _test_29_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
     real_create_cp = create_checkpoint
     cp_started = asyncio.Event()
+    release_cp = threading.Event()
+    cp_finished = threading.Event()
     loop = asyncio.get_running_loop()
 
     def _slow_checkpoint(workspace_root: Path, session_id: str, turn: int) -> Any:
         if turn >= 1:
             loop.call_soon_threadsafe(cp_started.set)
-            time.sleep(1.0)
+            release_cp.wait(timeout=5.0)
+            cp_finished.set()
         return real_create_cp(workspace_root, session_id, turn)
 
     monkeypatch.setattr(
@@ -701,13 +705,21 @@ async def _test_29_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                         pass
 
             turn_task = asyncio.create_task(_run_turn())
-            await asyncio.wait_for(cp_started.wait(), timeout=5.0)
+            try:
+                await asyncio.wait_for(cp_started.wait(), timeout=5.0)
 
-            t0 = time.monotonic()
-            health_resp = await client.get("/api/health")
-            elapsed = time.monotonic() - t0
-            assert health_resp.status_code == 200
-            assert elapsed < 0.2, f"/api/health took {elapsed:.3f}s during checkpoint"
+                t0 = time.monotonic()
+                health_resp = await client.get("/api/health")
+                elapsed = time.monotonic() - t0
+                assert health_resp.status_code == 200
+                assert elapsed < 2.0, (
+                    f"/api/health took {elapsed:.3f}s during checkpoint"
+                )
+                assert not cp_finished.is_set(), (
+                    "/api/health did not return while checkpoint was blocked"
+                )
+            finally:
+                release_cp.set()
 
             await asyncio.wait_for(turn_task, timeout=5.0)
     finally:

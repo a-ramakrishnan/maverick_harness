@@ -225,8 +225,14 @@ def test_item3_summarizer_called_once_across_stages_and_records_stage() -> None:
 def test_item3_make_llm_summarizer_timeout_does_not_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import threading
+
+    release = threading.Event()
+    model_finished = threading.Event()
+
     def slow_model(_m: list[ModelMessage], _i: AgentInfo) -> ModelResponse:
-        time.sleep(1.5)
+        release.wait(timeout=5.0)
+        model_finished.set()
         return ModelResponse(parts=[TextPart(content="- Too slow.")])
 
     monkeypatch.setattr(
@@ -235,10 +241,14 @@ def test_item3_make_llm_summarizer_timeout_does_not_block(
     )
     summarizer = make_llm_summarizer("openai:gpt-4o-mini", timeout_seconds=0.15)
     t0 = time.monotonic()
-    res = summarizer(["- [call] read_file(a.py)"], "")
-    elapsed = time.monotonic() - t0
-    assert res is None
-    assert elapsed < 0.7
+    try:
+        res = summarizer(["- [call] read_file(a.py)"], "")
+        elapsed = time.monotonic() - t0
+        assert res is None
+        assert not model_finished.is_set()
+        assert elapsed < 2.0
+    finally:
+        release.set()
 
 
 def test_item3_make_llm_summarizer_runs_safely_inside_running_event_loop(

@@ -198,10 +198,11 @@ async def _test_46_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         created_agents.append(ag)
         return ag
 
-    # Wrap SessionStore.save_session with a 0.3s sleep on the worker-thread save
+    # Wrap SessionStore.save_session with a release gate on the worker-thread save
     # to stand in for a slow write and prove /api/health returns while it is running.
     orig_save = SessionStore.save_session
     save_entered = threading.Event()
+    release_save = threading.Event()
     save_finished = threading.Event()
     save_thread_ids: list[int] = []
     main_tid = threading.get_ident()
@@ -215,7 +216,7 @@ async def _test_46_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             save_thread_ids.append(tid)
         if is_worker_big_save:
             save_entered.set()
-            time.sleep(0.3)
+            release_save.wait(timeout=5.0)
         orig_save(self, record)
         if is_worker_big_save:
             save_finished.set()
@@ -281,20 +282,27 @@ async def _test_46_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
             turn_task = asyncio.create_task(_run_turn())
 
-            # Wait until the worker thread enters the 4 MB save during ToolCallFinished
-            deadline = time.monotonic() + 5.0
-            while not save_entered.is_set():
-                assert time.monotonic() < deadline, "Expected worker-thread 4 MB save"
-                await asyncio.sleep(0.005)
+            try:
+                # Wait until the worker thread enters the 4 MB save during ToolCallFinished
+                deadline = time.monotonic() + 5.0
+                while not save_entered.is_set():
+                    assert time.monotonic() < deadline, (
+                        "Expected worker-thread 4 MB save"
+                    )
+                    await asyncio.sleep(0.005)
 
-            t0 = time.monotonic()
-            health = await client.get("/api/health")
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            assert health.status_code == 200
-            assert elapsed_ms < 100.0, f"/api/health blocked for {elapsed_ms:.1f}ms"
-            assert not save_finished.is_set(), (
-                "/api/health did not return before the slow background save finished"
-            )
+                t0 = time.monotonic()
+                health = await client.get("/api/health")
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                assert health.status_code == 200
+                assert elapsed_ms < 2000.0, (
+                    f"/api/health blocked for {elapsed_ms:.1f}ms"
+                )
+                assert not save_finished.is_set(), (
+                    "/api/health did not return before the slow background save finished"
+                )
+            finally:
+                release_save.set()
 
             await asyncio.wait_for(turn_task, timeout=10.0)
             assert save_finished.is_set()
