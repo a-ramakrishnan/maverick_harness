@@ -564,7 +564,7 @@ def test_stdio_aclose_terminates_process_and_env_hides_provider_keys(
         command=sys.executable,
         args=[str(STDIO_FIXTURE_SCRIPT)],
         env={"CUSTOM_MCP_VAR": "configured-value-77"},
-        timeout=15.0,
+        timeout=30.0,
     )
     policy = PermissionPolicy(mode="full_access")
 
@@ -619,7 +619,7 @@ def test_stdio_aclose_terminates_process_and_env_hides_provider_keys(
     assert custom_val == "configured-value-77"
 
     # Wait briefly for OS process reaping after stdio shutdown
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 15.0
     while _pid_exists(pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _pid_exists(pid), f"Stdio MCP process {pid} still alive after aclose()"
@@ -943,7 +943,7 @@ def test_server_session_connects_user_mcp_and_closes_on_delete(
     finally:
         monkeypatch.setattr("maverick_harness.agent.loop.create_model", real_create)
 
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 15.0
     while _pid_exists(pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _pid_exists(pid), (

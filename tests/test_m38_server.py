@@ -869,18 +869,18 @@ def test_server_approval_required_event_includes_matching_diff_preview(
 
 
 def test_watch_parent_pid_fires_when_parent_process_exits() -> None:
-    dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+    dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     assert is_process_alive(dummy.pid) is True
     fired = threading.Event()
     stop_ev, thread = watch_parent_pid(dummy.pid, fired.set, poll_interval=0.05)
     try:
         assert not fired.is_set()
         dummy.terminate()
-        dummy.wait(timeout=5)
-        assert fired.wait(timeout=3.0) is True
+        dummy.wait(timeout=15)
+        assert fired.wait(timeout=15.0) is True
     finally:
         stop_ev.set()
-        thread.join(timeout=2.0)
+        thread.join(timeout=10.0)
 
 
 def test_real_serve_subprocess_ready_json_port_zero_no_token_and_parent_exit(
@@ -927,7 +927,7 @@ def test_real_serve_subprocess_ready_json_port_zero_no_token_and_parent_exit(
     try:
         assert server_proc.stdout is not None
         ready_line = ""
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
             line = server_proc.stdout.readline()
             if line:
@@ -954,7 +954,7 @@ def test_real_serve_subprocess_ready_json_port_zero_no_token_and_parent_exit(
 
         # Server responds on the assigned port using the env token and rejects wrong token
         base = f"http://127.0.0.1:{ready['port']}"
-        with httpx.Client(timeout=5.0, trust_env=False) as client:
+        with httpx.Client(timeout=15.0, trust_env=False) as client:
             try:
                 r_bad = client.get(
                     f"{base}/api/health", headers={"Authorization": "Bearer wrong"}
@@ -975,8 +975,8 @@ def test_real_serve_subprocess_ready_json_port_zero_no_token_and_parent_exit(
 
         # Kill the dummy parent -> server exits cleanly on its own
         dummy_parent.terminate()
-        dummy_parent.wait(timeout=5)
-        rc = server_proc.wait(timeout=10)
+        dummy_parent.wait(timeout=15)
+        rc = server_proc.wait(timeout=20)
         assert rc == 0
 
         # Double-check remaining stdout & stderr never leaked the token

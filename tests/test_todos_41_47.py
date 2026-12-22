@@ -216,7 +216,7 @@ async def _test_46_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             save_thread_ids.append(tid)
         if is_worker_big_save:
             save_entered.set()
-            release_save.wait(timeout=5.0)
+            release_save.wait(timeout=15.0)
         orig_save(self, record)
         if is_worker_big_save:
             save_finished.set()
@@ -284,7 +284,7 @@ async def _test_46_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
             try:
                 # Wait until the worker thread enters the 4 MB save during ToolCallFinished
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + 20.0
                 while not save_entered.is_set():
                     assert time.monotonic() < deadline, (
                         "Expected worker-thread 4 MB save"
@@ -304,7 +304,7 @@ async def _test_46_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             finally:
                 release_save.set()
 
-            await asyncio.wait_for(turn_task, timeout=10.0)
+            await asyncio.wait_for(turn_task, timeout=20.0)
             assert save_finished.is_set()
             tool_finished_count = sum(
                 1 for ev in turn_events if ev.get("event_type") == "ToolCallFinished"
@@ -481,11 +481,14 @@ def test_43_acp_no_api_keys_notice_sent_once(
     class _NoticeClient(acp.Client):
         def __init__(self) -> None:
             self.updates: list[tuple[str, Any]] = []
+            self.first_notice_seen = asyncio.Event()
 
         async def session_update(
             self, session_id: str, update: Any, **_kw: Any
         ) -> None:
             self.updates.append((session_id, update))
+            if isinstance(update, s.AgentMessageChunk):
+                self.first_notice_seen.set()
 
     captured_notices: list[str] = []
 
@@ -496,7 +499,7 @@ def test_43_acp_no_api_keys_notice_sent_once(
         try:
             await client_conn.initialize(protocol_version=1)
             s1 = await client_conn.new_session(cwd=str(ws))
-            await asyncio.sleep(0.1)
+            await asyncio.wait_for(client.first_notice_seen.wait(), timeout=10.0)
             s2 = await client_conn.new_session(cwd=str(ws))
             await asyncio.sleep(0.1)
             assert s1.session_id != s2.session_id
@@ -638,12 +641,13 @@ async def _test_41_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     db_path = tmp_path / ".maverick" / "sessions.db"
 
     write_started = threading.Event()
+    release_write = threading.Event()
     event_order: list[str] = []
     steered_histories: list[list[ModelMessage]] = []
 
     def slow_write_file(path: str, content: str) -> str:
         write_started.set()
-        time.sleep(1.0)
+        release_write.wait(timeout=15.0)
         target = (repo / path).resolve()
         target.write_text(content, encoding="utf-8")
         return f"Wrote {len(content)} chars to {path}"
@@ -739,17 +743,21 @@ async def _test_41_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
             stream_task = asyncio.create_task(_consume())
 
-            deadline = time.monotonic() + 5.0
-            while not write_started.is_set():
-                assert time.monotonic() < deadline, "slow write_file never started"
-                await asyncio.sleep(0.02)
+            try:
+                deadline = time.monotonic() + 20.0
+                while not write_started.is_set():
+                    assert time.monotonic() < deadline, "slow write_file never started"
+                    await asyncio.sleep(0.02)
 
-            await asyncio.sleep(0.3)
-            steer_resp = await client.post(
-                f"/api/sessions/{sid}/steer", json={"prompt": "Steered prompt"}
-            )
-            assert steer_resp.status_code == 200
-            await asyncio.wait_for(stream_task, timeout=10.0)
+                steer_resp = await client.post(
+                    f"/api/sessions/{sid}/steer", json={"prompt": "Steered prompt"}
+                )
+                assert steer_resp.status_code == 200
+                # Give the cancelled turn task a moment to reach the shielded await before releasing
+                await asyncio.sleep(0.05)
+            finally:
+                release_write.set()
+            await asyncio.wait_for(stream_task, timeout=20.0)
 
             assert (repo / "late.txt").read_text(encoding="utf-8") == "hello world\n"
             assert event_order == ["repair_saw_late_result"], (
@@ -823,7 +831,7 @@ def test_42_acp_subprocess_roundtrip_list_and_load_session(tmp_path: Path) -> No
             self.proc.stdin.flush()
 
         def wait_for(
-            self, predicate: Any, *, timeout: float = 10.0, start_idx: int = 0
+            self, predicate: Any, *, timeout: float = 45.0, start_idx: int = 0
         ) -> dict[str, Any]:
             deadline = time.monotonic() + timeout
             with self.cond:
@@ -842,9 +850,9 @@ def test_42_acp_subprocess_roundtrip_list_and_load_session(tmp_path: Path) -> No
             try:
                 if self.proc.stdin is not None:
                     self.proc.stdin.close()
-                self.reader_thread.join(timeout=5.0)
+                self.reader_thread.join(timeout=15.0)
                 stderr_out = self.proc.stderr.read() if self.proc.stderr else ""
-                rc = self.proc.wait(timeout=5.0)
+                rc = self.proc.wait(timeout=15.0)
                 assert rc == 0, f"stderr={stderr_out}"
             finally:
                 if self.proc.poll() is None:

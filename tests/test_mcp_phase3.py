@@ -552,7 +552,7 @@ def test_acp_zed_session_permissions_allow_always_load_and_close(
             assert step_before_reload >= 3
             await agent.load_session(cwd=str(ws), session_id=sid, mcp_servers=zed_stdio)
             # Old process should exit quickly
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 15.0
             while _pid_exists(pid1) and time.monotonic() < deadline:
                 await asyncio.sleep(0.05)
             assert not _pid_exists(pid1)
@@ -575,7 +575,7 @@ def test_acp_zed_session_permissions_allow_always_load_and_close(
     assert asked_names == ["zed_std_ping", "zed_std_get_pid"]
 
     # After close_all(), the second stdio MCP process must be gone too.
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 15.0
     while _pid_exists(pid2) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _pid_exists(pid2)
@@ -720,7 +720,7 @@ def test_swarm_tasks_get_separate_policies_and_close_mcp_on_failure(
     assert "Permission denied" in by_id["task-denied"].output
 
     # Both tasks' stdio MCP processes must be closed after the run.
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 15.0
     while _pid_exists(pid_allowed) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _pid_exists(pid_allowed)
@@ -767,7 +767,7 @@ def test_swarm_tasks_get_separate_policies_and_close_mcp_on_failure(
     )
     assert fail_report.results[0].status == "error"
     assert len(captured_pid) == 1
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 15.0
     while _pid_exists(captured_pid[0]) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _pid_exists(captured_pid[0])

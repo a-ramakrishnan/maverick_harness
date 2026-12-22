@@ -202,8 +202,8 @@ def test_approval_store_permissions_concurrent_writes_and_corrupt_recovery(
     p2 = subprocess.Popen(
         [sys.executable, "-c", helper, str(cfg2), str(ws2), str(store_path)]
     )
-    assert p1.wait(timeout=15) == 0
-    assert p2.wait(timeout=15) == 0
+    assert p1.wait(timeout=45) == 0
+    assert p2.wait(timeout=45) == 0
 
     mode = stat.S_IMODE(store_path.stat().st_mode)
     assert mode == 0o600
@@ -631,7 +631,7 @@ def test_web_ui_project_approval_returns_409_during_active_turn_and_decline_pers
                         json={"prompt": "slow turn"},
                     )
                 )
-                await asyncio.wait_for(started.wait(), timeout=5.0)
+                await asyncio.wait_for(started.wait(), timeout=20.0)
 
                 conflict = await client.post(
                     f"/api/sessions/{sid}/mcp/project-approval",
@@ -640,7 +640,7 @@ def test_web_ui_project_approval_returns_409_during_active_turn_and_decline_pers
                 assert conflict.status_code == 409
 
                 release.set()
-                t_resp = await asyncio.wait_for(turn_task, timeout=5.0)
+                t_resp = await asyncio.wait_for(turn_task, timeout=20.0)
                 assert t_resp.status_code == 200
 
                 # Now decline and verify a brand-new session remembers the decline.

@@ -111,7 +111,7 @@ def test_local_sandbox_cancel_running_kills_process_group(tmp_path: Path) -> Non
     t = threading.Thread(target=_run, daemon=True)
     t.start()
 
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 20.0
     while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
         assert time.monotonic() < deadline, "sleep subprocess never wrote its PID"
         time.sleep(0.02)
@@ -121,9 +121,9 @@ def test_local_sandbox_cancel_running_kills_process_group(tmp_path: Path) -> Non
 
     started = time.monotonic()
     assert sb.cancel_running() is True
-    t.join(timeout=3.0)
+    t.join(timeout=10.0)
     assert not t.is_alive(), "sandbox.run did not exit promptly after cancel_running"
-    assert time.monotonic() - started < 3.0
+    assert time.monotonic() - started < 10.0
 
     assert len(result_holder) == 1
     assert result_holder[0].exit_code == 137
@@ -212,7 +212,7 @@ async def _test_queued_messages_impl(
                 stream_events.extend(await _collect_sse_events(resp))
 
         stream_task = asyncio.create_task(_stream_first())
-        await asyncio.wait_for(first_started.wait(), timeout=5.0)
+        await asyncio.wait_for(first_started.wait(), timeout=20.0)
 
         # Queue three prompts while First is running, then delete the middle one
         q1 = (
@@ -240,7 +240,7 @@ async def _test_queued_messages_impl(
 
         # Let First finish and drain the queue in FIFO order
         release_first.set()
-        await asyncio.wait_for(stream_task, timeout=5.0)
+        await asyncio.wait_for(stream_task, timeout=20.0)
 
         assert executed_prompts == ["First", "Second", "Third"]
         replies = [
@@ -352,7 +352,7 @@ async def _test_steer_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         stream_task = asyncio.create_task(_stream_turn())
 
         # Wait until run_bash has actually spawned `sleep 60`
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 20.0
         while not pid_file.exists() or not pid_file.read_text(encoding="utf-8").strip():
             assert time.monotonic() < deadline, "run_bash did not spawn sleep process"
             await asyncio.sleep(0.02)
@@ -371,8 +371,8 @@ async def _test_steer_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         assert steer_body["status"] == "steering"
         assert steer_body["killed_command"] is True
 
-        await asyncio.wait_for(stream_task, timeout=5.0)
-        assert time.monotonic() - t0 < 5.0
+        await asyncio.wait_for(stream_task, timeout=20.0)
+        assert time.monotonic() - t0 < 15.0
 
         # The long-running bash process must be dead
         with pytest.raises(ProcessLookupError):

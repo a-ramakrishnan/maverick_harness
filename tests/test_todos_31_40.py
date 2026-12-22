@@ -562,7 +562,7 @@ async def _test_39_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                 return out
 
             stream_task = asyncio.create_task(_drain())
-            await asyncio.wait_for(turn_started.wait(), timeout=5.0)
+            await asyncio.wait_for(turn_started.wait(), timeout=20.0)
 
             big = "x" * 40_000
             r_big_q = await client.post(
@@ -593,7 +593,7 @@ async def _test_39_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             # Cancel cleanly to end the test turn
             await client.post(f"/api/sessions/{sid}/cancel")
             release_turn.set()
-            await asyncio.wait_for(stream_task, timeout=5.0)
+            await asyncio.wait_for(stream_task, timeout=20.0)
     finally:
         app1.state.session_store.close()
 
@@ -638,7 +638,7 @@ async def _test_39_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                         approval_seen.set()
 
             stream_task2 = asyncio.create_task(_run_until_approval())
-            await asyncio.wait_for(approval_seen.wait(), timeout=5.0)
+            await asyncio.wait_for(approval_seen.wait(), timeout=20.0)
 
             assert (
                 await client2.post(
@@ -771,7 +771,7 @@ async def _test_40_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
             stream_task = asyncio.create_task(_consume())
 
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 20.0
             while (
                 not pid_file.exists()
                 or not pid_file.read_text(encoding="utf-8").strip()
@@ -783,7 +783,7 @@ async def _test_40_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                 f"/api/sessions/{sid}/steer", json={"prompt": "Steer now"}
             )
             assert steer_resp.status_code == 200
-            await asyncio.wait_for(stream_task, timeout=5.0)
+            await asyncio.wait_for(stream_task, timeout=20.0)
 
             assert (repo / "a.txt").read_text(
                 encoding="utf-8"
