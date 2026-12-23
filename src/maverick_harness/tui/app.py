@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,7 +52,10 @@ from maverick_harness.harness.events import (
     ModelRequestStats,
     ModelSwitch,
     PermissionDecision,
+    PlanModeChanged,
     ProviderUnavailable,
+    QuestionAnswered,
+    QuestionAsked,
     RepeatedCall,
     RulePinned,
     RunError,
@@ -61,6 +65,11 @@ from maverick_harness.harness.events import (
     TurnStarted,
     VerifyFinished,
     VerifyStarted,
+)
+from maverick_harness.harness.interaction import (
+    HumanInputHandler,
+    HumanInputRequest,
+    HumanInputResponse,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
@@ -127,7 +136,126 @@ async def _tick_thinking_status(
             status.update(f"[cyan]Thinking... {format_duration(elapsed_ms)}[/cyan]")
 
 
-def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approver:
+def make_terminal_input_handler(
+    console: Console,
+    *,
+    before_prompt: Callable[[], None] | None = None,
+    input_fn: Callable[[str], str] | None = None,
+) -> HumanInputHandler:
+    """Create a Rich terminal HumanInputHandler for ``ask_user`` and ``exit_plan_mode``."""
+
+    def _read(prompt_text: str) -> str:
+        if input_fn is not None:
+            return input_fn(prompt_text)
+        return console.input(prompt_text)
+
+    def handle(req: HumanInputRequest) -> HumanInputResponse:
+        if before_prompt is not None:
+            before_prompt()
+
+        if req.kind == "plan_approval":
+            title = rich_escape(req.question or "Review and approve this plan")
+            console.print(
+                Panel(
+                    Markdown(req.plan or "(empty plan)"),
+                    title=f"[bold magenta]Plan Approval — {title}[/bold magenta]",
+                    border_style="magenta",
+                )
+            )
+            console.print(
+                "  [bold cyan]1.[/bold cyan] Approve (start work now)\n"
+                "  [bold cyan]2.[/bold cyan] Approve & auto-accept edits\n"
+                "  [bold cyan]3.[/bold cyan] Reject with feedback (stay in plan mode)"
+            )
+            try:
+                raw = _read(
+                    "[bold magenta]Decision [1/2/3 or a/e/r] (Ctrl-C to cancel): [/bold magenta]"
+                ).strip()
+            except (KeyboardInterrupt, EOFError) as exc:
+                raise asyncio.CancelledError("Cancelled by user") from exc
+
+            low = raw.lower()
+            if low in {"1", "a", "approve", "y", "yes"}:
+                return HumanInputResponse(
+                    plan_decision="approve",
+                    selected_option="Approve",
+                    answered_by="user_terminal",
+                )
+            if low in {"2", "e", "auto", "auto_edits", "approve_auto_edits"}:
+                return HumanInputResponse(
+                    plan_decision="approve_auto_edits",
+                    selected_option="Approve & auto-accept edits",
+                    answered_by="user_terminal",
+                )
+            if low in {"3", "r", "reject", "n", "no", ""}:
+                try:
+                    feedback = _read(
+                        "[bold magenta]Feedback for Mel (optional): [/bold magenta]"
+                    ).strip()
+                except (KeyboardInterrupt, EOFError) as exc:
+                    raise asyncio.CancelledError("Cancelled by user") from exc
+                return HumanInputResponse(
+                    plan_decision="reject",
+                    answer=feedback,
+                    selected_option="Reject with feedback",
+                    answered_by="user_terminal",
+                )
+            # Free-text typed directly at the decision prompt is treated as reject feedback.
+            return HumanInputResponse(
+                plan_decision="reject",
+                answer=raw,
+                selected_option="Reject with feedback",
+                answered_by="user_terminal",
+            )
+
+        # Standard question prompt (ask_user)
+        body_lines = [f"[bold]{rich_escape(req.question)}[/bold]"]
+        if req.options:
+            body_lines.append("")
+            for idx, opt in enumerate(req.options, start=1):
+                body_lines.append(f"  [bold cyan]{idx}.[/bold cyan] {rich_escape(opt)}")
+            body_lines.append(
+                "\n[dim]Enter a number (1-"
+                f"{len(req.options)}) or type your own answer (Ctrl-C to cancel).[/dim]"
+            )
+        else:
+            body_lines.append("\n[dim]Type your answer (Ctrl-C to cancel).[/dim]")
+        console.print(
+            Panel(
+                "\n".join(body_lines),
+                title="[bold cyan]Mel Question[/bold cyan]",
+                border_style="cyan",
+            )
+        )
+        try:
+            raw = _read("[bold cyan]Your answer > [/bold cyan]").strip()
+        except (KeyboardInterrupt, EOFError) as exc:
+            raise asyncio.CancelledError("Cancelled by user") from exc
+
+        if raw.isdigit() and req.options:
+            choice_idx = int(raw)
+            if 1 <= choice_idx <= len(req.options):
+                chosen = req.options[choice_idx - 1]
+                return HumanInputResponse(
+                    answer=chosen,
+                    selected_option=chosen,
+                    answered_by="user_terminal",
+                )
+        return HumanInputResponse(
+            answer=raw,
+            selected_option=None,
+            answered_by="user_terminal",
+        )
+
+    return handle
+
+
+def make_terminal_approver(
+    console: Console,
+    policy: PermissionPolicy,
+    *,
+    before_prompt: Callable[[], None] | None = None,
+) -> Approver:
     """Create a synchronous [y/N/a] Rich approval callback for the TUI."""
 
     def approve(
@@ -137,6 +265,8 @@ def make_terminal_approver(console: Console, policy: PermissionPolicy) -> Approv
         policy_result: PolicyResult | None = None,
         return_decision: bool = False,
     ) -> bool | ApprovalReply:
+        if before_prompt is not None:
+            before_prompt()
         eval_res = (
             policy_result
             if policy_result is not None
@@ -378,6 +508,27 @@ async def run_tui(
             warning=seed_warn,
         )
         total_cost_usd = runner.budget_tracker.session_cost_usd_or_none
+    active_status_ref: list[tuple[Any, list[bool]] | None] = [None]
+
+    def _pause_status() -> None:
+        entry = active_status_ref[0]
+        if entry is not None:
+            st, active_flag = entry
+            active_flag[0] = False
+            with suppress(Exception):
+                st.stop()
+
+    if runner.human_input_handler is None:
+        runner.human_input_handler = make_terminal_input_handler(
+            console, before_prompt=_pause_status
+        )
+    # F88: ensure an interactive terminal approver is always attached (including in
+    # full_access mode so plan-mode shell/MCP prompts ask instead of refusing).
+    if runner.agent.approver is None:
+        runner.agent.approver = make_terminal_approver(
+            console, runner.agent.policy, before_prompt=_pause_status
+        )
+
     last_listed_sessions: list[StoredSession] = []
 
     def _save_current_session() -> bool:
@@ -465,10 +616,11 @@ async def run_tui(
             f"[dim]Model:[/dim] {runner.agent.model_spec}   "
             f"[dim]Mode:[/dim] {mode_label}\n"
             f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
-            f"[dim]Permissions:[/dim] {approval_label}   "
+            f"[dim]Permissions:[/dim] {approval_label}"
+            f"{'   [bold magenta][planning][/bold magenta]' if runner.agent.policy.plan_mode else ''}   "
             f"[dim]Cache TTL:[/dim] {runner.agent.cache_ttl}\n"
             f"[dim]Workspace:[/dim] {runner.agent.workspace_root}{trace_line}{budget_lines}\n"
-            f"[dim]Commands:[/dim] /help, /status, /budget, /sessions, /resume, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
+            f"[dim]Commands:[/dim] /help, /status, /plan, /budget, /sessions, /resume, /models, /model <spec>, /agent <name>, /compact, /clear, /exit   "
             f"[dim]Pin:[/dim] !PIN -> <rule>",
             border_style="cyan",
         )
@@ -489,7 +641,12 @@ async def run_tui(
     try:
         while True:
             try:
-                user_input = (await session.prompt_async("\nyou > ")).strip()
+                prompt_prefix = (
+                    "\n[planning] you > "
+                    if runner.agent.policy.plan_mode
+                    else "\nyou > "
+                )
+                user_input = (await session.prompt_async(prompt_prefix)).strip()
             except (EOFError, KeyboardInterrupt):
                 console.print()
                 _save_current_session()
@@ -613,7 +770,8 @@ async def run_tui(
                         f"[dim]Messages:[/dim] {len(runner.agent.message_history)}   "
                         f"[dim]Sandbox:[/dim] {runner.agent.sandbox.name}   "
                         f"[dim]Cache TTL:[/dim] {runner.agent.cache_ttl}   "
-                        f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}\n"
+                        f"[dim]Approvals:[/dim] {'auto' if runner.agent.policy.auto_approve else 'ask'}   "
+                        f"[dim]Plan mode:[/dim] {'[bold magenta]on (planning)[/bold magenta]' if runner.agent.policy.plan_mode else 'off'}\n"
                         f"[dim]Trace:[/dim] {trace_text}\n"
                         f"[dim]Pinned rules ({len(pins)}):[/dim] {pins_text}"
                         f"{pool_line}"
@@ -748,10 +906,10 @@ async def run_tui(
                     and resumed_prompt != runner.agent._instructions
                 )
                 if needs_agent_rebuild:
-                    approver = (
-                        None
-                        if runner.agent.policy.auto_approve
-                        else make_terminal_approver(console, runner.agent.policy)
+                    # F88: always attach a terminal approver even in full_access mode so
+                    # hard floors, provenance checks, and plan-mode shell/MCP prompts ask.
+                    approver = make_terminal_approver(
+                        console, runner.agent.policy, before_prompt=_pause_status
                     )
                     if mcp_session is not None:
                         mcp_session.set_policy(runner.agent.policy)
@@ -1018,10 +1176,10 @@ async def run_tui(
                     )
                     continue
                 new_name = parts[1].strip()
-                approver = (
-                    None
-                    if runner.agent.policy.auto_approve
-                    else make_terminal_approver(console, runner.agent.policy)
+                # F88: always attach a terminal approver even in full_access mode so
+                # plan-mode shell/MCP prompts ask instead of refusing.
+                approver = make_terminal_approver(
+                    console, runner.agent.policy, before_prompt=_pause_status
                 )
                 if mcp_session is not None:
                     mcp_session.set_policy(runner.agent.policy)
@@ -1079,6 +1237,49 @@ async def run_tui(
                 runner.agent.policy.mode = new_mode  # type: ignore[assignment]
                 _save_current_session()
                 console.print(f"[cyan]Switched permission mode to '{new_mode}'.[/cyan]")
+                continue
+            if user_input == "/plan" or user_input.startswith("/plan "):
+                pparts = user_input.split(maxsplit=1)
+                parg = pparts[1].strip().lower() if len(pparts) > 1 else ""
+                if parg == "status":
+                    p_state = (
+                        "on (planning)" if runner.agent.policy.plan_mode else "off"
+                    )
+                    has_plan = "yes" if runner.agent.approved_plan else "no"
+                    console.print(
+                        f"[magenta]Plan mode:[/magenta] {p_state} "
+                        f"(approved plan saved: {has_plan})"
+                    )
+                    continue
+                if parg in {"", "toggle"}:
+                    target_plan = not runner.agent.policy.plan_mode
+                elif parg in {"on", "enter", "start"}:
+                    target_plan = True
+                elif parg in {"off", "exit", "stop"}:
+                    target_plan = False
+                else:
+                    console.print("[yellow]Usage: /plan [on|off|status][/yellow]")
+                    continue
+                pm_ev = runner.set_plan_mode(target_plan, source="user")
+                if pm_ev is not None:
+                    if tracer:
+                        tracer.log_event(pm_ev)
+                    _save_current_session()
+                    if pm_ev.active:
+                        console.print(
+                            "[bold magenta]Plan mode ON[/bold magenta] — "
+                            "file edits are refused and shell/MCP commands will ask. "
+                            "Mel will be notified on your next message."
+                        )
+                    else:
+                        console.print(
+                            f"[cyan]Plan mode OFF[/cyan] (no plan approved; "
+                            f"permission mode: {pm_ev.permission_mode}). "
+                            "Mel will be notified on your next message."
+                        )
+                else:
+                    already = "on" if target_plan else "off"
+                    console.print(f"[dim]Plan mode is already {already}.[/dim]")
                 continue
             if user_input == "/todos" or user_input.startswith("/todos "):
                 tparts = user_input.split(maxsplit=1)
@@ -1201,6 +1402,7 @@ async def run_tui(
             turn_t0 = time.monotonic()
             status = console.status("[cyan]Thinking... 0.0s[/cyan]", spinner="dots")
             status_active = [True]
+            active_status_ref[0] = (status, status_active)
             status.start()
             timer_task = asyncio.create_task(
                 _tick_thinking_status(status, turn_t0, status_active)
@@ -1215,6 +1417,27 @@ async def run_tui(
                         continue
                     status_active[0] = False
                     status.stop()
+                    if isinstance(event, QuestionAsked):
+                        # Spinner is stopped; make_terminal_input_handler renders the prompt.
+                        continue
+                    elif isinstance(event, QuestionAnswered):
+                        status_active[0] = True
+                        status.start()
+                        continue
+                    elif isinstance(event, PlanModeChanged):
+                        if event.active:
+                            console.print(
+                                "  [bold magenta]📋 Plan mode ON[/bold magenta] "
+                                "[dim](writes disabled; shell/MCP ask)[/dim]"
+                            )
+                        else:
+                            console.print(
+                                f"  [cyan]📋 Plan mode OFF[/cyan] "
+                                f"[dim](mode: {event.permission_mode})[/dim]"
+                            )
+                        status_active[0] = True
+                        status.start()
+                        continue
                     if isinstance(event, ToolCallStarted):
                         console.print(
                             f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
@@ -1487,9 +1710,10 @@ async def run_tui(
                             console.print(
                                 f"[bold red]Error:[/bold red] {event.message}"
                             )
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, asyncio.CancelledError):
                 console.print("\n[yellow]Interrupted.[/yellow]")
             finally:
+                active_status_ref[0] = None
                 status_active[0] = False
                 timer_task.cancel()
                 with suppress(asyncio.CancelledError):
