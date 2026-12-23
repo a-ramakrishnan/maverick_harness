@@ -4668,6 +4668,24 @@ def _run_telemetry_report_cli(
                 str(denied),
             )
         console.print(tbl)
+        interactions = data.get("interactions") or {}
+        int_summary = interactions.get("summary") or {}
+        if int_summary.get("total", 0) > 0:
+            itbl = Table(title="Questions & Plan Approvals")
+            itbl.add_column("Kind", no_wrap=True)
+            itbl.add_column("Question")
+            itbl.add_column("Decision", no_wrap=True)
+            itbl.add_column("Answered By", no_wrap=True)
+            itbl.add_column("Status", no_wrap=True)
+            for row in interactions.get("recent", []):
+                itbl.add_row(
+                    row["kind"],
+                    rich_escape(row["question"][:60]),
+                    row["plan_decision"] or "—",
+                    row["answered_by"] or "—",
+                    row["status"],
+                )
+            console.print(itbl)
 
     elif report_name == "failures":
         console.print(

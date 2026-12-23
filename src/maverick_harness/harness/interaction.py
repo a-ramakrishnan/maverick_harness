@@ -181,11 +181,15 @@ class HumanInputBridge:
             exc = AwaitingHumanInput(request)
             self.pending_unattended = exc
             raise exc
-        raw = self.handler(request)
-        if inspect.isawaitable(raw):
-            res = await raw
-        else:
-            res = raw
+        try:
+            raw = self.handler(request)
+            if inspect.isawaitable(raw):
+                res = await raw
+            else:
+                res = raw
+        except AwaitingHumanInput as exc:
+            self.pending_unattended = exc
+            raise
         if isinstance(res, HumanInputResponse):
             return res
         if isinstance(res, str):

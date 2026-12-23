@@ -675,6 +675,26 @@ Mel keeps the prefix of every request identical across turns so cloud providers 
 
 ---
 
+## Questions, Plan Mode & Sleep (M39)
+
+Mel can pause to ask clarifying questions, lock itself into read-only planning before risky edits, and wait on builds or servers without using a shell command:
+
+- **Questions (`ask_user`):** asks one focused question at a time (with up to 4 suggested choices plus a free-text answer box on every screen). Runs alone in its step so no write or command can execute beside an open question (blocked sibling calls are recorded in the permission audit log). Delegated subagents return their question to the parent agent rather than interrupting you directly.
+- **Plan mode (`enter_plan_mode`, `exit_plan_mode`, `/plan`):**
+  - Locks the active agent against file writes while keeping read-only inspection tools available. Shell commands and MCP tools always prompt while planning, even in `full_access`, and only read-only subagents may run.
+  - Toggle manually between turns with `/plan` (`on` / `off` / `status`) in Terminal UI, Web UI, VS Code panel, and Zed; turning `/plan off` leaves plan mode without approving a plan and notifies Mel on the next turn.
+  - Approving a plan (**Approve**, **Approve & auto-accept edits**, or **Reject with feedback**) continues work in the same turn while keeping your latest permission mode; the approved plan survives compaction and session restarts.
+- **Unattended runs:** when no human responder is available (for example, headless `mel --prompt ...`, regardless of `--yes`), an `ask_user` or `exit_plan_mode` call ends the turn cleanly with the open question or plan as the reply and exits with code **`4`**.
+- **Built-in `sleep`:** waits up to **5 minutes** per call and **10 minutes** total per turn by default without requiring shell approval; `Stop` / `Ctrl-C` cancels immediately, polling cycles (`sleep → check → sleep → check`) are exempt from loop detection (while consecutive `sleep` calls alone are still caught), and every UI displays a live `waiting Ns` status. Configure lower or custom limits in `~/.maverick/config.toml` (project `.maverick/config.toml` can only tighten):
+  ```toml
+  [sleep]
+  max_seconds = 300       # per-call cap (default 300s)
+  max_turn_seconds = 600  # per-turn cap (default 600s)
+  ```
+- **Evals & audit:** eval cases support deterministic `scripted_answers`, `scripted_plan_decisions` (`"approve"`, `"approve_auto_edits"`, `"reject"`, or `{"decision": "reject", "feedback": "..."}`), `max_questions`, and `expect_awaiting_input`. All questions, plan approvals, and who answered/approved them are indexed in `telemetry.db` (`interactions` table) and summarized in `mel telemetry approvals`.
+
+---
+
 ## Troubleshooting
 
 Run `maverick-harness doctor` first. Common fixes:

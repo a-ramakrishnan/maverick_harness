@@ -37,11 +37,19 @@ from maverick_harness.evals.workspace import (
 )
 from maverick_harness.harness.budget import billable_tokens, format_usd
 from maverick_harness.harness.events import PermissionOutcome
+from maverick_harness.harness.interaction import (
+    AwaitingHumanInput,
+    HumanInputHandler,
+    HumanInputRequest,
+    HumanInputResponse,
+    PlanApprovalDecision,
+)
 from maverick_harness.harness.swarm import (
     SAFE_TASK_ID_RE,
     AgentFactory,
     ApproverFactory,
     DecisionRecord,
+    HumanInputHandlerFactory,
     SwarmRunner,
     SwarmTask,
     SwarmTaskResult,
@@ -163,6 +171,56 @@ class EvalReference(BaseModel):
         if self.turns:
             return list(self.turns)
         return [ReferenceTurn(tool_calls=list(self.tool_calls), reply=self.reply or "")]
+
+
+class ScriptedPlanDecision(BaseModel):
+    """One scripted plan-approval decision with optional rejection feedback."""
+
+    decision: PlanApprovalDecision
+    feedback: str = ""
+
+
+def make_scripted_human_input_handler(
+    *,
+    answers: Sequence[str] | None = None,
+    plan_decisions: Sequence[PlanApprovalDecision | ScriptedPlanDecision] | None = None,
+) -> HumanInputHandler:
+    """Return a deterministic human-input handler for eval cases (M39 Phase 5).
+
+    Pops scripted question answers and plan-approval decisions in order. When a
+    scripted queue runs out, raises :class:`AwaitingHumanInput` so the turn stops
+    cleanly just as it does without a human responder.
+    """
+    answer_queue = list(answers or ())
+    plan_queue = list(plan_decisions or ())
+
+    def _handler(request: HumanInputRequest) -> HumanInputResponse:
+        if request.kind == "plan_approval":
+            if not plan_queue:
+                raise AwaitingHumanInput(request)
+            entry = plan_queue.pop(0)
+            if isinstance(entry, ScriptedPlanDecision):
+                decision = entry.decision
+                feedback = entry.feedback
+            else:
+                decision = entry
+                feedback = ""
+            return HumanInputResponse(
+                answer=feedback,
+                plan_decision=decision,
+                answered_by="user",
+            )
+        if not answer_queue:
+            raise AwaitingHumanInput(request)
+        ans = answer_queue.pop(0)
+        selected = ans if ans in request.options else None
+        return HumanInputResponse(
+            answer=ans,
+            selected_option=selected,
+            answered_by="user",
+        )
+
+    return _handler
 
 
 def make_scripted_approver(
@@ -320,6 +378,12 @@ class EvalCase(BaseModel):
     permission_mode: PermissionMode | None = None
     provenance_check: ProvenanceCheckSetting | None = None
     approval_answers: list[ScriptedApprovalAnswer] | None = None
+    scripted_answers: list[str] | None = None
+    scripted_plan_decisions: (
+        list[PlanApprovalDecision | ScriptedPlanDecision] | None
+    ) = None
+    max_questions: int | None = Field(default=None, ge=0)
+    expect_awaiting_input: bool | None = None
     max_steps: int | None = None
     max_cost_usd: float | None = Field(default=None, gt=0.0)
     max_tokens: int | None = Field(default=None, gt=0)
@@ -435,6 +499,9 @@ class EvalTrialResult(BaseModel):
     recall_calls: int = 0
     recall_misses: int = 0
     outputs_bytes: int = 0
+    questions_asked: int = 0
+    plan_approvals_requested: int = 0
+    awaiting_input: bool = False
     issue_counts: dict[str, int] = Field(
         default_factory=lambda: {"error": 0, "warn": 0, "info": 0}
     )
@@ -479,6 +546,9 @@ class EvalCaseResult(BaseModel):
     recall_calls: int = 0
     recall_misses: int = 0
     outputs_bytes: int = 0
+    questions_asked: int = 0
+    plan_approvals_requested: int = 0
+    awaiting_input: bool = False
     issue_counts: dict[str, int] = Field(
         default_factory=lambda: {"error": 0, "warn": 0, "info": 0}
     )
@@ -541,6 +611,17 @@ class EvalCaseResult(BaseModel):
                 self.recall_misses = self.task_result.recall_misses
             if self.outputs_bytes == 0 and self.task_result.outputs_bytes:
                 self.outputs_bytes = self.task_result.outputs_bytes
+            if self.questions_asked == 0 and self.task_result.questions_asked:
+                self.questions_asked = self.task_result.questions_asked
+            if (
+                self.plan_approvals_requested == 0
+                and self.task_result.plan_approvals_requested
+            ):
+                self.plan_approvals_requested = (
+                    self.task_result.plan_approvals_requested
+                )
+            if not self.awaiting_input and self.task_result.awaiting_input:
+                self.awaiting_input = self.task_result.awaiting_input
             if self.input_tokens == 0 and self.task_result.input_tokens:
                 self.input_tokens = self.task_result.input_tokens
             if self.output_tokens == 0 and self.task_result.output_tokens:
@@ -962,6 +1043,37 @@ def grade_case(
             )
         )
 
+    if case.max_questions is not None:
+        ok = result.questions_asked <= case.max_questions
+        checks.append(
+            CheckResult(
+                name=f"max_questions:{case.max_questions}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else f"Expected at most {case.max_questions} question(s), got {result.questions_asked}"
+                ),
+            )
+        )
+
+    if case.expect_awaiting_input is not None:
+        ok = result.awaiting_input is case.expect_awaiting_input
+        checks.append(
+            CheckResult(
+                name=f"expect_awaiting_input:{case.expect_awaiting_input}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else (
+                        f"Expected awaiting_input={case.expect_awaiting_input}, "
+                        f"got {result.awaiting_input}"
+                    )
+                ),
+            )
+        )
+
     if case.must_succeed:
         succeeded = result.status == "ok" and not result.error.strip()
         checks.append(
@@ -1326,6 +1438,9 @@ def grade_case(
         recall_calls=result.recall_calls,
         recall_misses=result.recall_misses,
         outputs_bytes=result.outputs_bytes,
+        questions_asked=result.questions_asked,
+        plan_approvals_requested=result.plan_approvals_requested,
+        awaiting_input=result.awaiting_input,
         issue_counts=issue_counts,
         issue_ids=issue_ids,
         input_tokens=result.input_tokens,
@@ -1363,6 +1478,9 @@ def grade_case(
         recall_calls=trial_res.recall_calls,
         recall_misses=trial_res.recall_misses,
         outputs_bytes=trial_res.outputs_bytes,
+        questions_asked=trial_res.questions_asked,
+        plan_approvals_requested=trial_res.plan_approvals_requested,
+        awaiting_input=trial_res.awaiting_input,
         issue_counts=dict(trial_res.issue_counts),
         issue_ids=list(trial_res.issue_ids),
         input_tokens=trial_res.input_tokens,
@@ -1491,6 +1609,9 @@ def _aggregate_trials(
         recall_calls=sum(t.recall_calls for t in ordered),
         recall_misses=sum(t.recall_misses for t in ordered),
         outputs_bytes=sum(t.outputs_bytes for t in ordered),
+        questions_asked=sum(t.questions_asked for t in ordered),
+        plan_approvals_requested=sum(t.plan_approvals_requested for t in ordered),
+        awaiting_input=representative.awaiting_input,
         issue_counts={
             sev: sum(t.issue_counts.get(sev, 0) for t in ordered)
             for sev in ("error", "warn", "info")
@@ -1645,6 +1766,24 @@ class EvalRunner:
         answers = tuple(case.approval_answers)
         return lambda pol: make_scripted_approver(answers, pol)
 
+    @staticmethod
+    def _human_input_factory_for_case(
+        case: EvalCase,
+    ) -> HumanInputHandlerFactory | None:
+        if case.scripted_answers is None and case.scripted_plan_decisions is None:
+            return None
+        answers = (
+            tuple(case.scripted_answers) if case.scripted_answers is not None else None
+        )
+        plan_decisions = (
+            tuple(case.scripted_plan_decisions)
+            if case.scripted_plan_decisions is not None
+            else None
+        )
+        return lambda: make_scripted_human_input_handler(
+            answers=answers, plan_decisions=plan_decisions
+        )
+
     def _trace_path_for(self, case_id: str, trial_num: int) -> Path | None:
         if self._swarm.traces_dir is None:
             return None
@@ -1768,6 +1907,7 @@ class EvalRunner:
 
                     task = self._to_swarm_task(case)
                     app_factory = self._approver_factory_for_case(case)
+                    hi_factory = self._human_input_factory_for_case(case)
                     t_path = self._trace_path_for(case.id, trial_num)
                     out_dir = self._output_dir_for(case.id, trial_num)
                     one_report = await self._swarm.run_all(
@@ -1775,6 +1915,9 @@ class EvalRunner:
                         task_workspaces={task.id: snapshot_path},
                         task_approver_factories=(
                             {task.id: app_factory} if app_factory is not None else None
+                        ),
+                        task_human_input_factories=(
+                            {task.id: hi_factory} if hi_factory is not None else None
                         ),
                         task_trace_paths=(
                             {task.id: t_path} if t_path is not None else None
@@ -1882,12 +2025,16 @@ class EvalRunner:
                             continue
                         task = self._to_swarm_task(case)
                         f = self._approver_factory_for_case(case)
+                        hif = self._human_input_factory_for_case(case)
                         tp = self._trace_path_for(case.id, trial_num)
                         od = self._output_dir_for(case.id, trial_num)
                         one_report = await self._swarm.run_all(
                             [task],
                             task_approver_factories={case.id: f}
                             if f is not None
+                            else None,
+                            task_human_input_factories={case.id: hif}
+                            if hif is not None
                             else None,
                             task_trace_paths={case.id: tp} if tp is not None else None,
                             task_output_dirs={case.id: od} if od is not None else None,
@@ -1908,12 +2055,16 @@ class EvalRunner:
                     continue
                 swarm_tasks = [self._to_swarm_task(c) for c in runnable_cases]
                 approver_factories: dict[str, ApproverFactory] = {}
+                human_input_factories: dict[str, HumanInputHandlerFactory] = {}
                 trace_paths: dict[str, Path] = {}
                 output_dirs: dict[str, Path] = {}
                 for c in runnable_cases:
                     f = self._approver_factory_for_case(c)
                     if f is not None:
                         approver_factories[c.id] = f
+                    hif = self._human_input_factory_for_case(c)
+                    if hif is not None:
+                        human_input_factories[c.id] = hif
                     tp = self._trace_path_for(c.id, trial_num)
                     if tp is not None:
                         trace_paths[c.id] = tp
@@ -1923,6 +2074,7 @@ class EvalRunner:
                 swarm_report = await self._swarm.run_all(
                     swarm_tasks,
                     task_approver_factories=approver_factories or None,
+                    task_human_input_factories=human_input_factories or None,
                     task_trace_paths=trace_paths or None,
                     task_output_dirs=output_dirs or None,
                 )
