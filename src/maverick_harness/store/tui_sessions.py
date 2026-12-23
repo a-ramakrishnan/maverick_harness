@@ -193,6 +193,10 @@ def restore_history_onto_agent(agent: CodingAgent, stored: StoredSession) -> int
 
     # Session allow-always lists are never restored.
     agent.policy.allowed_tools.clear()
+    # F87: restore target session's plan mode lock and approved plan verbatim.
+    agent.policy.plan_mode = bool(stored.plan_mode)
+    agent.policy.pre_plan_mode = None
+    agent.approved_plan = stored.approved_plan or ""
     return stripped
 
 
@@ -517,6 +521,8 @@ def snapshot_agent_session(
         workspace_root=str(agent.workspace_root.resolve()),
         permission_mode=agent.policy.mode,
         auto_approve=agent.policy.mode == "full_access",
+        plan_mode=agent.policy.plan_mode,
+        approved_plan=agent.approved_plan,
         max_steps=max_steps,
         context_window=agent.context_window,
         max_context_tokens=agent.max_context_tokens,

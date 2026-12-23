@@ -159,6 +159,7 @@ class HumanInputBridge:
     is_subagent: bool = False
     on_plan_approved: Callable[[str], None] | None = None
     on_plan_mode_changed: Callable[[bool], None] | None = None
+    sleep_budget: Any = None
     pending_unattended: AwaitingHumanInput | None = field(default=None, init=False)
     pending_subagent_question: SubagentQuestionRaised | None = field(
         default=None, init=False
@@ -180,11 +181,15 @@ class HumanInputBridge:
             exc = AwaitingHumanInput(request)
             self.pending_unattended = exc
             raise exc
-        raw = self.handler(request)
-        if inspect.isawaitable(raw):
-            res = await raw
-        else:
-            res = raw
+        try:
+            raw = self.handler(request)
+            if inspect.isawaitable(raw):
+                res = await raw
+            else:
+                res = raw
+        except AwaitingHumanInput as exc:
+            self.pending_unattended = exc
+            raise
         if isinstance(res, HumanInputResponse):
             return res
         if isinstance(res, str):
@@ -205,6 +210,9 @@ ACTIVE_STEP_BLOCKED_CALLS: ContextVar[dict[str, str] | None] = ContextVar(
 )
 
 PLAN_APPROVED_RESULT_PREFIX = "Plan approved"
+APPROVED_PLAN_START = "<!-- maverick:approved_plan:start -->"
+APPROVED_PLAN_END = "<!-- maverick:approved_plan:end -->"
+_SUMMARY_V1_MARKER = "<!-- maverick:summary:v1 -->"
 
 _SUMMARY_SECTION_HEADERS: frozenset[str] = frozenset(
     {
@@ -219,12 +227,27 @@ _SUMMARY_SECTION_HEADERS: frozenset[str] = frozenset(
 )
 
 
+def _is_compaction_summary_text(text: str) -> bool:
+    """Return True only when ``text`` looks like a real Mel compaction summary block."""
+    stripped = text.lstrip()
+    return stripped.startswith(_SUMMARY_V1_MARKER) or (
+        stripped.startswith("[PINNED MEMORY") and _SUMMARY_V1_MARKER in stripped
+    )
+
+
 def extract_approved_plan_from_transcript(messages: list[Any]) -> str:
-    """Extract the latest approved plan from TranscriptMessages (tool calls or summary)."""
+    """Extract the latest approved plan from TranscriptMessages (tool calls or summary).
+
+    Only extracts from:
+    1. ``messages[0]`` when it is a real compaction summary block (ignoring any
+       user-pasted text containing ``## Approved plan`` in regular prompts), and
+    2. Actual ``exit_plan_mode`` tool calls whose return starts with
+       :data:`PLAN_APPROVED_RESULT_PREFIX`.
+    """
     plan_by_call_id: dict[str, str] = {}
     latest_approved = ""
 
-    for msg in messages:
+    for msg_idx, msg in enumerate(messages):
         role = getattr(msg, "role", None)
         parts = getattr(msg, "parts", ())
         if role == "response":
@@ -248,11 +271,12 @@ def extract_approved_plan_from_transcript(messages: list[Any]) -> str:
                         and cid in plan_by_call_id
                     ):
                         latest_approved = plan_by_call_id[cid]
-                elif part_cls in {"TextItem", "UserPromptItem"}:
+                elif msg_idx == 0 and part_cls in {"TextItem", "UserPromptItem"}:
                     text = str(getattr(part, "content", "") or "")
-                    from_summary = _extract_approved_plan_from_summary_text(text)
-                    if from_summary:
-                        latest_approved = from_summary
+                    if _is_compaction_summary_text(text):
+                        from_summary = _extract_approved_plan_from_summary_text(text)
+                        if from_summary:
+                            latest_approved = from_summary
     return latest_approved
 
 
@@ -271,19 +295,17 @@ def _extract_plan_arg(raw_args: Any) -> str:
 
 
 def _extract_approved_plan_from_summary_text(text: str) -> str:
-    marker = "## Approved plan"
-    idx = text.find(marker)
-    if idx == -1:
+    # Only recognize Mel's delimited ## Approved plan block (placed before ## Original goal),
+    # so headings inside the plan never truncate it and pasted text is never mistaken for one.
+    plan_hdr_prefix = f"## Approved plan\n{APPROVED_PLAN_START}\n"
+    ph_idx = text.find(plan_hdr_prefix)
+    if ph_idx == -1:
         return ""
-    after = text[idx + len(marker) :]
-    lines = after.splitlines()
-    start = 0
-    while start < len(lines) and not lines[start].strip():
-        start += 1
-    captured: list[str] = []
-    for line in lines[start:]:
-        stripped = line.strip()
-        if stripped in _SUMMARY_SECTION_HEADERS and stripped != marker:
-            break
-        captured.append(line)
-    return "\n".join(captured).strip()
+    goal_idx = text.find("\n## Original goal\n")
+    if goal_idx != -1 and ph_idx > goal_idx:
+        return ""
+    after_start = ph_idx + len(plan_hdr_prefix)
+    e_idx = text.find(APPROVED_PLAN_END, after_start)
+    if e_idx == -1:
+        return ""
+    return text[after_start:e_idx].strip()

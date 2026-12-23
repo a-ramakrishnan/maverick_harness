@@ -968,6 +968,7 @@ def test_acp_reports_available_models_and_commands_and_handles_slash_commands(
         "mcp",
         "model",
         "agent",
+        "plan",
         "verify",
         "todos",
     ]

@@ -203,7 +203,24 @@ def _check_permission_sync(
     """Return a denial message string if blocked, or None if execution is allowed."""
     blocked_map = ACTIVE_STEP_BLOCKED_CALLS.get()
     if blocked_map is not None and tool_call_id and tool_call_id in blocked_map:
-        return blocked_map[tool_call_id]
+        reason = blocked_map[tool_call_id]
+        blocked_result = PolicyResult(
+            decision=Decision.DENY,
+            risk_class=policy.classify(tool_name),
+            source="exclusive_interaction_step",
+            reason=reason,
+        )
+        _emit_decision(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            kwargs=kwargs,
+            result=blocked_result,
+            outcome="denied_rule",
+            decided_by="policy",
+            on_decision=on_decision,
+            agent_name=agent_name,
+        )
+        return reason
     result = policy.evaluate_detailed(tool_name, kwargs)
 
     if result.decision is Decision.DENY:
@@ -309,6 +326,22 @@ async def check_permission_async(
     blocked_map = ACTIVE_STEP_BLOCKED_CALLS.get()
     if blocked_map is not None and tool_call_id and tool_call_id in blocked_map:
         reason = blocked_map[tool_call_id]
+        blocked_result = PolicyResult(
+            decision=Decision.DENY,
+            risk_class=policy.classify(tool_name),
+            source="exclusive_interaction_step",
+            reason=reason,
+        )
+        _emit_decision(
+            tool_name=tool_name,
+            tool_call_id=tool_call_id,
+            kwargs=kwargs,
+            result=blocked_result,
+            outcome="denied_rule",
+            decided_by="policy",
+            on_decision=on_decision,
+            agent_name=agent_name,
+        )
         return PermissionCheckResult(
             allowed=False,
             outcome="denied_rule",

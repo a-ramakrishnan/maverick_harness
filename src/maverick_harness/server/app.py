@@ -96,9 +96,16 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     ContextCompacted,
     ModelRequestStats,
+    PlanModeChanged,
     ProvenanceRecorded,
     RunError,
     ToolCallFinished,
+)
+from maverick_harness.harness.interaction import (
+    HumanInputHandler,
+    HumanInputRequest,
+    HumanInputResponse,
+    PlanApprovalDecision,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
@@ -319,6 +326,7 @@ class UpdateSessionRequest(BaseModel):
     permission_mode: PermissionMode | None = None
     auto_approve: bool | None = None
     verify_enabled: bool | None = None
+    plan_mode: bool | None = None
 
 
 class TurnRequest(BaseModel):
@@ -327,6 +335,13 @@ class TurnRequest(BaseModel):
 
 class ApprovalDecisionRequest(BaseModel):
     decision: Literal["allow", "allow_session", "allow_until_changed", "deny"]
+
+
+class HumanInputDecisionRequest(BaseModel):
+    answer: str = ""
+    selected_option: str | None = None
+    plan_decision: PlanApprovalDecision | None = None
+    cancelled: bool = False
 
 
 class OpenTerminalSessionRequest(BaseModel):
@@ -532,6 +547,12 @@ class _ManagedSession:
         default_factory=dict
     )
     pending_approval_results: dict[str, PolicyResult] = field(default_factory=dict)
+    pending_inputs: dict[str, asyncio.Future[HumanInputResponse]] = field(
+        default_factory=dict
+    )
+    pending_input_requests: dict[str, HumanInputRequest] = field(default_factory=dict)
+    resolved_input_ids: set[str] = field(default_factory=set)
+    expired_input_ids: set[str] = field(default_factory=set)
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
     active_turn_task: asyncio.Task[bool] | None = None
@@ -1186,6 +1207,34 @@ def create_app(
 
         return approve
 
+    def _make_async_human_input_handler(
+        session_ref: list[_ManagedSession],
+    ) -> HumanInputHandler:
+        async def handle_input(req: HumanInputRequest) -> HumanInputResponse:
+            if not session_ref:
+                return HumanInputResponse(cancelled=True, answered_by="user_web")
+            sess = session_ref[0]
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[HumanInputResponse] = loop.create_future()
+            sess.pending_inputs[req.request_id] = fut
+            sess.pending_input_requests[req.request_id] = req
+            sess.status = "awaiting_input"
+            _persist_session(
+                sess,
+                conversation_override=(
+                    sess.runner.live_messages or sess.runner.agent.message_history
+                ),
+            )
+            try:
+                return await fut
+            finally:
+                sess.pending_inputs.pop(req.request_id, None)
+                sess.pending_input_requests.pop(req.request_id, None)
+                if sess.status == "awaiting_input":
+                    sess.status = "running"
+
+        return handle_input
+
     async def _hydrate_session(stored: StoredSession) -> _ManagedSession:
         sess_lock: SessionLock | None = None
         if session_lock_mgr is not None:
@@ -1334,6 +1383,7 @@ def create_app(
                     cache_ttl=agent.cache_ttl,
                 ),
                 provider_health=GLOBAL_PROVIDER_HEALTH,
+                human_input_handler=_make_async_human_input_handler(session_ref),
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -1353,6 +1403,36 @@ def create_app(
         )
         session_ref.append(sess)
         sessions[stored.session_id] = sess
+        # Expire any QuestionAsked events left open across a server restart
+        answered_or_expired: set[str] = set()
+        for ev in loaded_events:
+            et = ev.get("event_type")
+            rid = ev.get("request_id")
+            if isinstance(rid, str) and rid:
+                if et in {"QuestionAnswered", "QuestionExpired"}:
+                    answered_or_expired.add(rid)
+                if et == "QuestionAnswered":
+                    sess.resolved_input_ids.add(rid)
+                elif et == "QuestionExpired":
+                    sess.expired_input_ids.add(rid)
+        expired_any = False
+        for ev in loaded_events:
+            if ev.get("event_type") == "QuestionAsked":
+                rid = ev.get("request_id")
+                if isinstance(rid, str) and rid and rid not in answered_or_expired:
+                    answered_or_expired.add(rid)
+                    sess.expired_input_ids.add(rid)
+                    _record_and_persist_event(
+                        sess,
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "QuestionExpired",
+                            "request_id": rid,
+                            "kind": ev.get("kind", "question"),
+                            "reason": "server_restarted",
+                        },
+                    )
+                    expired_any = True
         if stored.status in {"running", "awaiting_approval", "awaiting_input"}:
             dropped_queue = _extract_dropped_queue(loaded_events)
             stop_event: dict[str, Any] = {
@@ -1363,6 +1443,8 @@ def create_app(
             if dropped_queue:
                 stop_event["dropped_queue"] = dropped_queue
             _record_and_persist_event(sess, stop_event)
+            _persist_session(sess)
+        elif expired_any:
             _persist_session(sess)
         return sess
 
@@ -1454,6 +1536,11 @@ def create_app(
             "status": "ok",
             "version": app_version,
             "api_version": API_VERSION,
+            "capabilities": {
+                "interaction": True,
+                "plan_mode": True,
+                "sleep": True,
+            },
             "session_locks": session_locks,
             "agents": sorted(loaded_workers.workers),
             "providers": list(SUPPORTED_PROVIDERS),
@@ -1854,6 +1941,7 @@ def create_app(
                     session_root, cache_ttl=agent.cache_ttl
                 ),
                 provider_health=GLOBAL_PROVIDER_HEALTH,
+                human_input_handler=_make_async_human_input_handler(session_ref),
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -2122,6 +2210,7 @@ def create_app(
                     seed_session_id=terminal_session_id,
                     cache_ttl=agent.cache_ttl,
                 ),
+                human_input_handler=_make_async_human_input_handler(session_ref),
             ),
             mcp_session=mcp_session,
             tracer=_make_session_tracer(
@@ -2241,6 +2330,24 @@ def create_app(
             sess.title = req.title.strip() or sess.title
         if req.verify_enabled is not None:
             sess.runner.verify_enabled = req.verify_enabled
+        if req.plan_mode is not None:
+            if sess.active_turn:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot toggle plan mode while a turn is running.",
+                )
+            pm_ev = sess.runner.set_plan_mode(req.plan_mode, source="user")
+            if pm_ev is not None:
+                if sess.tracer is not None:
+                    sess.tracer.log_event(pm_ev)
+                _record_and_persist_event(
+                    sess,
+                    {
+                        "ts": _utc_now(),
+                        "event_type": "PlanModeChanged",
+                        **pm_ev.model_dump(),
+                    },
+                )
         if (
             req.model_spec is not None
             and req.model_spec != sess.runner.agent.model_spec
@@ -2334,6 +2441,7 @@ def create_app(
                     old_agent.output_store.session_dir,
                     base_dir=old_agent.output_store.base_dir,
                 )
+            new_agent.approved_plan = old_agent.approved_plan
             sess.runner.agent = new_agent
             old_agent.close()
         _persist_session(sess)
@@ -2358,6 +2466,11 @@ def create_app(
         for fut in sess.pending_approvals.values():
             if not fut.done():
                 fut.set_result(ApprovalReply(decision="deny", decided_by="user_web"))
+        for in_fut in sess.pending_inputs.values():
+            if not in_fut.done():
+                in_fut.set_result(
+                    HumanInputResponse(cancelled=True, answered_by="user_web")
+                )
         if sess.mcp_session is not None:
             await sess.mcp_session.aclose()
         sess.runner.agent.close()
@@ -3006,6 +3119,70 @@ def create_app(
             "allowed_tools": sorted(policy.allowed_tools),
         }
 
+    @app.post("/api/sessions/{session_id}/input/{request_id}")
+    async def resolve_human_input(
+        session_id: str, request_id: str, req: HumanInputDecisionRequest
+    ) -> dict[str, Any]:
+        sess = await _get_session(session_id)
+        if request_id in sess.resolved_input_ids:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Input request '{request_id}' has already been answered.",
+            )
+        if request_id in sess.expired_input_ids:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Input request '{request_id}' has expired.",
+            )
+        fut = sess.pending_inputs.get(request_id)
+        pending_req = sess.pending_input_requests.get(request_id)
+        if fut is None or fut.done() or pending_req is None:
+            # Inspect persisted events to give a clear 409 for already-answered/expired requests
+            for ev in reversed(sess.events):
+                if ev.get("request_id") == request_id:
+                    et = ev.get("event_type")
+                    if et == "QuestionAnswered":
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Input request '{request_id}' has already been answered.",
+                        )
+                    if et in {"QuestionExpired", "QuestionAsked"}:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Input request '{request_id}' has expired.",
+                        )
+            raise HTTPException(
+                status_code=404,
+                detail=f"No pending input request '{request_id}'.",
+            )
+
+        if (
+            pending_req.kind == "plan_approval"
+            and not req.cancelled
+            and req.plan_decision not in {"approve", "approve_auto_edits", "reject"}
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="plan_decision must be 'approve', 'approve_auto_edits', or 'reject'.",
+            )
+
+        reply = HumanInputResponse(
+            answer=req.answer,
+            selected_option=req.selected_option,
+            plan_decision=req.plan_decision,
+            answered_by="user_web",
+            cancelled=req.cancelled,
+        )
+        sess.resolved_input_ids.add(request_id)
+        sess.pending_inputs.pop(request_id, None)
+        sess.pending_input_requests.pop(request_id, None)
+        fut.set_result(reply)
+        return {
+            "request_id": request_id,
+            "kind": pending_req.kind,
+            "status": "answered",
+        }
+
     def _cancel_active_turn(
         sess: _ManagedSession,
         *,
@@ -3015,6 +3192,9 @@ def create_app(
         for fut in list(sess.pending_approvals.values()):
             if not fut.done():
                 fut.cancel()
+        for in_fut in list(sess.pending_inputs.values()):
+            if not in_fut.done():
+                in_fut.cancel()
         if sess.active_turn_task is not None and not sess.active_turn_task.done():
             sess.active_turn_task.cancel()
         return sess.runner.agent.sandbox.cancel_running()
@@ -3229,7 +3409,7 @@ def create_app(
             and sess.title == "New session"
             and stripped_prompt
             and not stripped_prompt.startswith(
-                ("/verify", "/todos", "/checks", "/budget")
+                ("/verify", "/todos", "/checks", "/budget", "/plan")
             )
         ):
             sess.title = stripped_prompt.splitlines()[0][:80]
@@ -3364,6 +3544,62 @@ def create_app(
                 finally:
                     _persist_session(sess)
                 return False
+            if trimmed == "/plan" or trimmed.startswith("/plan "):
+                arg = trimmed[len("/plan") :].strip().lower()
+                try:
+                    if arg == "status":
+                        state_txt = (
+                            "on (planning)"
+                            if sess.runner.agent.policy.plan_mode
+                            else "off"
+                        )
+                        reply_text = f"Plan mode: {state_txt}"
+                    elif arg in {"", "toggle", "on", "off", "enter", "exit"}:
+                        target_plan = (
+                            not sess.runner.agent.policy.plan_mode
+                            if arg in {"", "toggle"}
+                            else arg in {"on", "enter"}
+                        )
+                        pm_ev = sess.runner.set_plan_mode(target_plan, source="user")
+                        if pm_ev is not None:
+                            if sess.tracer is not None:
+                                sess.tracer.log_event(pm_ev)
+                            pm_rec = _record_and_persist_event(
+                                sess,
+                                {
+                                    "ts": _utc_now(),
+                                    "event_type": "PlanModeChanged",
+                                    **pm_ev.model_dump(),
+                                },
+                            )
+                            await queue.put(pm_rec)
+                            reply_text = (
+                                "Plan mode ON — file edits are refused until your plan is approved."
+                                if pm_ev.active
+                                else f"Plan mode OFF (no plan approved; permission mode: {pm_ev.permission_mode})."
+                            )
+                        else:
+                            reply_text = f"Plan mode is already {'on' if target_plan else 'off'}."
+                    else:
+                        reply_text = "Usage: /plan [on|off|status]"
+                    reply_ev = AssistantReply(
+                        text=reply_text,
+                        model_spec=sess.runner.agent.model_spec,
+                    )
+                    reply_rec = _record_and_persist_event(
+                        sess,
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "AssistantReply",
+                            **reply_ev.model_dump(),
+                            "context_tokens": sess.current_context_tokens(),
+                            "context_window": sess.current_context_window(),
+                        },
+                    )
+                    await queue.put(reply_rec)
+                finally:
+                    _persist_session(sess)
+                return False
             if trimmed == "/checks" or trimmed.startswith("/checks "):
                 arg = trimmed[len("/checks") :].strip().lower()
                 try:
@@ -3408,6 +3644,8 @@ def create_app(
                         continue
                     if isinstance(event, ContextCompacted):
                         sess.compactions += 1
+                    elif isinstance(event, PlanModeChanged):
+                        _persist_session(sess)
                     elif isinstance(event, ToolCallFinished):
                         ran_tool = True
                     elif isinstance(event, AssistantReply):

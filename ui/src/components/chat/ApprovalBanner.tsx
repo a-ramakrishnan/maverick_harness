@@ -46,6 +46,7 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
   if (source === "hard_floor") return "hard floor";
   if (source === "hard_deny") return "hard deny";
   if (source === "provenance") return "agent-written file";
+  if (source === "plan_mode") return "plan mode";
   if (source === "mode") return mode ? `mode (${mode})` : "mode";
   if (source === "read") return "read-only";
   if (source === "allowed_tools") return "allowed for session";

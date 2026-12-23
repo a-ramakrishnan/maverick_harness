@@ -104,6 +104,12 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   MelNote: "neutral",
   ModelSwitch: "warning",
   ProviderUnavailable: "warning",
+  QuestionAsked: "info",
+  QuestionAnswered: "success",
+  QuestionExpired: "warning",
+  PlanModeChanged: "pinned",
+  SleepStarted: "neutral",
+  SleepFinished: "neutral",
   RunError: "danger",
 };
 
@@ -168,6 +174,18 @@ function summarize(ev: HarnessEvent): string {
       return `${ev.from_model} → ${ev.to_model} (${ev.reason})${ev.detail ? `: ${ev.detail}` : ""}`;
     case "ProviderUnavailable":
       return `${ev.provider} ${ev.action}: ${ev.reason}`;
+    case "QuestionAsked":
+      return `[${ev.kind}] ${ev.question}`;
+    case "QuestionAnswered":
+      return `[${ev.kind}] ${ev.plan_decision ?? ev.answer ?? ev.selected_option ?? ""}${ev.answered_by ? ` (by ${ev.answered_by})` : ""}`;
+    case "QuestionExpired":
+      return `[${ev.kind ?? "question"}] expired (${ev.reason ?? "restarted"})`;
+    case "PlanModeChanged":
+      return `${ev.active ? "ON" : "OFF"} (${ev.source ?? "user"}, mode=${ev.permission_mode})`;
+    case "SleepStarted":
+      return `waiting ${ev.seconds}s${ev.reason ? ` — ${ev.reason}` : ""}`;
+    case "SleepFinished":
+      return `waited ${ev.seconds_slept}s${ev.cancelled ? " (cancelled)" : ""}`;
     case "RunError":
       return ev.message;
   }

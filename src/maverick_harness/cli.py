@@ -115,6 +115,7 @@ from maverick_harness.harness.events import (
     ModelSwitch,
     ProviderUnavailable,
     RunError,
+    SleepStarted,
     ToolCallStarted,
     VerifyFinished,
     VerifyStarted,
@@ -272,6 +273,12 @@ async def _run_headless(
                 reason_txt = event.detail or event.reason
                 click.echo(
                     f"[model] {event.from_model} \u2192 {event.to_model}: {reason_txt}",
+                    err=True,
+                )
+            elif isinstance(event, SleepStarted):
+                reason_note = f" ({event.reason})" if event.reason else ""
+                click.echo(
+                    f"[sleep] waiting {round(event.seconds)}s{reason_note}",
                     err=True,
                 )
             elif isinstance(event, ContextCompacted):
@@ -3038,7 +3045,7 @@ def main(
             _cleanup_resumed()
         sys.exit(code)
 
-    approver = make_terminal_approver(console, policy)
+    approver = make_terminal_approver(console, policy, async_prompt=True)
 
     async def _run_tui_with_mcp() -> None:
         cwd = cwd_resolved
@@ -4661,6 +4668,24 @@ def _run_telemetry_report_cli(
                 str(denied),
             )
         console.print(tbl)
+        interactions = data.get("interactions") or {}
+        int_summary = interactions.get("summary") or {}
+        if int_summary.get("total", 0) > 0:
+            itbl = Table(title="Questions & Plan Approvals")
+            itbl.add_column("Kind", no_wrap=True)
+            itbl.add_column("Question")
+            itbl.add_column("Decision", no_wrap=True)
+            itbl.add_column("Answered By", no_wrap=True)
+            itbl.add_column("Status", no_wrap=True)
+            for row in interactions.get("recent", []):
+                itbl.add_row(
+                    row["kind"],
+                    rich_escape(row["question"][:60]),
+                    row["plan_decision"] or "—",
+                    row["answered_by"] or "—",
+                    row["status"],
+                )
+            console.print(itbl)
 
     elif report_name == "failures":
         console.print(

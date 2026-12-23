@@ -68,15 +68,23 @@ from maverick_harness.harness.events import (
     CacheBreak,
     ContextCompacted,
     ModelSwitch,
+    PlanModeChanged,
     ProviderUnavailable,
     RepeatedCall,
     RulePinned,
     RunError,
+    SleepStarted,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
     VerifyFinished,
     VerifyStarted,
+)
+from maverick_harness.harness.interaction import (
+    AwaitingHumanInput,
+    HumanInputHandler,
+    HumanInputRequest,
+    HumanInputResponse,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger, resolve_session_tracer
@@ -153,12 +161,14 @@ ACP_COMMAND_NAMES: tuple[str, ...] = (
     "mcp",
     "model",
     "agent",
+    "plan",
     "verify",
     "todos",
 )
 _COMMAND_INPUT_HINTS: dict[str, str] = {
     "model": "<provider:model>",
     "agent": "<build|plan|explore|reviewer>",
+    "plan": "[on|off|status]",
 }
 _SHELL_OPERATORS = (";", "&", "|", "<", ">", "$", "`", "\n")
 _NO_ALWAYS_PROGRAMS = frozenset(
@@ -389,6 +399,7 @@ class _AcpSession:
     pending_diffs: dict[str, s.FileEditToolCallContent] = field(default_factory=dict)
     pending_call_ids: dict[str, list[str]] = field(default_factory=dict)
     claimed_perm_ids: set[str] = field(default_factory=set)
+    awaiting_freeform_input: HumanInputRequest | None = None
 
 
 class MelAcpAgent:
@@ -479,6 +490,7 @@ class MelAcpAgent:
             if ts and ts < cutoff:
                 self._store.delete_session(old.session_id)
         self._conn: acp.Client | None = None
+        self._supports_elicitation_form: bool = False
         self._sessions: dict[str, _AcpSession] = {}
 
     def on_connect(self, conn: acp.Client) -> None:
@@ -491,7 +503,15 @@ class MelAcpAgent:
         client_info: s.Implementation | None = None,
         **kwargs: Any,
     ) -> s.InitializeResponse:
-        del protocol_version, client_capabilities, client_info, kwargs
+        del protocol_version, client_info, kwargs
+        elicit_caps = (
+            getattr(client_capabilities, "elicitation", None)
+            if client_capabilities is not None
+            else None
+        )
+        self._supports_elicitation_form = bool(
+            elicit_caps is not None and getattr(elicit_caps, "form", None) is not None
+        )
         return s.InitializeResponse(
             protocol_version=acp.PROTOCOL_VERSION,
             agent_capabilities=s.AgentCapabilities(
@@ -690,6 +710,254 @@ class MelAcpAgent:
 
         return approve
 
+    def _make_acp_input_handler(
+        self, session_ref: list[_AcpSession]
+    ) -> HumanInputHandler:
+        """Bridge ask_user / exit_plan_mode to Zed elicitation forms or permission buttons."""
+
+        async def handle_input(req: HumanInputRequest) -> HumanInputResponse:
+            if self._conn is None or not session_ref:
+                raise AwaitingHumanInput(req)
+            sess = session_ref[0]
+
+            if self._supports_elicitation_form:
+                return await self._ask_via_elicitation_form(sess, req)
+            return await self._ask_via_permission_buttons(sess, req)
+
+        return handle_input
+
+    async def _ask_via_elicitation_form(
+        self, sess: _AcpSession, req: HumanInputRequest
+    ) -> HumanInputResponse:
+        assert self._conn is not None
+        if req.kind == "plan_approval":
+            props: dict[str, Any] = {
+                "decision": s.ElicitationStringPropertySchema(
+                    title="Decision",
+                    description="Approve to start work, approve_auto_edits, or reject with feedback",
+                    enum=["approve", "approve_auto_edits", "reject"],
+                    default="approve",
+                ),
+                "feedback": s.ElicitationStringPropertySchema(
+                    title="Feedback (optional, used if rejecting)",
+                    description="What Mel should change in the plan",
+                ),
+            }
+            schema = s.ElicitationSchema(
+                title=req.question or "Plan Approval",
+                properties=props,
+                required=["decision"],
+            )
+            msg = (
+                f"{req.question}\n\n{req.plan}"
+                if req.plan
+                else (req.question or "Review and approve this plan")
+            )
+            resp = await self._conn.create_elicitation(
+                message=msg,
+                mode=s.ElicitationFormSessionMode(
+                    session_id=sess.session_id,
+                    tool_call_id=req.tool_call_id or None,
+                    requested_schema=schema,
+                ),
+            )
+            action = getattr(resp, "action", None)
+            if action == "accept":
+                raw_content = getattr(resp, "content", None)
+                content = raw_content if isinstance(raw_content, dict) else {}
+                raw_dec = str(content.get("decision") or "").strip().lower()
+                fb = str(content.get("feedback", "") or "").strip()
+                if raw_dec == "approve":
+                    return HumanInputResponse(
+                        plan_decision="approve",
+                        answer=fb,
+                        answered_by="user_zed",
+                    )
+                if raw_dec == "approve_auto_edits":
+                    return HumanInputResponse(
+                        plan_decision="approve_auto_edits",
+                        answer=fb,
+                        answered_by="user_zed",
+                    )
+                return HumanInputResponse(
+                    plan_decision="reject",
+                    answer=fb
+                    or "No approval decision provided; remaining in plan mode.",
+                    cancelled=raw_dec != "reject",
+                    answered_by="user_zed",
+                )
+            return HumanInputResponse(
+                plan_decision="reject",
+                cancelled=True,
+                answered_by="user_zed",
+            )
+
+        q_props: dict[str, Any] = {}
+        q_required: list[str] | None = None
+        if req.options:
+            q_props["choice"] = s.ElicitationStringPropertySchema(
+                title="Suggested answers",
+                enum=list(req.options),
+            )
+            q_props["answer"] = s.ElicitationStringPropertySchema(
+                title="Custom answer (optional)",
+                description="Type your own answer instead of choosing above",
+            )
+        else:
+            q_props["answer"] = s.ElicitationStringPropertySchema(
+                title="Your answer",
+            )
+            q_required = ["answer"]
+        q_schema = s.ElicitationSchema(
+            title="Mel Question",
+            properties=q_props,
+            required=q_required,
+        )
+        resp = await self._conn.create_elicitation(
+            message=req.question,
+            mode=s.ElicitationFormSessionMode(
+                session_id=sess.session_id,
+                tool_call_id=req.tool_call_id or None,
+                requested_schema=q_schema,
+            ),
+        )
+        action = getattr(resp, "action", None)
+        if action == "accept":
+            content = getattr(resp, "content", None) or {}
+            custom = str(content.get("answer", "") or "").strip()
+            choice = str(content.get("choice", "") or "").strip()
+            final_ans = custom or choice
+            return HumanInputResponse(
+                answer=final_ans,
+                selected_option=(choice if not custom and choice else None),
+                answered_by="user_zed",
+            )
+        return HumanInputResponse(cancelled=True, answered_by="user_zed")
+
+    async def _ask_via_permission_buttons(
+        self, sess: _AcpSession, req: HumanInputRequest
+    ) -> HumanInputResponse:
+        assert self._conn is not None
+        call_id = req.tool_call_id or f"{sess.session_id}-input-{uuid.uuid4().hex[:8]}"
+
+        if req.kind == "plan_approval":
+            tool_update = s.ToolCallUpdate(
+                tool_call_id=call_id,
+                title=f"Plan approval: {req.question or 'Review plan'}",
+                name="exit_plan_mode",
+                kind="other",
+                status="pending",
+                content=[
+                    s.ContentToolCallContent(
+                        type="content",
+                        content=s.TextContentBlock(type="text", text=req.plan),
+                    )
+                ]
+                if req.plan
+                else None,
+            )
+            options = [
+                s.PermissionOption(
+                    option_id="approve",
+                    name="Approve (start work now)",
+                    kind="allow_once",
+                ),
+                s.PermissionOption(
+                    option_id="approve_auto_edits",
+                    name="Approve & auto-accept edits",
+                    kind="allow_always",
+                ),
+                s.PermissionOption(
+                    option_id="reject_feedback",
+                    name="Reject with feedback",
+                    kind="reject_once",
+                ),
+            ]
+            resp = await self._conn.request_permission(
+                session_id=sess.session_id,
+                tool_call=tool_update,
+                options=options,
+            )
+            outcome = resp.outcome
+            if isinstance(outcome, s.AllowedOutcome):
+                if outcome.option_id == "approve":
+                    return HumanInputResponse(
+                        plan_decision="approve",
+                        selected_option="Approve",
+                        answered_by="user_zed",
+                    )
+                if outcome.option_id == "approve_auto_edits":
+                    return HumanInputResponse(
+                        plan_decision="approve_auto_edits",
+                        selected_option="Approve & auto-accept edits",
+                        answered_by="user_zed",
+                    )
+                if outcome.option_id == "reject_feedback":
+                    sess.awaiting_freeform_input = req
+                    raise AwaitingHumanInput(req)
+            return HumanInputResponse(
+                plan_decision="reject",
+                cancelled=True,
+                answered_by="user_zed",
+            )
+
+        # Free-form question with no suggested choices: end the turn so next message answers.
+        if not req.options:
+            sess.awaiting_freeform_input = req
+            raise AwaitingHumanInput(req)
+
+        tool_update = s.ToolCallUpdate(
+            tool_call_id=call_id,
+            title=f"Question: {req.question}",
+            name="ask_user",
+            kind="other",
+            status="pending",
+            content=[
+                s.ContentToolCallContent(
+                    type="content",
+                    content=s.TextContentBlock(type="text", text=req.question),
+                )
+            ],
+        )
+        q_options = [
+            s.PermissionOption(
+                option_id=f"opt_{idx}",
+                name=opt,
+                kind="allow_once",
+            )
+            for idx, opt in enumerate(req.options)
+        ]
+        q_options.append(
+            s.PermissionOption(
+                option_id="type_answer",
+                name="Type my answer",
+                kind="reject_once",
+            )
+        )
+        resp = await self._conn.request_permission(
+            session_id=sess.session_id,
+            tool_call=tool_update,
+            options=q_options,
+        )
+        outcome = resp.outcome
+        if isinstance(outcome, s.AllowedOutcome):
+            opt_id = outcome.option_id
+            if opt_id == "type_answer":
+                sess.awaiting_freeform_input = req
+                raise AwaitingHumanInput(req)
+            if opt_id.startswith("opt_"):
+                idx_str = opt_id[len("opt_") :]
+                if idx_str.isdigit():
+                    idx = int(idx_str)
+                    if 0 <= idx < len(req.options):
+                        chosen = req.options[idx]
+                        return HumanInputResponse(
+                            answer=chosen,
+                            selected_option=chosen,
+                            answered_by="user_zed",
+                        )
+        return HumanInputResponse(cancelled=True, answered_by="user_zed")
+
     def _session_config_options(
         self, sess: _AcpSession
     ) -> list[s.SessionConfigOptionSelect]:
@@ -717,6 +985,17 @@ class MelAcpAgent:
                 options=[
                     s.SessionConfigSelectOption(value=name, name=name)
                     for name in sorted(load_worker_catalog(sess.workspace_root).workers)
+                ],
+            ),
+            s.SessionConfigOptionSelect(
+                id="plan_mode",
+                name="Plan mode",
+                description="Lock file edits until a plan is approved",
+                category="mode",
+                current_value="on" if sess.runner.agent.policy.plan_mode else "off",
+                options=[
+                    s.SessionConfigSelectOption(value="off", name="Off"),
+                    s.SessionConfigSelectOption(value="on", name="On (planning)"),
                 ],
             ),
         ]
@@ -925,6 +1204,7 @@ class MelAcpAgent:
             surface="zed",
             session_id=session_id,
             budget_tracker=budget_tracker,
+            human_input_handler=self._make_acp_input_handler(session_ref),
         )
         tracer = resolve_session_tracer(
             "zed",
@@ -954,6 +1234,8 @@ class MelAcpAgent:
             model_spec=sess.runner.agent.model_spec,
             sandbox_type=self._sandbox_type,
             workspace_root=str(sess.workspace_root),
+            plan_mode=sess.runner.agent.policy.plan_mode,
+            approved_plan=sess.runner.agent.approved_plan,
             trace_path=str(sess.tracer.path) if sess.tracer is not None else "",
             system_prompt=sess.runner.agent._instructions,
             cache_ttl=sess.runner.agent.cache_ttl,
@@ -1146,6 +1428,9 @@ class MelAcpAgent:
         else:
             history = deserialize_messages(stored.conversation_json)
             sess.runner.agent.message_history = history
+            sess.runner.agent.policy.plan_mode = bool(stored.plan_mode)
+            sess.runner.agent.policy.pre_plan_mode = None
+            sess.runner.agent.approved_plan = stored.approved_plan or ""
         sess.runner.sync_todos_from_history()
         sess.runner.seed_resumed_cache(
             model_spec=stored.model_spec,
@@ -1458,6 +1743,7 @@ class MelAcpAgent:
             new_policy = build_policy(
                 auto_approve=False, workspace_root=sess.workspace_root
             )
+            new_policy.plan_mode = old_agent.policy.plan_mode
             new_approver = self._make_acp_approver([sess])
             try:
                 new_agent = self._build_agent(
@@ -1485,8 +1771,28 @@ class MelAcpAgent:
                     old_agent.output_store.session_dir,
                     base_dir=old_agent.output_store.base_dir,
                 )
+            new_agent.approved_plan = old_agent.approved_plan
             sess.runner.agent = new_agent
             old_agent.close()
+        elif config_id == "plan_mode":
+            low = val_str.lower()
+            if low in {"on", "true", "1"}:
+                target_plan = True
+            elif low in {"off", "false", "0"}:
+                target_plan = False
+            else:
+                raise acp.RequestError.invalid_params(
+                    {"value": "plan_mode must be 'on' or 'off'."}
+                )
+            pm_ev = sess.runner.set_plan_mode(target_plan, source="user")
+            if (
+                not target_plan
+                and sess.awaiting_freeform_input is not None
+                and sess.awaiting_freeform_input.kind == "plan_approval"
+            ):
+                sess.awaiting_freeform_input = None
+            if pm_ev is not None and sess.tracer is not None:
+                sess.tracer.log_event(pm_ev)
         else:
             raise acp.RequestError.invalid_params(
                 {"config_id": f"Unknown config option '{config_id}'."}
@@ -1655,8 +1961,36 @@ class MelAcpAgent:
                             ),
                         ),
                     )
+                elif isinstance(event, SleepStarted):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="info",
+                            title=f"waiting {round(event.seconds)}s",
+                            description=event.reason or "Waiting before next check",
+                        ),
+                    )
                 elif isinstance(event, TodoUpdated):
                     await self._send_plan_update(sess)
+                elif isinstance(event, PlanModeChanged):
+                    await self._send_update(
+                        sess.session_id,
+                        s.ConfigOptionUpdate(
+                            config_options=list(self._session_config_options(sess))
+                        ),
+                    )
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="info",
+                            title="Plan mode ON" if event.active else "Plan mode OFF",
+                            description=(
+                                "File edits disabled until plan is approved."
+                                if event.active
+                                else f"Permission mode: {event.permission_mode}"
+                            ),
+                        ),
+                    )
                 elif isinstance(event, VerifyStarted):
                     await self._send_update(
                         sess.session_id,
@@ -1882,6 +2216,7 @@ class MelAcpAgent:
             reply = f"Compacted context: ~{before:,} -> ~{after:,} tokens."
         elif cmd == "/clear":
             sess.runner.reset()
+            sess.awaiting_freeform_input = None
             sess.title = ""
             sess.turns = 0
             await self._send_plan_update(sess)
@@ -1959,6 +2294,44 @@ class MelAcpAgent:
             if status_cfg.fallback:
                 role_txt += f" | fallback={', '.join(status_cfg.fallback)}"
             reply += f"\nRoles: {role_txt}"
+        elif cmd == "/plan":
+            sub = arg.strip().lower()
+            if sub == "status":
+                state_txt = (
+                    "on (planning)" if sess.runner.agent.policy.plan_mode else "off"
+                )
+                reply = f"Plan mode: {state_txt}"
+            elif sub in {"", "toggle", "on", "off", "enter", "exit"}:
+                target_plan = (
+                    not sess.runner.agent.policy.plan_mode
+                    if sub in {"", "toggle"}
+                    else sub in {"on", "enter"}
+                )
+                pm_ev = sess.runner.set_plan_mode(target_plan, source="user")
+                if (
+                    not target_plan
+                    and sess.awaiting_freeform_input is not None
+                    and sess.awaiting_freeform_input.kind == "plan_approval"
+                ):
+                    sess.awaiting_freeform_input = None
+                if pm_ev is not None:
+                    if sess.tracer is not None:
+                        sess.tracer.log_event(pm_ev)
+                    await self._send_update(
+                        sess.session_id,
+                        s.ConfigOptionUpdate(
+                            config_options=list(self._session_config_options(sess))
+                        ),
+                    )
+                    reply = (
+                        "Plan mode ON — file edits disabled until plan is approved."
+                        if pm_ev.active
+                        else f"Plan mode OFF (no plan approved; permission mode: {pm_ev.permission_mode})."
+                    )
+                else:
+                    reply = f"Plan mode is already {'on' if target_plan else 'off'}."
+            else:
+                reply = "Usage: /plan [on|off|status]"
         elif cmd == "/budget":
             _, reply = apply_budget_slash_command(sess.runner.budget_tracker, arg)
         elif cmd == "/verify":
@@ -2074,7 +2447,7 @@ class MelAcpAgent:
             s.AgentMessageChunk(content=s.TextContentBlock(type="text", text=reply)),
         )
         if (
-            cmd in {"/compact", "/clear"}
+            cmd in {"/compact", "/clear", "/plan"}
             or (cmd == "/model" and arg)
             or (cmd == "/todos" and arg.strip().lower() == "clear")
         ):
@@ -2249,6 +2622,18 @@ class MelAcpAgent:
         slash_resp = await self._maybe_handle_slash_command(sess, prompt_text)
         if slash_resp is not None:
             return slash_resp
+        if sess.awaiting_freeform_input is not None:
+            pending_req = sess.awaiting_freeform_input
+            sess.awaiting_freeform_input = None
+            if pending_req.kind == "plan_approval":
+                prompt_text = (
+                    "Feedback on your rejected plan (stay in plan mode and revise):\n"
+                    f"{prompt_text}"
+                )
+            else:
+                prompt_text = (
+                    f"Answer to your question ({pending_req.question}):\n{prompt_text}"
+                )
         await self._maybe_prompt_project_mcp(sess)
         sess.cancelled = False
         task = asyncio.create_task(self._run_prompt_turn(sess, prompt_text))

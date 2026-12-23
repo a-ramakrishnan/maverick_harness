@@ -382,11 +382,15 @@ export function RunningTurnTimer({
   startedAtMs,
   inputTokens,
   outputTokens,
+  sleepSeconds,
+  sleepReason,
 }: {
-  status: "running" | "awaiting_approval";
+  status: "running" | "awaiting_approval" | "awaiting_input";
   startedAtMs: number | null;
   inputTokens: number;
   outputTokens: number;
+  sleepSeconds?: number | null | undefined;
+  sleepReason?: string | undefined;
 }) {
   const [fallbackStartMs] = useState(() => Date.now());
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -398,6 +402,14 @@ export function RunningTurnTimer({
   }, []);
 
   const elapsedMs = Math.max(0, nowMs - anchorMs);
+  const label =
+    status === "awaiting_approval"
+      ? "Waiting for approval…"
+      : status === "awaiting_input"
+        ? "Waiting for your answer…"
+        : sleepSeconds != null && sleepSeconds > 0
+          ? `waiting ${Math.round(sleepSeconds)}s${sleepReason ? ` — ${sleepReason}` : ""}`
+          : "Thinking…";
 
   return (
     <div
@@ -406,9 +418,7 @@ export function RunningTurnTimer({
       className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-card/80 px-3.5 py-2 font-mono text-[11px] text-muted-foreground shadow-xs"
     >
       <Loader2 className="size-3.5 shrink-0 animate-spin text-info" />
-      <span className="text-foreground">
-        {status === "awaiting_approval" ? "Waiting for approval…" : "Thinking…"}
-      </span>
+      <span className="text-foreground">{label}</span>
       <span aria-hidden>·</span>
       <span className="inline-flex items-center gap-1 tabular-nums text-foreground">
         <Clock className="size-3 text-muted-foreground" />
@@ -707,6 +717,51 @@ export function TimelineCard({
       return (
         <Pill className="border-border bg-card text-muted-foreground">
           <span>{item.message}</span>
+        </Pill>
+      );
+    case "question_answered": {
+      const prefix =
+        item.question_kind === "plan_approval"
+          ? item.plan_decision === "approve"
+            ? "Plan approved"
+            : item.plan_decision === "approve_auto_edits"
+              ? "Plan approved (auto-accept edits)"
+              : "Plan rejected"
+          : "Answered";
+      const detail = item.answer ? `: ${item.answer}` : "";
+      return (
+        <Pill className="border-primary/30 bg-primary/5 text-foreground">
+          <span>
+            {prefix}
+            {detail}
+          </span>
+        </Pill>
+      );
+    }
+    case "question_expired":
+      return (
+        <Pill className="border-warning/40 bg-warning/10 text-warning">
+          <span>
+            {item.question_kind === "plan_approval"
+              ? "Plan approval expired after server restart"
+              : "Question expired after server restart"}
+          </span>
+        </Pill>
+      );
+    case "plan_mode_changed":
+      return (
+        <Pill
+          className={
+            item.active
+              ? "border-pinned/40 bg-pinned/10 text-pinned"
+              : "border-border bg-card text-muted-foreground"
+          }
+        >
+          <span>
+            {item.active
+              ? "Plan mode ON (writes disabled until plan approved)"
+              : `Plan mode OFF (mode: ${item.permission_mode})`}
+          </span>
         </Pill>
       );
     case "model_switch":

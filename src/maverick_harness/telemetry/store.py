@@ -22,7 +22,7 @@ from maverick_harness.context.compaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
     "tui",
@@ -296,6 +296,24 @@ CREATE TABLE IF NOT EXISTS cache_breaks (
     detail TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS interactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    ts_asked TEXT NOT NULL DEFAULT '',
+    ts_answered TEXT NOT NULL DEFAULT '',
+    request_id TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'question',
+    question TEXT NOT NULL DEFAULT '',
+    answer TEXT NOT NULL DEFAULT '',
+    selected_option TEXT NOT NULL DEFAULT '',
+    plan_decision TEXT NOT NULL DEFAULT '',
+    answered_by TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'asked',
+    cancelled INTEGER NOT NULL DEFAULT 0,
+    agent_name TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
 CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at);
 CREATE INDEX IF NOT EXISTS idx_traces_workspace ON traces(workspace);
@@ -326,6 +344,9 @@ CREATE INDEX IF NOT EXISTS idx_budget_events_kind ON budget_events(kind);
 CREATE INDEX IF NOT EXISTS idx_model_requests_trace ON model_requests(trace_id);
 CREATE INDEX IF NOT EXISTS idx_cache_breaks_trace ON cache_breaks(trace_id);
 CREATE INDEX IF NOT EXISTS idx_cache_breaks_reason ON cache_breaks(reason);
+CREATE INDEX IF NOT EXISTS idx_interactions_trace ON interactions(trace_id);
+CREATE INDEX IF NOT EXISTS idx_interactions_kind ON interactions(kind);
+CREATE INDEX IF NOT EXISTS idx_interactions_answered_by ON interactions(answered_by);
 """
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = tuple(
@@ -333,6 +354,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = tuple(
 )
 
 _ALL_TABLES: tuple[str, ...] = (
+    "interactions",
     "cache_breaks",
     "model_requests",
     "budget_events",
@@ -814,6 +836,112 @@ def _normalize_workspace_str(raw: str | Path | None) -> str:
         return text
 
 
+def _index_interaction_event(
+    conn: sqlite3.Connection,
+    *,
+    trace_id: int,
+    turn_index: int,
+    ts_val: str,
+    event_type: str,
+    ev: dict[str, Any],
+    agent_name: str,
+    open_interactions_by_id: dict[str, int],
+) -> None:
+    """Index one QuestionAsked, QuestionAnswered, or QuestionExpired event."""
+    req_id = str(ev.get("request_id") or "")
+    if event_type == "QuestionAsked":
+        kind_val = str(ev.get("kind") or "question")
+        q_text = redact_secrets(str(ev.get("question") or ""))
+        cur = conn.execute(
+            """
+            INSERT INTO interactions (
+                trace_id, turn_index, ts_asked, request_id, kind,
+                question, status, agent_name
+            ) VALUES (?, ?, ?, ?, ?, ?, 'asked', ?)
+            """,
+            (
+                trace_id,
+                turn_index,
+                ts_val,
+                req_id,
+                kind_val,
+                q_text,
+                str(ev.get("agent_name") or agent_name),
+            ),
+        )
+        if req_id and cur.lastrowid is not None:
+            open_interactions_by_id[req_id] = int(cur.lastrowid)
+        return
+
+    if event_type == "QuestionAnswered":
+        kind_val = str(ev.get("kind") or "question")
+        ans_text = redact_secrets(str(ev.get("answer") or ""))
+        sel_opt = redact_secrets(str(ev.get("selected_option") or ""))
+        plan_dec = str(ev.get("plan_decision") or "")
+        ans_by = str(ev.get("answered_by") or "")
+        is_cancelled = 1 if bool(ev.get("cancelled")) else 0
+        i_status = "cancelled" if is_cancelled else "answered"
+        matched_row = open_interactions_by_id.pop(req_id, None) if req_id else None
+        if matched_row is not None:
+            conn.execute(
+                """
+                UPDATE interactions
+                SET ts_answered = ?, answer = ?, selected_option = ?,
+                    plan_decision = ?, answered_by = ?, status = ?,
+                    cancelled = ?
+                WHERE id = ?
+                """,
+                (
+                    ts_val,
+                    ans_text,
+                    sel_opt,
+                    plan_dec,
+                    ans_by,
+                    i_status,
+                    is_cancelled,
+                    matched_row,
+                ),
+            )
+            return
+        conn.execute(
+            """
+            INSERT INTO interactions (
+                trace_id, turn_index, ts_asked, ts_answered, request_id,
+                kind, answer, selected_option, plan_decision,
+                answered_by, status, cancelled, agent_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trace_id,
+                turn_index,
+                ts_val,
+                ts_val,
+                req_id,
+                kind_val,
+                ans_text,
+                sel_opt,
+                plan_dec,
+                ans_by,
+                i_status,
+                is_cancelled,
+                str(ev.get("agent_name") or agent_name),
+            ),
+        )
+        return
+
+    if event_type == "QuestionExpired":
+        matched_row = open_interactions_by_id.pop(req_id, None) if req_id else None
+        if matched_row is not None:
+            conn.execute(
+                """
+                UPDATE interactions
+                SET ts_answered = ?, status = 'expired'
+                WHERE id = ?
+                """,
+                (ts_val, matched_row),
+            )
+
+
 def _index_single_file_conn(
     conn: sqlite3.Connection,
     trace_path: Path,
@@ -1008,6 +1136,7 @@ def _index_single_file_conn(
                 current_turn_index = 0
                 open_calls_by_id: dict[str, tuple[int, str]] = {}
                 open_calls_by_name: dict[str, list[tuple[int, str]]] = {}
+                open_interactions_by_id: dict[str, int] = {}
             else:
                 assert cur_existing is not None
                 surface = str(cur_existing["surface"])
@@ -1044,6 +1173,17 @@ def _index_single_file_conn(
                     open_calls_by_name.setdefault(str(crow["tool_name"]), []).append(
                         pair
                     )
+                open_interactions_by_id = {}
+                for irow in conn.execute(
+                    """
+                    SELECT id, request_id
+                    FROM interactions
+                    WHERE trace_id = ? AND status = 'asked' AND request_id != ''
+                    ORDER BY id ASC
+                    """,
+                    (local_trace_id,),
+                ).fetchall():
+                    open_interactions_by_id[str(irow["request_id"])] = int(irow["id"])
 
             trace_id = local_trace_id
 
@@ -1318,6 +1458,19 @@ def _index_single_file_conn(
                             str(ev.get("decided_by") or ""),
                             str(ev.get("agent_name") or agent_name),
                         ),
+                    )
+
+                elif et in {"QuestionAsked", "QuestionAnswered", "QuestionExpired"}:
+                    t_idx = _ensure_turn(ts_val) if et != "QuestionExpired" else 0
+                    _index_interaction_event(
+                        conn,
+                        trace_id=trace_id,
+                        turn_index=t_idx,
+                        ts_val=ts_val,
+                        event_type=et,
+                        ev=ev,
+                        agent_name=agent_name,
+                        open_interactions_by_id=open_interactions_by_id,
                     )
 
                 elif et == "ContextCompacted":

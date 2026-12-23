@@ -30,6 +30,7 @@ BUILTIN_TOOL_RISK: Mapping[str, RiskClass] = MappingProxyType(
         "ask_user": RiskClass.READ,
         "enter_plan_mode": RiskClass.READ,
         "exit_plan_mode": RiskClass.READ,
+        "sleep": RiskClass.READ,
         "write_file": RiskClass.WRITE_LOCAL,
         "edit_file": RiskClass.WRITE_LOCAL,
         "run_bash": RiskClass.EXEC,

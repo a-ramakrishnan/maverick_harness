@@ -2,8 +2,28 @@ export const SUPPORTED_API_VERSION = 1;
 
 export type PermissionMode = "supervised" | "auto_edits" | "full_access";
 export type ApprovalDecision = "allow" | "allow_session" | "allow_until_changed" | "deny";
+export type PlanApprovalDecision = "approve" | "approve_auto_edits" | "reject";
 export type RiskClass = "read" | "write_local" | "exec" | "egress" | "external";
 export type DiffScope = "turn" | "uncommitted" | "branch";
+
+export interface ServerCapabilities {
+  interaction?: boolean;
+  plan_mode?: boolean;
+  sleep?: boolean;
+}
+
+export interface HumanInputSubmitRequest {
+  answer?: string;
+  selected_option?: string | null;
+  plan_decision?: PlanApprovalDecision | null;
+  cancelled?: boolean;
+}
+
+export interface HumanInputSubmitResult {
+  request_id: string;
+  kind: "question" | "plan_approval";
+  status: string;
+}
 
 export interface ReadyPayload {
   event: "ready";
@@ -43,6 +63,7 @@ export interface HealthInfo {
   status: string;
   version?: string;
   api_version?: number;
+  capabilities?: ServerCapabilities;
   session_locks?: boolean;
   agents: string[];
   providers: string[];
@@ -114,7 +135,9 @@ export interface SessionInfo {
   worktree_branch?: string;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
-  status: "idle" | "running" | "awaiting_approval" | "error";
+  status: "idle" | "running" | "awaiting_approval" | "awaiting_input" | "error";
+  plan_mode?: boolean;
+  approved_plan?: string;
   locked_by_other?: boolean;
   turns: number;
   input_tokens: number;
@@ -177,8 +200,21 @@ export interface ApprovalRequiredEvent {
   preview?: FileEditPreview | null;
 }
 
+export interface QuestionAskedEvent {
+  event_type: "QuestionAsked";
+  ts: string;
+  request_id: string;
+  question: string;
+  options: string[];
+  kind: "question" | "plan_approval";
+  plan?: string;
+  tool_call_id?: string;
+  agent_name?: string;
+}
+
 export type HarnessEvent =
   | ApprovalRequiredEvent
+  | QuestionAskedEvent
   | {
       event_type: string;
       ts: string;
@@ -269,7 +305,9 @@ export interface PanelSnapshot {
   roles: RoleResolutionInfo[];
   workers: WorkerInfo[];
   allowApiAutoApprove: boolean;
+  serverCapabilities: ServerCapabilities;
   pendingApproval: ApprovalRequiredEvent | null;
+  pendingQuestion: QuestionAskedEvent | null;
   notice: string | null;
 }
 
@@ -289,7 +327,9 @@ export type WebviewToExtensionMessage =
   | { type: "setModel"; model_spec: string }
   | { type: "setAgent"; agent_name: string }
   | { type: "setPermissionMode"; permission_mode: PermissionMode }
+  | { type: "setPlanMode"; plan_mode: boolean }
   | { type: "resolveApproval"; callId: string; decision: ApprovalDecision }
+  | { type: "submitInput"; requestId: string; payload: HumanInputSubmitRequest }
   | { type: "openApprovalDiff"; callId: string }
   | { type: "verifyNow" }
   | { type: "compact" }

@@ -665,10 +665,102 @@ def _build_approvals(
         ),
     )
     source_list = sorted(by_source.values(), key=lambda x: (-x["count"], x["source"]))
+
+    int_where, int_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(i.ts_answered, ''), NULLIF(i.ts_asked, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
+    int_rows = conn.execute(
+        f"""
+        SELECT i.kind, i.question, i.plan_decision, i.answered_by, i.status,
+               i.cancelled, COALESCE(NULLIF(i.ts_answered, ''), i.ts_asked) AS ts,
+               tr.rel_path
+        FROM interactions i
+        JOIN traces tr ON tr.trace_id = i.trace_id
+        WHERE {int_where}
+        ORDER BY ts DESC, i.id DESC
+        """,
+        int_params,
+    ).fetchall()
+
+    int_totals = {
+        "total": 0,
+        "questions": 0,
+        "plan_approvals": 0,
+        "answered": 0,
+        "unanswered": 0,
+        "cancelled": 0,
+    }
+    by_decider: dict[str, dict[str, Any]] = {}
+    by_plan_decision: dict[str, int] = {}
+    recent_interactions: list[dict[str, Any]] = []
+
+    for row in int_rows:
+        kind = str(row["kind"] or "question")
+        status = str(row["status"] or "asked")
+        ans_by = str(row["answered_by"] or "")
+        pdec = str(row["plan_decision"] or "")
+        int_totals["total"] += 1
+        if kind == "plan_approval":
+            int_totals["plan_approvals"] += 1
+        else:
+            int_totals["questions"] += 1
+        if status == "answered":
+            int_totals["answered"] += 1
+        elif status == "cancelled" or int(row["cancelled"] or 0):
+            int_totals["cancelled"] += 1
+        else:
+            int_totals["unanswered"] += 1
+
+        if ans_by:
+            db = by_decider.get(ans_by)
+            if db is None:
+                db = {
+                    "answered_by": ans_by,
+                    "count": 0,
+                    "questions": 0,
+                    "plan_approvals": 0,
+                }
+                by_decider[ans_by] = db
+            db["count"] += 1
+            if kind == "plan_approval":
+                db["plan_approvals"] += 1
+            else:
+                db["questions"] += 1
+
+        if pdec:
+            by_plan_decision[pdec] = by_plan_decision.get(pdec, 0) + 1
+
+        if len(recent_interactions) < 25:
+            recent_interactions.append(
+                {
+                    "ts": str(row["ts"] or ""),
+                    "kind": kind,
+                    "question": str(row["question"] or "")[:160],
+                    "plan_decision": pdec,
+                    "answered_by": ans_by,
+                    "status": status,
+                    "rel_path": str(row["rel_path"]),
+                }
+            )
+
+    decider_list = sorted(
+        by_decider.values(), key=lambda x: (-x["count"], x["answered_by"])
+    )
+    plan_dec_list = [
+        {"decision": k, "count": v}
+        for k, v in sorted(by_plan_decision.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
     return {
         "summary": totals,
         "by_tool_risk": pair_list,
         "by_source": source_list,
+        "interactions": {
+            "summary": int_totals,
+            "by_decider": decider_list,
+            "by_plan_decision": plan_dec_list,
+            "recent": recent_interactions,
+        },
     }
 
 

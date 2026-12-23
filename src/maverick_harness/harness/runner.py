@@ -134,6 +134,7 @@ from maverick_harness.permissions.gate import (
     ACTIVE_DECISION_CONTEXT,
     check_permission_async,
 )
+from maverick_harness.tools.sleep import SleepBudget, load_sleep_config
 from maverick_harness.tools.todo import (
     TODO_CLEARED_NOTE,
     TodoItem,
@@ -682,6 +683,7 @@ class HarnessRunner:
         self.todos: list[TodoItem] = extract_todos_from_messages(agent.message_history)
         self._todo_cleared_pending: bool = False
         self._todo_carryover_pending: bool = False
+        self._pending_plan_mode_note: str = ""
         self._todo_step_count: int = 0
         self._todo_tool_call_count: int = 0
 
@@ -952,6 +954,11 @@ class HarnessRunner:
                 return None
             prev_mode = policy.mode
             policy.enter_plan_mode()
+            if source == "user":
+                self._pending_plan_mode_note = (
+                    "[Mel note: The user turned plan mode ON. File writes/edits are refused "
+                    "until you call exit_plan_mode(plan=...) and the user approves it.]"
+                )
             return PlanModeChanged(
                 active=True,
                 source=source,
@@ -963,6 +970,11 @@ class HarnessRunner:
             return None
         prev_mode = policy.mode
         restored_mode = policy.exit_plan_mode("approve")
+        if source == "user":
+            self._pending_plan_mode_note = (
+                "[Mel note: The user turned plan mode OFF manually (without approving a plan). "
+                f"File writes now follow the '{restored_mode}' permission mode.]"
+            )
         return PlanModeChanged(
             active=False,
             source=source,
@@ -2008,12 +2020,18 @@ class HarnessRunner:
         self, user_prompt: str
     ) -> tuple[list[ModelMessage], str | None]:
         next_history: list[ModelMessage] = list(self.agent.message_history)
+        plan_note = self._pending_plan_mode_note
+        self._pending_plan_mode_note = ""
+        extra_notes: list[UserPromptPart] = (
+            [UserPromptPart(content=plan_note)] if plan_note else []
+        )
         if next_history and _is_standalone_todo_clear_request(next_history[-1]):
             self._todo_cleared_pending = False
             self._todo_carryover_pending = False
             next_history[-1] = ModelRequest(
                 parts=[
                     SystemPromptPart(content=TODO_CLEARED_NOTE),
+                    *extra_notes,
                     UserPromptPart(content=user_prompt),
                 ]
             )
@@ -2025,6 +2043,7 @@ class HarnessRunner:
                 ModelRequest(
                     parts=[
                         SystemPromptPart(content=TODO_CLEARED_NOTE),
+                        *extra_notes,
                         UserPromptPart(content=user_prompt),
                     ]
                 )
@@ -2038,6 +2057,17 @@ class HarnessRunner:
                         SystemPromptPart(
                             content=format_todo_carryover_note(self.todos)
                         ),
+                        *extra_notes,
+                        UserPromptPart(content=user_prompt),
+                    ]
+                )
+            )
+            return next_history, None
+        if extra_notes:
+            next_history.append(
+                ModelRequest(
+                    parts=[
+                        *extra_notes,
                         UserPromptPart(content=user_prompt),
                     ]
                 )
@@ -2538,6 +2568,7 @@ class HarnessRunner:
                 (self.agent.record_decision, self.agent.agent_name)
             )
             live_interaction_queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
+            sleep_cfg = load_sleep_config(self.agent.workspace_root)
             interaction_bridge = HumanInputBridge(
                 handler=self.human_input_handler,
                 emit_event=live_interaction_queue.put_nowait,
@@ -2545,6 +2576,10 @@ class HarnessRunner:
                 agent_name=self.agent.agent_name,
                 is_subagent=self.is_subagent,
                 on_plan_approved=self._record_approved_plan,
+                sleep_budget=SleepBudget(
+                    max_seconds=sleep_cfg.max_seconds,
+                    max_turn_seconds=sleep_cfg.max_turn_seconds,
+                ),
             )
             interaction_ctx_token = ACTIVE_HUMAN_INPUT_BRIDGE.set(interaction_bridge)
             awaiting_partial_msgs: list[ModelMessage] = []
@@ -2634,7 +2669,7 @@ class HarnessRunner:
                         if active_run is not None:
                             _check_repeats_in_messages(list(active_run.all_messages()))
                         raise
-                    except asyncio.CancelledError:
+                    except (asyncio.CancelledError, KeyboardInterrupt):
                         self.agent.sandbox.cancel_running()
                         partial_msgs = (
                             active_run.all_messages()
@@ -3203,4 +3238,5 @@ class HarnessRunner:
         self.todos = []
         self._todo_cleared_pending = False
         self._todo_carryover_pending = False
+        self._pending_plan_mode_note = ""
         self.agent.reset()

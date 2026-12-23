@@ -16,7 +16,11 @@ from maverick_harness.context.transcript import (
     ToolResultItem,
     TranscriptMessage,
 )
-from maverick_harness.harness.interaction import extract_approved_plan_from_transcript
+from maverick_harness.harness.interaction import (
+    APPROVED_PLAN_END,
+    APPROVED_PLAN_START,
+    extract_approved_plan_from_transcript,
+)
 from maverick_harness.tools.todo import (
     TODO_CARRYOVER_HEADER,
     TODO_CLEARED_NOTE,
@@ -93,6 +97,7 @@ READ_ONLY_TOOLS = frozenset(
         "ask_user",
         "enter_plan_mode",
         "exit_plan_mode",
+        "sleep",
     }
 )
 FILE_MUTATION_TOOLS = frozenset({"write_file", "edit_file"})
@@ -979,7 +984,28 @@ def parse_summary_block(text: str) -> SummarySections | None:
             rf"{re.escape(SECTION_STATE)}|{re.escape(SECTION_HISTORY)})$",
             re.MULTILINE,
         )
-        matches = list(header_re.finditer(body))
+        # Protect any headings inside the delimited approved plan block from being
+        # mistaken for top-level summary section headers (F89), and only recognize
+        # ## Approved plan when it is Mel's delimited block at the top of the summary
+        # (never pasted user text inside ## Original goal / ## Earlier user requests).
+        plan_span: tuple[int, int] | None = None
+        goal_match = re.search(rf"^{re.escape(SECTION_GOAL)}$", body, re.MULTILINE)
+        plan_hdr_prefix = f"{SECTION_APPROVED_PLAN}\n{APPROVED_PLAN_START}\n"
+        ph_idx = body.find(plan_hdr_prefix)
+        if ph_idx != -1 and (goal_match is None or ph_idx < goal_match.start()):
+            ps_idx = ph_idx + len(SECTION_APPROVED_PLAN) + 1
+            pe_idx = body.find(APPROVED_PLAN_END, ps_idx + len(APPROVED_PLAN_START))
+            if pe_idx != -1:
+                plan_span = (ps_idx, pe_idx + len(APPROVED_PLAN_END))
+        matches: list[re.Match[str]] = []
+        for m in header_re.finditer(body):
+            if plan_span is not None and plan_span[0] <= m.start() < plan_span[1]:
+                continue
+            if m.group(1) == SECTION_APPROVED_PLAN and (
+                plan_span is None or m.start() != ph_idx
+            ):
+                continue
+            matches.append(m)
         for i, m in enumerate(matches):
             label = m.group(1)
             start = m.end()
@@ -987,8 +1013,12 @@ def parse_summary_block(text: str) -> SummarySections | None:
             content = body[start:end].strip()
             if label == SECTION_TODO:
                 sections.todos = parse_todo_summary_lines(content)
-            elif label == SECTION_APPROVED_PLAN:
-                sections.approved_plan = content
+            elif label == SECTION_APPROVED_PLAN and plan_span is not None:
+                raw_inner = body[
+                    plan_span[0] + len(APPROVED_PLAN_START) : plan_span[1]
+                    - len(APPROVED_PLAN_END)
+                ]
+                sections.approved_plan = raw_inner.strip()
             elif label == SECTION_GOAL:
                 sections.original_goal = content
             elif label == SECTION_CURRENT:
@@ -1188,17 +1218,28 @@ def render_summary_block(sections: SummarySections) -> str:
         )
 
     if sections.approved_plan:
-        parts.append(f"{SECTION_APPROVED_PLAN}\n{sections.approved_plan}")
+        safe_plan = sections.approved_plan.replace(APPROVED_PLAN_START, "").replace(
+            APPROVED_PLAN_END, ""
+        )
+        parts.append(
+            f"{SECTION_APPROVED_PLAN}\n"
+            f"{APPROVED_PLAN_START}\n"
+            f"{safe_plan}\n"
+            f"{APPROVED_PLAN_END}"
+        )
+
+    def _strip_plan_markers(text: str) -> str:
+        return text.replace(APPROVED_PLAN_START, "").replace(APPROVED_PLAN_END, "")
 
     if sections.original_goal:
-        parts.append(f"{SECTION_GOAL}\n{sections.original_goal}")
+        parts.append(f"{SECTION_GOAL}\n{_strip_plan_markers(sections.original_goal)}")
 
     if sections.current_task and sections.current_task != sections.original_goal:
-        parts.append(f"{SECTION_CURRENT}\n{sections.current_task}")
+        parts.append(f"{SECTION_CURRENT}\n{_strip_plan_markers(sections.current_task)}")
 
     earlier = _trim_earlier_requests(
         [
-            r
+            _strip_plan_markers(r)
             for r in sections.earlier_requests
             if r and r != sections.original_goal and r != sections.current_task
         ]

@@ -10,9 +10,12 @@ import {
   ApprovalRequiredEvent,
   ExtensionToWebviewMessage,
   HarnessEvent,
+  HumanInputSubmitRequest,
   PanelSnapshot,
   PermissionMode,
+  QuestionAskedEvent,
   RoleResolutionInfo,
+  ServerCapabilities,
   SessionInfo,
   WebviewToExtensionMessage,
   WorkerInfo,
@@ -21,6 +24,36 @@ import { resolveWorkspaceRealPath } from "./workspace";
 
 function isApprovalRequired(ev: HarnessEvent): ev is ApprovalRequiredEvent {
   return ev.event_type === "ApprovalRequired";
+}
+
+function isQuestionAsked(ev: HarnessEvent): ev is QuestionAskedEvent {
+  return ev.event_type === "QuestionAsked";
+}
+
+function findLastPendingQuestion(events: HarnessEvent[]): QuestionAskedEvent | null {
+  const closed = new Set<string>();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (
+      (ev.event_type === "QuestionAnswered" || ev.event_type === "QuestionExpired") &&
+      typeof ev["request_id"] === "string"
+    ) {
+      closed.add(ev["request_id"]);
+      continue;
+    }
+    if (isQuestionAsked(ev)) {
+      return closed.has(ev.request_id) ? null : ev;
+    }
+    if (
+      ev.event_type === "TurnStopped" ||
+      ev.event_type === "RunError" ||
+      ev.event_type === "AssistantReply"
+    ) {
+      return null;
+    }
+  }
+  return null;
 }
 
 function findLastPendingApproval(events: HarnessEvent[]): ApprovalRequiredEvent | null {
@@ -70,7 +103,13 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private roles: RoleResolutionInfo[] = [];
   private workers: WorkerInfo[] = [];
   private allowApiAutoApprove = false;
+  private serverCapabilities: ServerCapabilities = {
+    interaction: false,
+    plan_mode: false,
+    sleep: false,
+  };
   private pendingApproval: ApprovalRequiredEvent | null = null;
+  private pendingQuestion: QuestionAskedEvent | null = null;
   private notice: string | null = null;
   private unsubscribeServerState: (() => void) | null = null;
 
@@ -200,7 +239,9 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       roles: this.roles,
       workers: this.workers,
       allowApiAutoApprove: this.allowApiAutoApprove,
+      serverCapabilities: this.serverCapabilities,
       pendingApproval: this.pendingApproval,
+      pendingQuestion: this.pendingQuestion,
       notice: this.notice,
     };
   }
@@ -243,6 +284,11 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
 
       if (healthRes.status === "fulfilled") {
         this.allowApiAutoApprove = Boolean(healthRes.value.allow_api_auto_approve);
+        this.serverCapabilities = healthRes.value.capabilities ?? {
+          interaction: false,
+          plan_mode: false,
+          sleep: false,
+        };
         this.models = healthRes.value.models ?? this.models;
         this.unavailableProviders = healthRes.value.unavailable_providers ?? {};
         this.roles = healthRes.value.roles ?? [];
@@ -301,6 +347,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.readOnly = false;
       this.readOnlyReason = null;
       this.pendingApproval = findLastPendingApproval(events);
+      this.pendingQuestion = info.status === "idle" ? null : findLastPendingQuestion(events);
       this.upsertSessionList(info);
     } catch (err) {
       if (err instanceof MelApiError && err.status === 409) {
@@ -316,6 +363,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         this.readOnlyReason =
           err.detail || "This session is open in another window and is read-only here.";
         this.pendingApproval = null;
+        this.pendingQuestion = null;
       } else {
         throw err;
       }
@@ -363,6 +411,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.readOnly = false;
       this.readOnlyReason = null;
       this.pendingApproval = null;
+      this.pendingQuestion = null;
       this.notice = null;
       this.upsertSessionList(created);
       this.syncChangesView();
@@ -511,6 +560,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.activeSession = res.session;
     this.events = res.events;
     this.pendingApproval = null;
+    this.pendingQuestion = null;
     this.upsertSessionList(res.session);
     this.syncChangesView();
     this.pushState();
@@ -535,6 +585,27 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           permission_mode: res.permission_mode,
           auto_approve: Boolean(res.auto_approve),
         };
+      }
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async submitInput(
+    requestId: string,
+    payload: HumanInputSubmitRequest,
+  ): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      await client.submitHumanInput(sid, requestId, payload);
+      if (this.pendingQuestion?.request_id === requestId) {
+        this.pendingQuestion = null;
+      }
+      if (this.activeSession && this.activeSession.status === "awaiting_input") {
+        this.activeSession = { ...this.activeSession, status: "running" };
       }
       this.pushState();
     } catch (err) {
@@ -636,8 +707,18 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         await this.patchActiveSession({ permission_mode: msg.permission_mode });
         return;
 
+      case "setPlanMode":
+        if (this.serverCapabilities.plan_mode) {
+          await this.patchActiveSession({ plan_mode: msg.plan_mode });
+        }
+        return;
+
       case "resolveApproval":
         await this.resolveApproval(msg.callId, msg.decision);
+        return;
+
+      case "submitInput":
+        await this.submitInput(msg.requestId, msg.payload);
         return;
 
       case "openApprovalDiff":
@@ -702,6 +783,52 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
                 allowApiAutoApprove: this.allowApiAutoApprove,
                 onDecide: (cid, decision) => this.resolveApproval(cid, decision),
               });
+            } else if (isQuestionAsked(ev)) {
+              this.pendingQuestion = ev;
+              if (this.activeSession) {
+                this.activeSession = { ...this.activeSession, status: "awaiting_input" };
+              }
+              if (!this.view || !this.view.visible) {
+                const promptLabel =
+                  ev.kind === "plan_approval"
+                    ? `Mel has a plan ready for approval: ${ev.question}`
+                    : `Mel is waiting for your answer: ${ev.question}`;
+                void vscode.window
+                  .showInformationMessage(promptLabel, "Open Mel Panel")
+                  .then((picked) => {
+                    if (picked === "Open Mel Panel") {
+                      if (this.view) {
+                        this.view.show?.(true);
+                      } else {
+                        void vscode.commands.executeCommand("mel.chatView.focus");
+                      }
+                    }
+                  });
+              }
+            } else if (
+              ev.event_type === "QuestionAnswered" ||
+              ev.event_type === "QuestionExpired"
+            ) {
+              const rid = typeof ev["request_id"] === "string" ? ev["request_id"] : "";
+              if (this.pendingQuestion?.request_id === rid) {
+                this.pendingQuestion = null;
+              }
+              if (this.activeSession && this.activeSession.status === "awaiting_input") {
+                this.activeSession = {
+                  ...this.activeSession,
+                  status: ev.event_type === "QuestionExpired" ? "idle" : "running",
+                };
+              }
+            } else if (ev.event_type === "PlanModeChanged") {
+              if (this.activeSession) {
+                this.activeSession = {
+                  ...this.activeSession,
+                  plan_mode: Boolean(ev["active"]),
+                  ...(typeof ev["permission_mode"] === "string"
+                    ? { permission_mode: ev["permission_mode"] as PermissionMode }
+                    : {}),
+                };
+              }
             } else if (ev.event_type === "ApprovalResolved") {
               const cid = typeof ev["call_id"] === "string" ? ev["call_id"] : "";
               if (cid) this.approvalCoordinator.markResolved(cid);
@@ -807,6 +934,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     model_spec?: string;
     agent_name?: string;
     permission_mode?: PermissionMode;
+    plan_mode?: boolean;
   }): Promise<void> {
     const client = this.serverManager.getClient();
     const sid = this.activeSessionId;
@@ -846,6 +974,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.activeSession = updated;
       this.events = [];
       this.pendingApproval = null;
+      this.pendingQuestion = null;
       this.upsertSessionList(updated);
       this.syncChangesView();
       this.pushState();

@@ -4,6 +4,18 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Questions, Plan Mode & Sleep across every screen (M39 Phases 1–5):**
+  - **Shared human-input channel & `ask_user` (Phase 1):** Added `harness/interaction.py` (`HumanInputBridge`, `HumanInputRequest`/`HumanInputResponse`, `AwaitingHumanInput`, `SubagentQuestionRaised`) and `tools/interaction.py` (`ask_user` with up to 4 suggested options, exclusive-step isolation blocking sibling writes/commands in the same step, subagent bubbling to parent, and clean unattended exit with code `4` and open question/plan reply).
+  - **Plan mode (Phase 2):** Added `enter_plan_mode` / `exit_plan_mode` and the permission-policy write lock (refusing file writes, forcing shell/MCP prompts even in `full_access`, allowing only read-only subagents), preserving the user's latest permission mode on approval, surviving restarts across Terminal UI, Web UI, VS Code, and Zed (F87), and preserving approved plans across compaction and agent switches using unambiguous summary delimiters (F89).
+  - **Every screen (Phase 3):**
+    - **Terminal UI:** Added numbered choices + typed input, plan approval prompt (Approve / Approve & auto-accept edits / Reject with feedback), spinner pause before prompting, `Ctrl-C` clean cancellation, `/plan [on|off|status]` between turns with `[planning]` prompt indicator, and always-attached approvers in `full_access` while planning (F88).
+    - **Server & Web UI:** Added `POST /api/sessions/{id}/input/{request_id}` (Bearer-protected, 409 on duplicate/expired replies), `plan_mode` on `PATCH /api/sessions/{id}`, `/plan`, `QuestionExpired` handling across server restarts, `capabilities` in `GET /api/health`, reusable `InteractionCard` with its own answer box (keeping the main Composer free to queue/steer), `planning` badge, plan-mode switch, and `waiting for your answer` status.
+    - **VS Code panel:** Reused `InteractionCard` and plan-mode toggle gated on server health capabilities for backwards compatibility, plus VS Code desktop notifications when Mel is waiting while the panel is hidden.
+    - **Zed ACP:** Negotiated `client_capabilities.elicitation.form` at `initialize` to use native elicitation forms when supported and `request_permission` buttons + clean turn pause for free-text answers/rejection feedback otherwise, plus `/plan` and the `plan_mode` session config option.
+  - **Built-in `sleep` tool (Phase 4):** Added `tools/sleep.py` (`RiskClass.READ`, 5 min/call and 10 min/turn defaults configurable via `[sleep]` in `config.toml` with project tighten-only, immediate `Stop`/`Ctrl-C` cancellation, `SleepStarted`/`SleepFinished` events, `waiting Ns` status across every screen, and `RepeatTracker` polling exemption for `sleep → check → sleep → check` while still catching consecutive `sleep` loops).
+  - **Evals, audit, prompts & docs (Phase 5):** Recorded `PermissionDecision` audit entries (`source="exclusive_interaction_step"`) for tool calls blocked beside a question/plan prompt (F90); bumped `telemetry.db` to `SCHEMA_VERSION = 7` adding the `interactions` table (`QuestionAsked`/`QuestionAnswered`/`QuestionExpired` with `answered_by` and `plan_decision`) surfaced in `mel telemetry approvals`; added `EvalCase.scripted_answers`, `scripted_plan_decisions`, `max_questions`, and `expect_awaiting_input`; and updated system prompts and docs.
+
 ## [0.11.0] - 2026-12-22
 
 ### Added

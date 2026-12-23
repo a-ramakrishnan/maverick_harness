@@ -20,6 +20,7 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     PermissionDecision,
     PermissionOutcome,
+    QuestionAsked,
     RepeatedCall,
     RunError,
     TodoUpdated,
@@ -27,6 +28,7 @@ from maverick_harness.harness.events import (
     ToolCallStarted,
     VerifyFinished,
 )
+from maverick_harness.harness.interaction import HumanInputHandler
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.approval import ApprovalState, approval_state_for_config
@@ -127,6 +129,10 @@ class SwarmTaskResult(BaseModel):
     recall_calls: int = 0
     recall_misses: int = 0
     outputs_bytes: int = 0
+    questions_asked: int = 0
+    plan_approvals_requested: int = 0
+    awaiting_input: bool = False
+    awaiting_input_kind: str = ""
     tool_calls: list[str] = Field(default_factory=list)
     decisions: list[DecisionRecord] = Field(default_factory=list)
     input_tokens: int = 0
@@ -171,6 +177,7 @@ class SwarmReport(BaseModel):
 
 AgentFactory = Callable[[SwarmTask], CodingAgent]
 ApproverFactory = Callable[[PermissionPolicy], Approver]
+HumanInputHandlerFactory = Callable[[], HumanInputHandler]
 
 
 def _ensure_unique_ids(tasks: list[SwarmTask]) -> None:
@@ -295,6 +302,7 @@ class SwarmRunner:
         approver: Approver | None = None,
         mcp_session: McpSession | None = None,
         workspace_root: Path | None = None,
+        autonomous: bool = True,
     ) -> CodingAgent:
         effective_root = (
             workspace_root.resolve()
@@ -326,7 +334,7 @@ class SwarmRunner:
             approver=approver,
             sandbox=sandbox,
             workspace_root=effective_root,
-            autonomous=True,
+            autonomous=autonomous,
             summarizer=self.summarizer_override,
             trace_summaries=task.trace_summaries or self.trace_summaries_override,
             mcp_session=mcp_session,
@@ -351,6 +359,7 @@ class SwarmRunner:
         *,
         workspace_root: Path | None = None,
         approver_factory: ApproverFactory | None = None,
+        human_input_factory: HumanInputHandlerFactory | None = None,
         trace_path: Path | None = None,
         output_session_dir: Path | None = None,
     ) -> SwarmTaskResult:
@@ -407,6 +416,7 @@ class SwarmRunner:
                         approver=task_approver,
                         mcp_session=mcp_session,
                         workspace_root=effective_workspace,
+                        autonomous=human_input_factory is None,
                     )
                 else:
                     factory_kwargs: dict[str, Any] = {}
@@ -462,6 +472,9 @@ class SwarmRunner:
                     ),
                     cache_ttl=agent.cache_ttl,
                 )
+                task_human_input: HumanInputHandler | None = (
+                    human_input_factory() if human_input_factory is not None else None
+                )
                 runner = HarnessRunner(
                     agent,
                     max_context_tokens=task.max_context_tokens,
@@ -473,6 +486,7 @@ class SwarmRunner:
                     surface="eval" if is_eval_trace else "cli",
                     session_id=task.id,
                     budget_tracker=task_budget,
+                    human_input_handler=task_human_input,
                 )
 
                 reply: AssistantReply | None = None
@@ -488,6 +502,10 @@ class SwarmRunner:
                 recall_misses = 0
                 seen_output_paths: set[str] = set()
                 outputs_bytes = 0
+                questions_asked = 0
+                plan_approvals_requested = 0
+                awaiting_input = False
+                awaiting_input_kind = ""
                 tool_calls: list[str] = []
                 decisions: list[DecisionRecord] = []
                 total_in = total_out = total_cache = total_cw = total_cw_1h = (
@@ -558,10 +576,18 @@ class SwarmRunner:
                             turn_cw = max(turn_cw, event.cache_write_tokens)
                             turn_cw_1h = max(turn_cw_1h, event.cache_write_1h_tokens)
                             turn_req = max(turn_req, event.requests)
+                        elif isinstance(event, QuestionAsked):
+                            if event.kind == "plan_approval":
+                                plan_approvals_requested += 1
+                            else:
+                                questions_asked += 1
                         elif isinstance(event, AssistantReply):
                             reply = event
                             if event.verify_status:
                                 verify_status = event.verify_status
+                            if event.awaiting_input:
+                                awaiting_input = True
+                                awaiting_input_kind = event.awaiting_input_kind
                             turn_in = max(turn_in, event.input_tokens)
                             turn_out = max(turn_out, event.output_tokens)
                             turn_cache = max(turn_cache, event.cache_read_tokens)
@@ -585,7 +611,7 @@ class SwarmRunner:
                     total_cw += turn_cw
                     total_cw_1h += turn_cw_1h
                     total_req += turn_req
-                    if turn_errored:
+                    if turn_errored or awaiting_input:
                         break
 
                 elapsed = round(time.monotonic() - start, 3)
@@ -617,6 +643,10 @@ class SwarmRunner:
                         recall_calls=recall_calls,
                         recall_misses=recall_misses,
                         outputs_bytes=outputs_bytes,
+                        questions_asked=questions_asked,
+                        plan_approvals_requested=plan_approvals_requested,
+                        awaiting_input=awaiting_input,
+                        awaiting_input_kind=awaiting_input_kind,
                         tool_calls=tool_calls,
                         decisions=decisions,
                         input_tokens=total_in,
@@ -651,6 +681,10 @@ class SwarmRunner:
                     recall_calls=recall_calls,
                     recall_misses=recall_misses,
                     outputs_bytes=outputs_bytes,
+                    questions_asked=questions_asked,
+                    plan_approvals_requested=plan_approvals_requested,
+                    awaiting_input=awaiting_input,
+                    awaiting_input_kind=awaiting_input_kind,
                     tool_calls=tool_calls,
                     decisions=decisions,
                     input_tokens=total_in,
@@ -690,6 +724,8 @@ class SwarmRunner:
         *,
         task_workspaces: Mapping[str, Path] | None = None,
         task_approver_factories: Mapping[str, ApproverFactory] | None = None,
+        task_human_input_factories: Mapping[str, HumanInputHandlerFactory]
+        | None = None,
         task_trace_paths: Mapping[str, Path] | None = None,
         task_output_dirs: Mapping[str, Path] | None = None,
     ) -> SwarmReport:
@@ -709,6 +745,11 @@ class SwarmRunner:
                     approver_factory=(
                         task_approver_factories.get(task.id)
                         if task_approver_factories is not None
+                        else None
+                    ),
+                    human_input_factory=(
+                        task_human_input_factories.get(task.id)
+                        if task_human_input_factories is not None
                         else None
                     ),
                     trace_path=(

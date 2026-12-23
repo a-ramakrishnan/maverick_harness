@@ -5,6 +5,8 @@ import {
   DiffScope,
   HarnessEvent,
   HealthInfo,
+  HumanInputSubmitRequest,
+  HumanInputSubmitResult,
   ModelsResponse,
   PermissionMode,
   QueuedPrompt,
@@ -162,6 +164,7 @@ export class MelApiClient {
       model_spec?: string;
       agent_name?: string;
       permission_mode?: PermissionMode;
+      plan_mode?: boolean;
       title?: string;
     },
   ): Promise<SessionInfo> {
@@ -246,6 +249,20 @@ export class MelApiClient {
       {
         method: "POST",
         body: JSON.stringify({ decision }),
+      },
+    );
+  }
+
+  submitHumanInput(
+    sessionId: string,
+    requestId: string,
+    payload: HumanInputSubmitRequest,
+  ): Promise<HumanInputSubmitResult> {
+    return this.requestJson<HumanInputSubmitResult>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/input/${encodeURIComponent(requestId)}`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
       },
     );
   }

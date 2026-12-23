@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const showWarningMock = vi.fn();
+const showInfoMock = vi.fn();
+const executeCommandMock = vi.fn();
 
 vi.mock("vscode", () => {
   class FakeEventEmitter<T> {
@@ -24,10 +26,10 @@ vi.mock("vscode", () => {
     },
     window: {
       showWarningMessage: (...args: unknown[]) => showWarningMock(...args),
-      showInformationMessage: vi.fn(),
+      showInformationMessage: (...args: unknown[]) => showInfoMock(...args),
     },
     commands: {
-      executeCommand: vi.fn(),
+      executeCommand: (...args: unknown[]) => executeCommandMock(...args),
     },
   };
 });
@@ -180,5 +182,144 @@ describe("MelPanelProvider session switching during active turn", () => {
     expect(releaseCalls).toBe(2);
     expect(panel.isStreaming()).toBe(false);
     expect(panel.getActiveSession()?.session_id).toBe("s2");
+  });
+
+  it("notifies when waiting for input while hidden, submits answers, and stays compatible with 0.11.0 server", async () => {
+    showInfoMock.mockReset();
+    executeCommandMock.mockReset();
+    const s1 = makeSession("s1", "Chat");
+
+    // 1. Old server 0.11.0 (omits capabilities) -> hides plan mode gracefully, does not call patchSession
+    const patchMockOld = vi.fn();
+    const oldClient = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.11.0",
+        api_version: 1,
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({ default_model: "openai:gpt-5.4", models: ["openai:gpt-5.4"] }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1]),
+      getSession: vi.fn().mockResolvedValue(s1),
+      getSessionEvents: vi.fn().mockResolvedValue([]),
+      getDiff: vi.fn().mockResolvedValue({ scope: "turn", is_git_repo: false, base_ref: "", truncated: false, files: [], raw_diff: "" }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      patchSession: patchMockOld,
+    } as unknown as MelApiClient;
+
+    const oldMgr = {
+      onStateChange: () => () => {},
+      getState: () => ({ state: "ready" as const, error: null, version: "0.11.0", apiVersion: 1, attachMode: false, baseUrl: "http://127.0.0.1:8420", pid: 1 }),
+      getClient: () => oldClient,
+      start: async () => oldClient,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const oldPanel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: oldMgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+    });
+    await oldPanel.refreshAll();
+    await (oldPanel as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage({
+      type: "setPlanMode",
+      plan_mode: true,
+    });
+    expect(patchMockOld).not.toHaveBeenCalled();
+
+    // 2. New server with capabilities -> notifies when panel hidden, submits answer, and toggles plan mode
+    const submitInputMock = vi.fn().mockResolvedValue({ request_id: "req-9", kind: "question", status: "answered" });
+    const patchMockNew = vi.fn().mockResolvedValue({ ...s1, plan_mode: true });
+    let emitStreamEvent!: (e: HarnessEvent) => void;
+    let endStream!: () => void;
+
+    const newClient = {
+      ...oldClient,
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.12.0",
+        api_version: 1,
+        capabilities: { interaction: true, plan_mode: true, sleep: true },
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: false,
+      }),
+      patchSession: patchMockNew,
+      submitHumanInput: submitInputMock,
+      streamTurn: vi.fn().mockImplementation(
+        async (_sid: string, _prompt: string, onEv: (e: HarnessEvent) => void) => {
+          emitStreamEvent = onEv;
+          await new Promise<void>((resolve) => {
+            endStream = resolve;
+          });
+        },
+      ),
+    } as unknown as MelApiClient;
+
+    const newMgr = {
+      onStateChange: () => () => {},
+      getState: () => ({ state: "ready" as const, error: null, version: "0.12.0", apiVersion: 1, attachMode: false, baseUrl: "http://127.0.0.1:8420", pid: 2 }),
+      getClient: () => newClient,
+      start: async () => newClient,
+    } as unknown as MelServerManager;
+
+    const newPanel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: newMgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+    });
+    await newPanel.refreshAll();
+
+    // Toggle plan mode via message
+    await (newPanel as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage({
+      type: "setPlanMode",
+      plan_mode: true,
+    });
+    expect(patchMockNew).toHaveBeenCalledWith("s1", { plan_mode: true });
+
+    // Panel is hidden (this.view is null) -> QuestionAsked triggers VS Code notification
+    showInfoMock.mockResolvedValueOnce("Open Mel Panel");
+    const turnPromise = (
+      newPanel as unknown as { handleMessage: (m: unknown) => Promise<void> }
+    ).handleMessage({ type: "sendPrompt", prompt: "ask me" });
+    await new Promise((r) => setTimeout(r, 10));
+    emitStreamEvent({
+      event_type: "QuestionAsked",
+      ts: "2026-12-23T00:00:00Z",
+      request_id: "req-9",
+      kind: "question",
+      question: "Pick a color?",
+      options: ["Blue", "Green"],
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(showInfoMock).toHaveBeenCalledWith(
+      "Mel is waiting for your answer: Pick a color?",
+      "Open Mel Panel",
+    );
+    expect(executeCommandMock).toHaveBeenCalledWith("mel.chatView.focus");
+
+    await (newPanel as unknown as { handleMessage: (m: unknown) => Promise<void> }).handleMessage({
+      type: "submitInput",
+      requestId: "req-9",
+      payload: { answer: "Blue", selected_option: "Blue" },
+    });
+    expect(submitInputMock).toHaveBeenCalledWith("s1", "req-9", {
+      answer: "Blue",
+      selected_option: "Blue",
+    });
+
+    endStream();
+    await turnPromise;
   });
 });

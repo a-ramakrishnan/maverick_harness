@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardList,
   Eraser,
   ListTodo,
   Loader2,
@@ -15,6 +16,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { PermissionMode } from "@/api/client";
 import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
+import { InteractionCard } from "@/components/chat/InteractionCard";
 import { RunningTurnTimer, TimelineCard } from "@/components/chat/Timeline";
 import { MonoSelect, type MonoOption } from "@/components/common/MonoSelect";
 import { StatusDot, Tag } from "@/components/common/Tag";
@@ -26,6 +28,7 @@ import {
   activeTurnMetrics,
   buildTimeline,
   pendingApproval as findPendingApproval,
+  pendingQuestion as findPendingQuestion,
 } from "@/lib/harness/timeline";
 import { formatCacheHitPct, sumUsage } from "@/lib/harness/usage";
 import {
@@ -53,7 +56,9 @@ const INITIAL_SNAPSHOT: PanelSnapshot = {
   roles: [],
   workers: [],
   allowApiAutoApprove: false,
+  serverCapabilities: { interaction: false, plan_mode: false, sleep: false },
   pendingApproval: null,
+  pendingQuestion: null,
   notice: null,
 };
 
@@ -88,8 +93,25 @@ export function VscodePanelApp({
         setSnapshot((prev) => {
           if (prev.activeSessionId !== msg.sessionId) return prev;
           const nextEvents = [...prev.events, msg.event];
+          let nextSession = prev.activeSession;
+          if (nextSession) {
+            if (msg.event.event_type === "QuestionAsked") {
+              nextSession = { ...nextSession, status: "awaiting_input" };
+            } else if (msg.event.event_type === "QuestionAnswered") {
+              nextSession = { ...nextSession, status: "running" };
+            } else if (msg.event.event_type === "QuestionExpired") {
+              nextSession = { ...nextSession, status: "idle" };
+            } else if (msg.event.event_type === "PlanModeChanged") {
+              nextSession = {
+                ...nextSession,
+                plan_mode: msg.event.active,
+                permission_mode: msg.event.permission_mode ?? nextSession.permission_mode,
+              };
+            }
+          }
           return {
             ...prev,
+            activeSession: nextSession,
             events: nextEvents,
             pendingApproval:
               msg.event.event_type === "ApprovalRequired"
@@ -97,6 +119,13 @@ export function VscodePanelApp({
                 : msg.event.event_type === "ApprovalResolved"
                   ? null
                   : prev.pendingApproval,
+            pendingQuestion:
+              msg.event.event_type === "QuestionAsked"
+                ? msg.event
+                : msg.event.event_type === "QuestionAnswered" ||
+                    msg.event.event_type === "QuestionExpired"
+                  ? null
+                  : (prev.pendingQuestion ?? null),
           };
         });
       } else if (msg.type === "error") {
@@ -119,6 +148,11 @@ export function VscodePanelApp({
       snapshot.pendingApproval ?? (session ? findPendingApproval(events, session.status) : null),
     [snapshot.pendingApproval, events, session],
   );
+  const openQuestion = useMemo(
+    () =>
+      snapshot.pendingQuestion ?? (session ? findPendingQuestion(events, session.status) : null),
+    [snapshot.pendingQuestion, events, session],
+  );
   const todos = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       const ev = events[i];
@@ -129,7 +163,7 @@ export function VscodePanelApp({
 
   useEffect(() => {
     endRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" });
-  }, [events.length, session?.session_id, approval]);
+  }, [events.length, session?.session_id, approval, openQuestion]);
 
   const sessionOptions: MonoOption[] = useMemo(() => {
     return snapshot.sessions.map((s) => ({
@@ -188,8 +222,13 @@ export function VscodePanelApp({
   );
 
   const busy =
-    snapshot.streaming || session?.status === "running" || session?.status === "awaiting_approval";
+    snapshot.streaming ||
+    session?.status === "running" ||
+    session?.status === "awaiting_approval" ||
+    session?.status === "awaiting_input";
   const currentPermMode = session ? resolvePermissionMode(session) : "supervised";
+  const planModeSupported = Boolean(snapshot.serverCapabilities?.plan_mode);
+  const interactionSupported = snapshot.serverCapabilities?.interaction !== false;
 
   const send = () => {
     const trimmed = draft.trim();
@@ -301,6 +340,7 @@ export function VscodePanelApp({
             {/* Compact usage, budget & context strip */}
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[10px] text-muted-foreground">
               <StatusDot status={session.status} />
+              {session.plan_mode && <Tag tone="pinned">planning</Tag>}
               <span>{session.turns}t</span>
               <span>·</span>
               <span className="text-foreground">{formatTokens(usage.input_tokens)}</span>in
@@ -365,6 +405,25 @@ export function VscodePanelApp({
                 </>
               )}
               <div className="ml-auto flex items-center gap-0.5">
+                {planModeSupported && (
+                  <Button
+                    type="button"
+                    variant={session.plan_mode ? "secondary" : "ghost"}
+                    size="icon"
+                    className={
+                      session.plan_mode ? "size-6 text-pinned" : "size-6 text-muted-foreground"
+                    }
+                    title={session.plan_mode ? "Turn off plan mode" : "Turn on plan mode"}
+                    aria-label="Plan mode"
+                    aria-pressed={Boolean(session.plan_mode)}
+                    disabled={busy || snapshot.readOnly}
+                    onClick={() =>
+                      api.postMessage({ type: "setPlanMode", plan_mode: !session.plan_mode })
+                    }
+                  >
+                    <ClipboardList className="size-3" />
+                  </Button>
+                )}
                 <Button
                   type="button"
                   variant="ghost"
@@ -573,16 +632,41 @@ export function VscodePanelApp({
             })}
             {busy && liveTurn && (
               <RunningTurnTimer
-                status={session.status === "awaiting_approval" ? "awaiting_approval" : "running"}
+                status={
+                  session.status === "awaiting_approval"
+                    ? "awaiting_approval"
+                    : session.status === "awaiting_input"
+                      ? "awaiting_input"
+                      : "running"
+                }
                 startedAtMs={liveTurn.startedAtMs}
                 inputTokens={liveTurn.inputTokens}
                 outputTokens={liveTurn.outputTokens}
+                sleepSeconds={liveTurn.activeSleepSeconds}
+                sleepReason={liveTurn.activeSleepReason}
               />
             )}
           </div>
         )}
         <div ref={endRef} />
       </main>
+
+      {/* Pending question or plan approval card */}
+      {openQuestion && interactionSupported && !snapshot.readOnly && (
+        <div className="shrink-0 border-t border-border bg-card px-3 py-2">
+          <InteractionCard
+            key={openQuestion.request_id}
+            request={openQuestion}
+            onSubmit={(payload) =>
+              api.postMessage({
+                type: "submitInput",
+                requestId: openQuestion.request_id,
+                payload,
+              })
+            }
+          />
+        </div>
+      )}
 
       {/* Pending approval banner (complements native VS Code diff / modal dialog) */}
       {approval && !snapshot.readOnly && (
