@@ -115,6 +115,7 @@ from maverick_harness.harness.events import (
     ModelSwitch,
     ProviderUnavailable,
     RunError,
+    SleepStarted,
     ToolCallStarted,
     VerifyFinished,
     VerifyStarted,
@@ -272,6 +273,12 @@ async def _run_headless(
                 reason_txt = event.detail or event.reason
                 click.echo(
                     f"[model] {event.from_model} \u2192 {event.to_model}: {reason_txt}",
+                    err=True,
+                )
+            elif isinstance(event, SleepStarted):
+                reason_note = f" ({event.reason})" if event.reason else ""
+                click.echo(
+                    f"[sleep] waiting {round(event.seconds)}s{reason_note}",
                     err=True,
                 )
             elif isinstance(event, ContextCompacted):

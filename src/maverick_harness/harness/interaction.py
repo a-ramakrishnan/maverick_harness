@@ -159,6 +159,7 @@ class HumanInputBridge:
     is_subagent: bool = False
     on_plan_approved: Callable[[str], None] | None = None
     on_plan_mode_changed: Callable[[bool], None] | None = None
+    sleep_budget: Any = None
     pending_unattended: AwaitingHumanInput | None = field(default=None, init=False)
     pending_subagent_question: SubagentQuestionRaised | None = field(
         default=None, init=False

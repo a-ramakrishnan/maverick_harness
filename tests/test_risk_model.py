@@ -158,6 +158,7 @@ def test_legacy_tool_name_sets_match_exact_members() -> None:
         "ask_user",
         "enter_plan_mode",
         "exit_plan_mode",
+        "sleep",
     }
     assert EDIT_TOOL_NAMES == {
         "write_file",

@@ -97,6 +97,7 @@ READ_ONLY_TOOLS = frozenset(
         "ask_user",
         "enter_plan_mode",
         "exit_plan_mode",
+        "sleep",
     }
 )
 FILE_MUTATION_TOOLS = frozenset({"write_file", "edit_file"})

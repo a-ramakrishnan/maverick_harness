@@ -9,6 +9,7 @@ from maverick_harness.tools.files import make_file_tools
 from maverick_harness.tools.interaction import make_ask_user_tool, make_plan_mode_tools
 from maverick_harness.tools.recall import make_recall_tool
 from maverick_harness.tools.shell import make_bash_tool
+from maverick_harness.tools.sleep import make_sleep_tool
 from maverick_harness.tools.todo import make_todo_write_tool
 from maverick_harness.tools.web import (
     DownloadFn,
@@ -30,6 +31,7 @@ def get_tools(
     include_todo: bool = True,
     include_ask_user: bool = True,
     include_plan_mode: bool = True,
+    include_sleep: bool = True,
     allowed_tools: Collection[str] | None = None,
 ) -> list[Callable]:
     """Return the tool functions to expose to an agent.
@@ -61,6 +63,8 @@ def get_tools(
         read_only_tools.append(make_todo_write_tool())
     if include_ask_user:
         read_only_tools.append(make_ask_user_tool())
+    if include_sleep:
+        read_only_tools.append(make_sleep_tool(workspace_root=effective_root))
 
     if read_only:
         offered: list[Callable] = read_only_tools

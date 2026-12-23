@@ -134,6 +134,7 @@ from maverick_harness.permissions.gate import (
     ACTIVE_DECISION_CONTEXT,
     check_permission_async,
 )
+from maverick_harness.tools.sleep import SleepBudget, load_sleep_config
 from maverick_harness.tools.todo import (
     TODO_CLEARED_NOTE,
     TodoItem,
@@ -2567,6 +2568,7 @@ class HarnessRunner:
                 (self.agent.record_decision, self.agent.agent_name)
             )
             live_interaction_queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
+            sleep_cfg = load_sleep_config(self.agent.workspace_root)
             interaction_bridge = HumanInputBridge(
                 handler=self.human_input_handler,
                 emit_event=live_interaction_queue.put_nowait,
@@ -2574,6 +2576,10 @@ class HarnessRunner:
                 agent_name=self.agent.agent_name,
                 is_subagent=self.is_subagent,
                 on_plan_approved=self._record_approved_plan,
+                sleep_budget=SleepBudget(
+                    max_seconds=sleep_cfg.max_seconds,
+                    max_turn_seconds=sleep_cfg.max_turn_seconds,
+                ),
             )
             interaction_ctx_token = ACTIVE_HUMAN_INPUT_BRIDGE.set(interaction_bridge)
             awaiting_partial_msgs: list[ModelMessage] = []

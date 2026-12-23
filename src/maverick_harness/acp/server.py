@@ -73,6 +73,7 @@ from maverick_harness.harness.events import (
     RepeatedCall,
     RulePinned,
     RunError,
+    SleepStarted,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
@@ -1943,6 +1944,15 @@ class MelAcpAgent:
                                 f"{who}{event.tool_name} repeated ×{event.count} "
                                 f"({event.action}){preview}"
                             ),
+                        ),
+                    )
+                elif isinstance(event, SleepStarted):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="info",
+                            title=f"waiting {round(event.seconds)}s",
+                            description=event.reason or "Waiting before next check",
                         ),
                     )
                 elif isinstance(event, TodoUpdated):

@@ -294,6 +294,25 @@ class PlanModeChanged(BaseModel):
     agent_name: str = ""
 
 
+class SleepStarted(BaseModel):
+    """Emitted when the built-in ``sleep`` tool starts waiting (M39 Phase 4)."""
+
+    seconds: float
+    requested_seconds: float = 0.0
+    reason: str = ""
+    tool_call_id: str = ""
+    agent_name: str = ""
+
+
+class SleepFinished(BaseModel):
+    """Emitted when the built-in ``sleep`` tool finishes or is cancelled (M39 Phase 4)."""
+
+    seconds_slept: float
+    cancelled: bool = False
+    tool_call_id: str = ""
+    agent_name: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -332,5 +351,7 @@ HarnessEvent = (
     | QuestionAsked
     | QuestionAnswered
     | PlanModeChanged
+    | SleepStarted
+    | SleepFinished
     | RunError
 )

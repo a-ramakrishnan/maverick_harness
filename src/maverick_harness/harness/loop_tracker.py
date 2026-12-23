@@ -330,10 +330,14 @@ class RepeatTracker:
         self.note_threshold = note_threshold
         self.stop_threshold = stop_threshold
         self._counts: dict[tuple[str, str], int] = {}
+        self._last_tool_name: str | None = None
+        self._consecutive_sleeps: int = 0
 
     def reset(self) -> None:
         """Clear all per-call counts (called on new user turn or workspace change)."""
         self._counts.clear()
+        self._last_tool_name = None
+        self._consecutive_sleeps = 0
 
     def count_for(self, tool_name: str, args: str | dict[str, Any] | None) -> int:
         """Return the current repeat count for a specific (tool_name, args) pair."""
@@ -342,8 +346,52 @@ class RepeatTracker:
     def record_call(
         self, tool_name: str, args: str | dict[str, Any] | None
     ) -> RepeatDecision:
-        """Record one tool call and return whether to do nothing, add a note, or stop."""
+        """Record one tool call and return whether to do nothing, add a note, or stop.
+
+        Polling patterns like ``sleep → check → sleep → check`` are exempt from
+        stuck-loop stops (even if the check returns identical output), while
+        several consecutive ``sleep`` calls with nothing between them still count.
+        """
         canonical = canonicalize_tool_args(args)
+        if tool_name == "sleep":
+            if self._last_tool_name == "sleep":
+                self._consecutive_sleeps += 1
+            else:
+                # A real check happened before this sleep: reset check repeat counts
+                # so polling loops don't trip loop detection.
+                if self._last_tool_name is not None:
+                    self._counts.clear()
+                self._consecutive_sleeps = 1
+            self._last_tool_name = "sleep"
+            count = self._consecutive_sleeps
+            if count >= self.stop_threshold:
+                return RepeatDecision(
+                    action="stop",
+                    tool_name=tool_name,
+                    args_json=canonical,
+                    count=count,
+                )
+            if count == self.note_threshold:
+                note = (
+                    f"\n\n[Mel note: you've called sleep {count} times in a row "
+                    "without checking anything in between; inspect the status or stop waiting.]"
+                )
+                return RepeatDecision(
+                    action="note",
+                    tool_name=tool_name,
+                    args_json=canonical,
+                    count=count,
+                    note=note,
+                )
+            return RepeatDecision(
+                action="none",
+                tool_name=tool_name,
+                args_json=canonical,
+                count=count,
+            )
+
+        self._consecutive_sleeps = 0
+        self._last_tool_name = tool_name
         sig = (tool_name, canonical)
         count = self._counts.get(sig, 0) + 1
         self._counts[sig] = count

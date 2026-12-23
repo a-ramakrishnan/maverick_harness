@@ -59,6 +59,8 @@ from maverick_harness.harness.events import (
     RepeatedCall,
     RulePinned,
     RunError,
+    SleepFinished,
+    SleepStarted,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
@@ -127,13 +129,19 @@ def format_duration(ms: int) -> str:
 
 
 async def _tick_thinking_status(
-    status: Any, started_at: float, active_flag: list[bool]
+    status: Any,
+    started_at: float,
+    active_flag: list[bool],
+    label_ref: list[str] | None = None,
 ) -> None:
     while True:
         await asyncio.sleep(0.1)
         if active_flag[0]:
             elapsed_ms = int((time.monotonic() - started_at) * 1000)
-            status.update(f"[cyan]Thinking... {format_duration(elapsed_ms)}[/cyan]")
+            label = label_ref[0] if label_ref else "Thinking..."
+            status.update(
+                f"[cyan]{rich_escape(label)} {format_duration(elapsed_ms)}[/cyan]"
+            )
 
 
 def make_terminal_input_handler(
@@ -1402,10 +1410,11 @@ async def run_tui(
             turn_t0 = time.monotonic()
             status = console.status("[cyan]Thinking... 0.0s[/cyan]", spinner="dots")
             status_active = [True]
+            status_label = ["Thinking..."]
             active_status_ref[0] = (status, status_active)
             status.start()
             timer_task = asyncio.create_task(
-                _tick_thinking_status(status, turn_t0, status_active)
+                _tick_thinking_status(status, turn_t0, status_active, status_label)
             )
             try:
                 async for event in runner.run_turn(user_input):
@@ -1417,6 +1426,20 @@ async def run_tui(
                         continue
                     status_active[0] = False
                     status.stop()
+                    if isinstance(event, SleepStarted):
+                        secs_lbl = f"waiting {round(event.seconds)}s"
+                        if event.reason:
+                            secs_lbl = f"{secs_lbl} ({event.reason})"
+                        status_label[0] = secs_lbl
+                        status.update(f"[cyan]{rich_escape(secs_lbl)}[/cyan]")
+                        status_active[0] = True
+                        status.start()
+                        continue
+                    elif isinstance(event, SleepFinished):
+                        status_label[0] = "Thinking..."
+                        status_active[0] = True
+                        status.start()
+                        continue
                     if isinstance(event, QuestionAsked):
                         # Spinner is stopped; make_terminal_input_handler renders the prompt.
                         continue
