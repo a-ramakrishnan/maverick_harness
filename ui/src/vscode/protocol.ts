@@ -1,8 +1,10 @@
 import type {
   ApprovalDecision,
   HarnessEvent,
+  HumanInputSubmitRequest,
   PermissionMode,
   RoleResolutionInfo,
+  ServerCapabilities,
   SessionInfo,
 } from "@/api/client";
 import type { TimelineEntry } from "@/lib/harness/timeline";
@@ -22,6 +24,7 @@ export interface WorkerInfo {
 }
 
 export type ApprovalEvent = Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
+export type QuestionEvent = Extract<HarnessEvent, { event_type: "QuestionAsked" }>;
 
 export interface PanelSnapshot {
   serverState: ServerStateKind;
@@ -41,7 +44,9 @@ export interface PanelSnapshot {
   roles: RoleResolutionInfo[];
   workers: WorkerInfo[];
   allowApiAutoApprove: boolean;
+  serverCapabilities?: ServerCapabilities;
   pendingApproval: ApprovalEvent | null;
+  pendingQuestion?: QuestionEvent | null;
   notice: string | null;
 }
 
@@ -60,7 +65,9 @@ export type WebviewToExtensionMessage =
   | { type: "setModel"; model_spec: string }
   | { type: "setAgent"; agent_name: string }
   | { type: "setPermissionMode"; permission_mode: PermissionMode }
+  | { type: "setPlanMode"; plan_mode: boolean }
   | { type: "resolveApproval"; callId: string; decision: ApprovalDecision }
+  | { type: "submitInput"; requestId: string; payload: HumanInputSubmitRequest }
   | { type: "openApprovalDiff"; callId: string }
   | { type: "verifyNow" }
   | { type: "compact" }
