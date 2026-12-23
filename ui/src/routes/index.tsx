@@ -272,7 +272,9 @@ function ChatView() {
                 <InteractionCard
                   key={openQuestion.request_id}
                   request={openQuestion}
-                  onSubmit={(payload) => void store.submitInput(id, openQuestion.request_id, payload)}
+                  onSubmit={(payload) =>
+                    void store.submitInput(id, openQuestion.request_id, payload)
+                  }
                 />
               )}
               {approval && (

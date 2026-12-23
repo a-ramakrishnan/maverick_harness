@@ -411,9 +411,7 @@ export function VscodePanelApp({
                     variant={session.plan_mode ? "secondary" : "ghost"}
                     size="icon"
                     className={
-                      session.plan_mode
-                        ? "size-6 text-pinned"
-                        : "size-6 text-muted-foreground"
+                      session.plan_mode ? "size-6 text-pinned" : "size-6 text-muted-foreground"
                     }
                     title={session.plan_mode ? "Turn off plan mode" : "Turn on plan mode"}
                     aria-label="Plan mode"
