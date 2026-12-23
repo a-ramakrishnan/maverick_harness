@@ -750,7 +750,7 @@ async def _test_41_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                     await asyncio.sleep(0.02)
 
                 steer_resp = await client.post(
-                    f"/api/sessions/{sid}/steer", json={"prompt": "Steered prompt"}
+                    f"/api/sessions/{sid}/interrupt", json={"prompt": "Steered prompt"}
                 )
                 assert steer_resp.status_code == 200
                 # Give the cancelled turn task a moment to reach the shielded await before releasing

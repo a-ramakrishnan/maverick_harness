@@ -360,15 +360,15 @@ async def _test_steer_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         pid = int(pid_file.read_text(encoding="utf-8").strip())
         os.kill(pid, 0)  # Process is genuinely running
 
-        # Steer mid-command!
+        # Interrupt mid-command!
         t0 = time.monotonic()
         steer_resp = await client.post(
-            f"/api/sessions/{sid}/steer",
+            f"/api/sessions/{sid}/interrupt",
             json={"prompt": "Never mind, give a quick answer"},
         )
         assert steer_resp.status_code == 200
         steer_body = steer_resp.json()
-        assert steer_body["status"] == "steering"
+        assert steer_body["status"] == "interrupting"
         assert steer_body["killed_command"] is True
 
         await asyncio.wait_for(stream_task, timeout=20.0)
@@ -391,11 +391,11 @@ async def _test_steer_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         assert len(tool_returns) == 1
         assert "cancelled" in str(tool_returns[0].content).lower()
 
-        # SSE stream recorded TurnStopped(reason="steered") followed by the steered AssistantReply
+        # SSE stream recorded TurnStopped(reason="interrupted") followed by the new AssistantReply
         stopped_events = [
             ev for ev in stream_events if ev.get("event_type") == "TurnStopped"
         ]
-        assert any(ev.get("reason") == "steered" for ev in stopped_events)
+        assert any(ev.get("reason") == "interrupted" for ev in stopped_events)
         replies = [
             ev["text"]
             for ev in stream_events
