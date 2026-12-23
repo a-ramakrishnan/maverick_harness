@@ -338,8 +338,6 @@ class RepeatTracker:
         self._counts.clear()
         self._consecutive_sleeps = 0
         self._last_tool_name = None
-        self._last_tool_name = None
-        self._consecutive_sleeps = 0
 
     def count_for(self, tool_name: str, args: str | dict[str, Any] | None) -> int:
         """Return the current repeat count for a specific (tool_name, args) pair."""

@@ -618,6 +618,12 @@ class PendingSteer:
     text: str
     enqueue_id: str | None = None
     delivered: bool = False
+    confirmed: bool = False
+    delivered_at_responses: int = -1
+
+
+def _count_model_responses(messages: Sequence[ModelMessage]) -> int:
+    return sum(1 for m in messages if isinstance(m, ModelResponse))
 
 
 class HarnessRunner:
@@ -889,10 +895,10 @@ class HarnessRunner:
         return [s for s in self._pending_steers if not s.delivered]
 
     def drain_undelivered_steers(self) -> list[str]:
-        """Remove and return all undelivered steer texts in FIFO order (e.g. on Stop/Ctrl-C)."""
+        """Remove and return all unconfirmed steer texts in FIFO order (Stop/Ctrl-C/error)."""
         texts: list[str] = []
         for item in self._pending_steers:
-            if item.delivered:
+            if item.confirmed:
                 continue
             if self._active_run is not None and item.enqueue_id:
                 with suppress(Exception):
@@ -901,16 +907,32 @@ class HarnessRunner:
         self._pending_steers.clear()
         return texts
 
+    def _confirm_delivered_steers(self, response_count: int) -> None:
+        """Confirm delivered steers once a subsequent ModelResponse has succeeded."""
+        if not self._pending_steers:
+            return
+        for item in self._pending_steers:
+            if (
+                item.delivered
+                and not item.confirmed
+                and item.delivered_at_responses >= 0
+                and response_count > item.delivered_at_responses
+            ):
+                item.confirmed = True
+        self._pending_steers = [s for s in self._pending_steers if not s.confirmed]
+
     def _mark_steer_delivered(
         self,
         item: PendingSteer,
         *,
         repeat_tracker: RepeatTracker,
+        response_count: int,
     ) -> None:
         if item.delivered or item.steer_id in self._delivered_steer_ids:
             item.delivered = True
             return
         item.delivered = True
+        item.delivered_at_responses = response_count
         self._delivered_steer_ids.add(item.steer_id)
         repeat_tracker.reset()
         self._pending_steer_events.append(
@@ -922,11 +944,17 @@ class HarnessRunner:
         run: Any,
         *,
         repeat_tracker: RepeatTracker,
+        confirm_existing: bool = True,
     ) -> None:
-        """Detect which enqueued steers pydantic-ai has already drained into messages."""
+        """Confirm completed steers and detect newly drained steers on ``run``."""
         if not self._pending_steers:
             return
+        resp_count = 0
         if run is not None:
+            with suppress(Exception):
+                resp_count = _count_model_responses(run.all_messages())
+            if confirm_existing:
+                self._confirm_delivered_steers(resp_count)
             try:
                 still_queued = {
                     pm.enqueue_id for pm in (getattr(run, "pending_messages", ()) or ())
@@ -939,21 +967,28 @@ class HarnessRunner:
                     and item.enqueue_id is not None
                     and item.enqueue_id not in still_queued
                 ):
-                    self._mark_steer_delivered(item, repeat_tracker=repeat_tracker)
-        self._pending_steers = [s for s in self._pending_steers if not s.delivered]
+                    self._mark_steer_delivered(
+                        item,
+                        repeat_tracker=repeat_tracker,
+                        response_count=resp_count,
+                    )
 
     def _sync_delivered_steer_by_enqueue_id(
         self,
         enqueue_id: str,
         *,
         repeat_tracker: RepeatTracker,
+        response_count: int,
     ) -> None:
         if not enqueue_id or not self._pending_steers:
             return
         for item in self._pending_steers:
             if not item.delivered and item.enqueue_id == enqueue_id:
-                self._mark_steer_delivered(item, repeat_tracker=repeat_tracker)
-        self._pending_steers = [s for s in self._pending_steers if not s.delivered]
+                self._mark_steer_delivered(
+                    item,
+                    repeat_tracker=repeat_tracker,
+                    response_count=response_count,
+                )
 
     def _requeue_undelivered_steers_onto(self, run: Any) -> None:
         for item in self._pending_steers:
@@ -978,10 +1013,12 @@ class HarnessRunner:
         late = [s for s in self._pending_steers if not s.delivered]
         if not late:
             return False
+        resp_count = _count_model_responses(turn_messages)
         for ls in late:
             turn_messages.append(ModelRequest(parts=[UserPromptPart(content=ls.text)]))
-            self._mark_steer_delivered(ls, repeat_tracker=repeat_tracker)
-        self._pending_steers = [s for s in self._pending_steers if not s.delivered]
+            self._mark_steer_delivered(
+                ls, repeat_tracker=repeat_tracker, response_count=resp_count
+            )
         return True
 
     def _reset_turn_agent_buffers(self) -> None:
@@ -1008,6 +1045,7 @@ class HarnessRunner:
         duration_ms: int,
         verify_status: str,
     ) -> AssistantReply:
+        self._turn_active = False
         in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
         if not self.is_subagent:
             self.budget_tracker.finish_turn()
@@ -1044,6 +1082,8 @@ class HarnessRunner:
         if self._consume_late_steers(turn_messages, repeat_tracker=repeat_tracker):
             self.agent.message_history = turn_messages
             return True, turn_messages, ""
+        # Stop accepting steers atomically before yielding the final AssistantReply.
+        self._turn_active = False
         return False, turn_messages, status
 
     def _try_fallback_switch(
@@ -1309,6 +1349,9 @@ class HarnessRunner:
                                 self._sync_delivered_steer_by_enqueue_id(
                                     event.enqueue_id,
                                     repeat_tracker=repeat_tracker,
+                                    response_count=_count_model_responses(
+                                        run.all_messages()
+                                    ),
                                 )
                                 while self._pending_steer_events:
                                     yield self._pending_steer_events.pop(0)
@@ -1522,6 +1565,7 @@ class HarnessRunner:
         duration_ms: int,
     ) -> AssistantReply:
         """Repair history and build the AssistantReply when a turn pauses on human/parent input."""
+        self._turn_active = False
         if isinstance(exc, AwaitingHumanInput):
             reply_text = exc.format_reply()
             cancel_msg = "Paused: awaiting user input."
@@ -1972,6 +2016,7 @@ class HarnessRunner:
         duration_ms: int,
         run_usage: RunUsage | None = None,
     ) -> RunError:
+        self._turn_active = False
         in_t = out_t = cache_t = cw_t = cw_1h_t = reqs = 0
         if run_usage is not None:
             in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
@@ -2975,7 +3020,9 @@ class HarnessRunner:
                             yield unavail_ev
                         if not fallback_retried_for_request:
                             self._sync_delivered_steers(
-                                active_run, repeat_tracker=repeat_tracker
+                                active_run,
+                                repeat_tracker=repeat_tracker,
+                                confirm_existing=False,
                             )
                             fallback_msgs = (
                                 list(active_run.all_messages())
@@ -3036,9 +3083,13 @@ class HarnessRunner:
                         raise _BudgetExceeded(end_breach, end_msgs)
 
                     if run.result is None:
+                        self._turn_active = False
                         break
 
                     turn_messages = list(run.result.all_messages())
+                    self._confirm_delivered_steers(
+                        _count_model_responses(turn_messages)
+                    )
                     self.agent.message_history = turn_messages
                     if self._last_request_input_tokens:
                         self._last_request_message_count = len(turn_messages)
@@ -3124,6 +3175,7 @@ class HarnessRunner:
                 )
 
             except _DoomLoopDetected as dl:
+                self._turn_active = False
                 for ev in self._drain_pending_events(
                     pending_compactions=pending_compactions,
                     pending_repeated_calls=pending_repeated_calls,

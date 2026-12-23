@@ -6,12 +6,14 @@ import asyncio
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import httpx
+import pytest
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -450,5 +452,204 @@ def test_server_queue_runs_separate_turns_with_independent_undo_checkpoints(
         ]
         assert replies == ["Done: Turn 1", "Done: Queue A", "Done: Queue B"]
         assert turns == [0, 1, 2, 3]
+    finally:
+        app.state.session_store.close()
+
+
+def test_server_run_error_returns_waiting_steers_in_returned_messages(
+    tmp_path: Path,
+) -> None:
+    """When a turn ends in a model error, waiting/unconfirmed steers are returned in RunError.returned_messages."""
+    marker = tmp_path / "err_cmd_started"
+    calls = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={
+                            "command": f"echo go > {marker} && sleep 0.35 && echo done"
+                        },
+                        tool_call_id="err-bash-1",
+                    )
+                ]
+            )
+        raise RuntimeError("boom after steer")
+
+    app = create_app(
+        default_workspace_root=tmp_path,
+        sessions_db_path=tmp_path / "sessions.db",
+        provenance_db_path=tmp_path / "prov.db",
+        telemetry_db_path=tmp_path / "telemetry.db",
+        trace_sessions=False,
+        mcp_enabled=False,
+        api_token="tok",
+        allow_api_auto_approve=True,
+    )
+
+    async def _run() -> list[dict[str, Any]]:
+        transport = httpx.ASGITransport(app=app)
+        with patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(model_fn),
+        ):
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://127.0.0.1:8420",
+                headers={"Authorization": "Bearer tok"},
+            ) as client:
+                sid = (
+                    await client.post(
+                        "/api/sessions",
+                        json={
+                            "workspace_root": str(tmp_path),
+                            "permission_mode": "full_access",
+                            "auto_approve": True,
+                        },
+                    )
+                ).json()["session_id"]
+
+                stream_events: list[dict[str, Any]] = []
+
+                async def _stream() -> None:
+                    async with client.stream(
+                        "POST",
+                        f"/api/sessions/{sid}/turns",
+                        json={"prompt": "Start"},
+                    ) as resp:
+                        stream_events.extend(await _collect_sse(resp))
+
+                t = asyncio.create_task(_stream())
+                deadline = time.monotonic() + 10.0
+                while not marker.exists():
+                    assert time.monotonic() < deadline
+                    await asyncio.sleep(0.01)
+
+                steer_resp = await client.post(
+                    f"/api/sessions/{sid}/steer",
+                    json={"prompt": "keep this steer on error"},
+                )
+                assert steer_resp.status_code == 200
+                assert steer_resp.json()["status"] == "steering"
+
+                await asyncio.wait_for(t, timeout=20.0)
+                return stream_events
+
+    try:
+        events = asyncio.run(_run())
+        err_evs = [ev for ev in events if ev.get("event_type") == "RunError"]
+        assert len(err_evs) == 1
+        assert err_evs[0].get("returned_messages") == ["keep this steer on error"]
+    finally:
+        app.state.session_store.close()
+
+
+def test_server_steer_during_turn_wrapup_queues_instead_of_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the server is still wrapping up a turn after the runner finishes, /steer queues the message
+    for the next turn rather than returning 'idle' while the session is still busy."""
+    wrapup_entered = threading.Event()
+    release_wrapup = threading.Event()
+    wrapup_count = 0
+
+    def _slow_index(*args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal wrapup_count
+        wrapup_count += 1
+        if wrapup_count == 1:
+            wrapup_entered.set()
+            release_wrapup.wait(timeout=10.0)
+        return []
+
+    monkeypatch.setattr(
+        "maverick_harness.server.app.index_and_check_trace_safe",
+        _slow_index,
+    )
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        prompts = _user_texts(messages)
+        return ModelResponse(parts=[TextPart(content=f"Reply:{prompts[-1]}")])
+
+    app = create_app(
+        default_workspace_root=tmp_path,
+        sessions_db_path=tmp_path / "sessions.db",
+        provenance_db_path=tmp_path / "prov.db",
+        telemetry_db_path=tmp_path / "telemetry.db",
+        traces_dir=tmp_path / "traces",
+        trace_sessions=True,
+        mcp_enabled=False,
+        api_token="tok",
+        allow_api_auto_approve=True,
+    )
+
+    async def _run() -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+        transport = httpx.ASGITransport(app=app)
+        with patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(model_fn),
+        ):
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://127.0.0.1:8420",
+                headers={"Authorization": "Bearer tok"},
+            ) as client:
+                sid = (
+                    await client.post(
+                        "/api/sessions",
+                        json={
+                            "workspace_root": str(tmp_path),
+                            "permission_mode": "full_access",
+                            "auto_approve": True,
+                        },
+                    )
+                ).json()["session_id"]
+
+                stream_events: list[dict[str, Any]] = []
+
+                async def _stream() -> None:
+                    async with client.stream(
+                        "POST",
+                        f"/api/sessions/{sid}/turns",
+                        json={"prompt": "First"},
+                    ) as resp:
+                        stream_events.extend(await _collect_sse(resp))
+
+                t = asyncio.create_task(_stream())
+                deadline = time.monotonic() + 10.0
+                while not wrapup_entered.is_set():
+                    assert time.monotonic() < deadline
+                    await asyncio.sleep(0.01)
+
+                # Runner has finished, but session is still busy in post-turn wrap-up!
+                during_wrapup = (
+                    await client.post(
+                        f"/api/sessions/{sid}/steer",
+                        json={"prompt": "Arrived during wrap-up"},
+                    )
+                ).json()
+                release_wrapup.set()
+                await asyncio.wait_for(t, timeout=20.0)
+
+                # Once truly idle, /steer returns "idle"
+                when_idle = (
+                    await client.post(
+                        f"/api/sessions/{sid}/steer",
+                        json={"prompt": "Now idle"},
+                    )
+                ).json()
+                return during_wrapup, when_idle, stream_events
+
+    try:
+        during_wrapup, when_idle, events = asyncio.run(_run())
+        assert during_wrapup["status"] == "queued"
+        assert when_idle["status"] == "idle"
+        replies = [
+            ev["text"] for ev in events if ev.get("event_type") == "AssistantReply"
+        ]
+        assert replies == ["Reply:First", "Reply:Arrived during wrap-up"]
     finally:
         app.state.session_store.close()

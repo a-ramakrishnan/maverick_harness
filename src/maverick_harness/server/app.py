@@ -3287,11 +3287,22 @@ def create_app(
             )
         item = sess.runner.steer(prompt)
         if item is None:
+            # Session is still busy wrapping up the turn (final reply, checkpoint,
+            # or trace indexing), so the runner is no longer accepting steers.
+            # Queue the message for the next turn instead of returning "idle".
+            if len(sess.queued_prompts) >= MAX_QUEUED_PROMPTS:
+                raise HTTPException(
+                    status_code=429, detail="Queue is full (max 20 messages)."
+                )
+            q_item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
+            sess.queued_prompts.append(q_item)
+            await _emit_queue_updated(sess)
             return {
-                "status": "idle",
+                "status": "queued",
+                "queue_id": q_item.queue_id,
                 "killed_command": False,
                 "queued": sess.queued_list(),
-                "pending_steers": [],
+                "pending_steers": sess.pending_steers_list(),
             }
         return {
             "status": "steering",
@@ -3735,6 +3746,10 @@ def create_app(
                         record["context_tokens"] = sess.current_context_tokens()
                         record["context_window"] = sess.current_context_window()
                         record["budget"] = sess.runner.budget_tracker.snapshot()
+                    if isinstance(event, RunError):
+                        returned_steers = sess.runner.drain_undelivered_steers()
+                        if returned_steers:
+                            record["returned_messages"] = returned_steers
                     redacted_record = _record_and_persist_event(sess, record)
                     if isinstance(event, ToolCallFinished):
                         snapshot = list(

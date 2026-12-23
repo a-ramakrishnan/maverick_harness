@@ -12,6 +12,7 @@ from typing import Any
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.formatted_text import ANSI
+from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.output.defaults import create_output
 from prompt_toolkit.patch_stdout import StdoutProxy, patch_stdout
 from rich.console import Console
@@ -220,10 +221,25 @@ class _LiveTerminalController:
         self._waiting_counts_fn = waiting_counts_fn
         self._on_line = on_line
         self._on_ctrl_c = on_ctrl_c
+        kb = KeyBindings()
+
+        @kb.add("c-d")
+        def _handle_busy_ctrl_d(event: Any) -> None:
+            # F95: Ctrl-D while Mel is working must not remove the live input line.
+            buf = event.current_buffer
+            if buf.text:
+                buf.delete(count=1)
+            else:
+                self._console.print(
+                    "  [yellow]Mel is still working. Press Ctrl-C to stop, "
+                    "or wait for the turn to finish.[/yellow]"
+                )
+
         self._live_session: PromptSession[Any] = PromptSession(
+            key_bindings=kb,
             output=create_output(
                 stdout=getattr(sys.stdout, "original_stdout", sys.stdout)
-            )
+            ),
         )
         self._draft: str = initial_draft
         self._prompt_running: bool = False
@@ -964,7 +980,11 @@ async def _execute_tui_turn(
             status_active[0] = False
             status.stop()
 
+    turn_task: asyncio.Task[None] | None = None
+    turn_had_error = False
+
     async def _consume_turn_events() -> None:
+        nonlocal turn_had_error
         async for event in runner.run_turn(user_input):
             if tracer:
                 tracer.log_event(event)
@@ -1239,6 +1259,7 @@ async def _execute_tui_turn(
                     f"{rich_escape(event.to_model)}: {rich_escape(reason_txt)}[/yellow]"
                 )
             elif isinstance(event, RunError):
+                turn_had_error = True
                 elapsed_ms = (
                     event.duration_ms
                     if event.duration_ms > 0
@@ -1270,7 +1291,6 @@ async def _execute_tui_turn(
                 else:
                     console.print(f"[bold red]Error:[/bold red] {event.message}")
 
-    turn_task: asyncio.Task[None] | None = None
     try:
         if live_input_enabled:
 
@@ -1356,6 +1376,17 @@ async def _execute_tui_turn(
                 next_draft = await live_ctrl.stop_turn()
         else:
             await _consume_turn_events()
+        if turn_had_error:
+            leftover_steers = runner.drain_undelivered_steers()
+            if leftover_steers:
+                waiting_all = [*leftover_steers, *queued_prompts]
+                queued_prompts.clear()
+                if next_draft.strip():
+                    waiting_all.append(next_draft)
+                next_draft = "\n".join(waiting_all)
+                console.print(
+                    f"[dim]Returned {len(waiting_all)} waiting message(s) to the input box.[/dim]"
+                )
     except (KeyboardInterrupt, asyncio.CancelledError):
         _clear_task_cancellation()
         prompt_state.cancelled = True

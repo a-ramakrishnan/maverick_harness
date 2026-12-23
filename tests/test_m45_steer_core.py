@@ -600,3 +600,96 @@ def test_drain_undelivered_steers_on_cancel_returns_order_and_runs_nothing(
 
     returned = asyncio.run(_run())
     assert returned == ["first steer", "second steer"]
+
+
+def test_steer_remains_recoverable_after_model_error(tmp_path: Path) -> None:
+    """If the model request containing a drained steer errors, drain_undelivered_steers still recovers it."""
+    calls = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={"command": "sleep 0.25 && echo ok"},
+                        tool_call_id="b1",
+                    )
+                ]
+            )
+        # Step 2 receives the steer in messages and fails before responding.
+        raise RuntimeError("upstream model failure")
+
+    async def _run() -> tuple[list[Any], list[str], bool]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+        events: list[Any] = []
+        active_at_error = True
+        async for ev in runner.run_turn("Start work"):
+            events.append(ev)
+            if type(ev).__name__ == "ToolCallStarted":
+                assert runner.steer("recover me after error") is not None
+            if type(ev).__name__ == "RunError":
+                active_at_error = runner.turn_active
+        return events, runner.drain_undelivered_steers(), active_at_error
+
+    events, recovered, active_at_error = asyncio.run(_run())
+    assert any(type(e).__name__ == "RunError" for e in events)
+    assert active_at_error is False
+    assert recovered == ["recover me after error"]
+
+
+def test_steer_remains_recoverable_after_max_steps_error(tmp_path: Path) -> None:
+    """When a turn hits max_steps while a steer is waiting, the steer is recoverable."""
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="run_bash",
+                    args={"command": "sleep 0.2 && echo step1"},
+                    tool_call_id="s1",
+                )
+            ]
+        )
+
+    async def _run() -> tuple[list[Any], list[str]]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        agent.max_steps = 1
+        runner = HarnessRunner(agent, verify_enabled=False)
+        events: list[Any] = []
+        async for ev in runner.run_turn("Only one step"):
+            events.append(ev)
+            if type(ev).__name__ == "ToolCallStarted":
+                assert runner.steer("recover on step limit") is not None
+        return events, runner.drain_undelivered_steers()
+
+    events, recovered = asyncio.run(_run())
+    errs = [e for e in events if type(e).__name__ == "RunError"]
+    assert errs and errs[0].kind == "max_steps"
+    assert recovered == ["recover on step limit"]
+
+
+def test_runner_stops_accepting_steers_before_final_reply(tmp_path: Path) -> None:
+    """Once the final AssistantReply is yielded, runner.steer() must return None instead of accepting and losing it."""
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="All done.")])
+
+    async def _run() -> tuple[bool, Any, list[str]]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+        active_on_reply = True
+        late_result: Any = "unset"
+        async for ev in runner.run_turn("Quick turn"):
+            if isinstance(ev, AssistantReply):
+                active_on_reply = runner.turn_active
+                late_result = runner.steer("arrived with final reply")
+        return active_on_reply, late_result, runner.drain_undelivered_steers()
+
+    active_on_reply, late_result, leftover = asyncio.run(_run())
+    assert active_on_reply is False
+    assert late_result is None
+    assert leftover == []

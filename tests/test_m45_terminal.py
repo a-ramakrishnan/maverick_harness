@@ -546,3 +546,69 @@ def test_tui_idle_queue_command_shows_helpful_message(tmp_path: Path) -> None:
     out = buf.getvalue()
     assert "No queued messages." in out
     assert "Mel is idle" in out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="PTY test requires POSIX")
+def test_real_pty_model_error_returns_steer_to_input_box_and_ctrl_d_keeps_prompt(
+    tmp_path: Path,
+) -> None:
+    """Model error returns waiting steer to the input box (like Stop); Ctrl-D while busy keeps live prompt (F95)."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    driver = _write_pty_driver(
+        tmp_path,
+        mode="full_access",
+        model_code="""
+state = {"err_step": 0}
+
+def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    prompts = _user_prompts(messages)
+    last = prompts[-1] if prompts else ""
+    if last == "fail-after-tool" and state["err_step"] == 0:
+        state["err_step"] = 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="sleep",
+                    args={"seconds": 0.45, "reason": "pre-err"},
+                    tool_call_id="s-err",
+                )
+            ]
+        )
+    if state["err_step"] == 1:
+        state["err_step"] = 2
+        raise RuntimeError("simulated model crash")
+    return ModelResponse(parts=[TextPart(content=f"RECOVERED_ERR:{last}")])
+""",
+    )
+    pty_drv = _PtyDriver(driver, ws)
+    try:
+        pos = pty_drv.read_until("you >")
+        pty_drv.send(b"fail-after-tool\r")
+        pos = pty_drv.read_until("steer >", start_pos=pos)
+        pty_drv.drain_for(0.08)
+
+        # F95: Ctrl-D while busy prints a hint and keeps the live steer prompt alive
+        pty_drv.send(b"\x04")
+        pos = pty_drv.read_until("Mel is still working.", start_pos=pos)
+
+        # Still able to type a steer on the same live input line before the error hits
+        err_start = pos
+        pty_drv.send(b"save-this-steer\r")
+        pos = pty_drv.read_until("you >", start_pos=err_start)
+        err_seg = pty_drv.clean_slice(err_start)
+        assert "simulated model crash" in err_seg
+        assert "Returned 1 waiting message(s) to the input box." in err_seg
+
+        # Pressing Enter at the pre-filled idle prompt sends the recovered steer
+        pty_drv.drain_for(0.15)
+        submit_start = len(pty_drv.captured)
+        pty_drv.send(b"\r")
+        pty_drv.read_until("RECOVERED_ERR:save-this-steer", start_pos=submit_start)
+        pos = pty_drv.read_until("you >", start_pos=submit_start)
+
+        pty_drv.send(b"/exit\r")
+        pty_drv.proc.wait(timeout=10)
+        assert pty_drv.proc.returncode == 0
+    finally:
+        pty_drv.close()
