@@ -312,3 +312,217 @@ def test_zed_slash_plan_and_session_config_option(tmp_path: Path) -> None:
         assert agent._sessions[sid].runner.agent.policy.plan_mode is False
 
     asyncio.run(_run())
+
+
+def test_zed_plan_form_empty_or_unknown_decision_stays_in_plan_mode(
+    tmp_path: Path,
+) -> None:
+    """An accepted elicitation plan form with missing/empty/unknown decision must NOT approve."""
+    step = 0
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="enter_plan_mode",
+                        args={"reason": "Plan first"},
+                        tool_call_id="p-en",
+                    )
+                ]
+            )
+        if step == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="exit_plan_mode",
+                        args={"plan": "1. Edit file"},
+                        tool_call_id="p-ex1",
+                    )
+                ]
+            )
+        if step == 3:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="exit_plan_mode",
+                        args={"plan": "1. Edit file (retry)"},
+                        tool_call_id="p-ex2",
+                    )
+                ]
+            )
+        if step == 4:
+            # Should still be blocked because plan mode was NEVER unlocked
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "blocked.txt", "content": "nope"},
+                        tool_call_id="p-wr",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Still in plan mode.")])
+
+    form_replies = iter(
+        [
+            s.AcceptElicitationResponse(action="accept", content={}),
+            s.AcceptElicitationResponse(action="accept", content={"decision": "maybe"}),
+        ]
+    )
+
+    class _EmptyDecisionClient:
+        async def session_update(self, session_id: str, update: Any) -> None:
+            return None
+
+        async def create_elicitation(self, **kwargs: Any) -> Any:
+            return next(form_replies)
+
+    async def _run() -> None:
+        agent = MelAcpAgent(
+            default_model="anthropic:claude-sonnet-5-5",
+            agent_builder=_make_acp_builder(fn),
+            acp_db_path=tmp_path / "acp.db",
+            mcp_enabled=False,
+            trace_sessions=False,
+        )
+        agent.on_connect(_EmptyDecisionClient())  # type: ignore[arg-type]
+        await agent.initialize(
+            protocol_version=1,
+            client_capabilities=s.ClientCapabilities(
+                elicitation=s.ElicitationCapabilities(
+                    form=s.ElicitationFormCapabilities()
+                )
+            ),
+        )
+        resp = await agent.new_session(cwd=str(tmp_path))
+        sid = resp.session_id
+        res = await agent.prompt(
+            session_id=sid,
+            prompt=[s.TextContentBlock(type="text", text="Propose a plan")],
+        )
+        assert res.stop_reason == "end_turn"
+        assert agent._sessions[sid].runner.agent.policy.plan_mode is True
+        assert not (tmp_path / "blocked.txt").exists()
+
+    asyncio.run(_run())
+
+
+def test_f91_zed_clear_and_plan_off_discard_pending_freeform_input(
+    tmp_path: Path,
+) -> None:
+    """F91: /clear clears pending question; /plan off clears pending plan-rejection feedback."""
+    seen_prompts: list[str] = []
+    step = 0
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        for msg in messages:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if (
+                        isinstance(part, UserPromptPart)
+                        and isinstance(part.content, str)
+                        and part.content not in seen_prompts
+                    ):
+                        seen_prompts.append(part.content)
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="ask_user",
+                        args={"question": "Which port?", "options": ["8000", "9000"]},
+                        tool_call_id="q-f91",
+                    )
+                ]
+            )
+        if step == 2:
+            return ModelResponse(parts=[TextPart(content="Fresh turn after clear.")])
+        if step == 3:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="enter_plan_mode",
+                        args={"reason": "Plan"},
+                        tool_call_id="pe-f91",
+                    )
+                ]
+            )
+        if step == 4:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="exit_plan_mode",
+                        args={"plan": "1. Do X"},
+                        tool_call_id="px-f91",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Fresh turn after plan off.")])
+
+    perm_choices = iter(["type_answer", "reject_feedback"])
+
+    class _FallbackClient:
+        async def session_update(self, session_id: str, update: Any) -> None:
+            return None
+
+        async def request_permission(self, **kwargs: Any) -> Any:
+            choice = next(perm_choices)
+            return s.RequestPermissionResponse(
+                outcome=s.AllowedOutcome(outcome="selected", option_id=choice)
+            )
+
+    async def _run() -> None:
+        agent = MelAcpAgent(
+            default_model="anthropic:claude-sonnet-5-5",
+            agent_builder=_make_acp_builder(fn),
+            acp_db_path=tmp_path / "acp.db",
+            mcp_enabled=False,
+            trace_sessions=False,
+        )
+        agent.on_connect(_FallbackClient())  # type: ignore[arg-type]
+        await agent.initialize(protocol_version=1)
+        resp = await agent.new_session(cwd=str(tmp_path))
+        sid = resp.session_id
+
+        # 1. Question ends turn awaiting freeform answer; /clear must discard it
+        await agent.prompt(
+            session_id=sid,
+            prompt=[s.TextContentBlock(type="text", text="Ask me")],
+        )
+        assert agent._sessions[sid].awaiting_freeform_input is not None
+        await agent.prompt(
+            session_id=sid,
+            prompt=[s.TextContentBlock(type="text", text="/clear")],
+        )
+        assert agent._sessions[sid].awaiting_freeform_input is None
+        await agent.prompt(
+            session_id=sid,
+            prompt=[s.TextContentBlock(type="text", text="Unrelated new message")],
+        )
+        assert "Unrelated new message" in seen_prompts
+        assert not any("Answer to your question" in p for p in seen_prompts)
+
+        # 2. Rejected plan ends turn awaiting feedback; /plan off must discard it
+        await agent.prompt(
+            session_id=sid,
+            prompt=[s.TextContentBlock(type="text", text="Plan something")],
+        )
+        assert agent._sessions[sid].awaiting_freeform_input is not None
+        assert agent._sessions[sid].awaiting_freeform_input.kind == "plan_approval"
+        await agent.prompt(
+            session_id=sid,
+            prompt=[s.TextContentBlock(type="text", text="/plan off")],
+        )
+        assert agent._sessions[sid].awaiting_freeform_input is None
+        await agent.prompt(
+            session_id=sid,
+            prompt=[s.TextContentBlock(type="text", text="Back to normal work")],
+        )
+        assert "Back to normal work" in seen_prompts
+        assert not any("Feedback on your rejected plan" in p for p in seen_prompts)
+
+    asyncio.run(_run())

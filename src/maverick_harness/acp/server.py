@@ -85,7 +85,6 @@ from maverick_harness.harness.interaction import (
     HumanInputHandler,
     HumanInputRequest,
     HumanInputResponse,
-    PlanApprovalDecision,
 )
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger, resolve_session_tracer
@@ -764,17 +763,27 @@ class MelAcpAgent:
             )
             action = getattr(resp, "action", None)
             if action == "accept":
-                content = getattr(resp, "content", None) or {}
-                raw_dec = str(content.get("decision", "approve")).strip().lower()
-                dec: PlanApprovalDecision = (
-                    "approve_auto_edits"
-                    if raw_dec == "approve_auto_edits"
-                    else ("reject" if raw_dec == "reject" else "approve")
-                )
+                raw_content = getattr(resp, "content", None)
+                content = raw_content if isinstance(raw_content, dict) else {}
+                raw_dec = str(content.get("decision") or "").strip().lower()
                 fb = str(content.get("feedback", "") or "").strip()
+                if raw_dec == "approve":
+                    return HumanInputResponse(
+                        plan_decision="approve",
+                        answer=fb,
+                        answered_by="user_zed",
+                    )
+                if raw_dec == "approve_auto_edits":
+                    return HumanInputResponse(
+                        plan_decision="approve_auto_edits",
+                        answer=fb,
+                        answered_by="user_zed",
+                    )
                 return HumanInputResponse(
-                    plan_decision=dec,
-                    answer=fb,
+                    plan_decision="reject",
+                    answer=fb
+                    or "No approval decision provided; remaining in plan mode.",
+                    cancelled=raw_dec != "reject",
                     answered_by="user_zed",
                 )
             return HumanInputResponse(
@@ -1776,6 +1785,12 @@ class MelAcpAgent:
                     {"value": "plan_mode must be 'on' or 'off'."}
                 )
             pm_ev = sess.runner.set_plan_mode(target_plan, source="user")
+            if (
+                not target_plan
+                and sess.awaiting_freeform_input is not None
+                and sess.awaiting_freeform_input.kind == "plan_approval"
+            ):
+                sess.awaiting_freeform_input = None
             if pm_ev is not None and sess.tracer is not None:
                 sess.tracer.log_event(pm_ev)
         else:
@@ -2201,6 +2216,7 @@ class MelAcpAgent:
             reply = f"Compacted context: ~{before:,} -> ~{after:,} tokens."
         elif cmd == "/clear":
             sess.runner.reset()
+            sess.awaiting_freeform_input = None
             sess.title = ""
             sess.turns = 0
             await self._send_plan_update(sess)
@@ -2292,6 +2308,12 @@ class MelAcpAgent:
                     else sub in {"on", "enter"}
                 )
                 pm_ev = sess.runner.set_plan_mode(target_plan, source="user")
+                if (
+                    not target_plan
+                    and sess.awaiting_freeform_input is not None
+                    and sess.awaiting_freeform_input.kind == "plan_approval"
+                ):
+                    sess.awaiting_freeform_input = None
                 if pm_ev is not None:
                     if sess.tracer is not None:
                         sess.tracer.log_event(pm_ev)

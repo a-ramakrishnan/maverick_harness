@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import tomllib
 from collections.abc import Awaitable, Callable
@@ -125,8 +126,8 @@ def make_sleep_tool(
         if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
             return "Error: sleep requires a numeric seconds value."
         requested = float(seconds)
-        if requested <= 0:
-            return "Error: sleep requires seconds > 0."
+        if not math.isfinite(requested) or requested <= 0:
+            return "Error: sleep requires a finite seconds value > 0."
 
         clean_reason = (reason or "").strip()[:200]
         call_id = ACTIVE_TOOL_CALL_ID.get()

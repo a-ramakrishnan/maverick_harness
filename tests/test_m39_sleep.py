@@ -292,3 +292,24 @@ def test_polling_six_times_in_runner_not_stopped_and_consecutive_sleeps_stopped(
 
     stuck_events = asyncio.run(_run_stuck())
     assert any(isinstance(e, RunError) and e.kind == "doom_loop" for e in stuck_events)
+
+
+def test_f92_sleep_rejects_nan_and_inf(tmp_path: Path) -> None:
+    """F92: sleep must reject NaN and +/-Infinity with a clear validation error."""
+    from maverick_harness.tools.sleep import make_sleep_tool
+
+    sleep_fn = make_sleep_tool(tmp_path)
+
+    async def _run() -> list[str]:
+        return [
+            await sleep_fn(float("nan")),
+            await sleep_fn(float("inf")),
+            await sleep_fn(float("-inf")),
+            await sleep_fn(0.0),
+            await sleep_fn(-5.0),
+        ]
+
+    results = asyncio.run(_run())
+    for res in results:
+        assert res.startswith("Error:")
+        assert "finite" in res.lower()

@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sys
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -7,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.formatted_text import ANSI
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape as rich_escape
@@ -144,60 +147,212 @@ async def _tick_thinking_status(
             )
 
 
+def _clear_task_cancellation() -> None:
+    """Clear pending cancellation counts on the current asyncio task so later turns run cleanly."""
+    task = asyncio.current_task()
+    while task is not None and task.cancelling() > 0:
+        task.uncancel()
+
+
+def _render_rich_prompt_ansi(console: Console, prompt_text: str) -> str:
+    """Render Rich markup prompt text to ANSI for prompt_toolkit."""
+    with console.capture() as capture:
+        console.print(prompt_text, end="")
+    return capture.get()
+
+
+async def _async_read_line(
+    console: Console,
+    prompt_text: str,
+    *,
+    prompt_session: PromptSession[str] | None = None,
+) -> str:
+    """Read one line asynchronously, cancelling immediately on a single Ctrl-C.
+
+    Uses ``prompt_toolkit``'s ``PromptSession.prompt_async`` when stdin is a TTY
+    (handling Ctrl-C on the first press, restoring termios, and never leaving a
+    background stdin thread running), and falls back to an event-loop fd reader
+    for non-TTY pipes.
+    """
+    stdin = sys.stdin
+    if stdin is None:
+        raise asyncio.CancelledError("Cancelled by user")
+    is_tty = False
+    with suppress(Exception):
+        is_tty = bool(stdin.isatty())
+
+    if is_tty:
+        inline_session = prompt_session or PromptSession()
+        rendered = _render_rich_prompt_ansi(console, prompt_text)
+        try:
+            return await inline_session.prompt_async(ANSI(rendered))
+        except (KeyboardInterrupt, EOFError) as exc:
+            raise asyncio.CancelledError("Cancelled by user") from exc
+
+    console.print(prompt_text, end="")
+    with suppress(Exception):
+        console.file.flush()
+    loop = asyncio.get_running_loop()
+    try:
+        fd = stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        line = stdin.readline()
+        if not line:
+            raise asyncio.CancelledError("Cancelled by user")
+        return line.rstrip("\r\n")
+
+    buf = bytearray()
+    done: asyncio.Future[str] = loop.create_future()
+
+    def _on_readable() -> None:
+        if done.done():
+            return
+        try:
+            chunk = os.read(fd, 1)
+        except OSError as exc:
+            done.set_exception(exc)
+            return
+        if not chunk:
+            if buf:
+                done.set_result(buf.decode("utf-8", errors="replace").rstrip("\r\n"))
+            else:
+                done.set_exception(EOFError())
+            return
+        if chunk == b"\x03":
+            done.set_exception(KeyboardInterrupt())
+            return
+        if chunk == b"\n":
+            done.set_result(buf.decode("utf-8", errors="replace").rstrip("\r"))
+            return
+        buf.extend(chunk)
+
+    try:
+        loop.add_reader(fd, _on_readable)
+    except (OSError, NotImplementedError, PermissionError):
+        line = stdin.readline()
+        if not line:
+            raise asyncio.CancelledError("Cancelled by user")
+        return line.rstrip("\r\n")
+
+    try:
+        return await done
+    except (KeyboardInterrupt, EOFError) as exc:
+        raise asyncio.CancelledError("Cancelled by user") from exc
+    finally:
+        with suppress(Exception):
+            loop.remove_reader(fd)
+
+
+def _render_question_or_plan_prompt(console: Console, req: HumanInputRequest) -> str:
+    """Render the Rich panel for a question or plan approval and return the input prompt."""
+    if req.kind == "plan_approval":
+        title = rich_escape(req.question or "Review and approve this plan")
+        console.print(
+            Panel(
+                Markdown(req.plan or "(empty plan)"),
+                title=f"[bold magenta]Plan Approval — {title}[/bold magenta]",
+                border_style="magenta",
+            )
+        )
+        console.print(
+            "  [bold cyan]1.[/bold cyan] Approve (start work now)\n"
+            "  [bold cyan]2.[/bold cyan] Approve & auto-accept edits\n"
+            "  [bold cyan]3.[/bold cyan] Reject with feedback (stay in plan mode)"
+        )
+        return "[bold magenta]Decision [1/2/3 or a/e/r] (Ctrl-C to cancel): [/bold magenta]"
+
+    body_lines = [f"[bold]{rich_escape(req.question)}[/bold]"]
+    if req.options:
+        body_lines.append("")
+        for idx, opt in enumerate(req.options, start=1):
+            body_lines.append(f"  [bold cyan]{idx}.[/bold cyan] {rich_escape(opt)}")
+        body_lines.append(
+            "\n[dim]Enter a number (1-"
+            f"{len(req.options)}) or type your own answer (Ctrl-C to cancel).[/dim]"
+        )
+    else:
+        body_lines.append("\n[dim]Type your answer (Ctrl-C to cancel).[/dim]")
+    console.print(
+        Panel(
+            "\n".join(body_lines),
+            title="[bold cyan]Mel Question[/bold cyan]",
+            border_style="cyan",
+        )
+    )
+    return "[bold cyan]Your answer > [/bold cyan]"
+
+
+def _parse_question_answer(req: HumanInputRequest, raw: str) -> HumanInputResponse:
+    if raw.isdigit() and req.options:
+        choice_idx = int(raw)
+        if 1 <= choice_idx <= len(req.options):
+            chosen = req.options[choice_idx - 1]
+            return HumanInputResponse(
+                answer=chosen,
+                selected_option=chosen,
+                answered_by="user_terminal",
+            )
+    return HumanInputResponse(
+        answer=raw,
+        selected_option=None,
+        answered_by="user_terminal",
+    )
+
+
+def _parse_plan_decision_initial(raw: str) -> HumanInputResponse | None:
+    """Parse initial plan decision input; returns None if feedback prompt is needed."""
+    low = raw.lower()
+    if low in {"1", "a", "approve", "y", "yes"}:
+        return HumanInputResponse(
+            plan_decision="approve",
+            selected_option="Approve",
+            answered_by="user_terminal",
+        )
+    if low in {"2", "e", "auto", "auto_edits", "approve_auto_edits"}:
+        return HumanInputResponse(
+            plan_decision="approve_auto_edits",
+            selected_option="Approve & auto-accept edits",
+            answered_by="user_terminal",
+        )
+    if low in {"3", "r", "reject", "n", "no", ""}:
+        return None
+    return HumanInputResponse(
+        plan_decision="reject",
+        answer=raw,
+        selected_option="Reject with feedback",
+        answered_by="user_terminal",
+    )
+
+
 def make_terminal_input_handler(
     console: Console,
     *,
     before_prompt: Callable[[], None] | None = None,
     input_fn: Callable[[str], str] | None = None,
+    prompt_session: PromptSession[str] | None = None,
 ) -> HumanInputHandler:
-    """Create a Rich terminal HumanInputHandler for ``ask_user`` and ``exit_plan_mode``."""
+    """Create a Rich terminal HumanInputHandler for ``ask_user`` and ``exit_plan_mode``.
 
-    def _read(prompt_text: str) -> str:
-        if input_fn is not None:
-            return input_fn(prompt_text)
-        return console.input(prompt_text)
+    When ``input_fn`` is omitted, returns a cancellable async handler powered by
+    :func:`_async_read_line` so a single Ctrl-C cancels cleanly without leaving
+    a background reader on stdin.
+    """
+    if input_fn is not None:
 
-    def handle(req: HumanInputRequest) -> HumanInputResponse:
-        if before_prompt is not None:
-            before_prompt()
-
-        if req.kind == "plan_approval":
-            title = rich_escape(req.question or "Review and approve this plan")
-            console.print(
-                Panel(
-                    Markdown(req.plan or "(empty plan)"),
-                    title=f"[bold magenta]Plan Approval — {title}[/bold magenta]",
-                    border_style="magenta",
-                )
-            )
-            console.print(
-                "  [bold cyan]1.[/bold cyan] Approve (start work now)\n"
-                "  [bold cyan]2.[/bold cyan] Approve & auto-accept edits\n"
-                "  [bold cyan]3.[/bold cyan] Reject with feedback (stay in plan mode)"
-            )
+        def handle_sync(req: HumanInputRequest) -> HumanInputResponse:
+            if before_prompt is not None:
+                before_prompt()
+            prompt_text = _render_question_or_plan_prompt(console, req)
             try:
-                raw = _read(
-                    "[bold magenta]Decision [1/2/3 or a/e/r] (Ctrl-C to cancel): [/bold magenta]"
-                ).strip()
+                raw = input_fn(prompt_text).strip()
             except (KeyboardInterrupt, EOFError) as exc:
                 raise asyncio.CancelledError("Cancelled by user") from exc
-
-            low = raw.lower()
-            if low in {"1", "a", "approve", "y", "yes"}:
-                return HumanInputResponse(
-                    plan_decision="approve",
-                    selected_option="Approve",
-                    answered_by="user_terminal",
-                )
-            if low in {"2", "e", "auto", "auto_edits", "approve_auto_edits"}:
-                return HumanInputResponse(
-                    plan_decision="approve_auto_edits",
-                    selected_option="Approve & auto-accept edits",
-                    answered_by="user_terminal",
-                )
-            if low in {"3", "r", "reject", "n", "no", ""}:
+            if req.kind == "plan_approval":
+                parsed = _parse_plan_decision_initial(raw)
+                if parsed is not None:
+                    return parsed
                 try:
-                    feedback = _read(
+                    feedback = input_fn(
                         "[bold magenta]Feedback for Mel (optional): [/bold magenta]"
                     ).strip()
                 except (KeyboardInterrupt, EOFError) as exc:
@@ -208,199 +363,142 @@ def make_terminal_input_handler(
                     selected_option="Reject with feedback",
                     answered_by="user_terminal",
                 )
-            # Free-text typed directly at the decision prompt is treated as reject feedback.
+            return _parse_question_answer(req, raw)
+
+        return handle_sync
+
+    async def handle_async(req: HumanInputRequest) -> HumanInputResponse:
+        if before_prompt is not None:
+            before_prompt()
+        prompt_text = _render_question_or_plan_prompt(console, req)
+        raw = (
+            await _async_read_line(console, prompt_text, prompt_session=prompt_session)
+        ).strip()
+        if req.kind == "plan_approval":
+            parsed = _parse_plan_decision_initial(raw)
+            if parsed is not None:
+                return parsed
+            feedback = (
+                await _async_read_line(
+                    console,
+                    "[bold magenta]Feedback for Mel (optional): [/bold magenta]",
+                    prompt_session=prompt_session,
+                )
+            ).strip()
             return HumanInputResponse(
                 plan_decision="reject",
-                answer=raw,
+                answer=feedback,
                 selected_option="Reject with feedback",
                 answered_by="user_terminal",
             )
+        return _parse_question_answer(req, raw)
 
-        # Standard question prompt (ask_user)
-        body_lines = [f"[bold]{rich_escape(req.question)}[/bold]"]
-        if req.options:
-            body_lines.append("")
-            for idx, opt in enumerate(req.options, start=1):
-                body_lines.append(f"  [bold cyan]{idx}.[/bold cyan] {rich_escape(opt)}")
-            body_lines.append(
-                "\n[dim]Enter a number (1-"
-                f"{len(req.options)}) or type your own answer (Ctrl-C to cancel).[/dim]"
-            )
-        else:
-            body_lines.append("\n[dim]Type your answer (Ctrl-C to cancel).[/dim]")
-        console.print(
-            Panel(
-                "\n".join(body_lines),
-                title="[bold cyan]Mel Question[/bold cyan]",
-                border_style="cyan",
-            )
-        )
-        try:
-            raw = _read("[bold cyan]Your answer > [/bold cyan]").strip()
-        except (KeyboardInterrupt, EOFError) as exc:
-            raise asyncio.CancelledError("Cancelled by user") from exc
-
-        if raw.isdigit() and req.options:
-            choice_idx = int(raw)
-            if 1 <= choice_idx <= len(req.options):
-                chosen = req.options[choice_idx - 1]
-                return HumanInputResponse(
-                    answer=chosen,
-                    selected_option=chosen,
-                    answered_by="user_terminal",
-                )
-        return HumanInputResponse(
-            answer=raw,
-            selected_option=None,
-            answered_by="user_terminal",
-        )
-
-    return handle
+    return handle_async
 
 
-def make_terminal_approver(
+def _render_approval_panel(
     console: Console,
     policy: PermissionPolicy,
-    *,
-    before_prompt: Callable[[], None] | None = None,
-) -> Approver:
-    """Create a synchronous [y/N/a] Rich approval callback for the TUI."""
-
-    def approve(
-        tool_name: str,
-        args: dict[str, Any],
-        *,
-        policy_result: PolicyResult | None = None,
-        return_decision: bool = False,
-    ) -> bool | ApprovalReply:
-        if before_prompt is not None:
-            before_prompt()
-        eval_res = (
-            policy_result
-            if policy_result is not None
-            else policy.evaluate_detailed(tool_name, args)
-        )
-        is_once_only = eval_res.once_only
-        is_provenance = eval_res.source == "provenance" and bool(
-            eval_res.provenance_matches
-        )
-        why_label = format_policy_why(eval_res.source, policy.mode)
-        risk_line = (
-            f"[dim]Risk:[/dim] {rich_escape(eval_res.risk_class.value)} · "
-            f"[dim]why:[/dim] {rich_escape(why_label)}\n"
-        )
-        details = "\n".join(
-            f"  {k}: {str(v)[:300] if k in {'url', 'query'} else str(v)[:160]}"
-            for k, v in args.items()
-        )
-        if is_provenance:
-            prov_blocks: list[str] = []
-            for m in eval_res.provenance_matches:
-                size_str = format_file_size(m.size_bytes)
-                header = f"[bold red]{rich_escape(m.reason_note)}[/bold red]\n[dim]File:[/dim] {rich_escape(m.record.display_path)} ({size_str}"
-                if m.is_binary:
-                    prov_blocks.append(f"{header}, binary — no preview)")
-                else:
-                    body_lines = [
-                        f"  {idx:>2} | {rich_escape(ln)}"
-                        for idx, ln in enumerate(m.preview_lines, start=1)
-                    ]
-                    if m.truncated:
-                        rem = max(0, m.total_lines - len(m.preview_lines))
-                        more_txt = (
-                            f"  ... ({rem} more line(s))"
-                            if rem > 0
-                            else "  ... (truncated)"
-                        )
-                        body_lines.append(f"[dim]{more_txt}[/dim]")
-                    preview_block = (
-                        "\n".join(body_lines)
-                        if body_lines
-                        else "  [dim](empty file)[/dim]"
+    tool_name: str,
+    args: dict[str, Any],
+    eval_res: PolicyResult,
+) -> tuple[bool, bool, str]:
+    """Render the Rich approval panel and return ``(is_once_only, is_provenance, prompt_text)``."""
+    is_once_only = eval_res.once_only
+    is_provenance = eval_res.source == "provenance" and bool(
+        eval_res.provenance_matches
+    )
+    why_label = format_policy_why(eval_res.source, policy.mode)
+    risk_line = (
+        f"[dim]Risk:[/dim] {rich_escape(eval_res.risk_class.value)} · "
+        f"[dim]why:[/dim] {rich_escape(why_label)}\n"
+    )
+    details = "\n".join(
+        f"  {k}: {str(v)[:300] if k in {'url', 'query'} else str(v)[:160]}"
+        for k, v in args.items()
+    )
+    if is_provenance:
+        prov_blocks: list[str] = []
+        for m in eval_res.provenance_matches:
+            size_str = format_file_size(m.size_bytes)
+            header = f"[bold red]{rich_escape(m.reason_note)}[/bold red]\n[dim]File:[/dim] {rich_escape(m.record.display_path)} ({size_str}"
+            if m.is_binary:
+                prov_blocks.append(f"{header}, binary — no preview)")
+            else:
+                body_lines = [
+                    f"  {idx:>2} | {rich_escape(ln)}"
+                    for idx, ln in enumerate(m.preview_lines, start=1)
+                ]
+                if m.truncated:
+                    rem = max(0, m.total_lines - len(m.preview_lines))
+                    more_txt = (
+                        f"  ... ({rem} more line(s))"
+                        if rem > 0
+                        else "  ... (truncated)"
                     )
-                    prov_blocks.append(f"{header})\n{preview_block}")
-            prov_section = "\n\n".join(prov_blocks) + "\n\n"
-            console.print(
-                Panel(
-                    f"{prov_section}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
-                    title="[bold red]Approval Required — Agent-Written File[/bold red]",
-                    border_style="red",
+                    body_lines.append(f"[dim]{more_txt}[/dim]")
+                preview_block = (
+                    "\n".join(body_lines) if body_lines else "  [dim](empty file)[/dim]"
                 )
-            )
-            until_label = (
-                "allow these files until they change"
-                if len(eval_res.provenance_matches) > 1
-                else "allow this file until it changes"
-            )
-            answer = (
-                console.input(
-                    f"[bold yellow]Allow? [y (once) / u ({until_label}) / N (deny)]: [/bold yellow]"
-                )
-                .strip()
-                .lower()
-            )
-            if answer in {"u", "until"}:
-                if policy.provenance_tracker is not None:
-                    policy.provenance_tracker.approve_matches(
-                        eval_res.provenance_matches
-                    )
-                names = ", ".join(
-                    m.record.display_path for m in eval_res.provenance_matches
-                )
-                console.print(
-                    f"[dim]Allowed {rich_escape(names)} until it changes.[/dim]"
-                )
-                reply = ApprovalReply(
-                    decision="allow_once",
-                    decided_by="user_terminal",
-                    reason_override=f"{eval_res.reason} [approved until changed]",
-                )
-                return reply if return_decision else True
-            if answer in {"y", "yes"}:
-                reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
-                return reply if return_decision else True
-            reply = ApprovalReply(decision="deny", decided_by="user_terminal")
-            return reply if return_decision else False
-
-        reason_line = (
-            f"[bold red]{rich_escape(eval_res.reason)}[/bold red]\n"
-            if is_once_only
-            else ""
-        )
+                prov_blocks.append(f"{header})\n{preview_block}")
+        prov_section = "\n\n".join(prov_blocks) + "\n\n"
         console.print(
             Panel(
-                f"{reason_line}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
-                title="[bold yellow]Approval Required[/bold yellow]",
-                border_style="red" if is_once_only else "yellow",
+                f"{prov_section}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
+                title="[bold red]Approval Required — Agent-Written File[/bold red]",
+                border_style="red",
             )
         )
-        prompt_text = (
-            "[bold yellow]Allow once? [y/N] (once-only policy prompt — cannot always allow): [/bold yellow]"
-            if is_once_only
-            else "[bold yellow]Allow? [y/N/a (always)]: [/bold yellow]"
+        until_label = (
+            "allow these files until they change"
+            if len(eval_res.provenance_matches) > 1
+            else "allow this file until it changes"
         )
-        answer = console.input(prompt_text).strip().lower()
-        if answer == "a":
-            if is_once_only:
-                console.print(
-                    "[dim]Once-only policy prompt: approved once only (session mode and always-allow list unchanged).[/dim]"
-                )
-                reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
-                return reply if return_decision else True
-            if (
-                tool_name in {"web_fetch", "web_search"}
-                or tool_name not in BUILTIN_TOOL_NAMES
-            ):
-                policy.allowed_tools.add(tool_name)
-                console.print(
-                    f"[dim]Always allowing '{tool_name}' for the rest of this session.[/dim]"
-                )
-            else:
-                policy.auto_approve = True
-                console.print(
-                    "[dim]Auto-approve enabled for the rest of this session.[/dim]"
-                )
-            reply = ApprovalReply(decision="allow_session", decided_by="user_terminal")
+        prompt_text = f"[bold yellow]Allow? \\[y (once) / u ({until_label}) / N (deny)]: [/bold yellow]"
+        return is_once_only, True, prompt_text
+
+    reason_line = (
+        f"[bold red]{rich_escape(eval_res.reason)}[/bold red]\n" if is_once_only else ""
+    )
+    console.print(
+        Panel(
+            f"{reason_line}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
+            title="[bold yellow]Approval Required[/bold yellow]",
+            border_style="red" if is_once_only else "yellow",
+        )
+    )
+    prompt_text = (
+        "[bold yellow]Allow once? \\[y/N] (once-only policy prompt — cannot always allow): [/bold yellow]"
+        if is_once_only
+        else "[bold yellow]Allow? \\[y/N/a (always)]: [/bold yellow]"
+    )
+    return is_once_only, False, prompt_text
+
+
+def _apply_approval_answer(
+    console: Console,
+    policy: PermissionPolicy,
+    tool_name: str,
+    eval_res: PolicyResult,
+    *,
+    is_once_only: bool,
+    is_provenance: bool,
+    answer: str,
+    return_decision: bool,
+) -> bool | ApprovalReply:
+    if is_provenance:
+        if answer in {"u", "until"}:
+            if policy.provenance_tracker is not None:
+                policy.provenance_tracker.approve_matches(eval_res.provenance_matches)
+            names = ", ".join(
+                m.record.display_path for m in eval_res.provenance_matches
+            )
+            console.print(f"[dim]Allowed {rich_escape(names)} until it changes.[/dim]")
+            reply = ApprovalReply(
+                decision="allow_once",
+                decided_by="user_terminal",
+                reason_override=f"{eval_res.reason} [approved until changed]",
+            )
             return reply if return_decision else True
         if answer in {"y", "yes"}:
             reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
@@ -408,7 +506,128 @@ def make_terminal_approver(
         reply = ApprovalReply(decision="deny", decided_by="user_terminal")
         return reply if return_decision else False
 
-    return approve
+    if answer == "a":
+        if is_once_only:
+            console.print(
+                "[dim]Once-only policy prompt: approved once only (session mode and always-allow list unchanged).[/dim]"
+            )
+            reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
+            return reply if return_decision else True
+        if (
+            tool_name in {"web_fetch", "web_search"}
+            or tool_name not in BUILTIN_TOOL_NAMES
+        ):
+            policy.allowed_tools.add(tool_name)
+            console.print(
+                f"[dim]Always allowing '{tool_name}' for the rest of this session.[/dim]"
+            )
+        else:
+            policy.auto_approve = True
+            console.print(
+                "[dim]Auto-approve enabled for the rest of this session.[/dim]"
+            )
+        reply = ApprovalReply(decision="allow_session", decided_by="user_terminal")
+        return reply if return_decision else True
+    if answer in {"y", "yes"}:
+        reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
+        return reply if return_decision else True
+    reply = ApprovalReply(decision="deny", decided_by="user_terminal")
+    return reply if return_decision else False
+
+
+def make_terminal_approver(
+    console: Console,
+    policy: PermissionPolicy,
+    *,
+    before_prompt: Callable[[], None] | None = None,
+    async_prompt: bool = False,
+    prompt_session: PromptSession[str] | None = None,
+) -> Approver:
+    """Create a Rich terminal approval callback for the TUI.
+
+    When ``async_prompt=True``, returns an ``async def`` approver using the
+    shared cancellable :func:`_async_read_line` helper so a single Ctrl-C
+    cancels cleanly with no leaked stdin reader thread.
+    """
+    before_prompt_ref: list[Callable[[], None] | None] = [before_prompt]
+
+    if async_prompt:
+
+        async def approve_async(
+            tool_name: str,
+            args: dict[str, Any],
+            *,
+            policy_result: PolicyResult | None = None,
+            return_decision: bool = False,
+        ) -> bool | ApprovalReply:
+            if before_prompt_ref[0] is not None:
+                before_prompt_ref[0]()
+            eval_res = (
+                policy_result
+                if policy_result is not None
+                else policy.evaluate_detailed(tool_name, args)
+            )
+            is_once_only, is_provenance, prompt_text = _render_approval_panel(
+                console, policy, tool_name, args, eval_res
+            )
+            answer = (
+                (
+                    await _async_read_line(
+                        console, prompt_text, prompt_session=prompt_session
+                    )
+                )
+                .strip()
+                .lower()
+            )
+            return _apply_approval_answer(
+                console,
+                policy,
+                tool_name,
+                eval_res,
+                is_once_only=is_once_only,
+                is_provenance=is_provenance,
+                answer=answer,
+                return_decision=return_decision,
+            )
+
+        approve_async._set_before_prompt = (  # type: ignore[attr-defined]
+            lambda cb: before_prompt_ref.__setitem__(0, cb)
+        )
+        return approve_async
+
+    def approve_sync(
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        policy_result: PolicyResult | None = None,
+        return_decision: bool = False,
+    ) -> bool | ApprovalReply:
+        if before_prompt_ref[0] is not None:
+            before_prompt_ref[0]()
+        eval_res = (
+            policy_result
+            if policy_result is not None
+            else policy.evaluate_detailed(tool_name, args)
+        )
+        is_once_only, is_provenance, prompt_text = _render_approval_panel(
+            console, policy, tool_name, args, eval_res
+        )
+        answer = console.input(prompt_text).strip().lower()
+        return _apply_approval_answer(
+            console,
+            policy,
+            tool_name,
+            eval_res,
+            is_once_only=is_once_only,
+            is_provenance=is_provenance,
+            answer=answer,
+            return_decision=return_decision,
+        )
+
+    approve_sync._set_before_prompt = (  # type: ignore[attr-defined]
+        lambda cb: before_prompt_ref.__setitem__(0, cb)
+    )
+    return approve_sync
 
 
 async def run_tui(
@@ -534,8 +753,15 @@ async def run_tui(
     # full_access mode so plan-mode shell/MCP prompts ask instead of refusing).
     if runner.agent.approver is None:
         runner.agent.approver = make_terminal_approver(
-            console, runner.agent.policy, before_prompt=_pause_status
+            console,
+            runner.agent.policy,
+            before_prompt=_pause_status,
+            async_prompt=True,
         )
+    else:
+        set_bp = getattr(runner.agent.approver, "_set_before_prompt", None)
+        if callable(set_bp):
+            set_bp(_pause_status)
 
     last_listed_sessions: list[StoredSession] = []
 
@@ -655,7 +881,8 @@ async def run_tui(
                     else "\nyou > "
                 )
                 user_input = (await session.prompt_async(prompt_prefix)).strip()
-            except (EOFError, KeyboardInterrupt):
+            except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
+                _clear_task_cancellation()
                 console.print()
                 _save_current_session()
                 _print_session_summary()
@@ -917,7 +1144,10 @@ async def run_tui(
                     # F88: always attach a terminal approver even in full_access mode so
                     # hard floors, provenance checks, and plan-mode shell/MCP prompts ask.
                     approver = make_terminal_approver(
-                        console, runner.agent.policy, before_prompt=_pause_status
+                        console,
+                        runner.agent.policy,
+                        before_prompt=_pause_status,
+                        async_prompt=True,
                     )
                     if mcp_session is not None:
                         mcp_session.set_policy(runner.agent.policy)
@@ -1187,7 +1417,10 @@ async def run_tui(
                 # F88: always attach a terminal approver even in full_access mode so
                 # plan-mode shell/MCP prompts ask instead of refusing.
                 approver = make_terminal_approver(
-                    console, runner.agent.policy, before_prompt=_pause_status
+                    console,
+                    runner.agent.policy,
+                    before_prompt=_pause_status,
+                    async_prompt=True,
                 )
                 if mcp_session is not None:
                     mcp_session.set_policy(runner.agent.policy)
@@ -1734,6 +1967,7 @@ async def run_tui(
                                 f"[bold red]Error:[/bold red] {event.message}"
                             )
             except (KeyboardInterrupt, asyncio.CancelledError):
+                _clear_task_cancellation()
                 console.print("\n[yellow]Interrupted.[/yellow]")
             finally:
                 active_status_ref[0] = None

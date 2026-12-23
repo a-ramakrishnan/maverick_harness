@@ -3045,7 +3045,7 @@ def main(
             _cleanup_resumed()
         sys.exit(code)
 
-    approver = make_terminal_approver(console, policy)
+    approver = make_terminal_approver(console, policy, async_prompt=True)
 
     async def _run_tui_with_mcp() -> None:
         cwd = cwd_resolved
