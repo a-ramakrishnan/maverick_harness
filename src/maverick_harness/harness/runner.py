@@ -2,8 +2,10 @@ import asyncio
 import hashlib
 import json
 import time
+import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -15,8 +17,9 @@ from pydantic_ai import (
     UsageLimitExceeded,
     UsageLimits,
 )
-from pydantic_ai.exceptions import ContentFilterError
+from pydantic_ai.exceptions import ContentFilterError, UserError
 from pydantic_ai.messages import (
+    EnqueuedMessagesEvent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -95,6 +98,8 @@ from maverick_harness.harness.events import (
     RepeatedCall,
     RulePinned,
     RunError,
+    SteerDelivered,
+    SteerQueued,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
@@ -605,6 +610,16 @@ class _ContextWindowUpgrade(Exception):
         super().__init__(choice.format_detail())
 
 
+@dataclass
+class PendingSteer:
+    """One mid-turn user steer message tracked by HarnessRunner (M45)."""
+
+    steer_id: str
+    text: str
+    enqueue_id: str | None = None
+    delivered: bool = False
+
+
 class HarnessRunner:
     """Headless orchestrator that streams typed HarnessEvents for each turn."""
 
@@ -638,6 +653,12 @@ class HarnessRunner:
         self.verify_max_fix_attempts = verify_max_fix_attempts
         self.verify_approvals_path = verify_approvals_path
         self._verify_source = "eval" if verify_source == "eval" else "flag"
+        self._turn_active: bool = False
+        self._active_run: Any = None
+        self._pending_steers: list[PendingSteer] = []
+        self._delivered_steer_ids: set[str] = set()
+        self._pending_steer_events: list[SteerDelivered] = []
+        self._live_turn_events: asyncio.Queue[HarnessEvent] | None = None
         self.is_subagent = is_subagent
         self.surface = surface
         self.session_id = session_id
@@ -829,6 +850,202 @@ class HarnessRunner:
             detail=f"{prov} healthy again; returning to main model",
         )
 
+    @property
+    def turn_active(self) -> bool:
+        """Return True while ``run_turn`` is executing."""
+        return self._turn_active
+
+    def steer(self, text: str) -> PendingSteer | None:
+        """Inject a mid-turn steer message without cancelling the running turn (M45).
+
+        Safe to call while a turn is running (including during a long command,
+        open approval, question, verify step, or model switch). Returns the
+        created :class:`PendingSteer`, or ``None`` if no turn is active or
+        ``text`` is empty.
+        """
+        clean = (text or "").strip()
+        if not clean or not self._turn_active:
+            return None
+        item = PendingSteer(
+            steer_id=f"steer-{uuid.uuid4().hex[:8]}",
+            text=clean,
+        )
+        self._pending_steers.append(item)
+        if self._active_run is not None:
+            try:
+                item.enqueue_id = self._active_run.enqueue(clean, priority="asap")
+            except (UserError, RuntimeError):
+                # The active pydantic-ai run just closed; run_turn will drain
+                # item before finishing so it is delivered exactly once.
+                item.enqueue_id = None
+        if self._live_turn_events is not None:
+            self._live_turn_events.put_nowait(
+                SteerQueued(steer_id=item.steer_id, text=clean)
+            )
+        return item
+
+    def pending_steers(self) -> list[PendingSteer]:
+        """Return undelivered steer messages currently waiting for the next step."""
+        return [s for s in self._pending_steers if not s.delivered]
+
+    def drain_undelivered_steers(self) -> list[str]:
+        """Remove and return all undelivered steer texts in FIFO order (e.g. on Stop/Ctrl-C)."""
+        texts: list[str] = []
+        for item in self._pending_steers:
+            if item.delivered:
+                continue
+            if self._active_run is not None and item.enqueue_id:
+                with suppress(Exception):
+                    self._active_run.dequeue(item.enqueue_id)
+            texts.append(item.text)
+        self._pending_steers.clear()
+        return texts
+
+    def _mark_steer_delivered(
+        self,
+        item: PendingSteer,
+        *,
+        repeat_tracker: RepeatTracker,
+    ) -> None:
+        if item.delivered or item.steer_id in self._delivered_steer_ids:
+            item.delivered = True
+            return
+        item.delivered = True
+        self._delivered_steer_ids.add(item.steer_id)
+        repeat_tracker.reset()
+        self._pending_steer_events.append(
+            SteerDelivered(steer_id=item.steer_id, text=item.text)
+        )
+
+    def _sync_delivered_steers(
+        self,
+        run: Any,
+        *,
+        repeat_tracker: RepeatTracker,
+    ) -> None:
+        """Detect which enqueued steers pydantic-ai has already drained into messages."""
+        if not self._pending_steers:
+            return
+        if run is not None:
+            try:
+                still_queued = {
+                    pm.enqueue_id for pm in (getattr(run, "pending_messages", ()) or ())
+                }
+            except Exception:  # noqa: BLE001
+                still_queued = set()
+            for item in self._pending_steers:
+                if (
+                    not item.delivered
+                    and item.enqueue_id is not None
+                    and item.enqueue_id not in still_queued
+                ):
+                    self._mark_steer_delivered(item, repeat_tracker=repeat_tracker)
+        self._pending_steers = [s for s in self._pending_steers if not s.delivered]
+
+    def _sync_delivered_steer_by_enqueue_id(
+        self,
+        enqueue_id: str,
+        *,
+        repeat_tracker: RepeatTracker,
+    ) -> None:
+        if not enqueue_id or not self._pending_steers:
+            return
+        for item in self._pending_steers:
+            if not item.delivered and item.enqueue_id == enqueue_id:
+                self._mark_steer_delivered(item, repeat_tracker=repeat_tracker)
+        self._pending_steers = [s for s in self._pending_steers if not s.delivered]
+
+    def _requeue_undelivered_steers_onto(self, run: Any) -> None:
+        for item in self._pending_steers:
+            if not item.delivered:
+                item.enqueue_id = run.enqueue(item.text, priority="asap")
+
+    def _dequeue_undelivered_steers_from(self, run: Any) -> None:
+        if run is None:
+            return
+        for item in self._pending_steers:
+            if not item.delivered and item.enqueue_id:
+                with suppress(Exception):
+                    run.dequeue(item.enqueue_id)
+
+    def _consume_late_steers(
+        self,
+        turn_messages: list[ModelMessage],
+        *,
+        repeat_tracker: RepeatTracker,
+    ) -> bool:
+        """Append any steers still undelivered after a run finishes so they run once."""
+        late = [s for s in self._pending_steers if not s.delivered]
+        if not late:
+            return False
+        for ls in late:
+            turn_messages.append(ModelRequest(parts=[UserPromptPart(content=ls.text)]))
+            self._mark_steer_delivered(ls, repeat_tracker=repeat_tracker)
+        self._pending_steers = [s for s in self._pending_steers if not s.delivered]
+        return True
+
+    def _reset_turn_agent_buffers(self) -> None:
+        self.agent.subagent_usage[:] = [0, 0, 0, 0]
+        self.agent.summarizer_usage[:] = [0, 0, 0, 0]
+        self.agent.subagent_compactions.clear()
+        self.agent.pending_decisions.clear()
+        self.agent.subagent_decisions.clear()
+        self.agent.subagent_repeated_calls.clear()
+        self.agent.subagent_budget_warnings.clear()
+        self.agent.subagent_model_request_stats.clear()
+        self.agent.subagent_model_switches.clear()
+        self.agent.late_tool_results.clear()
+        self._pending_steers.clear()
+        self._delivered_steer_ids.clear()
+        self._pending_steer_events.clear()
+        self._active_run = None
+
+    def _build_final_assistant_reply(
+        self,
+        *,
+        text: str,
+        run_usage: RunUsage,
+        duration_ms: int,
+        verify_status: str,
+    ) -> AssistantReply:
+        in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+        if not self.is_subagent:
+            self.budget_tracker.finish_turn()
+        return AssistantReply(
+            text=text,
+            model_spec=self.agent.model_spec,
+            input_tokens=in_t,
+            output_tokens=out_t,
+            cache_read_tokens=cache_t,
+            cache_write_tokens=getattr(run_usage, "cache_write_tokens", 0) or 0,
+            cache_write_1h_tokens=getattr(run_usage, "cache_write_1h_tokens", 0) or 0,
+            cache_ttl=self.agent.cache_ttl,
+            requests=reqs,
+            duration_ms=duration_ms,
+            verify_status=verify_status,
+            cost_usd=self.budget_tracker.turn_cost_usd_or_none,
+            session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+            session_tokens=self.budget_tracker.session_tokens,
+        )
+
+    def _resolve_post_verify_continuation(
+        self,
+        *,
+        verify_outcome: dict[str, Any],
+        turn_messages: list[ModelMessage],
+        repeat_tracker: RepeatTracker,
+    ) -> tuple[bool, list[ModelMessage], str]:
+        """Decide whether the while-loop should continue after verify/late steers."""
+        if verify_outcome.get("action") == "retry":
+            next_hist = [*turn_messages, verify_outcome["fix_req"]]
+            self.agent.message_history = next_hist
+            return True, next_hist, ""
+        status = str(verify_outcome.get("status") or "")
+        if self._consume_late_steers(turn_messages, repeat_tracker=repeat_tracker):
+            self.agent.message_history = turn_messages
+            return True, turn_messages, ""
+        return False, turn_messages, status
+
     def _try_fallback_switch(
         self,
         *,
@@ -998,6 +1215,7 @@ class HarnessRunner:
         mutated_in_turn_ref: list[bool],
         interaction_bridge: HumanInputBridge,
         live_interaction_queue: asyncio.Queue[HarnessEvent],
+        repeat_tracker: RepeatTracker,
     ) -> AsyncIterator[HarnessEvent]:
         """Stream one CallToolsNode with M11 provenance & M39 interaction guards."""
         prov_tracker = self.agent.policy.provenance_tracker
@@ -1087,6 +1305,13 @@ class HarnessRunner:
                                     bash_pre_snapshots=bash_pre_snapshots,
                                     all_messages=list(run.all_messages()),
                                 )
+                            elif isinstance(event, EnqueuedMessagesEvent):
+                                self._sync_delivered_steer_by_enqueue_id(
+                                    event.enqueue_id,
+                                    repeat_tracker=repeat_tracker,
+                                )
+                                while self._pending_steer_events:
+                                    yield self._pending_steer_events.pop(0)
                             elif isinstance(event, FunctionToolResultEvent):
                                 res_events, did_mutate = (
                                     self._process_tool_result_event(
@@ -1877,6 +2102,11 @@ class HarnessRunner:
         include_budget: bool = True,
     ) -> list[HarnessEvent]:
         events: list[HarnessEvent] = []
+        if self._live_turn_events is not None:
+            while not self._live_turn_events.empty():
+                events.append(self._live_turn_events.get_nowait())
+        while self._pending_steer_events:
+            events.append(self._pending_steer_events.pop(0))
         if include_compactions:
             if pending_compactions is not None:
                 while pending_compactions:
@@ -2308,16 +2538,7 @@ class HarnessRunner:
             usage_synced: list[int] = [0, 0, 0, 0, 0, 0]
             compacted_in_turn = False
             inject_80_model_note_pending = False
-            self.agent.subagent_usage[:] = [0, 0, 0, 0]
-            self.agent.summarizer_usage[:] = [0, 0, 0, 0]
-            self.agent.subagent_compactions.clear()
-            self.agent.pending_decisions.clear()
-            self.agent.subagent_decisions.clear()
-            self.agent.subagent_repeated_calls.clear()
-            self.agent.subagent_budget_warnings.clear()
-            self.agent.subagent_model_request_stats.clear()
-            self.agent.subagent_model_switches.clear()
-            self.agent.late_tool_results.clear()
+            self._reset_turn_agent_buffers()
 
             def _sync_budget_usage() -> None:
                 self._record_request_delta(
@@ -2472,6 +2693,10 @@ class HarnessRunner:
             ) -> list[ModelMessage]:
                 nonlocal prev_cumulative_input, prev_cumulative_cache
                 nonlocal inject_80_model_note_pending, compacted_in_turn
+                self._sync_delivered_steers(
+                    self._active_run,
+                    repeat_tracker=repeat_tracker,
+                )
                 checked = _check_repeats_in_messages(messages)
                 self.live_messages = list(checked)
                 cur_cumulative = run_usage.input_tokens or 0
@@ -2568,6 +2793,8 @@ class HarnessRunner:
                 (self.agent.record_decision, self.agent.agent_name)
             )
             live_interaction_queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
+            self._live_turn_events = live_interaction_queue
+            self._turn_active = True
             sleep_cfg = load_sleep_config(self.agent.workspace_root)
             interaction_bridge = HumanInputBridge(
                 handler=self.human_input_handler,
@@ -2607,8 +2834,13 @@ class HarnessRunner:
                             usage=run_usage,
                         ) as run:
                             active_run = run
+                            self._active_run = run
+                            self._requeue_undelivered_steers_onto(run)
                             async for node in run:
                                 run_all_msgs_before_error = list(run.all_messages())
+                                self._sync_delivered_steers(
+                                    run, repeat_tracker=repeat_tracker
+                                )
                                 for ev in self._drain_pending_events(
                                     pending_compactions=pending_compactions,
                                     pending_repeated_calls=pending_repeated_calls,
@@ -2652,6 +2884,7 @@ class HarnessRunner:
                                         mutated_in_turn_ref=mutated_in_turn_ref,
                                         interaction_bridge=interaction_bridge,
                                         live_interaction_queue=live_interaction_queue,
+                                        repeat_tracker=repeat_tracker,
                                     ):
                                         yield tool_ev
                                     if mutated_in_turn_ref[0]:
@@ -2665,12 +2898,18 @@ class HarnessRunner:
                                         node, run.ctx, emitted_text_flag
                                     ):
                                         yield delta_ev
+                            self._sync_delivered_steers(
+                                run, repeat_tracker=repeat_tracker
+                            )
+                            self._active_run = None
                     except UsageLimitExceeded:
                         if active_run is not None:
                             _check_repeats_in_messages(list(active_run.all_messages()))
                         raise
                     except (asyncio.CancelledError, KeyboardInterrupt):
                         self.agent.sandbox.cancel_running()
+                        self._dequeue_undelivered_steers_from(active_run)
+                        self._active_run = None
                         partial_msgs = (
                             active_run.all_messages()
                             if active_run is not None
@@ -2685,6 +2924,7 @@ class HarnessRunner:
                         )
                         raise
                     except _ContextWindowUpgrade as upg:
+                        self._active_run = None
                         self.agent.message_history = list(upg.messages)
                         yield self._apply_context_upgrade(upg.choice)
                         next_history = list(self.agent.message_history)
@@ -2731,11 +2971,20 @@ class HarnessRunner:
                         if unavail_ev is not None:
                             yield unavail_ev
                         if not fallback_retried_for_request:
+                            self._sync_delivered_steers(
+                                active_run, repeat_tracker=repeat_tracker
+                            )
+                            fallback_msgs = (
+                                list(active_run.all_messages())
+                                if active_run is not None
+                                else run_all_msgs_before_error
+                            )
+                            self._active_run = None
                             fb_result = self._try_fallback_switch(
                                 err_kind=err_kind,
                                 next_history=next_history,
                                 next_prompt=next_prompt,
-                                run_all_msgs_before_error=run_all_msgs_before_error,
+                                run_all_msgs_before_error=fallback_msgs,
                                 completed_returns=completed_returns,
                             )
                             if fb_result is not None:
@@ -2743,6 +2992,7 @@ class HarnessRunner:
                                 fallback_retried_for_request = True
                                 yield switch_ev
                                 continue
+                        self._active_run = None
                         raise
 
                     cur_cumulative = run_usage.input_tokens or 0
@@ -2804,13 +3054,16 @@ class HarnessRunner:
                         outcome_ref=verify_outcome,
                     ):
                         yield v_ev
-                    if verify_outcome.get("action") == "retry":
-                        next_history = [*turn_messages, verify_outcome["fix_req"]]
-                        self.agent.message_history = next_history
+                    should_cont, next_history, final_verify_status = (
+                        self._resolve_post_verify_continuation(
+                            verify_outcome=verify_outcome,
+                            turn_messages=turn_messages,
+                            repeat_tracker=repeat_tracker,
+                        )
+                    )
+                    if should_cont:
                         next_prompt = None
                         continue
-                    if verify_outcome.get("status"):
-                        final_verify_status = str(verify_outcome["status"])
                     break
 
                 if final_reply_text is not None:
@@ -2821,28 +3074,11 @@ class HarnessRunner:
                         include_compactions=False,
                     ):
                         yield ev
-                    in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
-                    if not self.is_subagent:
-                        self.budget_tracker.finish_turn()
-                    yield AssistantReply(
+                    yield self._build_final_assistant_reply(
                         text=final_reply_text,
-                        model_spec=self.agent.model_spec,
-                        input_tokens=in_t,
-                        output_tokens=out_t,
-                        cache_read_tokens=cache_t,
-                        cache_write_tokens=getattr(run_usage, "cache_write_tokens", 0)
-                        or 0,
-                        cache_write_1h_tokens=getattr(
-                            run_usage, "cache_write_1h_tokens", 0
-                        )
-                        or 0,
-                        cache_ttl=self.agent.cache_ttl,
-                        requests=reqs,
+                        run_usage=run_usage,
                         duration_ms=_elapsed_ms(),
                         verify_status=final_verify_status,
-                        cost_usd=self.budget_tracker.turn_cost_usd_or_none,
-                        session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
-                        session_tokens=self.budget_tracker.session_tokens,
                     )
 
             except (AwaitingHumanInput, SubagentQuestionRaised) as pause_exc:
@@ -3000,6 +3236,9 @@ class HarnessRunner:
                     run_usage=run_usage,
                 )
             finally:
+                self._turn_active = False
+                self._active_run = None
+                self._live_turn_events = None
                 if not self.is_subagent and self.budget_tracker.turn_active:
                     _sync_budget_usage()
                     self.budget_tracker.finish_turn()

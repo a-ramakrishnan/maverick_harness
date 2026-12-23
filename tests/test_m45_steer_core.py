@@ -1,0 +1,602 @@
+"""Tests for M45 Phase 1: mid-turn non-cancelling steer in HarnessRunner."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from maverick_harness.agent.factory import ModelPool
+from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
+from maverick_harness.agent.routing import ModelsConfig
+from maverick_harness.context.compaction import compact_messages
+from maverick_harness.harness.events import (
+    AssistantReply,
+    ModelSwitch,
+    RepeatedCall,
+    RunError,
+    SteerDelivered,
+    SteerQueued,
+    VerifyFinished,
+)
+from maverick_harness.harness.interaction import HumanInputRequest, HumanInputResponse
+from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.permissions.policy import PermissionMode, build_policy
+from maverick_harness.sandbox.local import LocalSandbox
+
+
+def _make_agent(
+    tmp_path: Path,
+    model: FunctionModel,
+    *,
+    mode: PermissionMode = "full_access",
+    approver: Any = None,
+    model_spec: str = "anthropic:claude-sonnet-5-5",
+    context_window: int | None = None,
+) -> CodingAgent:
+    policy = build_policy(
+        mode=mode,
+        workspace_root=tmp_path,
+        load_user_file=False,
+        load_plugins=False,
+    )
+    with patch("maverick_harness.agent.loop.create_model", return_value=model):
+        return CodingAgent(
+            model_spec=model_spec,
+            policy=policy,
+            approver=approver,
+            sandbox=LocalSandbox(workspace_root=tmp_path),
+            workspace_root=tmp_path,
+            context_window=context_window,
+        )
+
+
+def _user_texts(messages: list[ModelMessage]) -> list[str]:
+    out: list[str] = []
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            for part in msg.parts:
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                    out.append(part.content)
+    return out
+
+
+def test_steer_during_long_command_keeps_running_and_delivers_at_next_step(
+    tmp_path: Path,
+) -> None:
+    """Steer during a long run_bash must NOT cancel it; Mel sees steer on the next step."""
+    marker = tmp_path / "finished.txt"
+    started_marker = tmp_path / "started.txt"
+    seen_prompts: list[list[str]] = []
+    step = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        seen_prompts.append(_user_texts(messages))
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={
+                            "command": (
+                                f"echo started > {started_marker} && "
+                                f"sleep 0.25 && echo ok > {marker}"
+                            )
+                        },
+                        tool_call_id="bash-slow",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Steered cleanly after bash.")])
+
+    async def _run() -> list[Any]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+        events: list[Any] = []
+
+        async def _steer_mid_cmd() -> None:
+            deadline = time.monotonic() + 5.0
+            while not started_marker.exists():
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+            st = runner.steer("Also include unit tests")
+            assert st is not None
+
+        steer_task = asyncio.create_task(_steer_mid_cmd())
+        async for ev in runner.run_turn("Run the build"):
+            events.append(ev)
+        await steer_task
+        return events
+
+    events = asyncio.run(_run())
+    assert marker.read_text(encoding="utf-8").strip() == "ok"
+    assert sum(isinstance(e, SteerQueued) for e in events) == 1
+    assert sum(isinstance(e, SteerDelivered) for e in events) == 1
+    assert not any(isinstance(e, RunError) for e in events)
+    replies = [e for e in events if isinstance(e, AssistantReply)]
+    assert len(replies) == 1
+    assert replies[0].text == "Steered cleanly after bash."
+    assert len(seen_prompts) == 2
+    assert seen_prompts[1].count("Also include unit tests") == 1
+
+
+def test_steer_at_last_moment_delivered_exactly_once(tmp_path: Path) -> None:
+    """A steer arriving right as the model produces its final answer is delivered once."""
+    seen_by_step: list[list[str]] = []
+    step = 0
+    runner_holder: list[HarnessRunner] = []
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        seen_by_step.append(_user_texts(messages))
+        if step == 1:
+            # Steer arrives right as step 1 returns its final text response!
+            assert (
+                runner_holder[0].steer("One more detail before finishing") is not None
+            )
+            return ModelResponse(parts=[TextPart(content="First draft done.")])
+        return ModelResponse(parts=[TextPart(content="Final reply with detail.")])
+
+    async def _run() -> list[Any]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+        runner_holder.append(runner)
+        return [ev async for ev in runner.run_turn("Start task")]
+
+    events = asyncio.run(_run())
+    assert sum(isinstance(e, SteerDelivered) for e in events) == 1
+    assert len(seen_by_step) == 2
+    assert seen_by_step[1].count("One more detail before finishing") == 1
+    replies = [e for e in events if isinstance(e, AssistantReply)]
+    assert len(replies) == 1
+    assert replies[0].text == "Final reply with detail."
+
+
+def test_steer_survives_model_fallback_and_delivered_once(tmp_path: Path) -> None:
+    """A waiting steer must survive a 5xx model fallback and be seen exactly once."""
+    seen_on_fallback: list[list[str]] = []
+    runner_holder: list[HarnessRunner] = []
+    step = 0
+
+    def primary_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "hello.txt"},
+                        tool_call_id="r1",
+                    )
+                ]
+            )
+        # Steer arrives right before primary fails with 503
+        runner_holder[0].steer("Use concise output on fallback")
+        raise RuntimeError("HTTP 503 Service Unavailable")
+
+    def fallback_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        seen_on_fallback.append(_user_texts(messages))
+        return ModelResponse(parts=[TextPart(content="Fallback handled steer.")])
+
+    (tmp_path / "hello.txt").write_text("hi\n", encoding="utf-8")
+    (tmp_path / ".maverick").mkdir(exist_ok=True)
+    (tmp_path / ".maverick" / "config.toml").write_text(
+        '[models]\nfallback = ["openai:gpt-6.1-terra"]\n', encoding="utf-8"
+    )
+
+    pool = ModelPool(
+        models_by_provider={
+            "anthropic": ["anthropic:claude-sonnet-5-5"],
+            "openai": ["openai:gpt-6.1-terra"],
+        },
+        unavailable_providers={},
+    )
+
+    def _create_model(spec: str, **_kwargs: Any) -> FunctionModel:
+        if "openai" in spec:
+            return FunctionModel(fallback_fn)
+        return FunctionModel(primary_fn)
+
+    async def _run() -> list[Any]:
+        with (
+            patch(
+                "maverick_harness.agent.loop.create_model", side_effect=_create_model
+            ),
+            patch(
+                "maverick_harness.harness.runner.build_model_pool", return_value=pool
+            ),
+            patch(
+                "maverick_harness.harness.runner.load_models_config",
+                return_value=ModelsConfig(fallback=("openai:gpt-6.1-terra",)),
+            ),
+        ):
+            agent = CodingAgent(
+                model_spec="anthropic:claude-sonnet-5-5",
+                policy=build_policy(
+                    mode="full_access",
+                    workspace_root=tmp_path,
+                    load_user_file=False,
+                    load_plugins=False,
+                ),
+                sandbox=LocalSandbox(workspace_root=tmp_path),
+                workspace_root=tmp_path,
+            )
+            runner = HarnessRunner(agent, verify_enabled=False)
+            runner_holder.append(runner)
+            return [ev async for ev in runner.run_turn("Read hello.txt")]
+
+    events = asyncio.run(_run())
+    assert any(isinstance(e, ModelSwitch) and e.reason == "fallback" for e in events)
+    assert len(seen_on_fallback) == 1
+    assert seen_on_fallback[0].count("Use concise output on fallback") == 1
+    assert sum(isinstance(e, SteerDelivered) for e in events) == 1
+
+
+def test_steer_survives_failed_verify_and_late_verify_arrival(tmp_path: Path) -> None:
+    """A steer arriving during a verify run must survive into the next model step (once)."""
+    flag_file = tmp_path / "ok.flag"
+    verify_started = tmp_path / "v_started.txt"
+    seen_texts: list[list[str]] = []
+    step = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        seen_texts.append(_user_texts(messages))
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "code.txt", "content": "v1\n"},
+                        tool_call_id="w1",
+                    )
+                ]
+            )
+        if step == 2:
+            return ModelResponse(parts=[TextPart(content="Wrote v1.")])
+        if step == 3:
+            flag_file.write_text("pass\n", encoding="utf-8")
+            return ModelResponse(
+                parts=[TextPart(content="Fixed after verify + steer.")]
+            )
+        return ModelResponse(parts=[TextPart(content="Done.")])
+
+    verify_cmd = (
+        f'python3 -c "import pathlib, time; '
+        f"pathlib.Path('{verify_started}').write_text('1'); "
+        f"time.sleep(0.2); "
+        f"raise SystemExit(0 if pathlib.Path('{flag_file}').exists() else 1)\""
+    )
+
+    async def _run() -> list[Any]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(
+            agent, verify_enabled=True, verify_command=verify_cmd, verify_source="flag"
+        )
+
+        async def _send_during_verify() -> None:
+            deadline = time.monotonic() + 5.0
+            while not verify_started.exists():
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+            assert runner.steer("Steer during failing verify") is not None
+
+        t = asyncio.create_task(_send_during_verify())
+        evs = [ev async for ev in runner.run_turn("Write code")]
+        await t
+        return evs
+
+    events = asyncio.run(_run())
+    assert any(isinstance(e, VerifyFinished) and e.status == "failed" for e in events)
+    assert any(isinstance(e, VerifyFinished) and e.status == "passed" for e in events)
+    assert sum(isinstance(e, SteerDelivered) for e in events) == 1
+    assert seen_texts[2].count("Steer during failing verify") == 1
+
+
+def test_steer_survives_context_upgrade_and_compaction_summary(tmp_path: Path) -> None:
+    """A delivered steer survives context upgrade and appears in compaction summaries."""
+    seen_on_big: list[list[str]] = []
+    runner_holder: list[HarnessRunner] = []
+    step = 0
+
+    def small_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "big.txt"},
+                        tool_call_id="r-big",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="small done")])
+
+    def big_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        seen_on_big.append(_user_texts(messages))
+        return ModelResponse(parts=[TextPart(content="Big model saw steer.")])
+
+    # Large file pushes context past the small model's window
+    (tmp_path / "big.txt").write_text(("x" * 200 + "\n") * 250, encoding="utf-8")
+    (tmp_path / ".maverick").mkdir(exist_ok=True)
+    (tmp_path / ".maverick" / "config.toml").write_text(
+        '[models]\nfallback = ["anthropic:claude-sonnet-5-5"]\n', encoding="utf-8"
+    )
+
+    pool = ModelPool(
+        models_by_provider={
+            "ollama": ["ollama:qwen3.5:4b"],
+            "anthropic": ["anthropic:claude-sonnet-5-5"],
+        },
+        unavailable_providers={},
+    )
+
+    def _create_model(spec: str, **_kwargs: Any) -> FunctionModel:
+        if "sonnet" in spec:
+            return FunctionModel(big_fn)
+        return FunctionModel(small_fn)
+
+    async def _run() -> tuple[list[Any], CodingAgent]:
+        with (
+            patch(
+                "maverick_harness.agent.loop.create_model", side_effect=_create_model
+            ),
+            patch(
+                "maverick_harness.harness.runner.build_model_pool", return_value=pool
+            ),
+            patch(
+                "maverick_harness.harness.runner.load_models_config",
+                return_value=ModelsConfig(fallback=("anthropic:claude-sonnet-5-5",)),
+            ),
+        ):
+            agent = CodingAgent(
+                model_spec="ollama:qwen3.5:4b",
+                policy=build_policy(
+                    mode="full_access",
+                    workspace_root=tmp_path,
+                    load_user_file=False,
+                    load_plugins=False,
+                ),
+                sandbox=LocalSandbox(workspace_root=tmp_path),
+                workspace_root=tmp_path,
+            )
+            # Start at ~20K tokens (< 24K threshold on 32K window); read_file pushes past 24K!
+            agent.message_history = [
+                ModelRequest(parts=[UserPromptPart(content="M" * 40_000)]),
+                ModelResponse(parts=[TextPart(content="N" * 40_000)]),
+            ]
+            runner = HarnessRunner(agent, verify_enabled=False)
+            runner_holder.append(runner)
+            events: list[Any] = []
+            async for ev in runner.run_turn("Inspect big.txt"):
+                events.append(ev)
+                if (
+                    getattr(ev, "tool_name", "") == "read_file"
+                    and type(ev).__name__ == "ToolCallStarted"
+                ):
+                    runner.steer("Summarize big.txt in 2 bullets")
+            return events, agent
+
+    events, agent = asyncio.run(_run())
+    assert any(
+        isinstance(e, ModelSwitch) and e.reason == "context_window" for e in events
+    )
+    assert len(seen_on_big) == 1
+    assert seen_on_big[0].count("Summarize big.txt in 2 bullets") == 1
+    assert sum(isinstance(e, SteerDelivered) for e in events) == 1
+
+    # Compaction counts delivered steer as a real user request in summary sections
+    transcript = from_pydantic_messages(agent.message_history)
+    compacted = compact_messages(transcript, keep_recent=1)
+    summary_text = str(compacted[0].parts[0].content)
+    assert "Summarize big.txt in 2 bullets" in summary_text
+
+
+def test_steer_resets_repeat_tracker_so_fourth_call_is_not_doom_loop(
+    tmp_path: Path,
+) -> None:
+    """Delivering a steer resets the repeated-call counter."""
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
+    step = 0
+    runner_holder: list[HarnessRunner] = []
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step <= 4:
+            if step == 4:
+                # 3rd read already triggered the repeat note; steer now resets counter
+                # so this 4th identical call is NOT stopped as a doom loop.
+                runner_holder[0].steer("Check a.txt one more time now")
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "a.txt"},
+                        tool_call_id=f"r-{step}",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Completed 4 reads after steer.")])
+
+    async def _run() -> list[Any]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+        runner_holder.append(runner)
+        return [ev async for ev in runner.run_turn("Read a.txt")]
+
+    events = asyncio.run(_run())
+    assert any(isinstance(e, RepeatedCall) and e.action == "noted" for e in events)
+    assert not any(isinstance(e, RunError) and e.kind == "doom_loop" for e in events)
+    assert any(isinstance(e, SteerDelivered) for e in events)
+    assert any(
+        isinstance(e, AssistantReply) and "Completed 4 reads" in e.text for e in events
+    )
+
+
+def test_steer_during_open_question_and_approval_does_not_answer_them(
+    tmp_path: Path,
+) -> None:
+    """A steer sent while a question or approval is open never answers it; arrives afterwards."""
+    seen_after_question: list[str] = []
+    seen_after_approval: list[str] = []
+    step = 0
+    question_opened = asyncio.Event()
+    release_question = asyncio.Event()
+    approval_opened = asyncio.Event()
+    release_approval = asyncio.Event()
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="ask_user",
+                        args={
+                            "question": "Which DB?",
+                            "options": ["SQLite", "Postgres"],
+                        },
+                        tool_call_id="q1",
+                    )
+                ]
+            )
+        if step == 2:
+            seen_after_question.extend(_user_texts(messages))
+            # Check tool return received the real question answer, not the steer
+            rets = [
+                str(p.content)
+                for m in messages
+                if isinstance(m, ModelRequest)
+                for p in m.parts
+                if isinstance(p, ToolReturnPart) and p.tool_call_id == "q1"
+            ]
+            assert any("SQLite" in r for r in rets)
+            assert not any("Steer while asking" in r for r in rets)
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "out.txt", "content": "db=sqlite\n"},
+                        tool_call_id="w1",
+                    )
+                ]
+            )
+        seen_after_approval.extend(_user_texts(messages))
+        return ModelResponse(
+            parts=[TextPart(content="Both steers arrived after prompts.")]
+        )
+
+    async def input_handler(_req: HumanInputRequest) -> HumanInputResponse:
+        question_opened.set()
+        await release_question.wait()
+        return HumanInputResponse(
+            answer="SQLite", selected_option="SQLite", answered_by="user_terminal"
+        )
+
+    async def async_approver(_tool: str, _args: dict[str, Any], **_kw: Any) -> bool:
+        approval_opened.set()
+        await release_approval.wait()
+        return True
+
+    async def _run() -> list[Any]:
+        agent = _make_agent(
+            tmp_path,
+            FunctionModel(model_fn),
+            mode="supervised",
+            approver=async_approver,
+        )
+        runner = HarnessRunner(
+            agent, verify_enabled=False, human_input_handler=input_handler
+        )
+
+        async def _drive_steers() -> None:
+            await asyncio.wait_for(question_opened.wait(), timeout=5.0)
+            assert runner.steer("Steer while asking") is not None
+            release_question.set()
+
+            await asyncio.wait_for(approval_opened.wait(), timeout=5.0)
+            assert runner.steer("Steer while approving") is not None
+            release_approval.set()
+
+        driver = asyncio.create_task(_drive_steers())
+        evs = [ev async for ev in runner.run_turn("Set up DB")]
+        await driver
+        return evs
+
+    events = asyncio.run(_run())
+    assert "Steer while asking" in seen_after_question
+    assert "Steer while approving" in seen_after_approval
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "db=sqlite\n"
+    assert sum(isinstance(e, SteerDelivered) for e in events) == 2
+
+
+def test_drain_undelivered_steers_on_cancel_returns_order_and_runs_nothing(
+    tmp_path: Path,
+) -> None:
+    """Cancelling a turn returns undelivered steers in FIFO order and runs nothing."""
+    block_started = threading.Event()
+    release_block = threading.Event()
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="run_bash",
+                    args={"command": "sleep 5"},
+                    tool_call_id="slow-1",
+                )
+            ]
+        )
+
+    async def _run() -> list[str]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+
+        async def _consume() -> None:
+            async for ev in runner.run_turn("Run slow"):
+                if type(ev).__name__ == "ToolCallStarted":
+                    block_started.set()
+
+        turn_task = asyncio.create_task(_consume())
+        deadline = time.monotonic() + 5.0
+        while not block_started.is_set():
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.01)
+
+        runner.steer("first steer")
+        runner.steer("second steer")
+        returned = runner.drain_undelivered_steers()
+        turn_task.cancel()
+        try:
+            await turn_task
+        except asyncio.CancelledError:
+            pass
+        release_block.set()
+        return returned
+
+    returned = asyncio.run(_run())
+    assert returned == ["first steer", "second steer"]
