@@ -37,7 +37,7 @@ from maverick_harness.permissions.policy import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DEFAULT_MAX_STORED_EVENTS = 500
 
 
@@ -199,6 +199,9 @@ class StoredSession:
     worktree_branch: str = ""
     permission_mode: PermissionMode = "supervised"
     auto_approve: bool = False
+    plan_mode: bool = False
+    pre_plan_mode: str = ""
+    approved_plan: str = ""
     max_steps: int | None = None
     context_window: int | None = None
     max_context_tokens: int | None = None
@@ -215,7 +218,9 @@ class StoredSession:
     requests: int = 0
     compactions: int = 0
     context_tokens: int = 0
-    status: Literal["idle", "running", "awaiting_approval", "error"] = "idle"
+    status: Literal[
+        "idle", "running", "awaiting_approval", "awaiting_input", "error"
+    ] = "idle"
     conversation_json: str = "[]"
     created_at: str = ""
     updated_at: str = ""
@@ -354,12 +359,32 @@ def _migrate_v5(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v6(conn: sqlite3.Connection) -> None:
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "plan_mode" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN plan_mode INTEGER NOT NULL DEFAULT 0"
+        )
+    if "pre_plan_mode" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN pre_plan_mode TEXT NOT NULL DEFAULT ''"
+        )
+    if "approved_plan" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN approved_plan TEXT NOT NULL DEFAULT ''"
+        )
+
+
 _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
     (3, _migrate_v3),
     (4, _migrate_v4),
     (5, _migrate_v5),
+    (6, _migrate_v6),
 ]
 
 
@@ -552,12 +577,17 @@ class SessionStore:
             "docker" if raw_sandbox == "docker" else "local"
         )
         raw_status = str(row["status"])
-        status: Literal["idle", "running", "awaiting_approval", "error"] = (
+        status: Literal[
+            "idle", "running", "awaiting_approval", "awaiting_input", "error"
+        ] = (
             cast(
-                Literal["idle", "running", "awaiting_approval", "error"],
+                Literal[
+                    "idle", "running", "awaiting_approval", "awaiting_input", "error"
+                ],
                 raw_status,
             )
-            if raw_status in {"idle", "running", "awaiting_approval", "error"}
+            if raw_status
+            in {"idle", "running", "awaiting_approval", "awaiting_input", "error"}
             else "idle"
         )
         raw_mode = str(row["permission_mode"])
@@ -579,6 +609,13 @@ class SessionStore:
             worktree_branch=str(row["worktree_branch"]),
             permission_mode=perm_mode,
             auto_approve=perm_mode == "full_access",
+            plan_mode=bool(row["plan_mode"]) if "plan_mode" in col_names else False,
+            pre_plan_mode=str(row["pre_plan_mode"])
+            if "pre_plan_mode" in col_names
+            else "",
+            approved_plan=str(row["approved_plan"])
+            if "approved_plan" in col_names
+            else "",
             max_steps=row["max_steps"],
             context_window=row["context_window"],
             max_context_tokens=row["max_context_tokens"],
@@ -615,14 +652,15 @@ class SessionStore:
                 INSERT INTO sessions (
                     session_id, title, agent_name, model_spec, sandbox_type,
                     workspace_root, worktree_path, worktree_repo_root, worktree_branch,
-                    permission_mode, auto_approve, max_steps,
+                    permission_mode, auto_approve, plan_mode, pre_plan_mode,
+                    approved_plan, max_steps,
                     context_window, max_context_tokens, compaction_target_tokens,
                     trace_summaries, trace_path, system_prompt, cache_ttl,
                     last_request_at, turns, input_tokens, output_tokens,
                     cache_read_tokens, requests, compactions, context_tokens,
                     status, conversation_json, created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     title = excluded.title,
@@ -635,6 +673,9 @@ class SessionStore:
                     worktree_branch = excluded.worktree_branch,
                     permission_mode = excluded.permission_mode,
                     auto_approve = excluded.auto_approve,
+                    plan_mode = excluded.plan_mode,
+                    pre_plan_mode = excluded.pre_plan_mode,
+                    approved_plan = excluded.approved_plan,
                     max_steps = excluded.max_steps,
                     context_window = excluded.context_window,
                     max_context_tokens = excluded.max_context_tokens,
@@ -667,6 +708,9 @@ class SessionStore:
                     record.worktree_branch,
                     record.permission_mode,
                     int(record.auto_approve),
+                    int(record.plan_mode),
+                    record.pre_plan_mode,
+                    record.approved_plan,
                     record.max_steps,
                     record.context_window,
                     record.max_context_tokens,

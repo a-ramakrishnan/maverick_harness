@@ -458,7 +458,9 @@ class SessionInfo(BaseModel):
     worktree_branch: str = ""
     permission_mode: PermissionMode = "supervised"
     auto_approve: bool
-    status: Literal["idle", "running", "awaiting_approval", "error"]
+    status: Literal["idle", "running", "awaiting_approval", "awaiting_input", "error"]
+    plan_mode: bool = False
+    approved_plan: str = ""
     turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -511,7 +513,9 @@ class _ManagedSession:
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
     trace_summaries: bool | None = None
-    status: Literal["idle", "running", "awaiting_approval", "error"] = "idle"
+    status: Literal[
+        "idle", "running", "awaiting_approval", "awaiting_input", "error"
+    ] = "idle"
     active_turn: bool = False
     turns: int = 0
     input_tokens: int = 0
@@ -587,6 +591,8 @@ class _ManagedSession:
             permission_mode=self.runner.agent.policy.mode,
             auto_approve=self.runner.agent.policy.auto_approve,
             status=self.status,
+            plan_mode=self.runner.agent.policy.plan_mode,
+            approved_plan=self.runner.agent.approved_plan,
             turns=self.turns,
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
@@ -982,6 +988,9 @@ def create_app(
                 compactions=sess.compactions,
                 context_tokens=sess.current_context_tokens(),
                 status=sess.status,
+                plan_mode=sess.runner.agent.policy.plan_mode,
+                pre_plan_mode=sess.runner.agent.policy.pre_plan_mode or "",
+                approved_plan=sess.runner.agent.approved_plan,
                 conversation_json=serialize_messages(history),
                 created_at=sess.created_at,
             )
@@ -1030,12 +1039,14 @@ def create_app(
     def _stored_to_info(
         stored: StoredSession, *, locked_by_other: bool = False
     ) -> SessionInfo:
-        status: Literal["idle", "running", "awaiting_approval", "error"] = (
+        status: Literal[
+            "idle", "running", "awaiting_approval", "awaiting_input", "error"
+        ] = (
             stored.status
             if locked_by_other
             else (
                 "idle"
-                if stored.status in {"running", "awaiting_approval"}
+                if stored.status in {"running", "awaiting_approval", "awaiting_input"}
                 else stored.status
             )
         )
@@ -1052,6 +1063,8 @@ def create_app(
             permission_mode=effective_mode,
             auto_approve=effective_mode == "full_access",
             status=status,
+            plan_mode=stored.plan_mode,
+            approved_plan=stored.approved_plan,
             turns=stored.turns,
             input_tokens=stored.input_tokens,
             output_tokens=stored.output_tokens,
@@ -1203,6 +1216,9 @@ def create_app(
                 stored.session_id, session_root
             ),
         )
+        if stored.plan_mode:
+            policy.plan_mode = True
+            policy.pre_plan_mode = None
         sandbox = _make_sandbox(stored.sandbox_type, session_root)
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(
@@ -1255,6 +1271,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(e)) from e
 
         agent.trace_summaries = stored.trace_summaries
+        agent.approved_plan = stored.approved_plan
         agent.summarizer = _resolve_session_summarizer(session_root, agent.model_spec)
         if trace_sessions:
             agent.output_store.rebind_session_dir(
@@ -1264,9 +1281,11 @@ def create_app(
                 base_dir=resolved_outputs_dir,
             )
         agent.message_history = deserialize_messages(stored.conversation_json)
-        restored_status: Literal["idle", "running", "awaiting_approval", "error"] = (
+        restored_status: Literal[
+            "idle", "running", "awaiting_approval", "awaiting_input", "error"
+        ] = (
             "idle"
-            if stored.status in {"running", "awaiting_approval"}
+            if stored.status in {"running", "awaiting_approval", "awaiting_input"}
             else stored.status
         )
         loaded_events = store.load_events(stored.session_id)
@@ -1334,7 +1353,7 @@ def create_app(
         )
         session_ref.append(sess)
         sessions[stored.session_id] = sess
-        if stored.status in {"running", "awaiting_approval"}:
+        if stored.status in {"running", "awaiting_approval", "awaiting_input"}:
             dropped_queue = _extract_dropped_queue(loaded_events)
             stop_event: dict[str, Any] = {
                 "ts": _utc_now(),

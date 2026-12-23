@@ -3,9 +3,10 @@ import hashlib
 import json
 import time
 from collections.abc import AsyncIterator, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai import (
     Agent,
@@ -89,6 +90,7 @@ from maverick_harness.harness.events import (
     HarnessEvent,
     ModelRequestStats,
     ModelSwitch,
+    PlanModeChanged,
     ProviderUnavailable,
     RepeatedCall,
     RulePinned,
@@ -99,6 +101,15 @@ from maverick_harness.harness.events import (
     TurnStarted,
     VerifyFinished,
     VerifyStarted,
+)
+from maverick_harness.harness.interaction import (
+    ACTIVE_HUMAN_INPUT_BRIDGE,
+    ACTIVE_STEP_BLOCKED_CALLS,
+    EXCLUSIVE_INTERACTION_TOOLS,
+    AwaitingHumanInput,
+    HumanInputBridge,
+    HumanInputHandler,
+    SubagentQuestionRaised,
 )
 from maverick_harness.harness.loop_tracker import (
     MUTATING_FILE_TOOLS,
@@ -615,6 +626,7 @@ class HarnessRunner:
         session_id: str = "",
         budget_tracker: BudgetTracker | None = None,
         provider_health: ProviderHealthTracker | None = None,
+        human_input_handler: HumanInputHandler | None = None,
     ) -> None:
         self._agent = agent
         self._lock = asyncio.Lock()
@@ -628,6 +640,7 @@ class HarnessRunner:
         self.is_subagent = is_subagent
         self.surface = surface
         self.session_id = session_id
+        self.human_input_handler: HumanInputHandler | None = human_input_handler
         self.budget_tracker: BudgetTracker = (
             budget_tracker if budget_tracker is not None else BudgetTracker()
         )
@@ -923,6 +936,41 @@ class HarnessRunner:
         except Exception:  # noqa: BLE001
             return None
 
+    def _record_approved_plan(self, plan_text: str) -> None:
+        self.agent.approved_plan = plan_text.strip()
+
+    def set_plan_mode(
+        self,
+        active: bool,
+        *,
+        source: Literal["user", "model"] = "user",
+    ) -> PlanModeChanged | None:
+        """Toggle plan mode manually (e.g. ``/plan``) and return a PlanModeChanged event if changed."""
+        policy = self.agent.policy
+        if active:
+            if policy.plan_mode:
+                return None
+            prev_mode = policy.mode
+            policy.enter_plan_mode()
+            return PlanModeChanged(
+                active=True,
+                source=source,
+                previous_permission_mode=prev_mode,
+                permission_mode=policy.mode,
+                agent_name=self.agent.agent_name,
+            )
+        if not policy.plan_mode:
+            return None
+        prev_mode = policy.mode
+        restored_mode = policy.exit_plan_mode("approve")
+        return PlanModeChanged(
+            active=False,
+            source=source,
+            previous_permission_mode=prev_mode,
+            permission_mode=restored_mode,
+            agent_name=self.agent.agent_name,
+        )
+
     async def _stream_call_tools_node(
         self,
         node: Any,
@@ -936,40 +984,134 @@ class HarnessRunner:
         run_usage: RunUsage,
         turn_tool_calls_ref: list[int],
         mutated_in_turn_ref: list[bool],
+        interaction_bridge: HumanInputBridge,
+        live_interaction_queue: asyncio.Queue[HarnessEvent],
     ) -> AsyncIterator[HarnessEvent]:
-        """Stream one CallToolsNode with M11 provenance pre-registration."""
+        """Stream one CallToolsNode with M11 provenance & M39 interaction guards."""
         prov_tracker = self.agent.policy.provenance_tracker
         if prov_tracker is not None and not self.agent.read_only:
             _preregister_pending_writes(prov_tracker, node)
+
+        tool_calls = [
+            p for p in node.model_response.parts if isinstance(p, ToolCallPart)
+        ]
+        blocked_calls: dict[str, str] | None = None
+        blocked_token: Any = None
+
+        # M39 Phase 1: exclusive interaction tools (ask_user / exit_plan_mode) run alone.
+        primary_exclusive: ToolCallPart | None = None
+        for call in tool_calls:
+            if call.tool_name in EXCLUSIVE_INTERACTION_TOOLS and (
+                call.tool_name == "ask_user"
+                or (not self.agent.read_only and not self.is_subagent)
+            ):
+                primary_exclusive = call
+                break
+        if primary_exclusive is not None and len(tool_calls) > 1:
+            blocked_calls = {}
+            for other in tool_calls:
+                if other.tool_call_id != primary_exclusive.tool_call_id:
+                    blocked_calls[other.tool_call_id] = (
+                        f"Error: cannot run '{other.tool_name}' in the same step as "
+                        f"'{primary_exclusive.tool_name}'. Wait for the user's response first."
+                    )
+            blocked_token = ACTIVE_STEP_BLOCKED_CALLS.set(blocked_calls)
+
+        # M39 Phase 2: if enter_plan_mode is called in this step alongside other tools,
+        # pre-activate plan mode before any sibling write_file/edit_file executes.
+        preactivated_here = False
+        if (
+            not self.agent.read_only
+            and not self.is_subagent
+            and not self.agent.policy.plan_mode
+        ):
+            for call in tool_calls:
+                if call.tool_name == "enter_plan_mode" and (
+                    blocked_calls is None or call.tool_call_id not in blocked_calls
+                ):
+                    prev_mode = self.agent.policy.mode
+                    self.agent.policy.enter_plan_mode()
+                    interaction_bridge.preactivated_plan_mode_call_id = (
+                        call.tool_call_id
+                    )
+                    interaction_bridge.preactivated_prev_mode = prev_mode
+                    preactivated_here = True
+                    break
+
         try:
             async with node.stream(run.ctx) as stream:
-                async for event in stream:
-                    if isinstance(event, FunctionToolCallEvent):
-                        turn_tool_calls_ref[0] += 1
-                        yield self._process_tool_call_event(
-                            event,
-                            todo_call_args=todo_call_args,
-                            bash_pre_snapshots=bash_pre_snapshots,
-                            all_messages=list(run.all_messages()),
+                stream_iter = stream.__aiter__()
+                stream_task: asyncio.Task[Any] = asyncio.create_task(
+                    stream_iter.__anext__()
+                )
+                queue_task: asyncio.Task[HarnessEvent] = asyncio.create_task(
+                    live_interaction_queue.get()
+                )
+                try:
+                    while True:
+                        done, _ = await asyncio.wait(
+                            {stream_task, queue_task},
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
-                    elif isinstance(event, FunctionToolResultEvent):
-                        res_events, did_mutate = self._process_tool_result_event(
-                            event,
-                            prov_tracker=prov_tracker,
-                            pending_repeated_calls=pending_repeated_calls,
-                            bash_pre_snapshots=bash_pre_snapshots,
-                            bash_workspace_changed=bash_workspace_changed,
-                            completed_returns=completed_returns,
-                            todo_call_args=todo_call_args,
-                            run_usage=run_usage,
-                            all_messages=list(run.all_messages()),
-                            turn_tool_calls=turn_tool_calls_ref[0],
-                        )
-                        if did_mutate:
-                            mutated_in_turn_ref[0] = True
-                        for ev in res_events:
-                            yield ev
+                        if queue_task in done:
+                            yield queue_task.result()
+                            while not live_interaction_queue.empty():
+                                yield live_interaction_queue.get_nowait()
+                            queue_task = asyncio.create_task(
+                                live_interaction_queue.get()
+                            )
+                        if stream_task in done:
+                            while not live_interaction_queue.empty():
+                                yield live_interaction_queue.get_nowait()
+                            try:
+                                event = stream_task.result()
+                            except StopAsyncIteration:
+                                break
+                            if isinstance(event, FunctionToolCallEvent):
+                                turn_tool_calls_ref[0] += 1
+                                yield self._process_tool_call_event(
+                                    event,
+                                    todo_call_args=todo_call_args,
+                                    bash_pre_snapshots=bash_pre_snapshots,
+                                    all_messages=list(run.all_messages()),
+                                )
+                            elif isinstance(event, FunctionToolResultEvent):
+                                res_events, did_mutate = (
+                                    self._process_tool_result_event(
+                                        event,
+                                        prov_tracker=prov_tracker,
+                                        pending_repeated_calls=pending_repeated_calls,
+                                        bash_pre_snapshots=bash_pre_snapshots,
+                                        bash_workspace_changed=bash_workspace_changed,
+                                        completed_returns=completed_returns,
+                                        todo_call_args=todo_call_args,
+                                        run_usage=run_usage,
+                                        all_messages=list(run.all_messages()),
+                                        turn_tool_calls=turn_tool_calls_ref[0],
+                                    )
+                                )
+                                if did_mutate:
+                                    mutated_in_turn_ref[0] = True
+                                for ev in res_events:
+                                    yield ev
+                            stream_task = asyncio.create_task(stream_iter.__anext__())
+                finally:
+                    for pending_task in (stream_task, queue_task):
+                        if not pending_task.done():
+                            pending_task.cancel()
+                        with suppress(BaseException):
+                            await pending_task
+            while not live_interaction_queue.empty():
+                yield live_interaction_queue.get_nowait()
         finally:
+            if blocked_token is not None:
+                ACTIVE_STEP_BLOCKED_CALLS.reset(blocked_token)
+            if preactivated_here and interaction_bridge.preactivated_plan_mode_call_id:
+                # enter_plan_mode never ran (e.g., failed argument validation): revert.
+                self.agent.policy.plan_mode = False
+                self.agent.policy.pre_plan_mode = None
+                interaction_bridge.preactivated_plan_mode_call_id = ""
+                interaction_bridge.preactivated_prev_mode = ""
             if prov_tracker is not None:
                 prov_tracker.clear_pending_writes()
 
@@ -1131,6 +1273,57 @@ class HarnessRunner:
         self.last_verify_status = "verify_failed"
         outcome_ref["action"] = "break"
         outcome_ref["status"] = "verify_failed"
+
+    def _finalize_interaction_pause(
+        self,
+        exc: AwaitingHumanInput | SubagentQuestionRaised,
+        *,
+        awaiting_partial_msgs: list[ModelMessage],
+        pre_turn_history: list[ModelMessage],
+        completed_returns: dict[str, ToolReturnPart],
+        run_usage: RunUsage,
+        duration_ms: int,
+    ) -> AssistantReply:
+        """Repair history and build the AssistantReply when a turn pauses on human/parent input."""
+        if isinstance(exc, AwaitingHumanInput):
+            reply_text = exc.format_reply()
+            cancel_msg = "Paused: awaiting user input."
+            kind: Literal["", "question", "plan_approval"] = exc.request.kind
+        else:
+            reply_text = exc.format_for_parent()
+            cancel_msg = "Subagent paused with a question for the parent agent."
+            kind = "question"
+
+        base_msgs = awaiting_partial_msgs or pre_turn_history
+        repaired = repair_dangling_tool_calls(
+            base_msgs,
+            completed_returns=completed_returns,
+            cancel_message=cancel_msg,
+        )
+        self.agent.message_history = [
+            *repaired,
+            ModelResponse(parts=[TextPart(content=reply_text)]),
+        ]
+        in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+        if not self.is_subagent:
+            self.budget_tracker.finish_turn()
+        return AssistantReply(
+            text=reply_text,
+            awaiting_input=True,
+            awaiting_input_kind=kind,
+            model_spec=self.agent.model_spec,
+            input_tokens=in_t,
+            output_tokens=out_t,
+            cache_read_tokens=cache_t,
+            cache_write_tokens=getattr(run_usage, "cache_write_tokens", 0) or 0,
+            cache_write_1h_tokens=getattr(run_usage, "cache_write_1h_tokens", 0) or 0,
+            cache_ttl=self.agent.cache_ttl,
+            requests=reqs,
+            duration_ms=duration_ms,
+            cost_usd=self.budget_tracker.turn_cost_usd_or_none,
+            session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+            session_tokens=self.budget_tracker.session_tokens,
+        )
 
     def _finalize_budget_breach_error(
         self,
@@ -1428,6 +1621,7 @@ class HarnessRunner:
                 pending_budget_warnings=pending_budget_warnings
             ),
             include_summary_text=self.agent.trace_summaries,
+            approved_plan_override=self.agent.approved_plan or None,
         )
         event: ContextCompacted | None = None
         if report.did_compact:
@@ -2343,6 +2537,17 @@ class HarnessRunner:
             decision_ctx_token = ACTIVE_DECISION_CONTEXT.set(
                 (self.agent.record_decision, self.agent.agent_name)
             )
+            live_interaction_queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
+            interaction_bridge = HumanInputBridge(
+                handler=self.human_input_handler,
+                emit_event=live_interaction_queue.put_nowait,
+                policy=self.agent.policy,
+                agent_name=self.agent.agent_name,
+                is_subagent=self.is_subagent,
+                on_plan_approved=self._record_approved_plan,
+            )
+            interaction_ctx_token = ACTIVE_HUMAN_INPUT_BRIDGE.set(interaction_bridge)
+            awaiting_partial_msgs: list[ModelMessage] = []
             recorded_provider_error_exc: Exception | None = None
             try:
                 next_history, next_prompt = self._prepare_turn_input(user_prompt)
@@ -2410,6 +2615,8 @@ class HarnessRunner:
                                         run_usage=run_usage,
                                         turn_tool_calls_ref=turn_tool_calls_ref,
                                         mutated_in_turn_ref=mutated_in_turn_ref,
+                                        interaction_bridge=interaction_bridge,
+                                        live_interaction_queue=live_interaction_queue,
                                     ):
                                         yield tool_ev
                                     if mutated_in_turn_ref[0]:
@@ -2448,6 +2655,13 @@ class HarnessRunner:
                         next_history = list(self.agent.message_history)
                         next_prompt = None
                         continue
+                    except (AwaitingHumanInput, SubagentQuestionRaised):
+                        awaiting_partial_msgs = (
+                            list(active_run.all_messages())
+                            if active_run is not None
+                            else list(run_all_msgs_before_error)
+                        )
+                        raise
                     except (
                         _DoomLoopDetected,
                         _BudgetExceeded,
@@ -2456,6 +2670,22 @@ class HarnessRunner:
                     ):
                         raise
                     except Exception as req_exc:
+                        if interaction_bridge.pending_unattended is not None:
+                            awaiting_partial_msgs = (
+                                list(active_run.all_messages())
+                                if active_run is not None
+                                else list(run_all_msgs_before_error)
+                            )
+                            raise interaction_bridge.pending_unattended from req_exc
+                        if interaction_bridge.pending_subagent_question is not None:
+                            awaiting_partial_msgs = (
+                                list(active_run.all_messages())
+                                if active_run is not None
+                                else list(run_all_msgs_before_error)
+                            )
+                            raise (
+                                interaction_bridge.pending_subagent_question
+                            ) from req_exc
                         _sync_budget_usage()
                         req_msg = str(req_exc)
                         _code, err_kind = self._extract_error_status_and_kind(
@@ -2579,6 +2809,26 @@ class HarnessRunner:
                         session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
                         session_tokens=self.budget_tracker.session_tokens,
                     )
+
+            except (AwaitingHumanInput, SubagentQuestionRaised) as pause_exc:
+                while not live_interaction_queue.empty():
+                    yield live_interaction_queue.get_nowait()
+                _sync_budget_usage()
+                for ev in self._drain_pending_events(
+                    pending_compactions=pending_compactions,
+                    pending_repeated_calls=pending_repeated_calls,
+                    pending_budget_warnings=pending_budget_warnings,
+                    pending_cache_events=pending_cache_events,
+                ):
+                    yield ev
+                yield self._finalize_interaction_pause(
+                    pause_exc,
+                    awaiting_partial_msgs=awaiting_partial_msgs,
+                    pre_turn_history=pre_turn_history,
+                    completed_returns=completed_returns,
+                    run_usage=run_usage,
+                    duration_ms=_elapsed_ms(),
+                )
 
             except _BudgetExceeded as be:
                 _sync_budget_usage()
@@ -2720,6 +2970,7 @@ class HarnessRunner:
                     self.budget_tracker.finish_turn()
                 if self.agent.policy.provenance_tracker is not None:
                     self.agent.policy.provenance_tracker.clear_pending_writes()
+                ACTIVE_HUMAN_INPUT_BRIDGE.reset(interaction_ctx_token)
                 ACTIVE_DECISION_CONTEXT.reset(decision_ctx_token)
                 self.agent._history_processor = None
                 self.live_messages = None
@@ -2848,6 +3099,7 @@ class HarnessRunner:
                 git_changed_files=_lazy_git,
                 summarizer=None,
                 todos_override=todos_ovr,
+                approved_plan_override=self.agent.approved_plan or None,
             )
             cand_est = estimate_tokens(candidate, overhead_tokens=overhead)
             if cand_est < prev_est:
@@ -2879,6 +3131,7 @@ class HarnessRunner:
                 keep_recent=final_keep,
                 git_changed_files=_lazy_git,
                 summarizer=_tracked,
+                approved_plan_override=self.agent.approved_plan or None,
             )
             if llm_succeeded:
                 llm_est = estimate_tokens(llm_candidate, overhead_tokens=overhead)

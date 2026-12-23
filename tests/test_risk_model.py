@@ -155,6 +155,9 @@ def test_legacy_tool_name_sets_match_exact_members() -> None:
         "load_skill",
         "recall_output",
         "todo_write",
+        "ask_user",
+        "enter_plan_mode",
+        "exit_plan_mode",
     }
     assert EDIT_TOOL_NAMES == {
         "write_file",

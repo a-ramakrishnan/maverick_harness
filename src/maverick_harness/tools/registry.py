@@ -6,6 +6,7 @@ from maverick_harness.context.skills import make_load_skill_tool
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.files import make_file_tools
+from maverick_harness.tools.interaction import make_ask_user_tool, make_plan_mode_tools
 from maverick_harness.tools.recall import make_recall_tool
 from maverick_harness.tools.shell import make_bash_tool
 from maverick_harness.tools.todo import make_todo_write_tool
@@ -27,6 +28,8 @@ def get_tools(
     web_download_fn: DownloadFn | None = None,
     web_search_fn: SearchFn | None = None,
     include_todo: bool = True,
+    include_ask_user: bool = True,
+    include_plan_mode: bool = True,
     allowed_tools: Collection[str] | None = None,
 ) -> list[Callable]:
     """Return the tool functions to expose to an agent.
@@ -56,6 +59,8 @@ def get_tools(
         read_only_tools.append(make_recall_tool(store))
     if include_todo:
         read_only_tools.append(make_todo_write_tool())
+    if include_ask_user:
+        read_only_tools.append(make_ask_user_tool())
 
     if read_only:
         offered: list[Callable] = read_only_tools
@@ -64,8 +69,12 @@ def get_tools(
             workspace_root=effective_root,
             allow_outside_workspace=container_mode,
         )
+        plan_tools: list[Callable] = (
+            list(make_plan_mode_tools()) if include_plan_mode else []
+        )
         offered = [
             *read_only_tools,
+            *plan_tools,
             *rw_file_tools,
             make_bash_tool(backend, store=store),
         ]

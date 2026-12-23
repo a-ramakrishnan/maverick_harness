@@ -16,6 +16,7 @@ from maverick_harness.context.transcript import (
     ToolResultItem,
     TranscriptMessage,
 )
+from maverick_harness.harness.interaction import extract_approved_plan_from_transcript
 from maverick_harness.tools.todo import (
     TODO_CARRYOVER_HEADER,
     TODO_CLEARED_NOTE,
@@ -74,6 +75,7 @@ OMITTED_ASST_RE = re.compile(
 OMITTED_OTHER_RE = re.compile(r"^\.\.\. \[(\d+) earlier steps omitted\] \.\.\.$")
 
 SECTION_TODO = TODO_SECTION_HEADER
+SECTION_APPROVED_PLAN = "## Approved plan"
 SECTION_GOAL = "## Original goal"
 SECTION_CURRENT = "## Current task"
 SECTION_EARLIER = "## Earlier user requests"
@@ -88,6 +90,9 @@ READ_ONLY_TOOLS = frozenset(
         "load_skill",
         "recall_output",
         "todo_write",
+        "ask_user",
+        "enter_plan_mode",
+        "exit_plan_mode",
     }
 )
 FILE_MUTATION_TOOLS = frozenset({"write_file", "edit_file"})
@@ -146,6 +151,7 @@ class SummarySections:
 
     pinned_rules: list[str] = field(default_factory=list)
     todos: list[TodoItem] = field(default_factory=list)
+    approved_plan: str = ""
     original_goal: str = ""
     current_task: str = ""
     earlier_requests: list[str] = field(default_factory=list)
@@ -961,10 +967,14 @@ def parse_summary_block(text: str) -> SummarySections | None:
 
     # New labelled format
     if SUMMARY_MARKER in text and (
-        SECTION_TODO in body or SECTION_GOAL in body or SECTION_HISTORY in body
+        SECTION_TODO in body
+        or SECTION_APPROVED_PLAN in body
+        or SECTION_GOAL in body
+        or SECTION_HISTORY in body
     ):
         header_re = re.compile(
-            rf"^({re.escape(SECTION_TODO)}|{re.escape(SECTION_GOAL)}|"
+            rf"^({re.escape(SECTION_TODO)}|{re.escape(SECTION_APPROVED_PLAN)}|"
+            rf"{re.escape(SECTION_GOAL)}|"
             rf"{re.escape(SECTION_CURRENT)}|{re.escape(SECTION_EARLIER)}|"
             rf"{re.escape(SECTION_STATE)}|{re.escape(SECTION_HISTORY)})$",
             re.MULTILINE,
@@ -977,6 +987,8 @@ def parse_summary_block(text: str) -> SummarySections | None:
             content = body[start:end].strip()
             if label == SECTION_TODO:
                 sections.todos = parse_todo_summary_lines(content)
+            elif label == SECTION_APPROVED_PLAN:
+                sections.approved_plan = content
             elif label == SECTION_GOAL:
                 sections.original_goal = content
             elif label == SECTION_CURRENT:
@@ -1174,6 +1186,9 @@ def render_summary_block(sections: SummarySections) -> str:
             "Snapshot at compaction time; your latest todo_write replaces it.\n"
             f"{todo_lines}"
         )
+
+    if sections.approved_plan:
+        parts.append(f"{SECTION_APPROVED_PLAN}\n{sections.approved_plan}")
 
     if sections.original_goal:
         parts.append(f"{SECTION_GOAL}\n{sections.original_goal}")
@@ -1425,6 +1440,7 @@ def compact_messages(
     git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
     summarizer: HistorySummarizer | None = None,
     todos_override: list[TodoItem] | None = None,
+    approved_plan_override: str | None = None,
 ) -> list[TranscriptMessage]:
     """Compact older turns into a structured summary block while preserving rules, goals, and recent pairs."""
     if not messages:
@@ -1456,6 +1472,7 @@ def compact_messages(
         sections = SummarySections(
             pinned_rules=list(prev_summary.pinned_rules),
             todos=list(prev_summary.todos),
+            approved_plan=prev_summary.approved_plan,
             original_goal=prev_summary.original_goal,
             current_task=prev_summary.current_task,
             earlier_requests=list(prev_summary.earlier_requests),
@@ -1469,13 +1486,19 @@ def compact_messages(
     else:
         sections = SummarySections(original_goal=first_text)
 
-    # 2. Refresh pinned rules & active todo list across the entire conversation
+    # 2. Refresh pinned rules, active todo list, and approved plan across the entire conversation
     sections.pinned_rules = extract_pinned_instructions(messages)
     sections.todos = (
         list(todos_override)
         if todos_override is not None
         else extract_todos_from_transcript(messages)
     )
+    if approved_plan_override is not None:
+        sections.approved_plan = approved_plan_override.strip()
+    else:
+        extracted_plan = extract_approved_plan_from_transcript(messages)
+        if extracted_plan:
+            sections.approved_plan = extracted_plan
 
     # 3. Incorporate user prompts from the newly compacted middle slice (Item 2)
     middle_prompts = _extract_user_prompts(middle)
@@ -1708,6 +1731,7 @@ def maybe_compact_with_report(
     git_changed_files: list[str] | Callable[[], list[str] | None] | None = None,
     summarizer: HistorySummarizer | None = None,
     include_summary_text: bool = False,
+    approved_plan_override: str | None = None,
 ) -> tuple[list[TranscriptMessage], CompactionReport]:
     """Shorten oversized tool outputs and compact history if over max_tokens, aiming for target_tokens."""
     raw_est = estimate_tokens(messages, overhead_tokens=overhead_tokens)
@@ -1808,6 +1832,7 @@ def maybe_compact_with_report(
                 keep_recent=k,
                 git_changed_files=_lazy_git,
                 summarizer=None,
+                approved_plan_override=approved_plan_override,
             )
             after_step = _scaled(compacted)
             if after_step < before_step:
@@ -1839,6 +1864,7 @@ def maybe_compact_with_report(
                 keep_recent=final_keep,
                 git_changed_files=_lazy_git,
                 summarizer=_tracked_summarizer,
+                approved_plan_override=approved_plan_override,
             )
             if llm_succeeded:
                 llm_est = _scaled(llm_compacted)

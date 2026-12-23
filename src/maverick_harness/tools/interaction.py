@@ -1,0 +1,331 @@
+"""Interactive tools: ``ask_user``, ``enter_plan_mode``, and ``exit_plan_mode`` (M39)."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from maverick_harness.harness.events import (
+    PlanModeChanged,
+    QuestionAnswered,
+    QuestionAsked,
+)
+from maverick_harness.harness.interaction import (
+    ACTIVE_HUMAN_INPUT_BRIDGE,
+    MAX_OPTION_CHARS,
+    MAX_PLAN_CHARS,
+    MAX_QUESTION_CHARS,
+    MAX_QUESTION_OPTIONS,
+    PLAN_APPROVED_RESULT_PREFIX,
+    AwaitingHumanInput,
+    HumanInputRequest,
+    PlanApprovalDecision,
+    extract_approved_plan_from_transcript,
+)
+from maverick_harness.permissions.gate import ACTIVE_TOOL_CALL_ID
+
+__all__ = [
+    "PLAN_APPROVED_RESULT_PREFIX",
+    "extract_approved_plan_from_transcript",
+    "make_ask_user_tool",
+    "make_plan_mode_tools",
+]
+
+
+def _normalize_options(options: list[str] | None) -> tuple[list[str], str | None]:
+    if options is None:
+        return [], None
+    if not isinstance(options, list):
+        return [], "Error: options must be a list of strings."
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in options:
+        if not isinstance(raw, str):
+            return [], "Error: each option in ask_user must be a string."
+        opt = raw.strip()
+        if not opt:
+            continue
+        if len(opt) > MAX_OPTION_CHARS:
+            return (
+                [],
+                f"Error: option exceeds {MAX_OPTION_CHARS} characters.",
+            )
+        key = opt.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(opt)
+    if len(cleaned) > MAX_QUESTION_OPTIONS:
+        return (
+            [],
+            (
+                f"Error: ask_user accepts at most {MAX_QUESTION_OPTIONS} suggested options "
+                f"(got {len(cleaned)}). Ask one focused question at a time."
+            ),
+        )
+    return cleaned, None
+
+
+def make_ask_user_tool() -> Callable[..., Awaitable[str]]:
+    """Create the ``ask_user`` tool backed by :data:`ACTIVE_HUMAN_INPUT_BRIDGE`."""
+
+    async def ask_user(
+        question: str,
+        options: list[str] | None = None,
+    ) -> str:
+        """Ask the user a single clarifying question and wait for their reply.
+
+        Use this only when the user's answer will materially change the work.
+        Ask one question at a time, optionally offering up to 4 concise suggested
+        answers (the user can always type a custom reply).
+
+        Args:
+            question: The single clear question to ask the user.
+            options: Up to 4 optional suggested answers.
+        """
+        q_text = (question or "").strip()
+        if not q_text:
+            return "Error: ask_user requires a non-empty question."
+        if len(q_text) > MAX_QUESTION_CHARS:
+            return (
+                f"Error: question exceeds {MAX_QUESTION_CHARS} characters "
+                f"(got {len(q_text)})."
+            )
+        norm_opts, opt_err = _normalize_options(options)
+        if opt_err is not None:
+            return opt_err
+
+        call_id = ACTIVE_TOOL_CALL_ID.get()
+        bridge = ACTIVE_HUMAN_INPUT_BRIDGE.get()
+        agent_name = bridge.agent_name if bridge is not None else ""
+
+        req = HumanInputRequest.new(
+            kind="question",
+            question=q_text,
+            options=norm_opts,
+            agent_name=agent_name,
+            tool_call_id=call_id,
+        )
+
+        if bridge is None:
+            raise AwaitingHumanInput(req)
+
+        if bridge.is_subagent:
+            await bridge.request_input(req)
+            return ""
+
+        bridge.emit(
+            QuestionAsked(
+                request_id=req.request_id,
+                question=req.question,
+                options=list(req.options),
+                kind="question",
+                tool_call_id=call_id,
+                agent_name=agent_name,
+            )
+        )
+
+        resp = await bridge.request_input(req)
+        bridge.emit(
+            QuestionAnswered(
+                request_id=req.request_id,
+                kind="question",
+                answer=resp.answer,
+                selected_option=resp.selected_option,
+                answered_by=resp.answered_by,
+                cancelled=resp.cancelled,
+                tool_call_id=call_id,
+                agent_name=agent_name,
+            )
+        )
+
+        if resp.cancelled:
+            return "User cancelled the question without answering."
+        answer_text = (resp.answer or resp.selected_option or "").strip()
+        if not answer_text:
+            return "User submitted an empty answer."
+        return f"User answered: {answer_text}"
+
+    return ask_user
+
+
+def make_plan_mode_tools() -> tuple[
+    Callable[..., Awaitable[str]],
+    Callable[..., Awaitable[str]],
+]:
+    """Create ``enter_plan_mode`` and ``exit_plan_mode`` tools for mutating main agents."""
+
+    async def enter_plan_mode(reason: str = "") -> str:
+        """Enter plan mode to explore and design a plan before editing any files.
+
+        While in plan mode, file writes/edits are refused, shell and MCP calls
+        require approval every time, and only read-only subagents may run.
+        Call ``exit_plan_mode(plan=...)`` once your plan is ready for approval.
+
+        Args:
+            reason: Optional short note explaining why you are entering plan mode.
+        """
+        bridge = ACTIVE_HUMAN_INPUT_BRIDGE.get()
+        if bridge is None or bridge.policy is None:
+            return "Error: plan mode is unavailable in this execution context."
+        if bridge.is_subagent:
+            return "Error: subagents cannot enter or exit plan mode."
+
+        policy = bridge.policy
+        call_id = ACTIVE_TOOL_CALL_ID.get()
+        was_preactivated = bool(
+            bridge.preactivated_plan_mode_call_id
+            and (not call_id or call_id == bridge.preactivated_plan_mode_call_id)
+        )
+        if was_preactivated:
+            prev_mode = bridge.preactivated_prev_mode or policy.mode
+            already_active = False
+            bridge.preactivated_plan_mode_call_id = ""
+            bridge.preactivated_prev_mode = ""
+        else:
+            prev_mode = policy.mode
+            already_active = bool(policy.plan_mode)
+            policy.enter_plan_mode()
+        if not already_active:
+            if bridge.on_plan_mode_changed is not None:
+                bridge.on_plan_mode_changed(True)
+            bridge.emit(
+                PlanModeChanged(
+                    active=True,
+                    source="model",
+                    previous_permission_mode=prev_mode,
+                    permission_mode=policy.mode,
+                    agent_name=bridge.agent_name,
+                )
+            )
+        note = f" ({reason.strip()})" if reason and reason.strip() else ""
+        if already_active:
+            return (
+                f"Already in plan mode{note}. File edits remain disabled until you call "
+                "exit_plan_mode(plan=...) and the user approves your plan."
+            )
+        return (
+            f"Entered plan mode{note}. File writes/edits are now refused, shell and MCP "
+            "tools require approval every time, and only read-only subagents may run. "
+            "Investigate the codebase and call exit_plan_mode(plan=...) when ready."
+        )
+
+    async def exit_plan_mode(plan: str, summary: str = "") -> str:
+        """Submit your completed plan for user approval to leave plan mode and begin work.
+
+        The user can approve (restoring the previous permission mode), approve with
+        auto-accept edits, or reject with feedback (keeping you in plan mode).
+
+        Args:
+            plan: The concrete, step-by-step implementation plan in Markdown.
+            summary: Optional one-line summary shown as the approval prompt title.
+        """
+        plan_text = (plan or "").strip()
+        if not plan_text:
+            return "Error: exit_plan_mode requires a non-empty plan."
+        if len(plan_text) > MAX_PLAN_CHARS:
+            return (
+                f"Error: plan exceeds {MAX_PLAN_CHARS} characters "
+                f"(got {len(plan_text)})."
+            )
+
+        bridge = ACTIVE_HUMAN_INPUT_BRIDGE.get()
+        if bridge is None or bridge.policy is None:
+            return "Error: plan mode is unavailable in this execution context."
+        if bridge.is_subagent:
+            return "Error: subagents cannot enter or exit plan mode."
+
+        policy = bridge.policy
+        if not policy.plan_mode:
+            return "Error: not currently in plan mode. Call enter_plan_mode first."
+
+        call_id = ACTIVE_TOOL_CALL_ID.get()
+        prompt_title = (summary or "").strip() or "Review and approve this plan"
+        req = HumanInputRequest.new(
+            kind="plan_approval",
+            question=prompt_title,
+            options=("Approve", "Approve & auto-accept edits", "Reject with feedback"),
+            plan=plan_text,
+            agent_name=bridge.agent_name,
+            tool_call_id=call_id,
+        )
+
+        bridge.emit(
+            QuestionAsked(
+                request_id=req.request_id,
+                question=req.question,
+                options=list(req.options),
+                kind="plan_approval",
+                plan=req.plan,
+                tool_call_id=call_id,
+                agent_name=bridge.agent_name,
+            )
+        )
+
+        resp = await bridge.request_input(req)
+        decision: PlanApprovalDecision = _resolve_plan_decision(resp)
+
+        bridge.emit(
+            QuestionAnswered(
+                request_id=req.request_id,
+                kind="plan_approval",
+                answer=resp.answer,
+                selected_option=resp.selected_option,
+                plan_decision=decision,
+                answered_by=resp.answered_by,
+                cancelled=resp.cancelled,
+                tool_call_id=call_id,
+                agent_name=bridge.agent_name,
+            )
+        )
+
+        if resp.cancelled or decision == "reject":
+            feedback = (resp.answer or "").strip()
+            fb_line = f"\nUser feedback: {feedback}" if feedback else ""
+            return (
+                f"Plan rejected — remaining in plan mode.{fb_line}\n"
+                "Revise the plan and call exit_plan_mode again when ready."
+            )
+
+        prev_mode = policy.mode
+        restored_mode = policy.exit_plan_mode(decision)
+        if bridge.on_plan_approved is not None:
+            bridge.on_plan_approved(plan_text)
+        if bridge.on_plan_mode_changed is not None:
+            bridge.on_plan_mode_changed(False)
+        bridge.emit(
+            PlanModeChanged(
+                active=False,
+                source="plan_approved",
+                previous_permission_mode=prev_mode,
+                permission_mode=restored_mode,
+                plan_summary=prompt_title,
+                agent_name=bridge.agent_name,
+            )
+        )
+
+        if decision == "approve_auto_edits" and restored_mode == "auto_edits":
+            return (
+                f"{PLAN_APPROVED_RESULT_PREFIX} with auto-accept edits enabled "
+                "(permission mode is now 'auto_edits'; protected paths still require approval). "
+                "Plan mode is now off. Begin executing the approved plan in this turn."
+            )
+        return (
+            f"{PLAN_APPROVED_RESULT_PREFIX}. Plan mode is now off "
+            f"(permission mode is '{restored_mode}'). "
+            "Begin executing the approved plan in this turn."
+        )
+
+    return enter_plan_mode, exit_plan_mode
+
+
+def _resolve_plan_decision(resp: Any) -> PlanApprovalDecision:
+    if resp.cancelled:
+        return "reject"
+    if resp.plan_decision in {"approve", "approve_auto_edits", "reject"}:
+        return resp.plan_decision
+    raw = (resp.selected_option or resp.answer or "").strip().lower()
+    if raw in {"approve_auto_edits", "auto_edits", "2", "approve & auto-accept edits"}:
+        return "approve_auto_edits"
+    if raw in {"approve", "yes", "y", "1", "ok"}:
+        return "approve"
+    return "reject"

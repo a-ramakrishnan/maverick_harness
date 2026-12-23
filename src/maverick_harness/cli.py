@@ -119,6 +119,7 @@ from maverick_harness.harness.events import (
     VerifyFinished,
     VerifyStarted,
 )
+from maverick_harness.harness.interaction import EXIT_CODE_AWAITING_INPUT
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, load_swarm_tasks
 from maverick_harness.harness.trace import (
@@ -292,6 +293,8 @@ async def _run_headless(
                     )
                     stats["requests"] = stats.get("requests", 0) + event.requests
                 click.echo(event.text)
+                if event.awaiting_input:
+                    exit_code = EXIT_CODE_AWAITING_INPUT
                 verify_note = (
                     f" verify={event.verify_status}" if event.verify_status else ""
                 )
