@@ -1,4 +1,13 @@
-import { CheckCircle2, Eraser, Folder, GitBranch, Package, PanelRight, Undo2 } from "lucide-react";
+import {
+  CheckCircle2,
+  ClipboardList,
+  Eraser,
+  Folder,
+  GitBranch,
+  Package,
+  PanelRight,
+  Undo2,
+} from "lucide-react";
 
 import type { AgentName, PermissionMode, SessionInfo } from "@/api/client";
 import { ModelSelect, MonoSelect } from "@/components/common/MonoSelect";
@@ -33,9 +42,18 @@ export function ControlBar({
   onToggleInspector: () => void;
 }) {
   const store = useHarnessStore();
-  const { allowApiAutoApprove } = useHarnessState();
+  const { allowApiAutoApprove, serverCapabilities } = useHarnessState();
   const id = session.session_id;
   const currentPermMode = resolvePermissionMode(session);
+  const busy =
+    session.status === "running" ||
+    session.status === "awaiting_approval" ||
+    session.status === "awaiting_input";
+  const statusLabel =
+    session.status === "awaiting_input"
+      ? "waiting for your answer"
+      : session.status.replaceAll("_", " ");
+  const planModeSupported = serverCapabilities?.plan_mode !== false;
   const permissionOptions = (
     ["supervised", "auto_edits", "full_access"] as const satisfies readonly PermissionMode[]
   ).map((mode) => ({
@@ -59,7 +77,8 @@ export function ControlBar({
           </h1>
           <div className="mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
             <StatusDot status={session.status} />
-            <span className="capitalize">{session.status.replaceAll("_", " ")}</span>
+            <span className="capitalize">{statusLabel}</span>
+            {session.plan_mode && <Tag tone="pinned">planning</Tag>}
             <span aria-hidden>·</span>
             <span>{session.turns} turns</span>
             {session.workspace_root && (
@@ -123,6 +142,30 @@ export function ControlBar({
           onChange={(v) => void store.setSessionPermissionMode(id, v as PermissionMode)}
           className="col-span-2 w-full sm:w-36"
         />
+        {planModeSupported && (
+          <Button
+            variant={session.plan_mode ? "secondary" : "outline"}
+            size="sm"
+            type="button"
+            className={
+              session.plan_mode
+                ? "h-8 gap-1.5 border border-pinned/40 bg-pinned/10 px-2.5 text-xs text-pinned hover:bg-pinned/20"
+                : "h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+            }
+            aria-label="Plan mode"
+            aria-pressed={Boolean(session.plan_mode)}
+            title={
+              session.plan_mode
+                ? "Plan mode is on — click to turn off without approving a plan"
+                : "Turn on plan mode (writes disabled until plan approved)"
+            }
+            disabled={busy}
+            onClick={() => void store.setPlanMode(id, !session.plan_mode)}
+          >
+            <ClipboardList className="size-3.5" />
+            {session.plan_mode ? "Planning" : "Plan"}
+          </Button>
+        )}
         <Button
           variant="outline"
           size="sm"
@@ -130,7 +173,7 @@ export function ControlBar({
           className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
           aria-label="Verify"
           title={session.verify_status || "Run project verify command now"}
-          disabled={session.status === "running" || session.status === "awaiting_approval"}
+          disabled={busy}
           onClick={() => void store.verifyNow(id)}
         >
           <CheckCircle2 className="size-3.5" />
@@ -154,7 +197,7 @@ export function ControlBar({
             className="h-8 w-8 px-0 text-muted-foreground"
             aria-label="Revert to start"
             title="Revert workspace and conversation to turn 0"
-            disabled={session.status === "running" || session.status === "awaiting_approval"}
+            disabled={busy}
             onClick={() => void store.revert(id, 0)}
           >
             <Undo2 className="size-3.5" />

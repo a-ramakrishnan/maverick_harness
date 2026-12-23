@@ -10,6 +10,18 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
       return { ...info, status: "awaiting_approval" };
     case "ApprovalResolved":
       return { ...info, status: "running" };
+    case "QuestionAsked":
+      return { ...info, status: "awaiting_input" };
+    case "QuestionAnswered":
+      return { ...info, status: "running" };
+    case "QuestionExpired":
+      return { ...info, status: "idle" };
+    case "PlanModeChanged":
+      return {
+        ...info,
+        plan_mode: ev.active,
+        permission_mode: ev.permission_mode ?? info.permission_mode,
+      };
     case "TurnStopped":
       return {
         ...info,

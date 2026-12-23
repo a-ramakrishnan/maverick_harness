@@ -7,9 +7,15 @@ import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
 import { Inspector } from "@/components/chat/Inspector";
+import { InteractionCard } from "@/components/chat/InteractionCard";
 import { RunningTurnTimer, TimelineCard } from "@/components/chat/Timeline";
 import { collectPins } from "@/lib/harness/pins";
-import { activeTurnMetrics, buildTimeline, pendingApproval } from "@/lib/harness/timeline";
+import {
+  activeTurnMetrics,
+  buildTimeline,
+  pendingApproval,
+  pendingQuestion,
+} from "@/lib/harness/timeline";
 import { sumUsage } from "@/lib/harness/usage";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
@@ -75,6 +81,10 @@ function ChatView() {
     () => (session ? pendingApproval(events, session.status) : null),
     [events, session],
   );
+  const openQuestion = useMemo(
+    () => (session ? pendingQuestion(events, session.status) : null),
+    [events, session],
+  );
   const pins = useMemo(() => collectPins(events), [events]);
   const todos = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
@@ -92,7 +102,7 @@ function ChatView() {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [events.length, activeId, approval]);
+  }, [events.length, activeId, approval, openQuestion]);
 
   if (!session) {
     return (
@@ -114,7 +124,10 @@ function ChatView() {
   const id = session.session_id;
   const draft = drafts[id] ?? "";
   const setDraft = (value: string) => setDrafts((d) => ({ ...d, [id]: value }));
-  const busy = session.status === "running" || session.status === "awaiting_approval";
+  const busy =
+    session.status === "running" ||
+    session.status === "awaiting_approval" ||
+    session.status === "awaiting_input";
 
   const send = () => {
     store.sendPrompt(id, draft);
@@ -236,10 +249,18 @@ function ChatView() {
               {busy && (
                 <RunningTurnTimer
                   key={`${id}-${liveTurn.startedAtMs ?? "active"}`}
-                  status={session.status === "awaiting_approval" ? "awaiting_approval" : "running"}
+                  status={
+                    session.status === "awaiting_approval"
+                      ? "awaiting_approval"
+                      : session.status === "awaiting_input"
+                        ? "awaiting_input"
+                        : "running"
+                  }
                   startedAtMs={liveTurn.startedAtMs}
                   inputTokens={liveTurn.inputTokens}
                   outputTokens={liveTurn.outputTokens}
+                  sleepSeconds={liveTurn.activeSleepSeconds}
+                  sleepReason={liveTurn.activeSleepReason}
                 />
               )}
               <div ref={endRef} />
@@ -247,6 +268,13 @@ function ChatView() {
           </div>
           <div className="bg-card">
             <div className="mx-auto max-w-4xl space-y-3 px-4 pt-3 pb-4 sm:px-7 sm:pb-5">
+              {openQuestion && (
+                <InteractionCard
+                  key={openQuestion.request_id}
+                  request={openQuestion}
+                  onSubmit={(payload) => void store.submitInput(id, openQuestion.request_id, payload)}
+                />
+              )}
               {approval && (
                 <ApprovalBanner
                   approval={approval}

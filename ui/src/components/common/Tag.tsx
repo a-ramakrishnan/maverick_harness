@@ -58,6 +58,7 @@ export function FailureTag({ kind }: { kind: FailureKind }) {
 const STATUS: Record<SessionInfo["status"], { label: string; dot: string }> = {
   running: { label: "running", dot: "bg-info animate-pulse" },
   awaiting_approval: { label: "awaiting approval", dot: "bg-warning" },
+  awaiting_input: { label: "waiting for your answer", dot: "bg-primary animate-pulse" },
   idle: { label: "idle", dot: "bg-muted-foreground/50" },
   error: { label: "error", dot: "bg-destructive" },
 };

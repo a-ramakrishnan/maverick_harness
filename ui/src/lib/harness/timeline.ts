@@ -164,6 +164,29 @@ export type TimelineItem =
       ts: string;
       message: string;
     }
+  | {
+      kind: "question_answered";
+      id: string;
+      ts: string;
+      question_kind: "question" | "plan_approval";
+      answer: string;
+      plan_decision?: string | null;
+      cancelled?: boolean;
+    }
+  | {
+      kind: "question_expired";
+      id: string;
+      ts: string;
+      question_kind: "question" | "plan_approval";
+    }
+  | {
+      kind: "plan_mode_changed";
+      id: string;
+      ts: string;
+      active: boolean;
+      source?: string;
+      permission_mode: string;
+    }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
   | {
@@ -469,6 +492,38 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
             : {}),
         });
         break;
+      case "QuestionAnswered":
+        items.push({
+          kind: "question_answered",
+          id,
+          ts: ev.ts,
+          question_kind: ev.kind,
+          answer: ev.answer || ev.selected_option || "",
+          plan_decision: ev.plan_decision ?? null,
+          ...(ev.cancelled !== undefined ? { cancelled: ev.cancelled } : {}),
+        });
+        break;
+      case "QuestionExpired":
+        items.push({
+          kind: "question_expired",
+          id,
+          ts: ev.ts,
+          question_kind: ev.kind ?? "question",
+        });
+        break;
+      case "PlanModeChanged":
+        items.push({
+          kind: "plan_mode_changed",
+          id,
+          ts: ev.ts,
+          active: ev.active,
+          ...(ev.source ? { source: ev.source } : {}),
+          permission_mode: ev.permission_mode,
+        });
+        break;
+      case "QuestionAsked":
+      case "SleepStarted":
+      case "SleepFinished":
       case "QueueUpdated":
       case "ApprovalRequired":
       case "ApprovalResolved":
@@ -478,12 +533,14 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
   return items;
 }
 
-/** Start timestamp and intermediate usage for the currently running turn, if any. */
+/** Start timestamp, intermediate usage, and active sleep (if any) for the running turn. */
 export function activeTurnMetrics(events: readonly TimelineEntry[]): {
   startedAtMs: number | null;
   steps: number;
   inputTokens: number;
   outputTokens: number;
+  activeSleepSeconds: number | null;
+  activeSleepReason: string;
 } {
   let startIdx = -1;
   for (let i = events.length - 1; i >= 0; i--) {
@@ -502,29 +559,51 @@ export function activeTurnMetrics(events: readonly TimelineEntry[]): {
     }
   }
   if (startIdx === -1) {
-    return { startedAtMs: null, steps: 0, inputTokens: 0, outputTokens: 0 };
+    return {
+      startedAtMs: null,
+      steps: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      activeSleepSeconds: null,
+      activeSleepReason: "",
+    };
   }
   const startEv = events[startIdx];
   const startedAtMs = startEv ? parseTsMs(startEv.ts) : null;
   let steps = 0;
   let inputTokens = 0;
   let outputTokens = 0;
+  let activeSleepSeconds: number | null = null;
+  let activeSleepReason = "";
   for (let i = startIdx + 1; i < events.length; i++) {
     const ev = events[i];
-    if (ev && ev.event_type === "ToolCallFinished") {
-      // ToolCallFinished already holds the turn's running totals; use the latest one.
+    if (!ev) continue;
+    if (ev.event_type === "ToolCallFinished") {
       steps = ev.requests;
       inputTokens = ev.input_tokens;
       outputTokens = ev.output_tokens;
+    } else if (ev.event_type === "SleepStarted") {
+      activeSleepSeconds = ev.seconds;
+      activeSleepReason = ev.reason ?? "";
+    } else if (ev.event_type === "SleepFinished") {
+      activeSleepSeconds = null;
+      activeSleepReason = "";
     }
   }
-  return { startedAtMs, steps, inputTokens, outputTokens };
+  return {
+    startedAtMs,
+    steps,
+    inputTokens,
+    outputTokens,
+    activeSleepSeconds,
+    activeSleepReason,
+  };
 }
 
 /** The approval the session is waiting on, or null. */
 export function pendingApproval(
   events: readonly TimelineEntry[],
-  status?: "idle" | "running" | "awaiting_approval" | "error",
+  status?: "idle" | "running" | "awaiting_approval" | "awaiting_input" | "error",
 ): Extract<HarnessEvent, { event_type: "ApprovalRequired" }> | null {
   if (status === "idle") return null;
   for (let i = events.length - 1; i >= 0; i--) {
@@ -533,6 +612,34 @@ export function pendingApproval(
     if (ev.event_type === "ApprovalRequired") return ev;
     if (
       ev.event_type === "ApprovalResolved" ||
+      ev.event_type === "RunError" ||
+      ev.event_type === "TurnStopped" ||
+      ev.event_type === "AssistantReply"
+    ) {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** The question or plan-approval request the session is waiting on, or null. */
+export function pendingQuestion(
+  events: readonly TimelineEntry[],
+  status?: "idle" | "running" | "awaiting_approval" | "awaiting_input" | "error",
+): Extract<HarnessEvent, { event_type: "QuestionAsked" }> | null {
+  if (status === "idle") return null;
+  const closed = new Set<string>();
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (ev.event_type === "QuestionAnswered" || ev.event_type === "QuestionExpired") {
+      closed.add(ev.request_id);
+      continue;
+    }
+    if (ev.event_type === "QuestionAsked") {
+      return closed.has(ev.request_id) ? null : ev;
+    }
+    if (
       ev.event_type === "RunError" ||
       ev.event_type === "TurnStopped" ||
       ev.event_type === "AssistantReply"

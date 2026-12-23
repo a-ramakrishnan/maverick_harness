@@ -152,10 +152,17 @@ export interface RoleResolutionInfo {
   skipped: RoleSkippedCandidate[];
 }
 
+export interface ServerCapabilities {
+  interaction?: boolean;
+  plan_mode?: boolean;
+  sleep?: boolean;
+}
+
 export interface HealthInfo {
   status: string;
   version?: string;
   api_version?: number;
+  capabilities?: ServerCapabilities;
   session_locks?: boolean;
   agents: AgentName[];
   providers: string[];
@@ -279,7 +286,9 @@ export interface SessionInfo {
   worktree_branch?: string;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
-  status: "idle" | "running" | "awaiting_approval" | "error";
+  status: "idle" | "running" | "awaiting_approval" | "awaiting_input" | "error";
+  plan_mode?: boolean;
+  approved_plan?: string;
   locked_by_other?: boolean;
   turns: number;
   input_tokens: number;
@@ -668,6 +677,64 @@ export type HarnessEvent =
       error_kind?: string;
     }
   | {
+      event_type: "QuestionAsked";
+      ts: string;
+      request_id: string;
+      question: string;
+      options: string[];
+      kind: "question" | "plan_approval";
+      plan?: string;
+      tool_call_id?: string;
+      agent_name?: string;
+    }
+  | {
+      event_type: "QuestionAnswered";
+      ts: string;
+      request_id: string;
+      kind: "question" | "plan_approval";
+      answer?: string;
+      selected_option?: string | null;
+      plan_decision?: PlanApprovalDecision | null;
+      answered_by?: PermissionDecider;
+      cancelled?: boolean;
+      tool_call_id?: string;
+      agent_name?: string;
+    }
+  | {
+      event_type: "QuestionExpired";
+      ts: string;
+      request_id: string;
+      kind?: "question" | "plan_approval";
+      reason?: string;
+    }
+  | {
+      event_type: "PlanModeChanged";
+      ts: string;
+      active: boolean;
+      source?: "model" | "user" | "plan_approved";
+      previous_permission_mode?: string;
+      permission_mode: PermissionMode;
+      plan_summary?: string;
+      agent_name?: string;
+    }
+  | {
+      event_type: "SleepStarted";
+      ts: string;
+      seconds: number;
+      requested_seconds?: number;
+      reason?: string;
+      tool_call_id?: string;
+      agent_name?: string;
+    }
+  | {
+      event_type: "SleepFinished";
+      ts: string;
+      seconds_slept: number;
+      cancelled?: boolean;
+      tool_call_id?: string;
+      agent_name?: string;
+    }
+  | {
       event_type: "RunError";
       ts: string;
       message: string;
@@ -691,6 +758,20 @@ export type HarnessEvent =
 
 export type Sandbox = SessionInfo["sandbox"];
 export type ApprovalDecision = "allow" | "allow_session" | "allow_until_changed" | "deny";
+export type PlanApprovalDecision = "approve" | "approve_auto_edits" | "reject";
+
+export interface HumanInputSubmitRequest {
+  answer?: string;
+  selected_option?: string | null;
+  plan_decision?: PlanApprovalDecision | null;
+  cancelled?: boolean;
+}
+
+export interface HumanInputSubmitResult {
+  request_id: string;
+  kind: "question" | "plan_approval";
+  status: string;
+}
 export type FailureKind =
   | "ok"
   | "no_reply"
@@ -716,6 +797,7 @@ export interface PatchSessionRequest {
   permission_mode?: PermissionMode;
   auto_approve?: boolean;
   verify_enabled?: boolean;
+  plan_mode?: boolean;
 }
 
 // ---- Swarm ----
@@ -1475,6 +1557,22 @@ export const submitApproval = (
   USE_MOCK_DATA
     ? mock.submitApproval(id, callId, decision)
     : post<ApprovalSubmitResult>(`/api/sessions/${id}/approvals/${callId}`, { decision });
+
+export const submitHumanInput = (
+  id: string,
+  requestId: string,
+  payload: HumanInputSubmitRequest,
+): Promise<HumanInputSubmitResult> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        request_id: requestId,
+        kind: payload.plan_decision ? "plan_approval" : "question",
+        status: "answered",
+      })
+    : post<HumanInputSubmitResult>(
+        `/api/sessions/${encodeURIComponent(id)}/input/${encodeURIComponent(requestId)}`,
+        payload,
+      );
 
 export const getSessionPolicy = (id: string): Promise<SessionPolicySummary> =>
   USE_MOCK_DATA ? mock.getSessionPolicy(id) : http(`/api/sessions/${id}/policy`);

@@ -30,6 +30,7 @@ export interface HarnessState {
   roles?: api.RoleResolutionInfo[];
   fallbackModels?: string[];
   allowApiAutoApprove: boolean;
+  serverCapabilities?: api.ServerCapabilities;
   connectionError: string | null;
 }
 
@@ -54,6 +55,7 @@ function initialState(): HarnessState {
     roles: [],
     fallbackModels: [],
     allowApiAutoApprove: api.USE_MOCK_DATA,
+    serverCapabilities: { interaction: true, plan_mode: true, sleep: true },
     connectionError: null,
   };
 }
@@ -141,6 +143,11 @@ export class HarnessStore {
         roles: health.roles ?? s.roles ?? [],
         fallbackModels: health.fallback ?? s.fallbackModels ?? [],
         allowApiAutoApprove: health.allow_api_auto_approve,
+        serverCapabilities: health.capabilities ?? {
+          interaction: false,
+          plan_mode: false,
+          sleep: false,
+        },
         permissionMode:
           !health.allow_api_auto_approve && s.permissionMode === "full_access"
             ? "supervised"
@@ -397,6 +404,36 @@ export class HarnessStore {
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Approval failed";
+      toast.error(msg);
+    }
+  }
+
+  async submitInput(id: string, requestId: string, payload: api.HumanInputSubmitRequest) {
+    try {
+      await api.submitHumanInput(id, requestId, payload);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to submit answer";
+      toast.error(msg);
+    }
+  }
+
+  async setPlanMode(id: string, plan_mode: boolean) {
+    if (this.isBusy(id)) {
+      toast.error("Cannot toggle plan mode while a turn is running.");
+      return;
+    }
+    try {
+      await api.patchSession(id, { plan_mode });
+      this.updateInfo(id, (i) => ({ ...i, plan_mode }));
+      this.append(id, {
+        event_type: "PlanModeChanged",
+        ts: now(),
+        active: plan_mode,
+        source: "user",
+        permission_mode: this.info(id)?.permission_mode ?? "supervised",
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Cannot toggle plan mode";
       toast.error(msg);
     }
   }
