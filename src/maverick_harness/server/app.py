@@ -2334,6 +2334,7 @@ def create_app(
                     old_agent.output_store.session_dir,
                     base_dir=old_agent.output_store.base_dir,
                 )
+            new_agent.approved_plan = old_agent.approved_plan
             sess.runner.agent = new_agent
             old_agent.close()
         _persist_session(sess)

@@ -1026,6 +1026,7 @@ async def run_tui(
                 if mcp_session is not None:
                     mcp_session.set_policy(runner.agent.policy)
                     mcp_session.set_approver(approver)
+                prev_plan = runner.agent.approved_plan
                 runner.agent = build_agent_from_spec(
                     new_name,
                     model_spec=runner.agent.model_spec,
@@ -1046,6 +1047,7 @@ async def run_tui(
                     output_store=runner.agent.output_store,
                     cache_ttl=runner.agent.cache_ttl,
                 )
+                runner.agent.approved_plan = prev_plan
                 for warn in runner.agent.worker_warnings:
                     console.print(f"[yellow]Warning: {warn}[/yellow]")
                 if runner.agent.policy.provenance_tracker is not None:

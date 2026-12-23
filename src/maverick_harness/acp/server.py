@@ -954,6 +954,8 @@ class MelAcpAgent:
             model_spec=sess.runner.agent.model_spec,
             sandbox_type=self._sandbox_type,
             workspace_root=str(sess.workspace_root),
+            plan_mode=sess.runner.agent.policy.plan_mode,
+            approved_plan=sess.runner.agent.approved_plan,
             trace_path=str(sess.tracer.path) if sess.tracer is not None else "",
             system_prompt=sess.runner.agent._instructions,
             cache_ttl=sess.runner.agent.cache_ttl,
@@ -1146,6 +1148,9 @@ class MelAcpAgent:
         else:
             history = deserialize_messages(stored.conversation_json)
             sess.runner.agent.message_history = history
+            sess.runner.agent.policy.plan_mode = bool(stored.plan_mode)
+            sess.runner.agent.policy.pre_plan_mode = None
+            sess.runner.agent.approved_plan = stored.approved_plan or ""
         sess.runner.sync_todos_from_history()
         sess.runner.seed_resumed_cache(
             model_spec=stored.model_spec,
@@ -1458,6 +1463,7 @@ class MelAcpAgent:
             new_policy = build_policy(
                 auto_approve=False, workspace_root=sess.workspace_root
             )
+            new_policy.plan_mode = old_agent.policy.plan_mode
             new_approver = self._make_acp_approver([sess])
             try:
                 new_agent = self._build_agent(
@@ -1485,6 +1491,7 @@ class MelAcpAgent:
                     old_agent.output_store.session_dir,
                     base_dir=old_agent.output_store.base_dir,
                 )
+            new_agent.approved_plan = old_agent.approved_plan
             sess.runner.agent = new_agent
             old_agent.close()
         else:

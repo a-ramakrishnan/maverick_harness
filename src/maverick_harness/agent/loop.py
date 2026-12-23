@@ -471,9 +471,11 @@ class CodingAgent:
         return stripped
 
     def reset(self) -> None:
-        """Clear conversation history and stored outputs to start a fresh session."""
+        """Clear conversation history, plan mode lock, and stored outputs for a fresh session."""
         self.message_history = []
         self.approved_plan = ""
+        self.policy.plan_mode = False
+        self.policy.pre_plan_mode = None
         self.output_store.clear()
 
     def close(self) -> None:
