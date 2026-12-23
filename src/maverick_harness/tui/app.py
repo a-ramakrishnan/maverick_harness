@@ -5,12 +5,15 @@ import time
 import weakref
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.formatted_text import ANSI
+from prompt_toolkit.output.defaults import create_output
+from prompt_toolkit.patch_stdout import StdoutProxy, patch_stdout
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape as rich_escape
@@ -65,6 +68,8 @@ from maverick_harness.harness.events import (
     RunError,
     SleepFinished,
     SleepStarted,
+    SteerDelivered,
+    SteerQueued,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
@@ -149,19 +154,38 @@ async def _tick_thinking_status(
             )
 
 
-_TERMINAL_PROMPT_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, asyncio.Lock
+_MODAL_TAKEOVER = object()
+_TURN_DONE = object()
+_SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+@dataclass
+class _TerminalPromptState:
+    """Per-event-loop prompt coordination state (F93 lock, F94 cancel guard, M45 takeover)."""
+
+    lock: asyncio.Lock
+    cancelled: bool = False
+    controller: "_LiveTerminalController | None" = None
+
+
+_TERMINAL_PROMPT_STATES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, _TerminalPromptState
 ] = weakref.WeakKeyDictionary()
+
+
+def _get_terminal_prompt_state() -> _TerminalPromptState:
+    """Return the per-event-loop prompt state (lock, F94 cancel flag, live controller)."""
+    loop = asyncio.get_running_loop()
+    state = _TERMINAL_PROMPT_STATES.get(loop)
+    if state is None:
+        state = _TerminalPromptState(lock=asyncio.Lock())
+        _TERMINAL_PROMPT_STATES[loop] = state
+    return state
 
 
 def _get_terminal_prompt_lock() -> asyncio.Lock:
     """Return the per-event-loop lock serializing interactive terminal prompts (F93)."""
-    loop = asyncio.get_running_loop()
-    lock = _TERMINAL_PROMPT_LOCKS.get(loop)
-    if lock is None:
-        lock = asyncio.Lock()
-        _TERMINAL_PROMPT_LOCKS[loop] = lock
-    return lock
+    return _get_terminal_prompt_state().lock
 
 
 def _is_terminal_prompt_active() -> bool:
@@ -170,8 +194,178 @@ def _is_terminal_prompt_active() -> bool:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return False
-    lock = _TERMINAL_PROMPT_LOCKS.get(loop)
-    return lock is not None and lock.locked()
+    state = _TERMINAL_PROMPT_STATES.get(loop)
+    return state is not None and state.lock.locked()
+
+
+class _LiveTerminalController:
+    """Keeps the terminal input line live while Mel works, with spinner inside the prompt (M45)."""
+
+    def __init__(
+        self,
+        *,
+        console: Console,
+        turn_t0: float,
+        status_label_ref: list[str],
+        plan_mode_fn: Callable[[], bool],
+        waiting_counts_fn: Callable[[], tuple[int, int]],
+        on_line: Callable[[str], None],
+        on_ctrl_c: Callable[[], None],
+        initial_draft: str = "",
+    ) -> None:
+        self._console = console
+        self._turn_t0 = turn_t0
+        self._status_label_ref = status_label_ref
+        self._plan_mode_fn = plan_mode_fn
+        self._waiting_counts_fn = waiting_counts_fn
+        self._on_line = on_line
+        self._on_ctrl_c = on_ctrl_c
+        self._live_session: PromptSession[Any] = PromptSession(
+            output=create_output(
+                stdout=getattr(sys.stdout, "original_stdout", sys.stdout)
+            )
+        )
+        self._draft: str = initial_draft
+        self._prompt_running: bool = False
+        self._prompt_idle: asyncio.Event = asyncio.Event()
+        self._prompt_idle.set()
+        self._resume_event: asyncio.Event = asyncio.Event()
+        self._resume_event.set()
+        self._stopped: bool = False
+        self._paused_stdout_proxy: StdoutProxy | None = None
+        self.ctrl_c_requested: bool = False
+        self._input_task: asyncio.Task[None] | None = None
+
+    def _render_prompt(self) -> ANSI:
+        elapsed_ms = int((time.monotonic() - self._turn_t0) * 1000)
+        frame = _SPINNER_FRAMES[
+            int((time.monotonic() - self._turn_t0) * 10) % len(_SPINNER_FRAMES)
+        ]
+        label = self._status_label_ref[0] if self._status_label_ref else "Thinking..."
+        plan_tag = (
+            "[bold magenta][planning][/bold magenta] " if self._plan_mode_fn() else ""
+        )
+        n_steers, n_queued = self._waiting_counts_fn()
+        extra_bits: list[str] = []
+        if n_steers:
+            extra_bits.append(f"{n_steers} steer")
+        if n_queued:
+            extra_bits.append(f"{n_queued} queued")
+        extra_txt = f" · {', '.join(extra_bits)}" if extra_bits else ""
+        markup = (
+            f"{plan_tag}[cyan]{frame} {rich_escape(label)} "
+            f"{format_duration(elapsed_ms)}[/cyan][dim]{extra_txt}[/dim] "
+            "[bold cyan]steer > [/bold cyan]"
+        )
+        return ANSI(_render_rich_prompt_ansi(self._console, markup))
+
+    def invalidate(self) -> None:
+        with suppress(Exception):
+            app = self._live_session.app
+            if app.is_running:
+                app.invalidate()
+
+    def start(self) -> None:
+        if self._input_task is None:
+            self._input_task = asyncio.create_task(self._input_loop())
+
+    async def _input_loop(self) -> None:
+        while not self._stopped:
+            await self._resume_event.wait()
+            if self._stopped:
+                break
+            self._prompt_idle.clear()
+            self._prompt_running = True
+            try:
+                res: Any = await self._live_session.prompt_async(
+                    self._render_prompt,
+                    default=self._draft,
+                    refresh_interval=0.1,
+                )
+            except KeyboardInterrupt:
+                with suppress(Exception):
+                    self._draft = self._live_session.default_buffer.text
+                self.ctrl_c_requested = True
+                self._stopped = True
+                self._on_ctrl_c()
+                break
+            except (EOFError, asyncio.CancelledError, OSError):
+                with suppress(Exception):
+                    if self._live_session.app.is_running:
+                        self._draft = self._live_session.default_buffer.text
+                break
+            finally:
+                self._prompt_running = False
+                self._prompt_idle.set()
+
+            if res is _MODAL_TAKEOVER:
+                continue
+            if res is _TURN_DONE or self._stopped:
+                break
+            if isinstance(res, str):
+                self._draft = ""
+                self._on_line(res)
+
+    async def suspend_for_modal(self) -> None:
+        """Pause the live input line and preserve half-typed text for a question/approval."""
+        self._resume_event.clear()
+        while not self._prompt_idle.is_set():
+            with suppress(Exception):
+                app = self._live_session.app
+                if app.is_running:
+                    self._draft = self._live_session.default_buffer.text
+                    app.exit(result=_MODAL_TAKEOVER)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._prompt_idle.wait(), timeout=0.02)
+        # Flush queued patched-stdout writes and temporarily expose the real stdout so
+        # modal panels render synchronously immediately before the inline prompt.
+        cur_stdout = sys.stdout
+        if isinstance(cur_stdout, StdoutProxy):
+            with suppress(Exception):
+                cur_stdout.flush()
+            deadline = time.monotonic() + 0.25
+            while not cur_stdout._flush_queue.empty() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
+            self._paused_stdout_proxy = cur_stdout
+            sys.stdout = cur_stdout.original_stdout
+
+    def _restore_stdout_proxy(self) -> None:
+        proxy = self._paused_stdout_proxy
+        self._paused_stdout_proxy = None
+        if (
+            proxy is not None
+            and not proxy.closed
+            and sys.stdout is proxy.original_stdout
+        ):
+            sys.stdout = proxy
+
+    def resume_after_modal(self) -> None:
+        """Restore the live input line with the user's preserved half-typed text."""
+        self._restore_stdout_proxy()
+        if not self._stopped:
+            self._resume_event.set()
+
+    async def stop_turn(self) -> str:
+        """Stop the live input loop at turn end/cancel and return any unsent draft text."""
+        self._stopped = True
+        self._restore_stdout_proxy()
+        self._resume_event.set()
+        while not self._prompt_idle.is_set():
+            with suppress(Exception):
+                app = self._live_session.app
+                if app.is_running:
+                    self._draft = self._live_session.default_buffer.text
+                    app.exit(result=_TURN_DONE)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._prompt_idle.wait(), timeout=0.02)
+        if self._input_task is not None:
+            if not self._input_task.done():
+                self._input_task.cancel()
+            with suppress(asyncio.CancelledError, OSError):
+                await self._input_task
+            self._input_task = None
+        return self._draft
 
 
 def _clear_task_cancellation() -> None:
@@ -209,7 +403,10 @@ async def _async_read_line(
         is_tty = bool(stdin.isatty())
 
     if is_tty:
-        inline_session = prompt_session or PromptSession()
+        orig_stdout = getattr(sys.stdout, "original_stdout", sys.stdout)
+        inline_session = prompt_session or PromptSession(
+            output=create_output(stdout=orig_stdout)
+        )
         rendered = _render_rich_prompt_ansi(console, prompt_text)
         try:
             return await inline_session.prompt_async(ANSI(rendered))
@@ -395,33 +592,49 @@ def make_terminal_input_handler(
         return handle_sync
 
     async def handle_async(req: HumanInputRequest) -> HumanInputResponse:
-        async with _get_terminal_prompt_lock():
-            if before_prompt is not None:
-                before_prompt()
-            prompt_text = _render_question_or_plan_prompt(console, req)
-            raw = (
-                await _async_read_line(
-                    console, prompt_text, prompt_session=prompt_session
-                )
-            ).strip()
-            if req.kind == "plan_approval":
-                parsed = _parse_plan_decision_initial(raw)
-                if parsed is not None:
-                    return parsed
-                feedback = (
+        state = _get_terminal_prompt_state()
+        async with state.lock:
+            if state.cancelled:
+                raise asyncio.CancelledError("Cancelled by user")
+            ctrl = state.controller
+            if ctrl is not None:
+                await ctrl.suspend_for_modal()
+            try:
+                if before_prompt is not None:
+                    before_prompt()
+                prompt_text = _render_question_or_plan_prompt(console, req)
+                raw = (
                     await _async_read_line(
-                        console,
-                        "[bold magenta]Feedback for Mel (optional): [/bold magenta]",
-                        prompt_session=prompt_session,
+                        console, prompt_text, prompt_session=prompt_session
                     )
                 ).strip()
-                return HumanInputResponse(
-                    plan_decision="reject",
-                    answer=feedback,
-                    selected_option="Reject with feedback",
-                    answered_by="user_terminal",
-                )
-            return _parse_question_answer(req, raw)
+                if req.kind == "plan_approval":
+                    parsed = _parse_plan_decision_initial(raw)
+                    if parsed is not None:
+                        return parsed
+                    feedback = (
+                        await _async_read_line(
+                            console,
+                            "[bold magenta]Feedback for Mel (optional): [/bold magenta]",
+                            prompt_session=prompt_session,
+                        )
+                    ).strip()
+                    return HumanInputResponse(
+                        plan_decision="reject",
+                        answer=feedback,
+                        selected_option="Reject with feedback",
+                        answered_by="user_terminal",
+                    )
+                return _parse_question_answer(req, raw)
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                state.cancelled = True
+                raise
+            finally:
+                if ctrl is not None:
+                    if state.cancelled:
+                        ctrl._restore_stdout_proxy()
+                    else:
+                        ctrl.resume_after_modal()
 
     return handle_async
 
@@ -590,7 +803,12 @@ def make_terminal_approver(
             policy_result: PolicyResult | None = None,
             return_decision: bool = False,
         ) -> bool | ApprovalReply:
-            async with _get_terminal_prompt_lock():
+            state = _get_terminal_prompt_state()
+            async with state.lock:
+                # F94: if an earlier approval in this step was cancelled via Ctrl-C,
+                # bail immediately without flashing the next approval panel.
+                if state.cancelled:
+                    raise asyncio.CancelledError("Cancelled by user")
                 # Re-evaluate after acquiring the lock: an earlier approval in the same
                 # step (e.g. 'a' for always or 'u' for allow-until-changed) may have
                 # already allowed this call.
@@ -603,38 +821,48 @@ def make_terminal_approver(
                         reason_override=fresh_eval.reason,
                     )
                     return auto_reply if return_decision else True
-                if before_prompt_ref[0] is not None:
-                    before_prompt_ref[0]()
-                eval_res = (
-                    policy_result
-                    if (
-                        policy_result is not None
-                        and fresh_eval.source == policy_result.source
-                    )
-                    else fresh_eval
-                )
-                is_once_only, is_provenance, prompt_text = _render_approval_panel(
-                    console, policy, tool_name, args, eval_res
-                )
-                answer = (
-                    (
-                        await _async_read_line(
-                            console, prompt_text, prompt_session=prompt_session
+                ctrl = state.controller
+                if ctrl is not None:
+                    await ctrl.suspend_for_modal()
+                try:
+                    if before_prompt_ref[0] is not None:
+                        before_prompt_ref[0]()
+                    eval_res = (
+                        policy_result
+                        if (
+                            policy_result is not None
+                            and fresh_eval.source == policy_result.source
                         )
+                        else fresh_eval
                     )
-                    .strip()
-                    .lower()
-                )
-                return _apply_approval_answer(
-                    console,
-                    policy,
-                    tool_name,
-                    eval_res,
-                    is_once_only=is_once_only,
-                    is_provenance=is_provenance,
-                    answer=answer,
-                    return_decision=return_decision,
-                )
+                    is_once_only, is_provenance, prompt_text = _render_approval_panel(
+                        console, policy, tool_name, args, eval_res
+                    )
+                    answer = (
+                        (
+                            await _async_read_line(
+                                console, prompt_text, prompt_session=prompt_session
+                            )
+                        )
+                        .strip()
+                        .lower()
+                    )
+                    return _apply_approval_answer(
+                        console,
+                        policy,
+                        tool_name,
+                        eval_res,
+                        is_once_only=is_once_only,
+                        is_provenance=is_provenance,
+                        answer=answer,
+                        return_decision=return_decision,
+                    )
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    state.cancelled = True
+                    raise
+                finally:
+                    if ctrl is not None and not state.cancelled:
+                        ctrl.resume_after_modal()
 
         approve_async._set_before_prompt = (  # type: ignore[attr-defined]
             lambda cb: before_prompt_ref.__setitem__(0, cb)
@@ -674,6 +902,496 @@ def make_terminal_approver(
         lambda cb: before_prompt_ref.__setitem__(0, cb)
     )
     return approve_sync
+
+
+@dataclass
+class _TuiSessionTotals:
+    """Mutable session-level counters updated across turns in ``run_tui``."""
+
+    turns: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    requests: int = 0
+    compactions: int = 0
+    cost_usd: float | None = None
+
+
+async def _execute_tui_turn(
+    *,
+    console: Console,
+    runner: HarnessRunner,
+    user_input: str,
+    live_input_enabled: bool,
+    queued_prompts: list[str],
+    initial_draft: str,
+    totals: _TuiSessionTotals,
+    tracer: TraceLogger | None,
+    active_status_ref: list[tuple[Any, list[bool]] | None],
+    print_busy_status: Callable[[], None],
+) -> str:
+    """Run one TUI turn with live steer/queue input (when TTY) and return next idle draft."""
+    console.print()
+    turn_t0 = time.monotonic()
+    prompt_state = _get_terminal_prompt_state()
+    prompt_state.cancelled = False
+    status_label = ["Thinking..."]
+    live_ctrl: _LiveTerminalController | None = None
+    status: Any = None
+    status_active = [False]
+    timer_task: asyncio.Task[None] | None = None
+    next_draft = initial_draft
+
+    if not live_input_enabled:
+        status = console.status("[cyan]Thinking... 0.0s[/cyan]", spinner="dots")
+        status_active = [True]
+        active_status_ref[0] = (status, status_active)
+        status.start()
+        timer_task = asyncio.create_task(
+            _tick_thinking_status(status, turn_t0, status_active, status_label)
+        )
+
+    def _maybe_start_spinner() -> None:
+        if status is not None and not _is_terminal_prompt_active():
+            status_active[0] = True
+            status.start()
+        elif live_ctrl is not None:
+            live_ctrl.invalidate()
+
+    def _maybe_stop_spinner() -> None:
+        if status is not None:
+            status_active[0] = False
+            status.stop()
+
+    async def _consume_turn_events() -> None:
+        async for event in runner.run_turn(user_input):
+            if tracer:
+                tracer.log_event(event)
+            if isinstance(event, (TurnStarted, PermissionDecision, ModelRequestStats)):
+                continue
+            _maybe_stop_spinner()
+            if isinstance(event, SteerQueued):
+                console.print(
+                    f"  [cyan]↪ Steer queued (waiting for next step):[/cyan] "
+                    f"{rich_escape(event.text)}"
+                )
+                _maybe_start_spinner()
+                continue
+            if isinstance(event, SteerDelivered):
+                console.print(
+                    f"  [green]↪ Steer delivered:[/green] {rich_escape(event.text)}"
+                )
+                _maybe_start_spinner()
+                continue
+            if isinstance(event, SleepStarted):
+                secs_lbl = f"waiting {round(event.seconds)}s"
+                if event.reason:
+                    secs_lbl = f"{secs_lbl} ({event.reason})"
+                status_label[0] = secs_lbl
+                if status is not None:
+                    status.update(f"[cyan]{rich_escape(secs_lbl)}[/cyan]")
+                _maybe_start_spinner()
+                continue
+            if isinstance(event, SleepFinished):
+                status_label[0] = "Thinking..."
+                _maybe_start_spinner()
+                continue
+            if isinstance(event, QuestionAsked):
+                # Spinner is stopped; make_terminal_input_handler renders the prompt.
+                continue
+            if isinstance(event, QuestionAnswered):
+                _maybe_start_spinner()
+                continue
+            if isinstance(event, PlanModeChanged):
+                if event.active:
+                    console.print(
+                        "  [bold magenta]📋 Plan mode ON[/bold magenta] "
+                        "[dim](writes disabled; shell/MCP ask)[/dim]"
+                    )
+                else:
+                    console.print(
+                        f"  [cyan]📋 Plan mode OFF[/cyan] "
+                        f"[dim](mode: {event.permission_mode})[/dim]"
+                    )
+                _maybe_start_spinner()
+                continue
+            if isinstance(event, ToolCallStarted):
+                console.print(
+                    f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
+                    f"[dim]{event.args}[/dim]"
+                )
+            elif isinstance(event, ToolCallFinished):
+                first_line = (
+                    event.output_preview.splitlines()[0] if event.output_preview else ""
+                )
+                saved_note = ""
+                if event.output_ref and (
+                    event.output_ref.get("truncated")
+                    or "recall_output(" in (event.output_preview or "")
+                    or "omitted from middle" in (event.output_preview or "")
+                    or int(event.output_ref.get("size_bytes", 0)) > 15_000
+                ):
+                    saved_note = (
+                        f" [dim](saved: {event.output_ref.get('path', '')})[/dim]"
+                    )
+                console.print(
+                    f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]{saved_note}"
+                )
+                _maybe_start_spinner()
+            elif isinstance(event, BudgetWarning):
+                console.print(
+                    f"  [bold yellow]⚠ {rich_escape(event.message)}[/bold yellow]"
+                )
+                _maybe_start_spinner()
+            elif isinstance(event, CacheBreak):
+                cb_style = "bold yellow" if event.reason == "unknown" else "dim"
+                console.print(
+                    f"  [{cb_style}]⚡ Cache break ({event.reason}): "
+                    f"{rich_escape(event.detail)}[/{cb_style}]"
+                )
+                _maybe_start_spinner()
+            elif isinstance(event, AssistantReply):
+                totals.turns += 1
+                totals.input_tokens += event.input_tokens
+                totals.output_tokens += event.output_tokens
+                totals.cache_read_tokens += event.cache_read_tokens
+                totals.cache_write_tokens += event.cache_write_tokens
+                totals.requests += event.requests
+                elapsed_ms = (
+                    event.duration_ms
+                    if event.duration_ms > 0
+                    else int((time.monotonic() - turn_t0) * 1000)
+                )
+                active_model = event.model_spec or runner.agent.model_spec
+                turn_cost = (
+                    event.cost_usd
+                    if event.cost_usd is not None
+                    else estimate_cost_usd(
+                        active_model,
+                        event.input_tokens,
+                        event.output_tokens,
+                        event.cache_read_tokens,
+                        cache_write_tokens=event.cache_write_tokens,
+                        cache_write_1h_tokens=event.cache_write_1h_tokens,
+                    )
+                )
+                sess_cost = event.session_cost_usd
+                if sess_cost is None and turn_cost is not None:
+                    sess_cost = (totals.cost_usd or 0.0) + turn_cost
+                if sess_cost is not None:
+                    totals.cost_usd = sess_cost
+                if turn_cost is not None:
+                    sess_part = (
+                        f" (session {format_usd(sess_cost)})"
+                        if sess_cost is not None
+                        else ""
+                    )
+                    cost_str = f" • ~{format_usd(turn_cost)}{sess_part}"
+                elif active_model.lower().startswith(("ollama:", "lmstudio:")):
+                    sess_tok = (
+                        event.session_tokens or runner.budget_tracker.session_tokens
+                    )
+                    cost_str = (
+                        f" • session {format_tokens(sess_tok)} tok"
+                        if sess_tok > 0
+                        else ""
+                    )
+                else:
+                    cost_str = " • cost unknown"
+                verify_note = (
+                    f" • [yellow]verify: {event.verify_status}[/yellow]"
+                    if event.verify_status
+                    in {"verify_failed", "timeout", "not_approved"}
+                    else (
+                        " • [green]verify: passed[/green]"
+                        if event.verify_status == "passed"
+                        else ""
+                    )
+                )
+                cache_pct = format_cache_hit_pct(
+                    event.input_tokens,
+                    event.cache_read_tokens,
+                    cache_write_tokens=event.cache_write_tokens,
+                    model_spec=active_model,
+                )
+                subtitle = (
+                    f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
+                    f"steps: {event.requests} • "
+                    f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {cache_pct}) / "
+                    f"{event.output_tokens:,} out{cost_str}[/dim]{verify_note}"
+                )
+                console.print(
+                    Panel(
+                        Markdown(event.text),
+                        title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
+                        subtitle=subtitle,
+                        border_style="blue",
+                    )
+                )
+            elif isinstance(event, RulePinned):
+                for rule in event.rules:
+                    console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
+                if event.dropped:
+                    console.print(
+                        f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
+                    )
+                _maybe_start_spinner()
+            elif isinstance(event, ContextCompacted):
+                totals.compactions += 1
+                stage_note = (
+                    " ["
+                    + ", ".join(
+                        f"{s['stage']}: -{s['tokens_saved']:,}" for s in event.stages
+                    )
+                    + "]"
+                    if event.stages
+                    else ""
+                )
+                who = (
+                    f"[{event.agent_name}] "
+                    if event.agent_name and event.agent_name != runner.agent.agent_name
+                    else ""
+                )
+                console.print(
+                    f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
+                    f"{event.before_messages} -> {event.after_messages} msgs "
+                    f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
+                )
+                if event.note:
+                    console.print(f"  [dim]Note: {rich_escape(event.note)}[/dim]")
+                _maybe_start_spinner()
+            elif isinstance(event, RepeatedCall):
+                who = (
+                    f"[{event.agent_name}] "
+                    if event.agent_name and event.agent_name != runner.agent.agent_name
+                    else ""
+                )
+                preview = (
+                    f" {rich_escape(event.args_preview)}" if event.args_preview else ""
+                )
+                console.print(
+                    f"  [dim]↻ {who}repeated {rich_escape(event.tool_name)} "
+                    f"(×{event.count}, {event.action}){preview}[/dim]"
+                )
+                _maybe_start_spinner()
+            elif isinstance(event, TodoUpdated):
+                console.print(
+                    Panel.fit(
+                        rich_escape(format_todo_list(event.items)),
+                        title="[bold cyan]Todo List[/bold cyan]",
+                        border_style="cyan",
+                    )
+                )
+                _maybe_start_spinner()
+            elif isinstance(event, VerifyStarted):
+                console.print(
+                    f"  [cyan]🔍 Verifying (attempt {event.attempt}):[/cyan] "
+                    f"[dim]{rich_escape(event.command)}[/dim]"
+                )
+                _maybe_start_spinner()
+            elif isinstance(event, VerifyFinished):
+                if event.status == "passed":
+                    console.print(
+                        f"  [green]✓ Verify passed[/green] "
+                        f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
+                    )
+                elif event.status == "timeout":
+                    console.print(
+                        f"  [yellow]⏱ Verify timed out[/yellow] "
+                        f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
+                    )
+                elif event.status in {
+                    "not_approved",
+                    "skipped_missing_tool",
+                }:
+                    label = (
+                        "Verify not approved"
+                        if event.status == "not_approved"
+                        else "Verify skipped"
+                    )
+                    console.print(
+                        f"  [yellow]⚠ {label}:[/yellow] "
+                        f"[dim]{rich_escape(event.output_preview)}[/dim]"
+                    )
+                else:
+                    first_line = (
+                        event.output_preview.splitlines()[0]
+                        if event.output_preview
+                        else ""
+                    )
+                    console.print(
+                        f"  [red]✗ Verify failed[/red] "
+                        f"[dim](attempt {event.attempt}, exit {event.exit_code}, "
+                        f"{format_duration(event.duration_ms)}): "
+                        f"{rich_escape(first_line[:100])}[/dim]"
+                    )
+                _maybe_start_spinner()
+            elif isinstance(event, ProviderUnavailable):
+                console.print(
+                    f"  [yellow]⚠ Provider '{rich_escape(event.provider)}' "
+                    f"{event.action}:[/yellow] [dim]{rich_escape(event.reason)}[/dim]"
+                )
+            elif isinstance(event, ModelSwitch):
+                reason_txt = event.detail or event.reason
+                console.print(
+                    f"  [yellow][model] {rich_escape(event.from_model)} \u2192 "
+                    f"{rich_escape(event.to_model)}: {rich_escape(reason_txt)}[/yellow]"
+                )
+            elif isinstance(event, RunError):
+                elapsed_ms = (
+                    event.duration_ms
+                    if event.duration_ms > 0
+                    else int((time.monotonic() - turn_t0) * 1000)
+                )
+                if event.session_cost_usd is not None:
+                    totals.cost_usd = event.session_cost_usd
+                err_cost = ""
+                if event.cost_usd is not None:
+                    sess_p = (
+                        f" (session {format_usd(event.session_cost_usd)})"
+                        if event.session_cost_usd is not None
+                        else ""
+                    )
+                    err_cost = f" • ~{format_usd(event.cost_usd)}{sess_p}"
+                if event.input_tokens or event.output_tokens or err_cost:
+                    err_cache_pct = format_cache_hit_pct(
+                        event.input_tokens,
+                        event.cache_read_tokens,
+                        cache_write_tokens=event.cache_write_tokens,
+                        model_spec=runner.agent.model_spec,
+                    )
+                    console.print(
+                        f"[bold red]Error:[/bold red] {event.message}\n"
+                        f"  [dim]{format_duration(elapsed_ms)} • "
+                        f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {err_cache_pct}) / "
+                        f"{event.output_tokens:,} out{err_cost}[/dim]"
+                    )
+                else:
+                    console.print(f"[bold red]Error:[/bold red] {event.message}")
+
+    turn_task: asyncio.Task[None] | None = None
+    try:
+        if live_input_enabled:
+
+            def _handle_busy_line(raw_line: str) -> None:
+                text = raw_line.strip()
+                if not text:
+                    return
+                if text == "/queue" or text.startswith("/queue "):
+                    q_msg = text[len("/queue") :].strip()
+                    if not q_msg:
+                        if queued_prompts:
+                            for idx, qm in enumerate(queued_prompts, start=1):
+                                console.print(
+                                    f"  [cyan]{idx}.[/cyan] {rich_escape(qm)}"
+                                )
+                        else:
+                            console.print("  [dim]No queued messages.[/dim]")
+                    else:
+                        queued_prompts.append(q_msg)
+                        console.print(
+                            f"  [cyan]📥 Queued (#{len(queued_prompts)}):[/cyan] "
+                            f"{rich_escape(q_msg)}"
+                        )
+                    if live_ctrl is not None:
+                        live_ctrl.invalidate()
+                    return
+                if text == "/status":
+                    print_busy_status()
+                    return
+                if text in {"/exit", "/quit"}:
+                    waiting_cnt = len(runner.pending_steers()) + len(queued_prompts)
+                    if waiting_cnt > 0:
+                        console.print(
+                            f"  [yellow]⚠ {waiting_cnt} waiting message(s) would be discarded. "
+                            "Press Ctrl-C to stop and recover them, or wait for Mel to finish.[/yellow]"
+                        )
+                    else:
+                        console.print(
+                            "  [yellow]Mel is still working. Press Ctrl-C to stop, "
+                            "or wait for the turn to finish before /exit.[/yellow]"
+                        )
+                    return
+                if text.startswith("/"):
+                    console.print(
+                        "  [yellow]Only /queue and /status work while Mel is running "
+                        "(Enter steers, Ctrl-C stops).[/yellow]"
+                    )
+                    return
+                if runner.steer(text) is None:
+                    queued_prompts.append(text)
+                    console.print(
+                        f"  [cyan]📥 Queued (#{len(queued_prompts)}):[/cyan] "
+                        f"{rich_escape(text)}"
+                    )
+                if live_ctrl is not None:
+                    live_ctrl.invalidate()
+
+            def _cancel_from_live_ctrl() -> None:
+                prompt_state.cancelled = True
+                runner.agent.sandbox.cancel_running()
+                if turn_task is not None and not turn_task.done():
+                    turn_task.cancel()
+
+            live_ctrl = _LiveTerminalController(
+                console=console,
+                turn_t0=turn_t0,
+                status_label_ref=status_label,
+                plan_mode_fn=lambda: runner.agent.policy.plan_mode,
+                waiting_counts_fn=lambda: (
+                    len(runner.pending_steers()),
+                    len(queued_prompts),
+                ),
+                on_line=_handle_busy_line,
+                on_ctrl_c=_cancel_from_live_ctrl,
+                initial_draft=next_draft,
+            )
+            next_draft = ""
+            prompt_state.controller = live_ctrl
+            with patch_stdout(raw=True):
+                turn_task = asyncio.create_task(_consume_turn_events())
+                live_ctrl.start()
+                await turn_task
+                next_draft = await live_ctrl.stop_turn()
+        else:
+            await _consume_turn_events()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        _clear_task_cancellation()
+        prompt_state.cancelled = True
+        runner.agent.sandbox.cancel_running()
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+            with suppress(asyncio.CancelledError, KeyboardInterrupt):
+                await turn_task
+        draft_after = ""
+        if live_ctrl is not None:
+            draft_after = await live_ctrl.stop_turn()
+        waiting_steers = runner.drain_undelivered_steers()
+        waiting_all = [*waiting_steers, *queued_prompts]
+        queued_prompts.clear()
+        if draft_after.strip():
+            waiting_all.append(draft_after)
+        next_draft = "\n".join(waiting_all)
+        console.print("\n[yellow]Interrupted.[/yellow]")
+        if waiting_all:
+            console.print(
+                f"[dim]Returned {len(waiting_all)} waiting message(s) to the input box.[/dim]"
+            )
+    finally:
+        prompt_state.controller = None
+        if live_ctrl is not None:
+            with suppress(Exception):
+                await live_ctrl.stop_turn()
+        active_status_ref[0] = None
+        status_active[0] = False
+        if timer_task is not None:
+            timer_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await timer_task
+        if status is not None:
+            status.stop()
+    return next_draft
 
 
 async def run_tui(
@@ -918,30 +1636,90 @@ async def run_tui(
     if ctx_warning:
         console.print(f"[bold yellow]Warning:[/bold yellow] {ctx_warning}")
 
+    queued_prompts: list[str] = []
+    next_idle_default = ""
+    exit_warned = False
+    is_real_prompt_session = isinstance(PromptSession, type) and isinstance(
+        session, PromptSession
+    )
+    stdin_is_tty = False
+    with suppress(Exception):
+        stdin_is_tty = bool(sys.stdin is not None and sys.stdin.isatty())
+    live_input_enabled = is_real_prompt_session and stdin_is_tty
+
+    def _print_busy_status() -> None:
+        n_st = len(runner.pending_steers())
+        n_q = len(queued_prompts)
+        plan_txt = "on (planning)" if runner.agent.policy.plan_mode else "off"
+        console.print(
+            f"  [cyan]Status:[/cyan] agent={runner.agent.agent_name} • "
+            f"model={runner.agent.model_spec} • plan={plan_txt} • "
+            f"waiting={n_st} steer, {n_q} queued"
+        )
+
     try:
         while True:
-            try:
-                prompt_prefix = (
-                    "\n[planning] you > "
-                    if runner.agent.policy.plan_mode
-                    else "\nyou > "
+            if queued_prompts:
+                user_input = queued_prompts.pop(0)
+                exit_warned = False
+                console.print(
+                    f"\n[dim]▶ Running queued message:[/dim] {rich_escape(user_input)}"
                 )
-                user_input = (await session.prompt_async(prompt_prefix)).strip()
-            except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
-                _clear_task_cancellation()
-                console.print()
-                _save_current_session()
-                _print_session_summary()
-                console.print("[dim]Goodbye![/dim]")
-                break
+            else:
+                try:
+                    prompt_prefix = (
+                        "\n[planning] you > "
+                        if runner.agent.policy.plan_mode
+                        else "\nyou > "
+                    )
+                    prompt_any: Any = session
+                    if is_real_prompt_session:
+                        draft_val = next_idle_default
+                        next_idle_default = ""
+                        user_input = (
+                            await prompt_any.prompt_async(
+                                prompt_prefix, default=draft_val
+                            )
+                        ).strip()
+                    else:
+                        user_input = (
+                            await prompt_any.prompt_async(prompt_prefix)
+                        ).strip()
+                except (EOFError, KeyboardInterrupt, asyncio.CancelledError):
+                    _clear_task_cancellation()
+                    console.print()
+                    _save_current_session()
+                    _print_session_summary()
+                    console.print("[dim]Goodbye![/dim]")
+                    break
 
             if not user_input:
                 continue
             if user_input in {"/exit", "/quit"}:
+                if queued_prompts and not exit_warned:
+                    exit_warned = True
+                    console.print(
+                        f"[yellow]⚠ {len(queued_prompts)} queued message(s) are still waiting. "
+                        "Type /exit again to discard them and quit.[/yellow]"
+                    )
+                    continue
                 _save_current_session()
                 _print_session_summary()
                 console.print("[dim]Goodbye![/dim]")
                 break
+            exit_warned = False
+            if user_input == "/queue" or user_input.startswith("/queue "):
+                q_arg = user_input[len("/queue") :].strip()
+                if q_arg:
+                    console.print(
+                        "[dim]Mel is idle — send your message directly, or use /queue <text> while Mel is working.[/dim]"
+                    )
+                elif queued_prompts:
+                    for idx, qm in enumerate(queued_prompts, start=1):
+                        console.print(f"  [cyan]{idx}.[/cyan] {rich_escape(qm)}")
+                else:
+                    console.print("[dim]No queued messages.[/dim]")
+                continue
             if user_input == "/help":
                 help_tbl = Table(title="Mel Harness — Slash Commands", show_header=True)
                 help_tbl.add_column("Command", style="bold cyan")
@@ -1685,344 +2463,38 @@ async def run_tui(
 
             if not active_title:
                 active_title = redact_session_title(user_input)
-            console.print()
-            turn_t0 = time.monotonic()
-            status = console.status("[cyan]Thinking... 0.0s[/cyan]", spinner="dots")
-            status_active = [True]
-            status_label = ["Thinking..."]
-            active_status_ref[0] = (status, status_active)
-            status.start()
-            timer_task = asyncio.create_task(
-                _tick_thinking_status(status, turn_t0, status_active, status_label)
+            turn_totals = _TuiSessionTotals(
+                turns=total_turns,
+                input_tokens=total_in,
+                output_tokens=total_out,
+                cache_read_tokens=total_cache,
+                cache_write_tokens=total_cache_write,
+                requests=total_requests,
+                compactions=total_compactions,
+                cost_usd=total_cost_usd,
             )
             try:
-                async for event in runner.run_turn(user_input):
-                    if tracer:
-                        tracer.log_event(event)
-                    if isinstance(
-                        event, (TurnStarted, PermissionDecision, ModelRequestStats)
-                    ):
-                        continue
-                    status_active[0] = False
-                    status.stop()
-                    if isinstance(event, SleepStarted):
-                        secs_lbl = f"waiting {round(event.seconds)}s"
-                        if event.reason:
-                            secs_lbl = f"{secs_lbl} ({event.reason})"
-                        status_label[0] = secs_lbl
-                        status.update(f"[cyan]{rich_escape(secs_lbl)}[/cyan]")
-                        status_active[0] = True
-                        status.start()
-                        continue
-                    elif isinstance(event, SleepFinished):
-                        status_label[0] = "Thinking..."
-                        status_active[0] = True
-                        status.start()
-                        continue
-                    if isinstance(event, QuestionAsked):
-                        # Spinner is stopped; make_terminal_input_handler renders the prompt.
-                        continue
-                    elif isinstance(event, QuestionAnswered):
-                        status_active[0] = True
-                        status.start()
-                        continue
-                    elif isinstance(event, PlanModeChanged):
-                        if event.active:
-                            console.print(
-                                "  [bold magenta]📋 Plan mode ON[/bold magenta] "
-                                "[dim](writes disabled; shell/MCP ask)[/dim]"
-                            )
-                        else:
-                            console.print(
-                                f"  [cyan]📋 Plan mode OFF[/cyan] "
-                                f"[dim](mode: {event.permission_mode})[/dim]"
-                            )
-                        status_active[0] = True
-                        status.start()
-                        continue
-                    if isinstance(event, ToolCallStarted):
-                        console.print(
-                            f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
-                            f"[dim]{event.args}[/dim]"
-                        )
-                    elif isinstance(event, ToolCallFinished):
-                        first_line = (
-                            event.output_preview.splitlines()[0]
-                            if event.output_preview
-                            else ""
-                        )
-                        saved_note = ""
-                        if event.output_ref and (
-                            event.output_ref.get("truncated")
-                            or "recall_output(" in (event.output_preview or "")
-                            or "omitted from middle" in (event.output_preview or "")
-                            or int(event.output_ref.get("size_bytes", 0)) > 15_000
-                        ):
-                            saved_note = f" [dim](saved: {event.output_ref.get('path', '')})[/dim]"
-                        console.print(
-                            f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]{saved_note}"
-                        )
-                        if not _is_terminal_prompt_active():
-                            status_active[0] = True
-                            status.start()
-                    elif isinstance(event, BudgetWarning):
-                        console.print(
-                            f"  [bold yellow]⚠ {rich_escape(event.message)}[/bold yellow]"
-                        )
-                        status_active[0] = True
-                        status.start()
-                    elif isinstance(event, CacheBreak):
-                        cb_style = "bold yellow" if event.reason == "unknown" else "dim"
-                        console.print(
-                            f"  [{cb_style}]⚡ Cache break ({event.reason}): "
-                            f"{rich_escape(event.detail)}[/{cb_style}]"
-                        )
-                        status_active[0] = True
-                        status.start()
-                    elif isinstance(event, AssistantReply):
-                        total_turns += 1
-                        total_in += event.input_tokens
-                        total_out += event.output_tokens
-                        total_cache += event.cache_read_tokens
-                        total_cache_write += event.cache_write_tokens
-                        total_requests += event.requests
-                        elapsed_ms = (
-                            event.duration_ms
-                            if event.duration_ms > 0
-                            else int((time.monotonic() - turn_t0) * 1000)
-                        )
-                        active_model = event.model_spec or runner.agent.model_spec
-                        turn_cost = (
-                            event.cost_usd
-                            if event.cost_usd is not None
-                            else estimate_cost_usd(
-                                active_model,
-                                event.input_tokens,
-                                event.output_tokens,
-                                event.cache_read_tokens,
-                                cache_write_tokens=event.cache_write_tokens,
-                                cache_write_1h_tokens=event.cache_write_1h_tokens,
-                            )
-                        )
-                        sess_cost = event.session_cost_usd
-                        if sess_cost is None and turn_cost is not None:
-                            sess_cost = (total_cost_usd or 0.0) + turn_cost
-                        if sess_cost is not None:
-                            total_cost_usd = sess_cost
-                        if turn_cost is not None:
-                            sess_part = (
-                                f" (session {format_usd(sess_cost)})"
-                                if sess_cost is not None
-                                else ""
-                            )
-                            cost_str = f" • ~{format_usd(turn_cost)}{sess_part}"
-                        elif active_model.lower().startswith(("ollama:", "lmstudio:")):
-                            sess_tok = (
-                                event.session_tokens
-                                or runner.budget_tracker.session_tokens
-                            )
-                            cost_str = (
-                                f" • session {format_tokens(sess_tok)} tok"
-                                if sess_tok > 0
-                                else ""
-                            )
-                        else:
-                            cost_str = " • cost unknown"
-                        verify_note = (
-                            f" • [yellow]verify: {event.verify_status}[/yellow]"
-                            if event.verify_status
-                            in {"verify_failed", "timeout", "not_approved"}
-                            else (
-                                " • [green]verify: passed[/green]"
-                                if event.verify_status == "passed"
-                                else ""
-                            )
-                        )
-                        cache_pct = format_cache_hit_pct(
-                            event.input_tokens,
-                            event.cache_read_tokens,
-                            cache_write_tokens=event.cache_write_tokens,
-                            model_spec=active_model,
-                        )
-                        subtitle = (
-                            f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
-                            f"steps: {event.requests} • "
-                            f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {cache_pct}) / "
-                            f"{event.output_tokens:,} out{cost_str}[/dim]{verify_note}"
-                        )
-                        console.print(
-                            Panel(
-                                Markdown(event.text),
-                                title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
-                                subtitle=subtitle,
-                                border_style="blue",
-                            )
-                        )
-                    elif isinstance(event, RulePinned):
-                        for rule in event.rules:
-                            console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
-                        if event.dropped:
-                            console.print(
-                                f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
-                            )
-                        status_active[0] = True
-                        status.start()
-                    elif isinstance(event, ContextCompacted):
-                        total_compactions += 1
-                        stage_note = (
-                            " ["
-                            + ", ".join(
-                                f"{s['stage']}: -{s['tokens_saved']:,}"
-                                for s in event.stages
-                            )
-                            + "]"
-                            if event.stages
-                            else ""
-                        )
-                        who = (
-                            f"[{event.agent_name}] "
-                            if event.agent_name
-                            and event.agent_name != runner.agent.agent_name
-                            else ""
-                        )
-                        console.print(
-                            f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
-                            f"{event.before_messages} -> {event.after_messages} msgs "
-                            f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
-                        )
-                        if event.note:
-                            console.print(
-                                f"  [dim]Note: {rich_escape(event.note)}[/dim]"
-                            )
-                        status_active[0] = True
-                        status.start()
-                    elif isinstance(event, RepeatedCall):
-                        who = (
-                            f"[{event.agent_name}] "
-                            if event.agent_name
-                            and event.agent_name != runner.agent.agent_name
-                            else ""
-                        )
-                        preview = (
-                            f" {rich_escape(event.args_preview)}"
-                            if event.args_preview
-                            else ""
-                        )
-                        console.print(
-                            f"  [dim]↻ {who}repeated {rich_escape(event.tool_name)} "
-                            f"(×{event.count}, {event.action}){preview}[/dim]"
-                        )
-                        status_active[0] = True
-                        status.start()
-                    elif isinstance(event, TodoUpdated):
-                        console.print(
-                            Panel.fit(
-                                rich_escape(format_todo_list(event.items)),
-                                title="[bold cyan]Todo List[/bold cyan]",
-                                border_style="cyan",
-                            )
-                        )
-                        status_active[0] = True
-                        status.start()
-                    elif isinstance(event, VerifyStarted):
-                        console.print(
-                            f"  [cyan]🔍 Verifying (attempt {event.attempt}):[/cyan] "
-                            f"[dim]{rich_escape(event.command)}[/dim]"
-                        )
-                        status_active[0] = True
-                        status.start()
-                    elif isinstance(event, VerifyFinished):
-                        if event.status == "passed":
-                            console.print(
-                                f"  [green]✓ Verify passed[/green] "
-                                f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
-                            )
-                        elif event.status == "timeout":
-                            console.print(
-                                f"  [yellow]⏱ Verify timed out[/yellow] "
-                                f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
-                            )
-                        elif event.status in {
-                            "not_approved",
-                            "skipped_missing_tool",
-                        }:
-                            label = (
-                                "Verify not approved"
-                                if event.status == "not_approved"
-                                else "Verify skipped"
-                            )
-                            console.print(
-                                f"  [yellow]⚠ {label}:[/yellow] "
-                                f"[dim]{rich_escape(event.output_preview)}[/dim]"
-                            )
-                        else:
-                            first_line = (
-                                event.output_preview.splitlines()[0]
-                                if event.output_preview
-                                else ""
-                            )
-                            console.print(
-                                f"  [red]✗ Verify failed[/red] "
-                                f"[dim](attempt {event.attempt}, exit {event.exit_code}, "
-                                f"{format_duration(event.duration_ms)}): "
-                                f"{rich_escape(first_line[:100])}[/dim]"
-                            )
-                        status_active[0] = True
-                        status.start()
-                    elif isinstance(event, ProviderUnavailable):
-                        console.print(
-                            f"  [yellow]⚠ Provider '{rich_escape(event.provider)}' "
-                            f"{event.action}:[/yellow] [dim]{rich_escape(event.reason)}[/dim]"
-                        )
-                    elif isinstance(event, ModelSwitch):
-                        reason_txt = event.detail or event.reason
-                        console.print(
-                            f"  [yellow][model] {rich_escape(event.from_model)} \u2192 "
-                            f"{rich_escape(event.to_model)}: {rich_escape(reason_txt)}[/yellow]"
-                        )
-                    elif isinstance(event, RunError):
-                        elapsed_ms = (
-                            event.duration_ms
-                            if event.duration_ms > 0
-                            else int((time.monotonic() - turn_t0) * 1000)
-                        )
-                        if event.session_cost_usd is not None:
-                            total_cost_usd = event.session_cost_usd
-                        err_cost = ""
-                        if event.cost_usd is not None:
-                            sess_p = (
-                                f" (session {format_usd(event.session_cost_usd)})"
-                                if event.session_cost_usd is not None
-                                else ""
-                            )
-                            err_cost = f" • ~{format_usd(event.cost_usd)}{sess_p}"
-                        if event.input_tokens or event.output_tokens or err_cost:
-                            err_cache_pct = format_cache_hit_pct(
-                                event.input_tokens,
-                                event.cache_read_tokens,
-                                cache_write_tokens=event.cache_write_tokens,
-                                model_spec=runner.agent.model_spec,
-                            )
-                            console.print(
-                                f"[bold red]Error:[/bold red] {event.message}\n"
-                                f"  [dim]{format_duration(elapsed_ms)} • "
-                                f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {err_cache_pct}) / "
-                                f"{event.output_tokens:,} out{err_cost}[/dim]"
-                            )
-                        else:
-                            console.print(
-                                f"[bold red]Error:[/bold red] {event.message}"
-                            )
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                _clear_task_cancellation()
-                console.print("\n[yellow]Interrupted.[/yellow]")
+                next_idle_default = await _execute_tui_turn(
+                    console=console,
+                    runner=runner,
+                    user_input=user_input,
+                    live_input_enabled=live_input_enabled,
+                    queued_prompts=queued_prompts,
+                    initial_draft=next_idle_default,
+                    totals=turn_totals,
+                    tracer=tracer,
+                    active_status_ref=active_status_ref,
+                    print_busy_status=_print_busy_status,
+                )
             finally:
-                active_status_ref[0] = None
-                status_active[0] = False
-                timer_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await timer_task
-                status.stop()
+                total_turns = turn_totals.turns
+                total_in = turn_totals.input_tokens
+                total_out = turn_totals.output_tokens
+                total_cache = turn_totals.cache_read_tokens
+                total_cache_write = turn_totals.cache_write_tokens
+                total_requests = turn_totals.requests
+                total_compactions = turn_totals.compactions
+                total_cost_usd = turn_totals.cost_usd
                 _save_current_session()
                 if tracer is not None:
                     turn_issues = await asyncio.to_thread(

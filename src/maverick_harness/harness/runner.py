@@ -2523,6 +2523,11 @@ class HarnessRunner:
             def _elapsed_ms() -> int:
                 return max(0, round((time.monotonic() - turn_start) * 1000))
 
+            live_interaction_queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
+            self._live_turn_events = live_interaction_queue
+            self._turn_active = True
+            self._reset_turn_agent_buffers()
+
             limits = UsageLimits(request_limit=self.agent.max_steps)
             run_usage = RunUsage()
             prev_cumulative_input = 0
@@ -2538,7 +2543,6 @@ class HarnessRunner:
             usage_synced: list[int] = [0, 0, 0, 0, 0, 0]
             compacted_in_turn = False
             inject_80_model_note_pending = False
-            self._reset_turn_agent_buffers()
 
             def _sync_budget_usage() -> None:
                 self._record_request_delta(
@@ -2586,6 +2590,8 @@ class HarnessRunner:
                     self.agent.model_spec
                 )
                 if pre_turn_breach is not None:
+                    self._turn_active = False
+                    self._live_turn_events = None
                     yield RunError(
                         message=self.budget_tracker.format_breach_message(
                             pre_turn_breach
@@ -2792,9 +2798,6 @@ class HarnessRunner:
             decision_ctx_token = ACTIVE_DECISION_CONTEXT.set(
                 (self.agent.record_decision, self.agent.agent_name)
             )
-            live_interaction_queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
-            self._live_turn_events = live_interaction_queue
-            self._turn_active = True
             sleep_cfg = load_sleep_config(self.agent.workspace_root)
             interaction_bridge = HumanInputBridge(
                 handler=self.human_input_handler,
