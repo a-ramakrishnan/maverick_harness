@@ -286,7 +286,7 @@ def make_plan_mode_tools() -> tuple[
                 "Revise the plan and call exit_plan_mode again when ready."
             )
 
-        prev_mode = policy.pre_plan_mode or policy.mode
+        prev_mode = policy.mode
         restored_mode = policy.exit_plan_mode(decision)
         if bridge.on_plan_approved is not None:
             bridge.on_plan_approved(plan_text)
@@ -303,7 +303,7 @@ def make_plan_mode_tools() -> tuple[
             )
         )
 
-        if decision == "approve_auto_edits":
+        if decision == "approve_auto_edits" and restored_mode == "auto_edits":
             return (
                 f"{PLAN_APPROVED_RESULT_PREFIX} with auto-accept edits enabled "
                 "(permission mode is now 'auto_edits'; protected paths still require approval). "
@@ -311,7 +311,7 @@ def make_plan_mode_tools() -> tuple[
             )
         return (
             f"{PLAN_APPROVED_RESULT_PREFIX}. Plan mode is now off "
-            f"(permission mode restored to '{restored_mode}'). "
+            f"(permission mode is '{restored_mode}'). "
             "Begin executing the approved plan in this turn."
         )
 

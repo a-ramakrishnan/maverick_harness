@@ -438,22 +438,18 @@ class PermissionPolicy:
         self.pre_plan_mode: PermissionMode | None = pre_plan_mode
 
     def enter_plan_mode(self) -> bool:
-        """Activate the M39 plan-mode lock, recording the current permission mode once."""
+        """Activate the M39 plan-mode lock without altering the underlying permission mode."""
         if self.plan_mode:
             return False
-        self.pre_plan_mode = self.mode
         self.plan_mode = True
         return True
 
     def exit_plan_mode(self, decision: str = "approve") -> PermissionMode:
-        """Leave plan mode and restore (or upgrade) the permission mode."""
-        restored: PermissionMode = self.pre_plan_mode or self.mode
+        """Leave plan mode, keeping the current permission mode (or raising supervised to auto_edits)."""
         self.plan_mode = False
         self.pre_plan_mode = None
-        if decision == "approve_auto_edits":
+        if decision == "approve_auto_edits" and self.mode == "supervised":
             self.mode = "auto_edits"
-        else:
-            self.mode = restored
         return self.mode
 
     @property

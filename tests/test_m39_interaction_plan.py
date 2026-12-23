@@ -547,7 +547,7 @@ def test_plan_mode_policy_lock_rules(tmp_path: Path) -> None:
 
     policy.enter_plan_mode()
     assert policy.plan_mode is True
-    assert policy.pre_plan_mode == "full_access"
+    assert policy.mode == "full_access"
 
     r_read = policy.evaluate_detailed("read_file", {"path": "README.md"})
     assert r_read.decision == "allow"
@@ -575,6 +575,112 @@ def test_plan_mode_policy_lock_rules(tmp_path: Path) -> None:
     assert (
         policy.evaluate_detailed("write_file", {"path": "foo.py"}).decision == "allow"
     )
+
+
+def test_plan_approval_keeps_latest_mode_and_auto_edits_only_raises_supervised(
+    tmp_path: Path,
+) -> None:
+    # 1. Tighten mode while planning (full_access -> supervised), then approve -> stays supervised
+    p_tighten = PermissionPolicy(mode="full_access", workspace_root=tmp_path)
+    p_tighten.enter_plan_mode()
+    p_tighten.mode = "supervised"
+    assert p_tighten.exit_plan_mode("approve") == "supervised"
+    assert p_tighten.mode == "supervised"
+    assert p_tighten.plan_mode is False
+
+    # 2. Loosen mode while planning (supervised -> auto_edits), then approve -> stays auto_edits
+    p_loosen = PermissionPolicy(mode="supervised", workspace_root=tmp_path)
+    p_loosen.enter_plan_mode()
+    p_loosen.mode = "auto_edits"
+    assert p_loosen.exit_plan_mode("approve") == "auto_edits"
+    assert p_loosen.mode == "auto_edits"
+    assert p_loosen.plan_mode is False
+
+    # 3. approve_auto_edits raises supervised -> auto_edits, keeps auto_edits, never lowers full_access
+    p_sup = PermissionPolicy(mode="supervised", workspace_root=tmp_path)
+    p_sup.enter_plan_mode()
+    assert p_sup.exit_plan_mode("approve_auto_edits") == "auto_edits"
+
+    p_auto = PermissionPolicy(mode="auto_edits", workspace_root=tmp_path)
+    p_auto.enter_plan_mode()
+    assert p_auto.exit_plan_mode("approve_auto_edits") == "auto_edits"
+
+    p_full = PermissionPolicy(mode="full_access", workspace_root=tmp_path)
+    p_full.enter_plan_mode()
+    assert p_full.exit_plan_mode("approve_auto_edits") == "full_access"
+    assert p_full.mode == "full_access"
+
+
+def test_server_restart_without_auto_approve_keeps_supervised_after_plan_approval(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "sessions.db"
+    store = SessionStore(db_path)
+    store.save_session(
+        StoredSession(
+            session_id="srv-downgrade-1",
+            title="Downgraded plan session",
+            agent_name="build",
+            model_spec="anthropic:claude-sonnet-5-5",
+            sandbox_type="local",
+            workspace_root=str(tmp_path),
+            permission_mode="full_access",
+            auto_approve=True,
+            plan_mode=True,
+            pre_plan_mode="full_access",
+            status="idle",
+        )
+    )
+    store.close()
+
+    hydrated_agents: list[CodingAgent] = []
+
+    def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="ok")])
+
+    def builder(agent_name: str, **kwargs: Any) -> CodingAgent:
+        with patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(fn),
+        ):
+            ag = CodingAgent(
+                model_spec="anthropic:claude-sonnet-5-5",
+                policy=kwargs["policy"],
+                approver=kwargs.get("approver"),
+                sandbox=kwargs["sandbox"],
+                workspace_root=kwargs["workspace_root"],
+                agent_name=agent_name,
+            )
+            hydrated_agents.append(ag)
+            return ag
+
+    app = create_app(
+        sessions_db_path=db_path,
+        default_workspace_root=tmp_path,
+        agent_builder=builder,
+        api_token="test-tok",
+        allow_api_auto_approve=False,
+        trace_sessions=False,
+        mcp_enabled=False,
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        headers = {"Authorization": "Bearer test-tok"}
+        r_get = client.get("/api/sessions/srv-downgrade-1", headers=headers)
+        assert r_get.status_code == 200
+        info = r_get.json()
+        assert info["plan_mode"] is True
+        assert info["permission_mode"] == "supervised"
+
+        assert len(hydrated_agents) == 1
+        ag = hydrated_agents[0]
+        assert ag.policy.plan_mode is True
+        assert ag.policy.mode == "supervised"
+        assert ag.policy.pre_plan_mode is None
+
+        # Approving the plan must stay supervised, NEVER escalating back to full_access
+        assert ag.policy.exit_plan_mode("approve") == "supervised"
+        assert ag.policy.mode == "supervised"
+        assert ag.policy.plan_mode is False
 
 
 def test_plan_mode_blocks_mutating_subagents_allows_readonly(

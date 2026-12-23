@@ -1218,14 +1218,7 @@ def create_app(
         )
         if stored.plan_mode:
             policy.plan_mode = True
-            if stored.pre_plan_mode == "supervised":
-                policy.pre_plan_mode = "supervised"
-            elif stored.pre_plan_mode == "auto_edits":
-                policy.pre_plan_mode = "auto_edits"
-            elif stored.pre_plan_mode == "full_access":
-                policy.pre_plan_mode = "full_access"
-            else:
-                policy.pre_plan_mode = effective_mode
+            policy.pre_plan_mode = None
         sandbox = _make_sandbox(stored.sandbox_type, session_root)
         approver_cb = _make_async_approver(session_ref)
         mcp_cfg = resolve_mcp_config(

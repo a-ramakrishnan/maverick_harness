@@ -961,7 +961,7 @@ class HarnessRunner:
             )
         if not policy.plan_mode:
             return None
-        prev_mode = policy.pre_plan_mode or policy.mode
+        prev_mode = policy.mode
         restored_mode = policy.exit_plan_mode("approve")
         return PlanModeChanged(
             active=False,
