@@ -78,6 +78,8 @@ class CodingAgent:
         summarizer: HistorySummarizer | None = None,
         trace_summaries: bool = False,
         include_todo: bool = True,
+        include_ask_user: bool = True,
+        include_plan_mode: bool = True,
         output_store: OutputStore | None = None,
         cache_ttl: CacheTtl | str | None = None,
         allowed_tools: Sequence[str] | None = None,
@@ -107,6 +109,7 @@ class CodingAgent:
             auto_approve=False, workspace_root=self.workspace_root
         )
         self.approver: Approver | None = approver
+        self.approved_plan: str = ""
         self.message_history: list[ModelMessage] = []
         self.last_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
         self.last_compaction: tuple[int, int, int, int] | None = None
@@ -179,6 +182,8 @@ class CodingAgent:
                 store=self.output_store,
                 workspace_root=self.workspace_root,
                 include_todo=include_todo,
+                include_ask_user=include_ask_user,
+                include_plan_mode=include_plan_mode,
                 allowed_tools=allowed_tools,
             )
         if extra_tools:
@@ -445,6 +450,7 @@ class CodingAgent:
                     git_changed_files=self.detect_git_changed_files,
                     summarizer=self.summarizer,
                     include_summary_text=self.trace_summaries,
+                    approved_plan_override=self.approved_plan or None,
                 )
                 if report.did_compact:
                     after_tok = estimate_tokens(compacted, overhead_tokens=overhead)
@@ -467,6 +473,7 @@ class CodingAgent:
     def reset(self) -> None:
         """Clear conversation history and stored outputs to start a fresh session."""
         self.message_history = []
+        self.approved_plan = ""
         self.output_store.clear()
 
     def close(self) -> None:

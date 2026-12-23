@@ -394,6 +394,8 @@ class PermissionPolicy:
         warnings: Sequence[str] | None = None,
         provenance_check: ProvenanceCheckSetting | str | None = "default",
         provenance_tracker: ProvenanceTracker | None = None,
+        plan_mode: bool = False,
+        pre_plan_mode: PermissionMode | None = None,
     ) -> None:
         if mode is not None:
             self.mode: PermissionMode = normalize_permission_mode(mode)
@@ -432,6 +434,27 @@ class PermissionPolicy:
             provenance_check
         )
         self.provenance_tracker: ProvenanceTracker | None = provenance_tracker
+        self.plan_mode: bool = plan_mode
+        self.pre_plan_mode: PermissionMode | None = pre_plan_mode
+
+    def enter_plan_mode(self) -> bool:
+        """Activate the M39 plan-mode lock, recording the current permission mode once."""
+        if self.plan_mode:
+            return False
+        self.pre_plan_mode = self.mode
+        self.plan_mode = True
+        return True
+
+    def exit_plan_mode(self, decision: str = "approve") -> PermissionMode:
+        """Leave plan mode and restore (or upgrade) the permission mode."""
+        restored: PermissionMode = self.pre_plan_mode or self.mode
+        self.plan_mode = False
+        self.pre_plan_mode = None
+        if decision == "approve_auto_edits":
+            self.mode = "auto_edits"
+        else:
+            self.mode = restored
+        return self.mode
 
     @property
     def evaluators(self) -> tuple[NamedPolicyEvaluator, ...]:
@@ -555,6 +578,43 @@ class PermissionPolicy:
                     source="provenance",
                     once_only=True,
                     provenance_matches=tuple(unreviewed),
+                )
+
+        # 2c. Plan mode lock (M39): while planning, refuse all file writes, require
+        # approval every time for shell commands (even in full_access) and MCP tools,
+        # and allow built-in read-only tools.
+        if self.plan_mode:
+            if risk is RiskClass.WRITE_LOCAL:
+                return PolicyResult(
+                    decision=Decision.DENY,
+                    reason=(
+                        f"Blocked in plan mode: '{tool_name}' cannot edit files while planning. "
+                        "Call exit_plan_mode(plan=...) when your plan is ready for approval."
+                    ),
+                    risk_class=risk,
+                    source="plan_mode",
+                    once_only=False,
+                )
+            if tool_name == "run_bash":
+                return PolicyResult(
+                    decision=Decision.ASK,
+                    reason=(
+                        "Plan mode: shell commands require approval every time while planning."
+                    ),
+                    risk_class=risk,
+                    source="plan_mode",
+                    once_only=True,
+                )
+            if tool_name not in BUILTIN_TOOL_RISK:
+                return PolicyResult(
+                    decision=Decision.ASK,
+                    reason=(
+                        f"Plan mode: MCP/external tool '{tool_name}' requires approval "
+                        "every time while planning."
+                    ),
+                    risk_class=risk,
+                    source="plan_mode",
+                    once_only=True,
                 )
 
         # 3. Allow read-class tools

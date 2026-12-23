@@ -18,6 +18,7 @@ from maverick_harness.harness.events import (
     PermissionDecision,
     PermissionOutcome,
 )
+from maverick_harness.harness.interaction import ACTIVE_STEP_BLOCKED_CALLS
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.policy import Decision, PermissionPolicy
 
@@ -200,6 +201,9 @@ def _check_permission_sync(
     agent_name: str = "",
 ) -> str | None:
     """Return a denial message string if blocked, or None if execution is allowed."""
+    blocked_map = ACTIVE_STEP_BLOCKED_CALLS.get()
+    if blocked_map is not None and tool_call_id and tool_call_id in blocked_map:
+        return blocked_map[tool_call_id]
     result = policy.evaluate_detailed(tool_name, kwargs)
 
     if result.decision is Decision.DENY:
@@ -302,6 +306,17 @@ async def check_permission_async(
     Emits the M3 ``PermissionDecision`` audit record and returns a structured
     :class:`PermissionCheckResult` so callers never need to parse denial strings.
     """
+    blocked_map = ACTIVE_STEP_BLOCKED_CALLS.get()
+    if blocked_map is not None and tool_call_id and tool_call_id in blocked_map:
+        reason = blocked_map[tool_call_id]
+        return PermissionCheckResult(
+            allowed=False,
+            outcome="denied_rule",
+            denial_message=reason,
+            once_only=False,
+            source="exclusive_interaction_step",
+            reason=reason,
+        )
     result = (
         precomputed
         if precomputed is not None

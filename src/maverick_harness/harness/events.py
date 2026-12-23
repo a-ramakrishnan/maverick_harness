@@ -89,6 +89,8 @@ class AssistantReply(BaseModel):
     cost_usd: float | None = None
     session_cost_usd: float | None = None
     session_tokens: int = 0
+    awaiting_input: bool = False
+    awaiting_input_kind: Literal["", "question", "plan_approval"] = ""
 
 
 class ContextCompacted(BaseModel):
@@ -255,6 +257,43 @@ class ProviderUnavailable(BaseModel):
     model_spec: str = ""
 
 
+class QuestionAsked(BaseModel):
+    """Emitted when the agent asks the user a question or submits a plan for approval (M39)."""
+
+    request_id: str
+    question: str
+    options: list[str] = Field(default_factory=list)
+    kind: Literal["question", "plan_approval"] = "question"
+    plan: str = ""
+    tool_call_id: str = ""
+    agent_name: str = ""
+
+
+class QuestionAnswered(BaseModel):
+    """Emitted when a user or scripted handler replies to a question or plan prompt (M39)."""
+
+    request_id: str
+    kind: Literal["question", "plan_approval"] = "question"
+    answer: str = ""
+    selected_option: str | None = None
+    plan_decision: Literal["approve", "approve_auto_edits", "reject"] | None = None
+    answered_by: PermissionDecider = "user"
+    cancelled: bool = False
+    tool_call_id: str = ""
+    agent_name: str = ""
+
+
+class PlanModeChanged(BaseModel):
+    """Emitted when plan mode is turned on or off (M39)."""
+
+    active: bool
+    source: Literal["model", "user", "plan_approved", "plan_rejected"] = "model"
+    previous_permission_mode: str = ""
+    permission_mode: str = ""
+    plan_summary: str = ""
+    agent_name: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -290,5 +329,8 @@ HarnessEvent = (
     | ContextCompacted
     | ModelSwitch
     | ProviderUnavailable
+    | QuestionAsked
+    | QuestionAnswered
+    | PlanModeChanged
     | RunError
 )

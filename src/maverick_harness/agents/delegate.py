@@ -72,6 +72,8 @@ def _clone_policy_with_mode(
         warnings=list(policy.warnings),
         provenance_check=policy.provenance_check,
         provenance_tracker=policy.provenance_tracker,
+        plan_mode=policy.plan_mode,
+        pre_plan_mode=policy.pre_plan_mode,
     )
 
 
@@ -147,6 +149,19 @@ def make_delegate_tool(
                 "(subagent recursion is disabled)."
             )
 
+        resolved_parent_policy = (
+            parent_policy() if callable(parent_policy) else parent_policy
+        )
+        if (
+            resolved_parent_policy is not None
+            and resolved_parent_policy.plan_mode
+            and not spec.read_only
+        ):
+            return (
+                f"Error: cannot delegate to mutating agent '{agent_name}' "
+                "while in plan mode. Only read-only subagents can run while planning."
+            )
+
         if not spec.read_only and not allow_mutating_subagents:
             return (
                 f"Error: cannot delegate to mutating agent '{agent_name}' "
@@ -159,9 +174,6 @@ def make_delegate_tool(
         )
         sub_prompt = f"{base_prompt}\nRole instructions ({spec.name}):\n{spec.role_instructions}\n"
 
-        resolved_parent_policy = (
-            parent_policy() if callable(parent_policy) else parent_policy
-        )
         if resolved_parent_policy is not None:
             if spec.read_only:
                 sub_mode: PermissionMode = (
@@ -183,6 +195,7 @@ def make_delegate_tool(
                     warnings=list(resolved_parent_policy.warnings),
                     provenance_check=resolved_parent_policy.provenance_check,
                     provenance_tracker=resolved_parent_policy.provenance_tracker,
+                    plan_mode=resolved_parent_policy.plan_mode,
                 )
             else:
                 base_sub_mode: PermissionMode = (
@@ -285,6 +298,8 @@ def make_delegate_tool(
             workspace_root=effective_root,
             autonomous=True,
             include_todo=False,
+            include_ask_user=True,
+            include_plan_mode=False,
             toolsets=sub_toolsets,
             system_prompt=sub_prompt,
             agent_name=spec.name,
@@ -608,6 +623,8 @@ def build_agent_from_spec(
         sandbox=sandbox,
         workspace_root=effective_root,
         autonomous=autonomous,
+        include_ask_user=True,
+        include_plan_mode=not effective_read_only,
         extra_tools=extra_tools,
         toolsets=effective_toolsets or None,
         system_prompt=(
