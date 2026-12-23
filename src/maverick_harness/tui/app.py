@@ -2,6 +2,7 @@ import asyncio
 import os
 import sys
 import time
+import weakref
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -85,6 +86,7 @@ from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.gate import ApprovalReply, Approver
 from maverick_harness.permissions.policy import (
     VALID_PERMISSION_MODES,
+    Decision,
     PermissionMode,
     PermissionPolicy,
 )
@@ -145,6 +147,31 @@ async def _tick_thinking_status(
             status.update(
                 f"[cyan]{rich_escape(label)} {format_duration(elapsed_ms)}[/cyan]"
             )
+
+
+_TERMINAL_PROMPT_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Lock
+] = weakref.WeakKeyDictionary()
+
+
+def _get_terminal_prompt_lock() -> asyncio.Lock:
+    """Return the per-event-loop lock serializing interactive terminal prompts (F93)."""
+    loop = asyncio.get_running_loop()
+    lock = _TERMINAL_PROMPT_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TERMINAL_PROMPT_LOCKS[loop] = lock
+    return lock
+
+
+def _is_terminal_prompt_active() -> bool:
+    """Return True when an interactive terminal prompt currently holds the prompt lock."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    lock = _TERMINAL_PROMPT_LOCKS.get(loop)
+    return lock is not None and lock.locked()
 
 
 def _clear_task_cancellation() -> None:
@@ -368,30 +395,33 @@ def make_terminal_input_handler(
         return handle_sync
 
     async def handle_async(req: HumanInputRequest) -> HumanInputResponse:
-        if before_prompt is not None:
-            before_prompt()
-        prompt_text = _render_question_or_plan_prompt(console, req)
-        raw = (
-            await _async_read_line(console, prompt_text, prompt_session=prompt_session)
-        ).strip()
-        if req.kind == "plan_approval":
-            parsed = _parse_plan_decision_initial(raw)
-            if parsed is not None:
-                return parsed
-            feedback = (
+        async with _get_terminal_prompt_lock():
+            if before_prompt is not None:
+                before_prompt()
+            prompt_text = _render_question_or_plan_prompt(console, req)
+            raw = (
                 await _async_read_line(
-                    console,
-                    "[bold magenta]Feedback for Mel (optional): [/bold magenta]",
-                    prompt_session=prompt_session,
+                    console, prompt_text, prompt_session=prompt_session
                 )
             ).strip()
-            return HumanInputResponse(
-                plan_decision="reject",
-                answer=feedback,
-                selected_option="Reject with feedback",
-                answered_by="user_terminal",
-            )
-        return _parse_question_answer(req, raw)
+            if req.kind == "plan_approval":
+                parsed = _parse_plan_decision_initial(raw)
+                if parsed is not None:
+                    return parsed
+                feedback = (
+                    await _async_read_line(
+                        console,
+                        "[bold magenta]Feedback for Mel (optional): [/bold magenta]",
+                        prompt_session=prompt_session,
+                    )
+                ).strip()
+                return HumanInputResponse(
+                    plan_decision="reject",
+                    answer=feedback,
+                    selected_option="Reject with feedback",
+                    answered_by="user_terminal",
+                )
+            return _parse_question_answer(req, raw)
 
     return handle_async
 
@@ -560,35 +590,51 @@ def make_terminal_approver(
             policy_result: PolicyResult | None = None,
             return_decision: bool = False,
         ) -> bool | ApprovalReply:
-            if before_prompt_ref[0] is not None:
-                before_prompt_ref[0]()
-            eval_res = (
-                policy_result
-                if policy_result is not None
-                else policy.evaluate_detailed(tool_name, args)
-            )
-            is_once_only, is_provenance, prompt_text = _render_approval_panel(
-                console, policy, tool_name, args, eval_res
-            )
-            answer = (
-                (
-                    await _async_read_line(
-                        console, prompt_text, prompt_session=prompt_session
+            async with _get_terminal_prompt_lock():
+                # Re-evaluate after acquiring the lock: an earlier approval in the same
+                # step (e.g. 'a' for always or 'u' for allow-until-changed) may have
+                # already allowed this call.
+                fresh_eval = policy.evaluate_detailed(tool_name, args)
+                if fresh_eval.decision is Decision.ALLOW:
+                    auto_reply = ApprovalReply(
+                        decision="session_allow",
+                        decided_by="user_terminal",
+                        source_override=fresh_eval.source,
+                        reason_override=fresh_eval.reason,
                     )
+                    return auto_reply if return_decision else True
+                if before_prompt_ref[0] is not None:
+                    before_prompt_ref[0]()
+                eval_res = (
+                    policy_result
+                    if (
+                        policy_result is not None
+                        and fresh_eval.source == policy_result.source
+                    )
+                    else fresh_eval
                 )
-                .strip()
-                .lower()
-            )
-            return _apply_approval_answer(
-                console,
-                policy,
-                tool_name,
-                eval_res,
-                is_once_only=is_once_only,
-                is_provenance=is_provenance,
-                answer=answer,
-                return_decision=return_decision,
-            )
+                is_once_only, is_provenance, prompt_text = _render_approval_panel(
+                    console, policy, tool_name, args, eval_res
+                )
+                answer = (
+                    (
+                        await _async_read_line(
+                            console, prompt_text, prompt_session=prompt_session
+                        )
+                    )
+                    .strip()
+                    .lower()
+                )
+                return _apply_approval_answer(
+                    console,
+                    policy,
+                    tool_name,
+                    eval_res,
+                    is_once_only=is_once_only,
+                    is_provenance=is_provenance,
+                    answer=answer,
+                    return_decision=return_decision,
+                )
 
         approve_async._set_before_prompt = (  # type: ignore[attr-defined]
             lambda cb: before_prompt_ref.__setitem__(0, cb)
@@ -1716,8 +1762,9 @@ async def run_tui(
                         console.print(
                             f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]{saved_note}"
                         )
-                        status_active[0] = True
-                        status.start()
+                        if not _is_terminal_prompt_active():
+                            status_active[0] = True
+                            status.start()
                     elif isinstance(event, BudgetWarning):
                         console.print(
                             f"  [bold yellow]⚠ {rich_escape(event.message)}[/bold yellow]"

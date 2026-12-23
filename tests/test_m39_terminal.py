@@ -539,3 +539,155 @@ finally:
             proc.kill()
             proc.wait(timeout=5)
         os.close(master_fd)
+
+
+def test_f93_multiple_approvals_in_one_step_are_shown_one_at_a_time(
+    tmp_path: Path,
+) -> None:
+    """F93: 3 concurrent write_file calls in one step must show one approval panel at a time,
+    apply each y/n answer to the exact panel shown, and honor 'a' (always) for queued calls."""
+    from maverick_harness.tui.app import make_terminal_approver
+
+    step = 0
+
+    def fn_three_writes(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "f1.txt", "content": "one\n"},
+                        tool_call_id="w1",
+                    ),
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "f2.txt", "content": "two\n"},
+                        tool_call_id="w2",
+                    ),
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "f3.txt", "content": "three\n"},
+                        tool_call_id="w3",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Finished writes.")])
+
+    # Case 1: y, n, y — panels appear strictly one at a time, and only f1 & f3 are written
+    ws1 = tmp_path / "ws1"
+    ws1.mkdir()
+    buf1 = io.StringIO()
+    console1 = Console(file=buf1, force_terminal=False, width=100)
+    policy1 = PermissionPolicy(mode="supervised", workspace_root=ws1)
+    spinner_pauses: list[int] = []
+    approver1 = make_terminal_approver(
+        console1,
+        policy1,
+        before_prompt=lambda: spinner_pauses.append(1),
+        async_prompt=True,
+    )
+
+    answers1 = iter(["y", "n", "y"])
+    snapshots_before_answer: list[str] = []
+    in_flight = 0
+    max_concurrent = 0
+
+    async def fake_read1(_console: Console, _prompt: str, **_kwargs: Any) -> str:
+        nonlocal in_flight, max_concurrent
+        in_flight += 1
+        max_concurrent = max(max_concurrent, in_flight)
+        try:
+            # Yield to the event loop to prove queued calls stay blocked on the lock
+            await asyncio.sleep(0.01)
+            snapshots_before_answer.append(buf1.getvalue())
+            return next(answers1)
+        finally:
+            in_flight -= 1
+
+    with (
+        patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(fn_three_writes),
+        ),
+        patch(
+            "maverick_harness.tui.app._async_read_line",
+            side_effect=fake_read1,
+        ),
+    ):
+        agent1 = CodingAgent(
+            model_spec="anthropic:claude-sonnet-5-5",
+            policy=policy1,
+            approver=approver1,
+            sandbox=LocalSandbox(workspace_root=ws1),
+            workspace_root=ws1,
+        )
+        runner1 = HarnessRunner(agent1, verify_enabled=False)
+
+        async def _run1() -> list[Any]:
+            return [ev async for ev in runner1.run_turn("Write 3 files")]
+
+        asyncio.run(_run1())
+
+    assert max_concurrent == 1
+    assert len(snapshots_before_answer) == 3
+    assert len(spinner_pauses) == 3
+    # When answering prompt 1, ONLY f1.txt's panel has been drawn (not f2 or f3)
+    assert "f1.txt" in snapshots_before_answer[0]
+    assert "f2.txt" not in snapshots_before_answer[0]
+    assert "f3.txt" not in snapshots_before_answer[0]
+    # When answering prompt 2, f2.txt has appeared but NOT f3.txt
+    assert "f2.txt" in snapshots_before_answer[1]
+    assert "f3.txt" not in snapshots_before_answer[1]
+    # When answering prompt 3, f3.txt has appeared
+    assert "f3.txt" in snapshots_before_answer[2]
+    # Exact files matching y, n, y
+    assert (ws1 / "f1.txt").read_text(encoding="utf-8") == "one\n"
+    assert not (ws1 / "f2.txt").exists()
+    assert (ws1 / "f3.txt").read_text(encoding="utf-8") == "three\n"
+
+    # Case 2: 'a' on the first panel auto-approves the remaining 2 queued panels without re-prompting
+    step = 0
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    buf2 = io.StringIO()
+    console2 = Console(file=buf2, force_terminal=False, width=100)
+    policy2 = PermissionPolicy(mode="supervised", workspace_root=ws2)
+    approver2 = make_terminal_approver(console2, policy2, async_prompt=True)
+    prompt_count2 = 0
+
+    async def fake_read2(_console: Console, _prompt: str, **_kwargs: Any) -> str:
+        nonlocal prompt_count2
+        prompt_count2 += 1
+        await asyncio.sleep(0.01)
+        return "a"
+
+    with (
+        patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(fn_three_writes),
+        ),
+        patch(
+            "maverick_harness.tui.app._async_read_line",
+            side_effect=fake_read2,
+        ),
+    ):
+        agent2 = CodingAgent(
+            model_spec="anthropic:claude-sonnet-5-5",
+            policy=policy2,
+            approver=approver2,
+            sandbox=LocalSandbox(workspace_root=ws2),
+            workspace_root=ws2,
+        )
+        runner2 = HarnessRunner(agent2, verify_enabled=False)
+
+        async def _run2() -> list[Any]:
+            return [ev async for ev in runner2.run_turn("Write 3 files")]
+
+        asyncio.run(_run2())
+
+    assert prompt_count2 == 1
+    assert (ws2 / "f1.txt").exists()
+    assert (ws2 / "f2.txt").exists()
+    assert (ws2 / "f3.txt").exists()
