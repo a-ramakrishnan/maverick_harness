@@ -75,6 +75,8 @@ def test_server_health_exposes_interaction_capabilities(tmp_path: Path) -> None:
             "interaction": True,
             "plan_mode": True,
             "sleep": True,
+            "steer": True,
+            "interrupt": True,
         }
 
 

@@ -246,16 +246,17 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         pty_drv.drain_for(0.1)
         pty_drv.send(b"/queue queued-second\r")
 
-        # First turn must finish WITH the steer delivered and WITHOUT cancelling bash
-        pos = pty_drv.read_until("REPLY:run-slow|steer-banana", start_pos=pos)
-        assert (ws / "cmd_done.txt").read_text(encoding="utf-8").strip() == "DONE_CMD"
-
-        # Queued message must run as a separate second turn with its own reply
-        pos = pty_drv.read_until("Running queued message: queued-second", start_pos=pos)
-        pos = pty_drv.read_until(
-            "REPLY:run-slow|steer-banana|queued-second", start_pos=pos
+        # First turn must finish WITH the steer delivered and WITHOUT cancelling bash,
+        # and the queued message must run as a separate second turn with its own reply.
+        after_send = pos
+        pty_drv.read_until(
+            "REPLY:run-slow|steer-banana|queued-second", start_pos=after_send
         )
-        pos = pty_drv.read_until("you >", start_pos=pos)
+        pos = pty_drv.read_until("you >", start_pos=after_send)
+        turn_seg = pty_drv.clean_slice(after_send)
+        assert "REPLY:run-slow|steer-banana" in turn_seg
+        assert "Running queued message: queued-second" in turn_seg
+        assert (ws / "cmd_done.txt").read_text(encoding="utf-8").strip() == "DONE_CMD"
 
         pty_drv.send(b"/exit\r")
         pty_drv.proc.wait(timeout=10)
@@ -327,9 +328,10 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         pos = pty_drv.read_until("post-approval", start_pos=pos)
         pty_drv.drain_for(0.15)
         # Finish the restored draft and press Enter
+        after_finish = pos
         pty_drv.send(b" finished\r")
-        pos = pty_drv.read_until("FINAL:my half draft finished", start_pos=pos)
-        pos = pty_drv.read_until("you >", start_pos=pos)
+        pty_drv.read_until("FINAL:my half draft finished", start_pos=after_finish)
+        pos = pty_drv.read_until("you >", start_pos=after_finish)
 
         assert (ws / "draft_check.txt").read_text(encoding="utf-8") == "ok\n"
 
@@ -394,20 +396,23 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         pos = pty_drv.read_until("2 waiting message(s)", start_pos=pos)
 
         # Ctrl-C stops the turn, returns both messages to the input box, and runs nothing
+        cancel_start = pos
         pty_drv.send(b"\x03")
-        pos = pty_drv.read_until("Interrupted.", start_pos=pos)
-        pos = pty_drv.read_until("Returned 2 waiting message(s)", start_pos=pos)
-        pos = pty_drv.read_until("you >", start_pos=pos)
-        after_cancel = pty_drv.clean_slice(pos)
-        assert "RECOVERED:" not in after_cancel
+        pos = pty_drv.read_until("you >", start_pos=cancel_start)
+        cancel_seg = pty_drv.clean_slice(cancel_start)
+        assert "Interrupted." in cancel_seg
+        assert "Returned 2 waiting message(s)" in cancel_seg
+        assert "RECOVERED:" not in cancel_seg
 
         # Pressing Enter at the pre-filled idle prompt sends the recovered messages
         pty_drv.drain_for(0.15)
+        submit_start = len(pty_drv.captured)
         pty_drv.send(b"\r")
-        pos = pty_drv.read_until(
-            "RECOVERED:waiting steer one // waiting queue two", start_pos=pos
+        pty_drv.read_until(
+            "RECOVERED:waiting steer one // waiting queue two",
+            start_pos=submit_start,
         )
-        pos = pty_drv.read_until("you >", start_pos=pos)
+        pos = pty_drv.read_until("you >", start_pos=submit_start)
 
         pty_drv.send(b"/exit\r")
         pty_drv.proc.wait(timeout=10)
@@ -458,34 +463,35 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         pos = pty_drv.read_until("you >")
         pty_drv.send(b"three-writes\r")
         prompt_start = pos
-        pos = pty_drv.read_until("f1_first.txt", start_pos=pos)
-        pos = pty_drv.read_until("Allow? [y/N/a", start_pos=pos)
+        pty_drv.read_until("f1_first.txt", start_pos=prompt_start)
+        pos = pty_drv.read_until("Allow? [y/N/a", start_pos=prompt_start)
         after_first_prompt = pos
 
         # Single Ctrl-C while f2_second and f3_third are waiting on the prompt lock
         pty_drv.send(b"\x03")
-        pos = pty_drv.read_until("Interrupted.", start_pos=pos)
-        pos = pty_drv.read_until("you >", start_pos=pos)
+        pos = pty_drv.read_until("you >", start_pos=after_first_prompt)
+        cancel_segment = pty_drv.clean_slice(after_first_prompt)
+        assert "Interrupted." in cancel_segment
 
         full_turn_segment = pty_drv.clean_slice(prompt_start)
-        after_cancel_segment = pty_drv.clean_slice(after_first_prompt)
         assert full_turn_segment.count("Approval Required") == 1, (
             f"F94 regression: more than one approval panel rendered!\n{full_turn_segment}"
         )
-        assert "f2_second.txt" not in after_cancel_segment, (
-            f"F94 regression: second approval panel flashed on Ctrl-C!\n{after_cancel_segment}"
+        assert "f2_second.txt" not in cancel_segment, (
+            f"F94 regression: second approval panel flashed on Ctrl-C!\n{cancel_segment}"
         )
-        assert "f3_third.txt" not in after_cancel_segment, (
-            f"F94 regression: third approval panel flashed on Ctrl-C!\n{after_cancel_segment}"
+        assert "f3_third.txt" not in cancel_segment, (
+            f"F94 regression: third approval panel flashed on Ctrl-C!\n{cancel_segment}"
         )
         assert not (ws / "f1_first.txt").exists()
         assert not (ws / "f2_second.txt").exists()
         assert not (ws / "f3_third.txt").exists()
 
         # Verify session recovers cleanly on next message
+        recover_start = len(pty_drv.captured)
         pty_drv.send(b"still-alive\r")
-        pos = pty_drv.read_until("AFTER:still-alive", start_pos=pos)
-        pos = pty_drv.read_until("you >", start_pos=pos)
+        pty_drv.read_until("AFTER:still-alive", start_pos=recover_start)
+        pos = pty_drv.read_until("you >", start_pos=recover_start)
 
         pty_drv.send(b"/exit\r")
         pty_drv.proc.wait(timeout=10)
