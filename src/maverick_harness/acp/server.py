@@ -77,6 +77,7 @@ from maverick_harness.harness.events import (
     SleepStarted,
     SteerDelivered,
     SteerQueued,
+    SteerReturned,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
@@ -2195,6 +2196,11 @@ class MelAcpAgent:
                     stop_reason = "end_turn"
                 elif isinstance(event, RunError):
                     unused_on_err = sess.runner.drain_undelivered_steers()
+                    if unused_on_err and sess.tracer is not None:
+                        for s_txt in unused_on_err:
+                            sess.tracer.log_event(
+                                SteerReturned(text=s_txt, reason="error")
+                            )
                     await self._send_update(
                         sess.session_id,
                         s.SessionUpdateNotice(
@@ -2762,6 +2768,11 @@ class MelAcpAgent:
         except asyncio.CancelledError:
             if sess.cancelled:
                 more_unused = sess.runner.drain_undelivered_steers()
+                if more_unused and sess.tracer is not None:
+                    for s_txt in more_unused:
+                        sess.tracer.log_event(
+                            SteerReturned(text=s_txt, reason="cancelled")
+                        )
                 all_unused = [*sess.cancelled_unused_messages, *more_unused]
                 sess.cancelled_unused_messages.clear()
                 if all_unused:
@@ -2791,6 +2802,9 @@ class MelAcpAgent:
         sess.cancelled = True
         sess.runner.agent.sandbox.cancel_running()
         unused = sess.runner.drain_undelivered_steers()
+        if unused and sess.tracer is not None:
+            for s_txt in unused:
+                sess.tracer.log_event(SteerReturned(text=s_txt, reason="cancelled"))
         for pending in sess.pending_next_turns:
             if not pending.cancelled:
                 pending.cancelled = True

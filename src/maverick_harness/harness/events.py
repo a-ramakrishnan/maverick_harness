@@ -327,6 +327,14 @@ class SteerDelivered(BaseModel):
     text: str
 
 
+class SteerReturned(BaseModel):
+    """Emitted when an unconfirmed steer is returned to the user on stop/interrupt/error (M45)."""
+
+    steer_id: str = ""
+    text: str
+    reason: str = ""
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -369,5 +377,6 @@ HarnessEvent = (
     | SleepFinished
     | SteerQueued
     | SteerDelivered
+    | SteerReturned
     | RunError
 )

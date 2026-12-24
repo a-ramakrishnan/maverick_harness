@@ -22,7 +22,7 @@ from maverick_harness.context.compaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
     "tui",
@@ -314,6 +314,19 @@ CREATE TABLE IF NOT EXISTS interactions (
     agent_name TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS steers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id INTEGER NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL DEFAULT 0,
+    steer_id TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    ts_queued TEXT NOT NULL DEFAULT '',
+    ts_delivered TEXT NOT NULL DEFAULT '',
+    wait_ms INTEGER,
+    outcome TEXT NOT NULL DEFAULT 'pending',
+    reason TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
 CREATE INDEX IF NOT EXISTS idx_traces_started ON traces(started_at);
 CREATE INDEX IF NOT EXISTS idx_traces_workspace ON traces(workspace);
@@ -347,6 +360,8 @@ CREATE INDEX IF NOT EXISTS idx_cache_breaks_reason ON cache_breaks(reason);
 CREATE INDEX IF NOT EXISTS idx_interactions_trace ON interactions(trace_id);
 CREATE INDEX IF NOT EXISTS idx_interactions_kind ON interactions(kind);
 CREATE INDEX IF NOT EXISTS idx_interactions_answered_by ON interactions(answered_by);
+CREATE INDEX IF NOT EXISTS idx_steers_trace ON steers(trace_id);
+CREATE INDEX IF NOT EXISTS idx_steers_outcome ON steers(outcome);
 """
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = tuple(
@@ -354,6 +369,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = tuple(
 )
 
 _ALL_TABLES: tuple[str, ...] = (
+    "steers",
     "interactions",
     "cache_breaks",
     "model_requests",
@@ -942,6 +958,195 @@ def _index_interaction_event(
             )
 
 
+def _mark_turn_steers_returned(
+    conn: sqlite3.Connection,
+    *,
+    trace_id: int,
+    turn_index: int,
+    ts_val: str,
+    reason: str,
+    raw_returned: Any,
+    open_steers_by_id: dict[str, tuple[int, str]],
+) -> None:
+    """Mark still-pending (or explicitly returned unconfirmed) steers in a turn as returned."""
+    for prow in conn.execute(
+        """
+        SELECT id, steer_id, ts_queued
+        FROM steers
+        WHERE trace_id = ? AND turn_index = ? AND outcome = 'pending'
+        """,
+        (trace_id, turn_index),
+    ).fetchall():
+        pid = int(prow["id"])
+        psid = str(prow["steer_id"])
+        if psid:
+            open_steers_by_id.pop(psid, None)
+        wait_ms = _duration_between_ms(str(prow["ts_queued"]), ts_val)
+        conn.execute(
+            """
+            UPDATE steers
+            SET wait_ms = COALESCE(wait_ms, ?),
+                outcome = 'returned',
+                reason = ?
+            WHERE id = ?
+            """,
+            (wait_ms, reason, pid),
+        )
+    if isinstance(raw_returned, list):
+        for raw_msg in raw_returned:
+            if not isinstance(raw_msg, str) or not raw_msg.strip():
+                continue
+            red_msg = redact_secrets(raw_msg.strip())
+            drow = conn.execute(
+                """
+                SELECT id, ts_queued
+                FROM steers
+                WHERE trace_id = ? AND turn_index = ?
+                  AND outcome = 'delivered' AND text = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (trace_id, turn_index, red_msg),
+            ).fetchone()
+            if drow is not None:
+                wait_ms = _duration_between_ms(str(drow["ts_queued"]), ts_val)
+                conn.execute(
+                    """
+                    UPDATE steers
+                    SET wait_ms = COALESCE(wait_ms, ?),
+                        outcome = 'returned',
+                        reason = ?
+                    WHERE id = ?
+                    """,
+                    (wait_ms, reason, int(drow["id"])),
+                )
+
+
+def _index_steer_event(
+    conn: sqlite3.Connection,
+    *,
+    trace_id: int,
+    turn_index: int,
+    ts_val: str,
+    event_type: str,
+    ev: dict[str, Any],
+    open_steers_by_id: dict[str, tuple[int, str]],
+) -> None:
+    """Index SteerQueued, SteerDelivered, SteerReturned, and TurnStopped into `steers`."""
+    if event_type == "TurnStopped":
+        _mark_turn_steers_returned(
+            conn,
+            trace_id=trace_id,
+            turn_index=turn_index,
+            ts_val=ts_val,
+            reason=str(ev.get("reason") or "cancelled"),
+            raw_returned=ev.get("returned_messages"),
+            open_steers_by_id=open_steers_by_id,
+        )
+        return
+
+    sid_val = str(ev.get("steer_id") or "")
+    stext = redact_secrets(str(ev.get("text") or ""))
+
+    if event_type == "SteerQueued":
+        cur = conn.execute(
+            """
+            INSERT INTO steers (
+                trace_id, turn_index, steer_id, text, ts_queued, outcome
+            ) VALUES (?, ?, ?, ?, ?, 'pending')
+            """,
+            (trace_id, turn_index, sid_val, stext, ts_val),
+        )
+        assert cur.lastrowid is not None
+        if sid_val:
+            open_steers_by_id[sid_val] = (int(cur.lastrowid), ts_val)
+        return
+
+    if event_type == "SteerDelivered":
+        matched_steer = open_steers_by_id.pop(sid_val, None) if sid_val else None
+        if matched_steer is not None:
+            s_row_id, s_ts_q = matched_steer
+            wait_ms = _duration_between_ms(s_ts_q, ts_val)
+            conn.execute(
+                """
+                UPDATE steers
+                SET ts_delivered = ?, wait_ms = ?, outcome = 'delivered'
+                WHERE id = ?
+                """,
+                (ts_val, wait_ms, s_row_id),
+            )
+            return
+        conn.execute(
+            """
+            INSERT INTO steers (
+                trace_id, turn_index, steer_id, text, ts_queued,
+                ts_delivered, wait_ms, outcome
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, 'delivered')
+            """,
+            (trace_id, turn_index, sid_val, stext, ts_val, ts_val),
+        )
+        return
+
+    if event_type == "SteerReturned":
+        sreason = str(ev.get("reason") or "returned")
+        matched_steer = open_steers_by_id.pop(sid_val, None) if sid_val else None
+        if matched_steer is not None:
+            s_row_id, s_ts_q = matched_steer
+            wait_ms = _duration_between_ms(s_ts_q, ts_val)
+            conn.execute(
+                """
+                UPDATE steers
+                SET wait_ms = COALESCE(wait_ms, ?),
+                    outcome = 'returned',
+                    reason = ?
+                WHERE id = ?
+                """,
+                (wait_ms, sreason, s_row_id),
+            )
+            return
+        existing_srow = conn.execute(
+            """
+            SELECT id, steer_id, ts_queued
+            FROM steers
+            WHERE trace_id = ? AND turn_index = ?
+              AND outcome IN ('pending', 'delivered')
+              AND (
+                  (? != '' AND steer_id = ?)
+                  OR (? != '' AND text = ?)
+              )
+            ORDER BY CASE outcome WHEN 'pending' THEN 0 ELSE 1 END, id ASC
+            LIMIT 1
+            """,
+            (trace_id, turn_index, sid_val, sid_val, stext, stext),
+        ).fetchone()
+        if existing_srow is not None:
+            ex_id = int(existing_srow["id"])
+            ex_sid = str(existing_srow["steer_id"])
+            if ex_sid:
+                open_steers_by_id.pop(ex_sid, None)
+            wait_ms = _duration_between_ms(str(existing_srow["ts_queued"]), ts_val)
+            conn.execute(
+                """
+                UPDATE steers
+                SET wait_ms = COALESCE(wait_ms, ?),
+                    outcome = 'returned',
+                    reason = ?
+                WHERE id = ?
+                """,
+                (wait_ms, sreason, ex_id),
+            )
+            return
+        conn.execute(
+            """
+            INSERT INTO steers (
+                trace_id, turn_index, steer_id, text, ts_queued,
+                wait_ms, outcome, reason
+            ) VALUES (?, ?, ?, ?, ?, 0, 'returned', ?)
+            """,
+            (trace_id, turn_index, sid_val, stext, ts_val, sreason),
+        )
+
+
 def _index_single_file_conn(
     conn: sqlite3.Connection,
     trace_path: Path,
@@ -1137,6 +1342,7 @@ def _index_single_file_conn(
                 open_calls_by_id: dict[str, tuple[int, str]] = {}
                 open_calls_by_name: dict[str, list[tuple[int, str]]] = {}
                 open_interactions_by_id: dict[str, int] = {}
+                open_steers_by_id: dict[str, tuple[int, str]] = {}
             else:
                 assert cur_existing is not None
                 surface = str(cur_existing["surface"])
@@ -1184,6 +1390,20 @@ def _index_single_file_conn(
                     (local_trace_id,),
                 ).fetchall():
                     open_interactions_by_id[str(irow["request_id"])] = int(irow["id"])
+                open_steers_by_id = {}
+                for srow in conn.execute(
+                    """
+                    SELECT id, steer_id, ts_queued
+                    FROM steers
+                    WHERE trace_id = ? AND outcome = 'pending' AND steer_id != ''
+                    ORDER BY id ASC
+                    """,
+                    (local_trace_id,),
+                ).fetchall():
+                    open_steers_by_id[str(srow["steer_id"])] = (
+                        int(srow["id"]),
+                        str(srow["ts_queued"]),
+                    )
 
             trace_id = local_trace_id
 
@@ -1700,6 +1920,23 @@ def _index_single_file_conn(
                         ),
                     )
 
+                elif et in {
+                    "SteerQueued",
+                    "SteerDelivered",
+                    "SteerReturned",
+                    "TurnStopped",
+                }:
+                    t_idx = _ensure_turn(ts_val)
+                    _index_steer_event(
+                        conn,
+                        trace_id=trace_id,
+                        turn_index=t_idx,
+                        ts_val=ts_val,
+                        event_type=et,
+                        ev=ev,
+                        open_steers_by_id=open_steers_by_id,
+                    )
+
                 elif et == "AssistantReply":
                     t_idx = _ensure_turn(ts_val)
                     ev_model = str(ev.get("model_spec") or "").strip()
@@ -1869,6 +2106,15 @@ def _index_single_file_conn(
                             trace_id,
                             t_idx,
                         ),
+                    )
+                    _mark_turn_steers_returned(
+                        conn,
+                        trace_id=trace_id,
+                        turn_index=t_idx,
+                        ts_val=ts_val,
+                        reason="error",
+                        raw_returned=ev.get("returned_messages"),
+                        open_steers_by_id=open_steers_by_id,
                     )
 
             now_iso = _utc_now()

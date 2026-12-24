@@ -230,6 +230,10 @@ def _build_overview(conn: sqlite3.Connection, filters: ReportFilters) -> dict[st
         filters,
         ts_expr="COALESCE(NULLIF(r.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
     )
+    st_where, st_params = _trace_where(
+        filters,
+        ts_expr="COALESCE(NULLIF(st.ts_queued, ''), NULLIF(tr.started_at, ''), tr.indexed_at)",
+    )
 
     tr_row = conn.execute(
         f"""
@@ -283,6 +287,26 @@ def _build_overview(conn: sqlite3.Connection, filters: ReportFilters) -> dict[st
             f"SELECT COUNT(*) FROM repeated_calls r JOIN traces tr ON tr.trace_id = r.trace_id WHERE {rc_where}",
             rc_params,
         ).fetchone()[0]
+    )
+    st_row = conn.execute(
+        f"""
+        SELECT COUNT(*) AS total,
+               SUM(CASE WHEN st.outcome = 'delivered' THEN 1 ELSE 0 END) AS delivered,
+               SUM(CASE WHEN st.outcome = 'returned' THEN 1 ELSE 0 END) AS returned,
+               AVG(CASE WHEN st.outcome = 'delivered' AND st.wait_ms IS NOT NULL THEN st.wait_ms END) AS avg_wait_ms
+        FROM steers st
+        JOIN traces tr ON tr.trace_id = st.trace_id
+        WHERE {st_where}
+        """,
+        st_params,
+    ).fetchone()
+    steers_total = int(st_row["total"] or 0) if st_row else 0
+    steers_delivered = int(st_row["delivered"] or 0) if st_row else 0
+    steers_returned = int(st_row["returned"] or 0) if st_row else 0
+    steers_avg_wait_ms = (
+        round(float(st_row["avg_wait_ms"]))
+        if st_row and st_row["avg_wait_ms"] is not None
+        else None
     )
 
     # Aggregate daily breakdown
@@ -416,6 +440,12 @@ def _build_overview(conn: sqlite3.Connection, filters: ReportFilters) -> dict[st
             "output_tokens": int(tu_row["output_tokens"]) if tu_row else 0,
             "cost_usd": total_cost,
             "broken_lines": int(tr_row["broken_lines"]) if tr_row else 0,
+            "steers": {
+                "total": steers_total,
+                "delivered": steers_delivered,
+                "returned": steers_returned,
+                "avg_wait_ms": steers_avg_wait_ms,
+            },
         },
         "by_day": by_day,
         "recent_traces": recent_traces,
