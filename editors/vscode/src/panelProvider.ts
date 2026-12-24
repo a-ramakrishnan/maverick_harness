@@ -797,7 +797,34 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           sid,
           prompt,
           (ev) => {
-            if (this.activeSessionId !== sid) return;
+            if (this.activeSessionId !== sid) {
+              // Still forward returned messages for a session the user just switched away from
+              // so the webview can restore them when they return (F102).
+              if (ev.event_type === "TurnStopped" && ev["reason"] === "cancelled") {
+                if (this.stopRequestedForSession.has(sid)) {
+                  const already = this.stopRestoredCount.get(sid) ?? 0;
+                  const incoming = Array.isArray(ev["returned_messages"])
+                    ? (ev["returned_messages"] as unknown[]).filter(
+                        (x): x is string => typeof x === "string",
+                      )
+                    : [];
+                  if (incoming.length > already) {
+                    this.stopRestoredCount.set(sid, incoming.length);
+                    this.pushRestoreInput(sid, incoming.slice(already));
+                  }
+                }
+              } else if (ev.event_type === "RunError") {
+                const returned = Array.isArray(ev["returned_messages"])
+                  ? (ev["returned_messages"] as unknown[]).filter(
+                      (x): x is string => typeof x === "string",
+                    )
+                  : [];
+                if (returned.length > 0) {
+                  this.pushRestoreInput(sid, returned);
+                }
+              }
+              return;
+            }
             this.events = [...this.events, ev];
             if (isApprovalRequired(ev)) {
               this.pendingApproval = ev;

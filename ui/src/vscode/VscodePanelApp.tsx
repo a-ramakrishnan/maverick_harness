@@ -90,11 +90,22 @@ export function VscodePanelApp({
   const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const consumedRestoreTokensRef = useRef<Set<string>>(new Set());
+  const pendingRestoresRef = useRef<Map<string, string[]>>(new Map());
   const activeSessionIdRef = useRef<string | null>(
     (initialSnapshot ?? INITIAL_SNAPSHOT).activeSessionId,
   );
   activeSessionIdRef.current = snapshot.activeSessionId;
   const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const sid = snapshot.activeSessionId;
+    if (!sid) return;
+    const stashed = pendingRestoresRef.current.get(sid);
+    if (!stashed || stashed.length === 0) return;
+    pendingRestoresRef.current.delete(sid);
+    setDraft((prev) => prependReturnedMessages(stashed, prev));
+    setFocusTick((t) => t + 1);
+  }, [snapshot.activeSessionId]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent<ExtensionToWebviewMessage>) => {
@@ -104,11 +115,13 @@ export function VscodePanelApp({
         setSnapshot(msg.snapshot);
         setBannerError(null);
       } else if (msg.type === "restoreInput") {
-        if (activeSessionIdRef.current && msg.sessionId !== activeSessionIdRef.current) {
-          return;
-        }
         if (consumedRestoreTokensRef.current.has(msg.token)) return;
         consumedRestoreTokensRef.current.add(msg.token);
+        if (activeSessionIdRef.current && msg.sessionId !== activeSessionIdRef.current) {
+          const prev = pendingRestoresRef.current.get(msg.sessionId) ?? [];
+          pendingRestoresRef.current.set(msg.sessionId, [...prev, ...msg.messages]);
+          return;
+        }
         setDraft((prev) => prependReturnedMessages(msg.messages, prev));
         setFocusTick((t) => t + 1);
       } else if (msg.type === "event") {

@@ -335,20 +335,69 @@ describe("M45 Phase 4 — VscodePanelApp live steer, interrupt, restoreInput, an
     });
     expect(input.value).toBe("unused steer\nunused queued\nmy draft");
 
-    // restoreInput for a different session is ignored
+    // restoreInput for a different session is held until the user switches back to it (F102)
     act(() => {
       window.dispatchEvent(
         new MessageEvent("message", {
           data: {
             type: "restoreInput",
             sessionId: "other-session",
-            messages: ["wrong window"],
+            messages: ["returned for other session"],
             token: "tok-2",
           } satisfies ExtensionToWebviewMessage,
         }),
       );
     });
     expect(input.value).toBe("unused steer\nunused queued\nmy draft");
+
+    // Clear draft, then switch to other-session -> stashed returned text appears once
+    fireEvent.change(input, { target: { value: "" } });
+    const otherSess = makeSession({ session_id: "other-session", title: "Other" });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            type: "state",
+            snapshot: makePanelSnapshot({
+              sessions: [makeSession(), otherSess],
+              activeSessionId: "other-session",
+              activeSession: otherSess,
+              streaming: false,
+            }),
+          } satisfies ExtensionToWebviewMessage,
+        }),
+      );
+    });
+    expect(input.value).toBe("returned for other session");
+
+    // Switching away and back does not re-insert the already consumed restore
+    fireEvent.change(input, { target: { value: "" } });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            type: "state",
+            snapshot: makePanelSnapshot({ activeSessionId: "sess-m45-1" }),
+          } satisfies ExtensionToWebviewMessage,
+        }),
+      );
+    });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            type: "state",
+            snapshot: makePanelSnapshot({
+              sessions: [makeSession(), otherSess],
+              activeSessionId: "other-session",
+              activeSession: otherSess,
+              streaming: false,
+            }),
+          } satisfies ExtensionToWebviewMessage,
+        }),
+      );
+    });
+    expect(input.value).toBe("");
   });
 
   it("works with a 0.11.0 server (hides Interrupt and keeps old Steer wording)", () => {
