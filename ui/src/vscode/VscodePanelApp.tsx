@@ -86,7 +86,7 @@ export function VscodePanelApp({
 } = {}) {
   const api = useMemo(() => vscodeApi ?? getVsCodeApi(), [vscodeApi]);
   const [snapshot, setSnapshot] = useState<PanelSnapshot>(initialSnapshot ?? INITIAL_SNAPSHOT);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
   const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const consumedRestoreTokensRef = useRef<Set<string>>(new Set());
@@ -103,10 +103,11 @@ export function VscodePanelApp({
     const stashed = pendingRestoresRef.current.get(sid);
     if (!stashed || stashed.length === 0) return;
     pendingRestoresRef.current.delete(sid);
-    setDrafts((prev) => ({
-      ...prev,
-      [sid]: prependReturnedMessages(stashed, prev[sid] ?? ""),
-    }));
+    setDrafts((prev) => {
+      const next = new Map(prev);
+      next.set(sid, prependReturnedMessages(stashed, prev.get(sid) ?? ""));
+      return next;
+    });
     setFocusTick((t) => t + 1);
   }, [snapshot.activeSessionId]);
 
@@ -125,10 +126,14 @@ export function VscodePanelApp({
           pendingRestoresRef.current.set(msg.sessionId, [...prev, ...msg.messages]);
           return;
         }
-        setDrafts((prev) => ({
-          ...prev,
-          [msg.sessionId]: prependReturnedMessages(msg.messages, prev[msg.sessionId] ?? ""),
-        }));
+        setDrafts((prev) => {
+          const next = new Map(prev);
+          next.set(
+            msg.sessionId,
+            prependReturnedMessages(msg.messages, prev.get(msg.sessionId) ?? ""),
+          );
+          return next;
+        });
         setFocusTick((t) => t + 1);
       } else if (msg.type === "event") {
         setSnapshot((prev) => {
@@ -313,8 +318,13 @@ export function VscodePanelApp({
     session?.status === "awaiting_approval" ||
     session?.status === "awaiting_input";
   const draftKey = snapshot.activeSessionId ?? "__none__";
-  const draft = drafts[draftKey] ?? "";
-  const setDraft = (value: string) => setDrafts((prev) => ({ ...prev, [draftKey]: value }));
+  const draft = drafts.get(draftKey) ?? "";
+  const setDraft = (value: string) =>
+    setDrafts((prev) => {
+      const next = new Map(prev);
+      next.set(draftKey, value);
+      return next;
+    });
   const currentPermMode = session ? resolvePermissionMode(session) : "supervised";
   const planModeSupported = Boolean(snapshot.serverCapabilities?.plan_mode);
   const interactionSupported = snapshot.serverCapabilities?.interaction !== false;
