@@ -22,7 +22,7 @@ from maverick_harness.context.compaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 VALID_TELEMETRY_SURFACES: tuple[str, ...] = (
     "tui",

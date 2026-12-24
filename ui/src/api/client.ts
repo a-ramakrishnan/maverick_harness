@@ -662,6 +662,13 @@ export type HarnessEvent =
       text: string;
     }
   | {
+      event_type: "SteerReturned";
+      ts: string;
+      steer_id?: string;
+      text: string;
+      reason?: string;
+    }
+  | {
       event_type: "TurnStopped";
       ts: string;
       reason?: "cancelled" | "steered" | "interrupted" | "server_restarted";

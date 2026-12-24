@@ -3341,13 +3341,14 @@ def create_app(
                 sess.tracer.log_event(SteerReturned(text=s_txt, reason="interrupted"))
         item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
         sess.queued_prompts.insert(0, item)
-        killed = _cancel_active_turn(sess, reason="interrupted")
+        queued_snapshot = sess.queued_list()
         await _emit_queue_updated(sess)
+        killed = _cancel_active_turn(sess, reason="interrupted")
         return {
             "status": "interrupting",
             "queue_id": item.queue_id,
             "killed_command": killed,
-            "queued": sess.queued_list(),
+            "queued": queued_snapshot,
             "returned_steers": returned_steers,
         }
 

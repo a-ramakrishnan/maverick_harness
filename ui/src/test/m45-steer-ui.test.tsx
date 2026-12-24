@@ -5,6 +5,7 @@ import type { SessionInfo } from "@/api/client";
 import { Composer } from "@/components/chat/Composer";
 import { TimelineCard } from "@/components/chat/Timeline";
 import { applyEvent } from "@/lib/harness/session";
+import { EventRow } from "@/routes/traces";
 import {
   buildTimeline,
   pendingSteersFromEvents,
@@ -232,6 +233,37 @@ describe("M45 Phase 4 — Timeline, reload recovery, and interrupted status", ()
     );
     expect(prependReturnedMessages(["steer 1"], "")).toBe("steer 1");
     expect(prependReturnedMessages([], "keep draft")).toBe("keep draft");
+  });
+
+  it("renders SteerReturned with its text and reason on the Traces page (F100)", () => {
+    const { rerender } = render(
+      <ul>
+        <EventRow
+          ev={{
+            event_type: "SteerReturned",
+            ts: "2026-12-24T00:00:06Z",
+            steer_id: "st-4",
+            text: "skip slow tests",
+            reason: "cancelled",
+          }}
+        />
+      </ul>,
+    );
+    expect(screen.getByText("SteerReturned")).toBeInTheDocument();
+    expect(screen.getByText("Steer returned (cancelled): skip slow tests")).toBeInTheDocument();
+
+    rerender(
+      <ul>
+        <EventRow
+          ev={{
+            event_type: "SteerReturned",
+            ts: "2026-12-24T00:00:07Z",
+            text: "use staging env",
+          }}
+        />
+      </ul>,
+    );
+    expect(screen.getByText("Steer returned: use staging env")).toBeInTheDocument();
   });
 });
 

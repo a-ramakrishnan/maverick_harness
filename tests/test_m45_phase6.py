@@ -277,6 +277,89 @@ def test_telemetry_auto_rebuilds_older_schema_version_database(tmp_path: Path) -
     assert cnt == 1
 
 
+def test_telemetry_auto_rebuilds_v8_database_missing_explicit_return_column(
+    tmp_path: Path,
+) -> None:
+    """Opening a schema_version=8 DB without `explicit_return` rebuilds to v9 and counts 1 returned steer."""
+    assert SCHEMA_VERSION >= 9
+    db_path = tmp_path / "telemetry.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT INTO meta(key, value) VALUES ('schema_version', '8')")
+        conn.execute(
+            """
+            CREATE TABLE steers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                trace_id INTEGER NOT NULL,
+                turn_index INTEGER NOT NULL DEFAULT 0,
+                steer_id TEXT NOT NULL DEFAULT '',
+                text TEXT NOT NULL DEFAULT '',
+                ts_queued TEXT NOT NULL DEFAULT '',
+                ts_delivered TEXT NOT NULL DEFAULT '',
+                wait_ms INTEGER,
+                outcome TEXT NOT NULL DEFAULT 'pending',
+                reason TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    traces_root = tmp_path / "traces"
+    trace_path = traces_root / "20261224-130000-build-sess-v8.jsonl"
+    _write_trace(
+        trace_path,
+        [
+            {
+                "ts": "2026-12-24T13:00:00.000+00:00",
+                "event_type": "TurnStarted",
+                "surface": "tui",
+                "session_id": "sess-v8",
+                "prompt": "Run checks",
+            },
+            {
+                "ts": "2026-12-24T13:00:01.000+00:00",
+                "event_type": "SteerQueued",
+                "steer_id": "st-v8",
+                "text": "skip lint",
+            },
+            {
+                "ts": "2026-12-24T13:00:02.000+00:00",
+                "event_type": "RunError",
+                "message": "provider_error: 503",
+                "returned_messages": ["skip lint"],
+            },
+            {
+                "ts": "2026-12-24T13:00:02.010+00:00",
+                "event_type": "SteerReturned",
+                "text": "skip lint",
+                "reason": "error",
+            },
+        ],
+    )
+
+    stats = index_trace_file(
+        trace_path, db_path=db_path, traces_root=traces_root, run_checks=False
+    )
+    assert stats.schema_rebuilt is True
+    assert stats.files_indexed == 1
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        ver = conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()[0]
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM steers WHERE outcome = 'returned'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert int(ver) == SCHEMA_VERSION
+    assert cnt == 1
+
+
 def test_telemetry_returned_steers_not_double_counted_after_model_error(
     tmp_path: Path,
 ) -> None:

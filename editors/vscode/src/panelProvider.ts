@@ -954,6 +954,14 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         }
         this.streaming = false;
         if (this.activeSessionId === sid) {
+          if (this.activeSession && this.activeSession.status === "running") {
+            this.activeSession = {
+              ...this.activeSession,
+              status: "idle",
+              queued_prompts: [],
+              pending_steers: [],
+            };
+          }
           await this.refreshActiveSession(client, sid).catch(() => {});
           this.syncChangesView();
           this.pushState();
@@ -1044,9 +1052,15 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         return;
       }
       if (this.activeSession) {
+        const curStatus = this.activeSession.status;
         this.activeSession = {
           ...this.activeSession,
-          ...(res.queued !== undefined ? { queued_prompts: res.queued } : {}),
+          ...(!this.streaming &&
+          curStatus !== "idle" &&
+          curStatus !== "error" &&
+          res.queued !== undefined
+            ? { queued_prompts: res.queued }
+            : {}),
           pending_steers: [],
         };
       }

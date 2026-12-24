@@ -274,7 +274,12 @@ export class HarnessStore {
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
-        this.updateInfo(id, (i) => ({ ...i, queued_prompts: [], pending_steers: [] }));
+        this.updateInfo(id, (i) => ({
+          ...i,
+          status: i.status === "running" ? "idle" : i.status,
+          queued_prompts: [],
+          pending_steers: [],
+        }));
         if (!api.USE_MOCK_DATA) {
           void api
             .listSessionCheckpoints(id)
@@ -456,7 +461,12 @@ export class HarnessStore {
       }
       this.updateInfo(id, (i) => ({
         ...i,
-        queued_prompts: res.queued,
+        // When a live SSE stream is attached, QueueUpdated events deliver the authoritative
+        // queue state in exact order — overwriting from the HTTP response can restore a stale
+        // queued item after an instant reply already drained it (F101).
+        ...(this.isBusy(id) || i.status === "idle" || i.status === "error"
+          ? {}
+          : { queued_prompts: res.queued }),
         pending_steers: [],
       }));
       if (res.returned_steers && res.returned_steers.length > 0) {

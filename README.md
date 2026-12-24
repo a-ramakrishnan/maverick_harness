@@ -707,7 +707,7 @@ Send Mel course corrections on every screen without stopping a running command o
   - **Terminal UI:** type while Mel works — **`Enter`** steers, `/queue <text>` queues for the next turn, `/status` runs immediately while busy, and `Ctrl-C` returns waiting messages to your prompt.
   - **Web UI & VS Code panel:** while busy, **`⌘Enter`** (or **Steer**) steers, **Queue** queues, **Interrupt** cancels and runs your message now, and **Stop** cancels and restores unused messages once in the acting window. Pending steers show above the input box (`Waiting for the next step`) and clear as they are delivered.
   - **Zed (ACP):** sending a second message while Mel works steers and stays open until the running turn completes so both finish together (or runs as the next turn if the running turn is already wrapping up); `/status` runs while busy and `Stop` prints any unused messages in chat.
-- **Telemetry & evals:** `telemetry.db` (`SCHEMA_VERSION = 8`, `steers` table) records every steer's outcome (`delivered` or `returned`) and wait time (`wait_ms`), summarized in `mel telemetry overview`. Eval cases can inject mid-turn steers with `scripted_steers`, `min_steers_delivered`, and `forbidden_files` (see `tests/fixtures/steer_evals.json`).
+- **Telemetry & evals:** `telemetry.db` (`SCHEMA_VERSION = 9`, `steers` table) records every steer's outcome (`delivered` or `returned`) and wait time (`wait_ms`), summarized in `mel telemetry overview`. Eval cases can inject mid-turn steers with `scripted_steers`, `min_steers_delivered`, and `forbidden_files` (see `tests/fixtures/steer_evals.json`).
 
 ---
 

@@ -97,6 +97,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   AssistantReply: "pinned",
   SteerQueued: "info",
   SteerDelivered: "success",
+  SteerReturned: "warning",
   TurnStopped: "warning",
   QueueUpdated: "neutral",
   ChecksNote: "warning",
@@ -158,6 +159,8 @@ function summarize(ev: HarnessEvent): string {
       return `Steer queued: ${ev.text}`;
     case "SteerDelivered":
       return `Steer delivered: ${ev.text}`;
+    case "SteerReturned":
+      return `Steer returned${ev.reason ? ` (${ev.reason})` : ""}: ${ev.text}`;
     case "TurnStopped":
       return ev.reason === "interrupted"
         ? "Turn interrupted by user"

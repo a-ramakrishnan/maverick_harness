@@ -266,4 +266,82 @@ describe("M45 Phase 4 — HarnessStore steer, queue, interrupt, stop, and error 
     await flushMicrotasks();
     expect(store.getState().pendingRestore?.["sess-1"]?.messages).toEqual(["unsent steer"]);
   });
+
+  it("settles session status to idle after Interrupt with an instant reply (F101)", async () => {
+    mocks.listSessions.mockResolvedValue([makeSession({ status: "idle" })]);
+    const store = new HarnessStore();
+    await store.refresh();
+
+    const s = makeDeferredStream();
+    mocks.streamTurn.mockReturnValueOnce(s.gen());
+    let resolveInterrupt!: (v: {
+      status: string;
+      queued: { queue_id: string; prompt: string; created_at: string }[];
+      returned_steers: string[];
+    }) => void;
+    mocks.interruptSession.mockReturnValueOnce(
+      new Promise((r) => {
+        resolveInterrupt = r;
+      }),
+    );
+
+    store.sendPrompt("sess-1", "long task");
+    s.push({
+      event_type: "TurnStarted",
+      ts: "2026-12-24T00:00:01Z",
+      prompt: "long task",
+      agent_name: "build",
+    });
+    await flushMicrotasks();
+
+    const intPromise = store.interruptPrompt("sess-1", "quick question");
+
+    // SSE delivers the entire interrupt + instant reply sequence while HTTP /interrupt is in flight:
+    s.push({
+      event_type: "QueueUpdated",
+      ts: "2026-12-24T00:00:02Z",
+      queued: [{ queue_id: "q-fast", prompt: "quick question", created_at: "" }],
+    });
+    s.push({
+      event_type: "TurnStopped",
+      ts: "2026-12-24T00:00:02Z",
+      reason: "interrupted",
+    });
+    s.push({
+      event_type: "QueueUpdated",
+      ts: "2026-12-24T00:00:02Z",
+      queued: [],
+    });
+    s.push({
+      event_type: "TurnStarted",
+      ts: "2026-12-24T00:00:02Z",
+      prompt: "quick question",
+      agent_name: "build",
+    });
+    await flushMicrotasks();
+
+    // HTTP /interrupt resolves right before AssistantReply with stale queued=[q-fast]!
+    resolveInterrupt({
+      status: "interrupting",
+      queued: [{ queue_id: "q-fast", prompt: "quick question", created_at: "" }],
+      returned_steers: [],
+    });
+    await intPromise;
+
+    s.push({
+      event_type: "AssistantReply",
+      ts: "2026-12-24T00:00:02Z",
+      text: "Instant answer!",
+      input_tokens: 10,
+      output_tokens: 5,
+      cache_read_tokens: 0,
+      requests: 1,
+    });
+    s.close();
+    await flushMicrotasks();
+
+    // Session MUST settle to idle with empty queue (never stuck on "running").
+    expect(store.getState().sessions[0]?.status).toBe("idle");
+    expect(store.getState().sessions[0]?.queued_prompts).toEqual([]);
+  });
 });
