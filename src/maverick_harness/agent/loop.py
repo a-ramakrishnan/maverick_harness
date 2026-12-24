@@ -41,6 +41,7 @@ from maverick_harness.harness.cache import (
     normalize_cache_ttl,
 )
 from maverick_harness.harness.events import ProvenanceRecorded
+from maverick_harness.lsp.manager import LspManager
 from maverick_harness.mcp.toolsets import (
     extract_toolset_schemas,
     filter_toolsets_by_names,
@@ -80,6 +81,8 @@ class CodingAgent:
         include_todo: bool = True,
         include_ask_user: bool = True,
         include_plan_mode: bool = True,
+        include_lsp: bool = True,
+        lsp_manager: LspManager | None = None,
         output_store: OutputStore | None = None,
         cache_ttl: CacheTtl | str | None = None,
         allowed_tools: Sequence[str] | None = None,
@@ -184,6 +187,8 @@ class CodingAgent:
                 include_todo=include_todo,
                 include_ask_user=include_ask_user,
                 include_plan_mode=include_plan_mode,
+                include_lsp=include_lsp,
+                lsp_manager=lsp_manager,
                 allowed_tools=allowed_tools,
             )
         if extra_tools:

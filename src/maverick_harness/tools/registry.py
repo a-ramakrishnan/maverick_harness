@@ -3,10 +3,12 @@ from pathlib import Path
 
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.skills import make_load_skill_tool
+from maverick_harness.lsp.manager import LspManager, get_shared_lsp_manager
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.files import make_file_tools
 from maverick_harness.tools.interaction import make_ask_user_tool, make_plan_mode_tools
+from maverick_harness.tools.lsp import make_lsp_tool
 from maverick_harness.tools.recall import make_recall_tool
 from maverick_harness.tools.shell import make_bash_tool
 from maverick_harness.tools.sleep import make_sleep_tool
@@ -32,6 +34,8 @@ def get_tools(
     include_ask_user: bool = True,
     include_plan_mode: bool = True,
     include_sleep: bool = True,
+    include_lsp: bool = True,
+    lsp_manager: LspManager | None = None,
     allowed_tools: Collection[str] | None = None,
 ) -> list[Callable]:
     """Return the tool functions to expose to an agent.
@@ -65,6 +69,20 @@ def get_tools(
         read_only_tools.append(make_ask_user_tool())
     if include_sleep:
         read_only_tools.append(make_sleep_tool(workspace_root=effective_root))
+    if include_lsp and effective_root is not None:
+        is_docker = getattr(sandbox, "name", "") == "docker"
+        if not is_docker:
+            mgr = lsp_manager or get_shared_lsp_manager(
+                effective_root, is_docker_sandbox=False
+            )
+            if mgr.has_any_available_server():
+                read_only_tools.append(
+                    make_lsp_tool(
+                        mgr,
+                        workspace_root=effective_root,
+                        allow_outside_workspace=container_mode,
+                    )
+                )
 
     if read_only:
         offered: list[Callable] = read_only_tools

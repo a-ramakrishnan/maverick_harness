@@ -1,0 +1,436 @@
+"""Shared per-workspace LSP lifecycle manager: lazy start, idle reaper, and crash recovery (M40 Phase 1)."""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import logging
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TypeVar
+
+from maverick_harness.lsp.client import (
+    LspClient,
+    LspError,
+    LspProcessExitedError,
+)
+from maverick_harness.lsp.config import (
+    SUPPORTED_LANGUAGES,
+    LspConfig,
+    LspLanguage,
+    load_lsp_config,
+)
+from maverick_harness.lsp.protocol import LspDiagnostic, LspLocation
+from maverick_harness.lsp.trust import (
+    ResolvedLspServer,
+    has_any_available_lsp_server,
+    resolve_lsp_server,
+)
+
+logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+
+class LspUnavailableError(LspError):
+    """Raised when no language server can handle a request (missing, unapproved, Docker, disabled)."""
+
+
+@dataclass
+class _ManagedServer:
+    language: LspLanguage
+    client: LspClient | None = None
+    crashes: int = 0
+    disabled_after_crash: bool = False
+    last_used: float = 0.0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    idle_task: asyncio.Task[None] | None = None
+    active_command: tuple[str, ...] | None = None
+    active_python_path: Path | None = None
+    active_tsdk_path: Path | None = None
+
+
+class LspManager:
+    """Manages lazy, shared language server connections for one workspace folder.
+
+    Lifecycle rules (M40):
+    - No server process starts until the first lookup or diagnostics call.
+    - Idle servers shut down automatically after ``config.idle_timeout_seconds`` (15 min default).
+    - After an unexpected crash, the server restarts ONCE (``max_restarts = 1``), then stays off.
+    - Disabled completely in the Docker sandbox.
+    """
+
+    def __init__(
+        self,
+        workspace_root: Path,
+        *,
+        config: LspConfig | None = None,
+        approvals_path: Path | None = None,
+        search_path: str | None = None,
+        is_docker_sandbox: bool = False,
+        max_restarts: int = 1,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self.workspace_root: Path = workspace_root.resolve()
+        self.config: LspConfig = (
+            config if config is not None else load_lsp_config(self.workspace_root)
+        )
+        self.approvals_path: Path | None = approvals_path
+        self.search_path: str | None = search_path
+        self.is_docker_sandbox: bool = is_docker_sandbox
+        self.max_restarts: int = max(0, max_restarts)
+        self._env_override: dict[str, str] | None = env
+        self._servers: dict[LspLanguage, _ManagedServer] = {
+            lang: _ManagedServer(language=lang) for lang in SUPPORTED_LANGUAGES
+        }
+        self._register_for_exit()
+
+    def _register_for_exit(self) -> None:
+        with _REGISTRY_LOCK:
+            _LIVE_MANAGERS.add(self)
+
+    def resolve(self, language: LspLanguage) -> ResolvedLspServer:
+        """Resolve the current server plan for ``language`` without starting any process."""
+        return resolve_lsp_server(
+            language,
+            self.workspace_root,
+            config=self.config,
+            approvals_path=self.approvals_path,
+            search_path=self.search_path,
+            is_docker_sandbox=self.is_docker_sandbox,
+        )
+
+    def has_any_available_server(self) -> bool:
+        """Return True if at least one language server can start right now."""
+        return has_any_available_lsp_server(
+            self.workspace_root,
+            config=self.config,
+            approvals_path=self.approvals_path,
+            search_path=self.search_path,
+            is_docker_sandbox=self.is_docker_sandbox,
+        )
+
+    def is_running(self, language: LspLanguage) -> bool:
+        state = self._servers[language]
+        return state.client is not None and state.client.is_alive
+
+    def running_pids(self) -> dict[LspLanguage, int]:
+        out: dict[LspLanguage, int] = {}
+        for lang, state in self._servers.items():
+            if state.client is not None and state.client.is_alive and state.client.pid:
+                out[lang] = state.client.pid
+        return out
+
+    def crash_count(self, language: LspLanguage) -> int:
+        return self._servers[language].crashes
+
+    def is_disabled_after_crash(self, language: LspLanguage) -> bool:
+        return self._servers[language].disabled_after_crash
+
+    def _schedule_idle_shutdown(self, state: _ManagedServer) -> None:
+        if state.idle_task is not None and not state.idle_task.done():
+            state.idle_task.cancel()
+        idle_secs = self.config.idle_timeout_seconds
+        if idle_secs <= 0:
+            return
+
+        async def _reap() -> None:
+            try:
+                await asyncio.sleep(idle_secs)
+                if (
+                    state.client is not None
+                    and state.client.is_alive
+                    and (time.monotonic() - state.last_used) >= idle_secs - 0.05
+                ):
+                    async with state.lock:
+                        if (
+                            state.client is not None
+                            and (time.monotonic() - state.last_used) >= idle_secs - 0.05
+                        ):
+                            logger.info(
+                                "Stopping idle %s LSP server for %s.",
+                                state.language,
+                                self.workspace_root,
+                            )
+                            client = state.client
+                            state.client = None
+                            await client.close()
+            except asyncio.CancelledError:
+                return
+
+        state.idle_task = asyncio.create_task(
+            _reap(), name=f"lsp-idle-{state.language}"
+        )
+
+    async def _ensure_client(self, language: LspLanguage) -> LspClient:
+        state = self._servers[language]
+        async with state.lock:
+            resolved = self.resolve(language)
+            if resolved.command is None:
+                raise LspUnavailableError(resolved.unavailable_reason)
+            if state.disabled_after_crash:
+                raise LspUnavailableError(
+                    f"The {language} language server crashed repeatedly and has been "
+                    "disabled for this session. Use grep_search instead."
+                )
+
+            # If an existing client matches the resolved command/runtimes and is alive, reuse it.
+            if state.client is not None and state.client.is_alive:
+                if (
+                    state.active_command == resolved.command
+                    and state.active_python_path == resolved.python_path
+                    and state.active_tsdk_path == resolved.tsdk_path
+                ):
+                    state.last_used = time.monotonic()
+                    self._schedule_idle_shutdown(state)
+                    return state.client
+                # Resolved command or approved runtime changed -> clean restart.
+                old = state.client
+                state.client = None
+                await old.close()
+            elif state.client is not None and not state.client.is_alive:
+                # Server died between calls: count as a crash.
+                old = state.client
+                state.client = None
+                with suppress(Exception):
+                    await old.close()
+                state.crashes += 1
+                if state.crashes > self.max_restarts:
+                    state.disabled_after_crash = True
+                    raise LspUnavailableError(
+                        f"The {language} language server crashed repeatedly and has been "
+                        "disabled for this session. Use grep_search instead."
+                    )
+
+            client = LspClient(
+                language=language,
+                command=resolved.command,
+                workspace_root=self.workspace_root,
+                python_path=resolved.python_path,
+                tsdk_path=resolved.tsdk_path,
+                env=self._env_override,
+            )
+            await client.start()
+
+            state.client = client
+            state.active_command = resolved.command
+            state.active_python_path = resolved.python_path
+            state.active_tsdk_path = resolved.tsdk_path
+            state.last_used = time.monotonic()
+            self._schedule_idle_shutdown(state)
+            return client
+
+    async def _run_with_restart(
+        self,
+        language: LspLanguage,
+        op: Callable[[LspClient], Awaitable[_T]],
+    ) -> _T:
+        state = self._servers[language]
+        for _attempt in range(self.max_restarts + 1):
+            client: LspClient | None = None
+            try:
+                client = await self._ensure_client(language)
+                result = await op(client)
+                state.last_used = time.monotonic()
+                self._schedule_idle_shutdown(state)
+                return result
+            except LspProcessExitedError as exc:
+                async with state.lock:
+                    should_count = client is None or state.client is client
+                    if client is not None and state.client is client:
+                        state.client = None
+                        with suppress(Exception):
+                            await client.close()
+                    if should_count:
+                        state.crashes += 1
+                    if state.crashes > self.max_restarts:
+                        state.disabled_after_crash = True
+                        raise LspUnavailableError(
+                            f"The {language} language server crashed repeatedly and has been "
+                            "disabled for this session. Use grep_search instead."
+                        ) from exc
+                logger.warning(
+                    "LSP %s server crashed (%s); restarting once (attempt %d/%d).",
+                    language,
+                    exc,
+                    state.crashes,
+                    self.max_restarts,
+                )
+        raise LspUnavailableError(
+            f"The {language} language server crashed repeatedly and has been "
+            "disabled for this session. Use grep_search instead."
+        )
+
+    async def definition(
+        self,
+        language: LspLanguage,
+        path: Path,
+        line_zero: int,
+        character_utf16: int,
+        *,
+        timeout: float | None = None,
+    ) -> list[LspLocation]:
+        eff_timeout = (
+            self.config.request_timeout_seconds if timeout is None else timeout
+        )
+        return await self._run_with_restart(
+            language,
+            lambda c: c.definition(
+                path, line_zero, character_utf16, timeout=eff_timeout
+            ),
+        )
+
+    async def references(
+        self,
+        language: LspLanguage,
+        path: Path,
+        line_zero: int,
+        character_utf16: int,
+        *,
+        include_declaration: bool = True,
+        timeout: float | None = None,
+    ) -> list[LspLocation]:
+        eff_timeout = (
+            self.config.request_timeout_seconds if timeout is None else timeout
+        )
+        return await self._run_with_restart(
+            language,
+            lambda c: c.references(
+                path,
+                line_zero,
+                character_utf16,
+                include_declaration=include_declaration,
+                timeout=eff_timeout,
+            ),
+        )
+
+    async def hover(
+        self,
+        language: LspLanguage,
+        path: Path,
+        line_zero: int,
+        character_utf16: int,
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        eff_timeout = (
+            self.config.request_timeout_seconds if timeout is None else timeout
+        )
+        return await self._run_with_restart(
+            language,
+            lambda c: c.hover(path, line_zero, character_utf16, timeout=eff_timeout),
+        )
+
+    async def diagnostics(
+        self,
+        language: LspLanguage,
+        path: Path,
+        *,
+        timeout: float | None = None,
+        raise_on_timeout: bool = False,
+    ) -> list[LspDiagnostic]:
+        eff_timeout = (
+            self.config.request_timeout_seconds if timeout is None else timeout
+        )
+        return await self._run_with_restart(
+            language,
+            lambda c: c.diagnostics(
+                path, timeout=eff_timeout, raise_on_timeout=raise_on_timeout
+            ),
+        )
+
+    async def shutdown(self) -> None:
+        """Stop all running language servers owned by this manager."""
+        for state in self._servers.values():
+            if state.idle_task is not None and not state.idle_task.done():
+                state.idle_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await state.idle_task
+            state.idle_task = None
+            async with state.lock:
+                client = state.client
+                state.client = None
+                if client is not None:
+                    await client.close()
+        with _REGISTRY_LOCK:
+            _LIVE_MANAGERS.discard(self)
+
+    def force_kill_sync(self) -> None:
+        """Synchronous process cleanup for atexit / abrupt exit."""
+        for state in self._servers.values():
+            if state.client is not None:
+                state.client.force_kill_sync()
+                state.client = None
+
+
+# ---------------------------------------------------------------------------
+# Process-wide shared workspace pool & atexit cleanup
+# ---------------------------------------------------------------------------
+
+_REGISTRY_LOCK = threading.RLock()
+_SHARED_MANAGERS: dict[tuple[Path, bool, Path | None], LspManager] = {}
+_LIVE_MANAGERS: set[LspManager] = set()
+
+
+def get_shared_lsp_manager(
+    workspace_root: Path,
+    *,
+    is_docker_sandbox: bool = False,
+    approvals_path: Path | None = None,
+    search_path: str | None = None,
+    config: LspConfig | None = None,
+) -> LspManager:
+    """Return the shared :class:`LspManager` for ``workspace_root``.
+
+    Sessions running in the same workspace folder share one language server instance
+    rather than spawning duplicate 200–500 MB server processes.
+    """
+    resolved_ws = workspace_root.resolve()
+    resolved_app = (
+        approvals_path.expanduser().resolve() if approvals_path is not None else None
+    )
+    key = (resolved_ws, is_docker_sandbox, resolved_app)
+    with _REGISTRY_LOCK:
+        existing = _SHARED_MANAGERS.get(key)
+        if existing is not None:
+            if config is not None:
+                existing.config = config
+            if search_path is not None:
+                existing.search_path = search_path
+            return existing
+        mgr = LspManager(
+            resolved_ws,
+            config=config,
+            approvals_path=resolved_app,
+            search_path=search_path,
+            is_docker_sandbox=is_docker_sandbox,
+        )
+        _SHARED_MANAGERS[key] = mgr
+        return mgr
+
+
+async def shutdown_all_lsp_managers() -> None:
+    """Gracefully shut down every active :class:`LspManager` in this process."""
+    with _REGISTRY_LOCK:
+        managers = list(_LIVE_MANAGERS)
+        _SHARED_MANAGERS.clear()
+    for mgr in managers:
+        with suppress(Exception):
+            await mgr.shutdown()
+
+
+def _atexit_cleanup() -> None:
+    with _REGISTRY_LOCK:
+        managers = list(_LIVE_MANAGERS)
+        _LIVE_MANAGERS.clear()
+        _SHARED_MANAGERS.clear()
+    for mgr in managers:
+        with suppress(Exception):
+            mgr.force_kill_sync()
+
+
+atexit.register(_atexit_cleanup)
