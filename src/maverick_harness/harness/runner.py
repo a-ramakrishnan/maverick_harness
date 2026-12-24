@@ -301,10 +301,15 @@ def _reconcile_cancelled_messages(
                     break
     late.clear()
     if any(isinstance(m, ModelResponse) for m in partial[pre_turn_len:]):
+        if cancel_message != "Cancelled by user.":
+            return repair_dangling_tool_calls(
+                partial,
+                completed_returns=completed_returns,
+                cancel_message=cancel_message,
+            )
         return repair_dangling_tool_calls(
             partial,
             completed_returns=completed_returns,
-            cancel_message=cancel_message,
         )
     return pre_turn_history
 
