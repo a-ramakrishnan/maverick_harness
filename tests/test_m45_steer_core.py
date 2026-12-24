@@ -836,3 +836,129 @@ def test_drain_strips_verify_steer_from_history_when_followup_model_fails(
     assert any(type(e).__name__ == "RunError" for e in events)
     assert returned == ["also add unit tests"]
     assert "also add unit tests" not in hist_prompts
+
+
+def test_f97_provider_error_on_third_request_preserves_prompt_and_finished_work_for_continue(
+    tmp_path: Path,
+) -> None:
+    """F97: a provider error on request 3 must keep the original prompt and finished tool work
+    in history so a follow-up 'continue' turn has full context."""
+    calls = 0
+    seen_on_continue: list[ModelMessage] = []
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "step1.txt", "content": "one\n"},
+                        tool_call_id="f97-1",
+                    )
+                ]
+            )
+        if calls == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "step2.txt", "content": "two\n"},
+                        tool_call_id="f97-2",
+                    )
+                ]
+            )
+        if calls == 3:
+            raise RuntimeError("503 upstream provider error")
+        seen_on_continue.extend(messages)
+        return ModelResponse(parts=[TextPart(content="Continued and finished.")])
+
+    async def _run() -> tuple[list[Any], list[ModelMessage], list[Any]]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+        t1_events = [ev async for ev in runner.run_turn("Create step1 and step2")]
+        saved_after_error = list(agent.message_history)
+        t2_events = [ev async for ev in runner.run_turn("continue")]
+        return t1_events, saved_after_error, t2_events
+
+    t1_events, saved_after_error, t2_events = asyncio.run(_run())
+    assert any(isinstance(e, RunError) for e in t1_events)
+    assert len(saved_after_error) > 0
+    assert "Create step1 and step2" in _user_prompt_texts(saved_after_error)
+
+    tool_returns = [
+        p.tool_call_id
+        for m in saved_after_error
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart)
+    ]
+    assert "f97-1" in tool_returns
+    assert "f97-2" in tool_returns
+
+    # Follow-up "continue" turn sees both the original prompt and the completed tool work
+    assert "Create step1 and step2" in _user_prompt_texts(seen_on_continue)
+    assert "continue" in _user_prompt_texts(seen_on_continue)
+    replies = [e for e in t2_events if isinstance(e, AssistantReply)]
+    assert replies and replies[-1].text == "Continued and finished."
+
+
+def test_f97_max_steps_error_preserves_completed_steps_and_strips_drained_steer(
+    tmp_path: Path,
+) -> None:
+    """F97 + M45: hitting max_steps preserves completed tool work while still stripping
+    a drained unanswered steer from saved history."""
+    calls = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "part1.txt", "content": "ok\n"},
+                        tool_call_id="ms-1",
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="run_bash",
+                    args={"command": "sleep 0.15 && echo done_step2"},
+                    tool_call_id="ms-2",
+                )
+            ]
+        )
+
+    async def _run() -> tuple[list[Any], list[str], list[ModelMessage]]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        agent.max_steps = 2
+        runner = HarnessRunner(agent, verify_enabled=False)
+        events: list[Any] = []
+        async for ev in runner.run_turn("Do two steps"):
+            events.append(ev)
+            if type(ev).__name__ == "ToolCallStarted" and ev.tool_name == "run_bash":
+                assert runner.steer("extra detail on step 3") is not None
+        returned = runner.drain_undelivered_steers()
+        return events, returned, list(agent.message_history)
+
+    events, returned, history = asyncio.run(_run())
+    errs = [e for e in events if isinstance(e, RunError)]
+    assert errs and errs[0].kind == "max_steps"
+    assert returned == ["extra detail on step 3"]
+    prompts = _user_prompt_texts(history)
+    assert "Do two steps" in prompts
+    assert "extra detail on step 3" not in prompts
+    returned_ids = [
+        p.tool_call_id
+        for m in history
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart)
+    ]
+    assert "ms-1" in returned_ids
+    assert "ms-2" in returned_ids

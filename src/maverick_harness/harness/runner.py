@@ -278,8 +278,9 @@ def _reconcile_cancelled_messages(
     pre_turn_history: list[ModelMessage],
     completed_returns: dict[str, ToolReturnPart],
     late: list[tuple[str, dict[str, Any], str]],
+    cancel_message: str = "Cancelled by user.",
 ) -> list[ModelMessage]:
-    """Repair dangling tool calls after an asyncio.CancelledError mid-turn."""
+    """Repair dangling tool calls after a mid-turn cancel or error."""
     for m in partial[pre_turn_len:]:
         if not isinstance(m, ModelResponse):
             continue
@@ -303,6 +304,7 @@ def _reconcile_cancelled_messages(
         return repair_dangling_tool_calls(
             partial,
             completed_returns=completed_returns,
+            cancel_message=cancel_message,
         )
     return pre_turn_history
 
@@ -1088,6 +1090,34 @@ class HarnessRunner:
         self._drained_steer_ids.clear()
         self._pending_steer_events.clear()
         self._active_run = None
+
+    def _save_partial_turn_history(
+        self,
+        *,
+        active_run: Any,
+        fallback_msgs: list[ModelMessage],
+        pre_turn_len: int,
+        pre_turn_history: list[ModelMessage],
+        completed_returns: dict[str, ToolReturnPart],
+        cancel_message: str,
+    ) -> None:
+        """Preserve completed turn steps in history on cancel/error (F97), stripping drained steers."""
+        partial_msgs = (
+            list(active_run.all_messages())
+            if active_run is not None
+            else list(fallback_msgs)
+        )
+        self.agent.message_history = _strip_steer_messages(
+            _reconcile_cancelled_messages(
+                partial_msgs,
+                pre_turn_len=pre_turn_len,
+                pre_turn_history=pre_turn_history,
+                completed_returns=completed_returns,
+                late=self.agent.late_tool_results,
+                cancel_message=cancel_message,
+            ),
+            self._drained_steer_ids,
+        )
 
     def _build_final_assistant_reply(
         self,
@@ -3005,25 +3035,26 @@ class HarnessRunner:
                     except UsageLimitExceeded:
                         if active_run is not None:
                             _check_repeats_in_messages(list(active_run.all_messages()))
+                        self._save_partial_turn_history(
+                            active_run=active_run,
+                            fallback_msgs=run_all_msgs_before_error,
+                            pre_turn_len=pre_turn_len,
+                            pre_turn_history=pre_turn_history,
+                            completed_returns=completed_returns,
+                            cancel_message="Stopped: max step limit reached.",
+                        )
                         raise
                     except (asyncio.CancelledError, KeyboardInterrupt):
                         self.agent.sandbox.cancel_running()
                         self._dequeue_undelivered_steers_from(active_run)
                         self._active_run = None
-                        partial_msgs = (
-                            active_run.all_messages()
-                            if active_run is not None
-                            else run_all_msgs_before_error
-                        )
-                        self.agent.message_history = _strip_steer_messages(
-                            _reconcile_cancelled_messages(
-                                partial_msgs,
-                                pre_turn_len=pre_turn_len,
-                                pre_turn_history=pre_turn_history,
-                                completed_returns=completed_returns,
-                                late=self.agent.late_tool_results,
-                            ),
-                            self._drained_steer_ids,
+                        self._save_partial_turn_history(
+                            active_run=active_run,
+                            fallback_msgs=run_all_msgs_before_error,
+                            pre_turn_len=pre_turn_len,
+                            pre_turn_history=pre_turn_history,
+                            completed_returns=completed_returns,
+                            cancel_message="Cancelled by user.",
                         )
                         raise
                     except _ContextWindowUpgrade as upg:
@@ -3040,12 +3071,17 @@ class HarnessRunner:
                             else list(run_all_msgs_before_error)
                         )
                         raise
-                    except (
-                        _DoomLoopDetected,
-                        _BudgetExceeded,
-                        _ContextLimitExceeded,
-                        ContentFilterError,
-                    ):
+                    except (_DoomLoopDetected, _BudgetExceeded):
+                        raise
+                    except (_ContextLimitExceeded, ContentFilterError) as limit_exc:
+                        self._save_partial_turn_history(
+                            active_run=active_run,
+                            fallback_msgs=run_all_msgs_before_error,
+                            pre_turn_len=pre_turn_len,
+                            pre_turn_history=pre_turn_history,
+                            completed_returns=completed_returns,
+                            cancel_message=f"Stopped: {limit_exc}",
+                        )
                         raise
                     except Exception as req_exc:
                         if interaction_bridge.pending_unattended is not None:
@@ -3097,6 +3133,14 @@ class HarnessRunner:
                                 fallback_retried_for_request = True
                                 yield switch_ev
                                 continue
+                        self._save_partial_turn_history(
+                            active_run=active_run,
+                            fallback_msgs=run_all_msgs_before_error,
+                            pre_turn_len=pre_turn_len,
+                            pre_turn_history=pre_turn_history,
+                            completed_returns=completed_returns,
+                            cancel_message="Stopped: model error.",
+                        )
                         self._active_run = None
                         raise
 
