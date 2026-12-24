@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -693,3 +694,145 @@ def test_runner_stops_accepting_steers_before_final_reply(tmp_path: Path) -> Non
     assert active_on_reply is False
     assert late_result is None
     assert leftover == []
+
+
+def _user_prompt_texts(messages: list[ModelMessage]) -> list[str]:
+    out: list[str] = []
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            for part in msg.parts:
+                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                    out.append(part.content)
+    return out
+
+
+@pytest.mark.parametrize("drain_before_cancel", [False, True])
+def test_drain_strips_unanswered_steer_on_cancel_mid_request_and_keeps_earlier_identical(
+    tmp_path: Path, drain_before_cancel: bool
+) -> None:
+    """Cancelling while the model is reading a steer must strip that steer from saved history
+    (whether drained before or after cancel) while preserving an identical earlier message."""
+    in_step2 = asyncio.Event()
+    turn2_step = 0
+    seen_on_turn3: list[str] = []
+
+    async def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal turn2_step
+        prompts = _user_prompt_texts(messages)
+        if prompts == ["repeat me"]:
+            return ModelResponse(parts=[TextPart(content="Turn 1 done.")])
+        if prompts[-1] == "Turn 3 new question":
+            seen_on_turn3.extend(prompts)
+            return ModelResponse(parts=[TextPart(content="Turn 3 done.")])
+        turn2_step += 1
+        if turn2_step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={"command": "sleep 0.2 && echo ok"},
+                        tool_call_id="c1",
+                    )
+                ]
+            )
+        in_step2.set()
+        await asyncio.sleep(10)
+        return ModelResponse(parts=[TextPart(content="unreachable")])
+
+    async def _run() -> tuple[list[str], list[str]]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+
+        # Turn 1: earlier message with identical text "repeat me"
+        _ = [ev async for ev in runner.run_turn("repeat me")]
+
+        # Turn 2: steer "repeat me", let model start reading it, then cancel
+        async def _consume_t2() -> None:
+            async for ev in runner.run_turn("Start turn 2"):
+                if type(ev).__name__ == "ToolCallStarted":
+                    assert runner.steer("repeat me") is not None
+
+        t2 = asyncio.create_task(_consume_t2())
+        await asyncio.wait_for(in_step2.wait(), timeout=5.0)
+        if drain_before_cancel:
+            returned = runner.drain_undelivered_steers()
+            t2.cancel()
+            try:
+                await t2
+            except asyncio.CancelledError:
+                pass
+        else:
+            t2.cancel()
+            try:
+                await t2
+            except asyncio.CancelledError:
+                pass
+            returned = runner.drain_undelivered_steers()
+
+        history_prompts_after_cancel = _user_prompt_texts(agent.message_history)
+        _ = [ev async for ev in runner.run_turn("Turn 3 new question")]
+        return returned, history_prompts_after_cancel
+
+    returned, hist_prompts = asyncio.run(_run())
+    assert returned == ["repeat me"]
+    # Earlier Turn 1 "repeat me" stays; cancelled Turn 2 steer "repeat me" was removed
+    assert hist_prompts.count("repeat me") == 1
+    assert seen_on_turn3.count("repeat me") == 1
+    assert seen_on_turn3[-1] == "Turn 3 new question"
+
+
+def test_drain_strips_verify_steer_from_history_when_followup_model_fails(
+    tmp_path: Path,
+) -> None:
+    """A steer arriving during verify that fails on the follow-up model call is returned
+    by drain_undelivered_steers() AND removed from saved history (never both)."""
+    verify_started = tmp_path / "verify_started"
+    calls = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={"path": "app.py", "content": "x = 1\n"},
+                        tool_call_id="w1",
+                    )
+                ]
+            )
+        if calls == 2:
+            return ModelResponse(parts=[TextPart(content="Edited app.py.")])
+        # Step 3 is the follow-up run for the verify steer; simulate a model error
+        raise RuntimeError("model failed on verify steer")
+
+    async def _run() -> tuple[list[Any], list[str], list[str]]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(
+            agent,
+            verify_enabled=True,
+            verify_command=f"echo go > {verify_started} && sleep 0.3 && echo pass",
+        )
+        events: list[Any] = []
+
+        async def _consume() -> None:
+            async for ev in runner.run_turn("Edit app.py"):
+                events.append(ev)
+
+        task = asyncio.create_task(_consume())
+        deadline = time.monotonic() + 5.0
+        while not verify_started.exists():
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.01)
+
+        assert runner.steer("also add unit tests") is not None
+        await task
+        returned = runner.drain_undelivered_steers()
+        hist_prompts = _user_prompt_texts(agent.message_history)
+        return events, returned, hist_prompts
+
+    events, returned, hist_prompts = asyncio.run(_run())
+    assert any(type(e).__name__ == "RunError" for e in events)
+    assert returned == ["also add unit tests"]
+    assert "also add unit tests" not in hist_prompts

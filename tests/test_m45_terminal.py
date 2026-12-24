@@ -612,3 +612,115 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         assert pty_drv.proc.returncode == 0
     finally:
         pty_drv.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="PTY test requires POSIX")
+def test_real_pty_ctrl_c_while_reading_steer_never_duplicates_or_leaks(
+    tmp_path: Path,
+) -> None:
+    """Real PTY: Ctrl-C while the model is reading a steer strips it from history so
+    deleting it doesn't leak it and pressing Enter on the returned text sends it once."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    driver = _write_pty_driver(
+        tmp_path,
+        mode="full_access",
+        model_code="""
+import asyncio as _aio
+
+state = {"phase": ""}
+
+async def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    prompts = _user_prompts(messages)
+    last = prompts[-1] if prompts else ""
+    if last == "case-delete":
+        state["phase"] = "delete_wait"
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="sleep",
+                    args={"seconds": 0.35, "reason": "prep-del"},
+                    tool_call_id="sd1",
+                )
+            ]
+        )
+    if state["phase"] == "delete_wait" and last == "keep-or-drop":
+        state["phase"] = ""
+        print("MODEL_READING_STEER_DEL", flush=True)
+        await _aio.sleep(10)
+        return ModelResponse(parts=[TextPart(content="unreachable")])
+    if last == "case-resend":
+        state["phase"] = "resend_wait"
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="sleep",
+                    args={"seconds": 0.35, "reason": "prep-res"},
+                    tool_call_id="sr1",
+                )
+            ]
+        )
+    if state["phase"] == "resend_wait" and last == "send-once-text":
+        state["phase"] = ""
+        print("MODEL_READING_STEER_RESEND", flush=True)
+        await _aio.sleep(10)
+        return ModelResponse(parts=[TextPart(content="unreachable")])
+    return ModelResponse(parts=[TextPart(content="PROMPTS:" + "|".join(prompts))])
+""",
+    )
+    pty_drv = _PtyDriver(driver, ws)
+    try:
+        pos = pty_drv.read_until("you >")
+
+        # Turn 1: earlier identical message "keep-or-drop" (must survive later steer strip)
+        t1_start = pos
+        pty_drv.send(b"keep-or-drop\r")
+        pty_drv.read_until("PROMPTS:keep-or-drop", start_pos=t1_start)
+        pos = pty_drv.read_until("you >", start_pos=t1_start)
+
+        # Case A: steer "keep-or-drop", Ctrl-C while model is reading it, then delete and ask something else
+        pty_drv.send(b"case-delete\r")
+        pos = pty_drv.read_until("steer >", start_pos=pos)
+        pty_drv.drain_for(0.08)
+        pty_drv.send(b"keep-or-drop\r")
+        pos = pty_drv.read_until("MODEL_READING_STEER_DEL", start_pos=pos)
+        cancel_a = pos
+        pty_drv.send(b"\x03")
+        pos = pty_drv.read_until("you >", start_pos=cancel_a)
+        assert "Returned 1 waiting message(s)" in pty_drv.clean_slice(cancel_a)
+
+        # Delete the returned steer (Ctrl-U) and send a completely different question
+        pty_drv.drain_for(0.1)
+        ask_a = len(pty_drv.captured)
+        pty_drv.send(b"\x15other-question\r")
+        pty_drv.read_until(
+            "PROMPTS:keep-or-drop|case-delete|other-question", start_pos=ask_a
+        )
+        pos = pty_drv.read_until("you >", start_pos=ask_a)
+
+        # Case B: steer "send-once-text", Ctrl-C while model is reading it, then press Enter on returned text
+        pty_drv.send(b"case-resend\r")
+        pos = pty_drv.read_until("steer >", start_pos=pos)
+        pty_drv.drain_for(0.08)
+        pty_drv.send(b"send-once-text\r")
+        pos = pty_drv.read_until("MODEL_READING_STEER_RESEND", start_pos=pos)
+        cancel_b = pos
+        pty_drv.send(b"\x03")
+        pos = pty_drv.read_until("you >", start_pos=cancel_b)
+        assert "Returned 1 waiting message(s)" in pty_drv.clean_slice(cancel_b)
+
+        # Press Enter on the pre-filled returned steer: Mel must see "send-once-text" ONCE, not twice!
+        pty_drv.drain_for(0.1)
+        ask_b = len(pty_drv.captured)
+        pty_drv.send(b"\r")
+        pty_drv.read_until(
+            "PROMPTS:keep-or-drop|case-delete|other-question|case-resend|send-once-text",
+            start_pos=ask_b,
+        )
+        pos = pty_drv.read_until("you >", start_pos=ask_b)
+
+        pty_drv.send(b"/exit\r")
+        pty_drv.proc.wait(timeout=10)
+        assert pty_drv.proc.returncode == 0
+    finally:
+        pty_drv.close()

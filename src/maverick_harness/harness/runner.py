@@ -489,7 +489,15 @@ def repair_dangling_tool_calls(
                                     )
                                 )
                     if missing:
-                        repaired.append(ModelRequest(parts=[*next_msg.parts, *missing]))
+                        repaired.append(
+                            ModelRequest(
+                                parts=[*next_msg.parts, *missing],
+                                instructions=next_msg.instructions,
+                                timestamp=next_msg.timestamp,
+                                run_id=next_msg.run_id,
+                                metadata=next_msg.metadata,
+                            )
+                        )
                     else:
                         repaired.append(next_msg)
                     idx += 2
@@ -626,6 +634,31 @@ def _count_model_responses(messages: Sequence[ModelMessage]) -> int:
     return sum(1 for m in messages if isinstance(m, ModelResponse))
 
 
+def _build_steer_request(item: PendingSteer) -> ModelRequest:
+    """Build a ModelRequest tagged with ``item.steer_id`` for exact identity removal."""
+    return ModelRequest(
+        parts=[UserPromptPart(content=item.text)],
+        metadata={"mel_steer_id": item.steer_id},
+    )
+
+
+def _strip_steer_messages(
+    messages: list[ModelMessage], steer_ids: set[str]
+) -> list[ModelMessage]:
+    """Remove ModelRequests belonging to ``steer_ids`` without matching by text."""
+    if not steer_ids or not messages:
+        return messages
+    return [
+        m
+        for m in messages
+        if not (
+            isinstance(m, ModelRequest)
+            and isinstance(m.metadata, dict)
+            and m.metadata.get("mel_steer_id") in steer_ids
+        )
+    ]
+
+
 class HarnessRunner:
     """Headless orchestrator that streams typed HarnessEvents for each turn."""
 
@@ -663,6 +696,7 @@ class HarnessRunner:
         self._active_run: Any = None
         self._pending_steers: list[PendingSteer] = []
         self._delivered_steer_ids: set[str] = set()
+        self._drained_steer_ids: set[str] = set()
         self._pending_steer_events: list[SteerDelivered] = []
         self._live_turn_events: asyncio.Queue[HarnessEvent] | None = None
         self.is_subagent = is_subagent
@@ -879,7 +913,9 @@ class HarnessRunner:
         self._pending_steers.append(item)
         if self._active_run is not None:
             try:
-                item.enqueue_id = self._active_run.enqueue(clean, priority="asap")
+                item.enqueue_id = self._active_run.enqueue(
+                    _build_steer_request(item), priority="asap"
+                )
             except (UserError, RuntimeError):
                 # The active pydantic-ai run just closed; run_turn will drain
                 # item before finishing so it is delivered exactly once.
@@ -895,7 +931,11 @@ class HarnessRunner:
         return [s for s in self._pending_steers if not s.delivered]
 
     def drain_undelivered_steers(self) -> list[str]:
-        """Remove and return all unconfirmed steer texts in FIFO order (Stop/Ctrl-C/error)."""
+        """Remove and return all unconfirmed steer texts in FIFO order (Stop/Ctrl-C/error).
+
+        Also strips any already-sent (but unanswered) steer requests from saved
+        history by ``steer_id`` so a steer is never both in history and handed back.
+        """
         texts: list[str] = []
         for item in self._pending_steers:
             if item.confirmed:
@@ -903,8 +943,17 @@ class HarnessRunner:
             if self._active_run is not None and item.enqueue_id:
                 with suppress(Exception):
                     self._active_run.dequeue(item.enqueue_id)
+            self._drained_steer_ids.add(item.steer_id)
             texts.append(item.text)
         self._pending_steers.clear()
+        if self._drained_steer_ids:
+            self.agent.message_history = _strip_steer_messages(
+                self.agent.message_history, self._drained_steer_ids
+            )
+            if self.live_messages is not None:
+                self.live_messages = _strip_steer_messages(
+                    self.live_messages, self._drained_steer_ids
+                )
         return texts
 
     def _confirm_delivered_steers(self, response_count: int) -> None:
@@ -993,7 +1042,9 @@ class HarnessRunner:
     def _requeue_undelivered_steers_onto(self, run: Any) -> None:
         for item in self._pending_steers:
             if not item.delivered:
-                item.enqueue_id = run.enqueue(item.text, priority="asap")
+                item.enqueue_id = run.enqueue(
+                    _build_steer_request(item), priority="asap"
+                )
 
     def _dequeue_undelivered_steers_from(self, run: Any) -> None:
         if run is None:
@@ -1015,7 +1066,7 @@ class HarnessRunner:
             return False
         resp_count = _count_model_responses(turn_messages)
         for ls in late:
-            turn_messages.append(ModelRequest(parts=[UserPromptPart(content=ls.text)]))
+            turn_messages.append(_build_steer_request(ls))
             self._mark_steer_delivered(
                 ls, repeat_tracker=repeat_tracker, response_count=resp_count
             )
@@ -1034,6 +1085,7 @@ class HarnessRunner:
         self.agent.late_tool_results.clear()
         self._pending_steers.clear()
         self._delivered_steer_ids.clear()
+        self._drained_steer_ids.clear()
         self._pending_steer_events.clear()
         self._active_run = None
 
@@ -2963,12 +3015,15 @@ class HarnessRunner:
                             if active_run is not None
                             else run_all_msgs_before_error
                         )
-                        self.agent.message_history = _reconcile_cancelled_messages(
-                            partial_msgs,
-                            pre_turn_len=pre_turn_len,
-                            pre_turn_history=pre_turn_history,
-                            completed_returns=completed_returns,
-                            late=self.agent.late_tool_results,
+                        self.agent.message_history = _strip_steer_messages(
+                            _reconcile_cancelled_messages(
+                                partial_msgs,
+                                pre_turn_len=pre_turn_len,
+                                pre_turn_history=pre_turn_history,
+                                completed_returns=completed_returns,
+                                late=self.agent.late_tool_results,
+                            ),
+                            self._drained_steer_ids,
                         )
                         raise
                     except _ContextWindowUpgrade as upg:
