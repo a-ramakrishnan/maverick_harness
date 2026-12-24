@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
+from click.testing import CliRunner
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -19,6 +20,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.cli import main as cli_main
 from maverick_harness.evals.runner import (
     EvalCase,
     EvalRunner,
@@ -273,6 +275,224 @@ def test_telemetry_auto_rebuilds_older_schema_version_database(tmp_path: Path) -
         conn.close()
     assert int(ver) == SCHEMA_VERSION
     assert cnt == 1
+
+
+def test_telemetry_returned_steers_not_double_counted_after_model_error(
+    tmp_path: Path,
+) -> None:
+    """Two steers + RunError + two SteerReturned events produce exactly two returned rows
+    (both with distinct texts and with identical texts)."""
+    traces_root = tmp_path / "traces"
+    db_path = tmp_path / "telemetry.db"
+    trace_path = traces_root / "web" / "20261224-110000-build-sess-err.jsonl"
+
+    _write_trace(
+        trace_path,
+        [
+            # Turn 1: two distinct steers, then RunError, then two SteerReturned events
+            {
+                "ts": "2026-12-24T11:00:00.000+00:00",
+                "event_type": "TurnStarted",
+                "surface": "web",
+                "session_id": "sess-err",
+                "agent_name": "build",
+                "model_spec": "anthropic:claude-haiku-5-5",
+                "prompt": "Task 1",
+            },
+            {
+                "ts": "2026-12-24T11:00:01.000+00:00",
+                "event_type": "SteerQueued",
+                "steer_id": "st-a",
+                "text": "first steer",
+            },
+            {
+                "ts": "2026-12-24T11:00:02.000+00:00",
+                "event_type": "SteerQueued",
+                "steer_id": "st-b",
+                "text": "second steer",
+            },
+            {
+                "ts": "2026-12-24T11:00:03.000+00:00",
+                "event_type": "RunError",
+                "message": "provider_error: 503",
+                "returned_messages": ["first steer", "second steer"],
+            },
+            {
+                "ts": "2026-12-24T11:00:03.010+00:00",
+                "event_type": "SteerReturned",
+                "text": "first steer",
+                "reason": "error",
+            },
+            {
+                "ts": "2026-12-24T11:00:03.020+00:00",
+                "event_type": "SteerReturned",
+                "text": "second steer",
+                "reason": "error",
+            },
+            # Turn 2: two steers with IDENTICAL text, then RunError, then two SteerReturned events
+            {
+                "ts": "2026-12-24T11:01:00.000+00:00",
+                "event_type": "TurnStarted",
+                "surface": "web",
+                "session_id": "sess-err",
+                "agent_name": "build",
+                "model_spec": "anthropic:claude-haiku-5-5",
+                "prompt": "Task 2",
+            },
+            {
+                "ts": "2026-12-24T11:01:01.000+00:00",
+                "event_type": "SteerQueued",
+                "steer_id": "st-dup-1",
+                "text": "check edge cases",
+            },
+            {
+                "ts": "2026-12-24T11:01:01.500+00:00",
+                "event_type": "SteerQueued",
+                "steer_id": "st-dup-2",
+                "text": "check edge cases",
+            },
+            {
+                "ts": "2026-12-24T11:01:02.000+00:00",
+                "event_type": "RunError",
+                "message": "provider_error: 503",
+                "returned_messages": ["check edge cases", "check edge cases"],
+            },
+            {
+                "ts": "2026-12-24T11:01:02.010+00:00",
+                "event_type": "SteerReturned",
+                "text": "check edge cases",
+                "reason": "error",
+            },
+            {
+                "ts": "2026-12-24T11:01:02.020+00:00",
+                "event_type": "SteerReturned",
+                "text": "check edge cases",
+                "reason": "error",
+            },
+        ],
+    )
+
+    index_trace_file(
+        trace_path, db_path=db_path, traces_root=traces_root, run_checks=False
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        t1_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT steer_id, text, outcome, reason FROM steers WHERE turn_index = 1 ORDER BY id ASC"
+            ).fetchall()
+        ]
+        t2_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT steer_id, text, outcome, reason FROM steers WHERE turn_index = 2 ORDER BY id ASC"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    assert t1_rows == [
+        {
+            "steer_id": "st-a",
+            "text": "first steer",
+            "outcome": "returned",
+            "reason": "error",
+        },
+        {
+            "steer_id": "st-b",
+            "text": "second steer",
+            "outcome": "returned",
+            "reason": "error",
+        },
+    ]
+    assert t2_rows == [
+        {
+            "steer_id": "st-dup-1",
+            "text": "check edge cases",
+            "outcome": "returned",
+            "reason": "error",
+        },
+        {
+            "steer_id": "st-dup-2",
+            "text": "check edge cases",
+            "outcome": "returned",
+            "reason": "error",
+        },
+    ]
+
+
+def test_cli_telemetry_overview_prints_steer_counts(tmp_path: Path) -> None:
+    traces_root = tmp_path / "traces"
+    db_path = tmp_path / "telemetry.db"
+    trace_path = traces_root / "20261224-120000-build-sess-cli.jsonl"
+
+    _write_trace(
+        trace_path,
+        [
+            {
+                "ts": "2026-12-24T12:00:00.000+00:00",
+                "event_type": "TurnStarted",
+                "surface": "tui",
+                "session_id": "sess-cli",
+                "agent_name": "build",
+                "model_spec": "anthropic:claude-haiku-5-5",
+                "prompt": "Fix bug",
+            },
+            {
+                "ts": "2026-12-24T12:00:01.000+00:00",
+                "event_type": "SteerQueued",
+                "steer_id": "st-cli-1",
+                "text": "add test",
+            },
+            {
+                "ts": "2026-12-24T12:00:02.500+00:00",
+                "event_type": "SteerDelivered",
+                "steer_id": "st-cli-1",
+                "text": "add test",
+            },
+            {
+                "ts": "2026-12-24T12:00:03.000+00:00",
+                "event_type": "SteerQueued",
+                "steer_id": "st-cli-2",
+                "text": "unused steer",
+            },
+            {
+                "ts": "2026-12-24T12:00:04.000+00:00",
+                "event_type": "SteerReturned",
+                "steer_id": "st-cli-2",
+                "text": "unused steer",
+                "reason": "cancelled",
+            },
+            {
+                "ts": "2026-12-24T12:00:05.000+00:00",
+                "event_type": "AssistantReply",
+                "text": "Done.",
+                "input_tokens": 50,
+                "output_tokens": 10,
+                "requests": 2,
+            },
+        ],
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        [
+            "telemetry",
+            "overview",
+            "--since",
+            "all",
+            "--db",
+            str(db_path),
+            "--path",
+            str(traces_root),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "steers=2 (delivered=1, returned=1, avg_wait=1.50s)" in res.output
 
 
 # ---------------------------------------------------------------------------

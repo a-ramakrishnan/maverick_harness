@@ -324,7 +324,8 @@ CREATE TABLE IF NOT EXISTS steers (
     ts_delivered TEXT NOT NULL DEFAULT '',
     wait_ms INTEGER,
     outcome TEXT NOT NULL DEFAULT 'pending',
-    reason TEXT NOT NULL DEFAULT ''
+    reason TEXT NOT NULL DEFAULT '',
+    explicit_return INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_traces_surface ON traces(surface);
@@ -1098,23 +1099,31 @@ def _index_steer_event(
                 UPDATE steers
                 SET wait_ms = COALESCE(wait_ms, ?),
                     outcome = 'returned',
-                    reason = ?
+                    reason = ?,
+                    explicit_return = 1
                 WHERE id = ?
                 """,
                 (wait_ms, sreason, s_row_id),
             )
             return
+        # Match one-for-one against an unmatched row in this turn: pending first, then
+        # unconfirmed delivered, then rows auto-marked returned by RunError/TurnStopped
+        # (explicit_return = 0) so SteerReturned reuses that row instead of double-counting.
         existing_srow = conn.execute(
             """
             SELECT id, steer_id, ts_queued
             FROM steers
             WHERE trace_id = ? AND turn_index = ?
-              AND outcome IN ('pending', 'delivered')
+              AND (
+                  outcome IN ('pending', 'delivered')
+                  OR (outcome = 'returned' AND explicit_return = 0)
+              )
               AND (
                   (? != '' AND steer_id = ?)
                   OR (? != '' AND text = ?)
               )
-            ORDER BY CASE outcome WHEN 'pending' THEN 0 ELSE 1 END, id ASC
+            ORDER BY CASE outcome WHEN 'pending' THEN 0 WHEN 'delivered' THEN 1 ELSE 2 END,
+                     id ASC
             LIMIT 1
             """,
             (trace_id, turn_index, sid_val, sid_val, stext, stext),
@@ -1130,7 +1139,8 @@ def _index_steer_event(
                 UPDATE steers
                 SET wait_ms = COALESCE(wait_ms, ?),
                     outcome = 'returned',
-                    reason = ?
+                    reason = ?,
+                    explicit_return = 1
                 WHERE id = ?
                 """,
                 (wait_ms, sreason, ex_id),
@@ -1140,8 +1150,8 @@ def _index_steer_event(
             """
             INSERT INTO steers (
                 trace_id, turn_index, steer_id, text, ts_queued,
-                wait_ms, outcome, reason
-            ) VALUES (?, ?, ?, ?, ?, 0, 'returned', ?)
+                wait_ms, outcome, reason, explicit_return
+            ) VALUES (?, ?, ?, ?, ?, 0, 'returned', ?, 1)
             """,
             (trace_id, turn_index, sid_val, stext, ts_val, sreason),
         )

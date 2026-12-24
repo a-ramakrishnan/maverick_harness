@@ -4556,6 +4556,11 @@ def _run_telemetry_report_cli(
     header_sub = " • ".join(filter_bits)
 
     if report_name == "overview":
+        steers = summary.get("steers") or {}
+        st_total = int(steers.get("total") or 0)
+        st_delivered = int(steers.get("delivered") or 0)
+        st_returned = int(steers.get("returned") or 0)
+        st_avg_wait = steers.get("avg_wait_ms")
         console.print(
             f"[bold cyan]Telemetry Overview[/bold cyan] [dim]({header_sub})[/dim]\n"
             f"  runs={summary['runs']} • sessions={summary['sessions']} • "
@@ -4563,7 +4568,9 @@ def _run_telemetry_report_cli(
             f"errors={summary['errors']} • compactions={summary['compactions']} • "
             f"verify={summary['verify_runs']} • repeats={summary['repeated_calls']}\n"
             f"  tokens={summary['input_tokens']:,} in ({summary['cache_read_tokens']:,} cached) "
-            f"/ {summary['output_tokens']:,} out • cost={_fmt_cost(summary['cost_usd'])}"
+            f"/ {summary['output_tokens']:,} out • cost={_fmt_cost(summary['cost_usd'])}\n"
+            f"  steers={st_total} (delivered={st_delivered}, returned={st_returned}, "
+            f"avg_wait={_fmt_ms(st_avg_wait)})"
         )
         by_day = data.get("by_day", [])
         if by_day:
