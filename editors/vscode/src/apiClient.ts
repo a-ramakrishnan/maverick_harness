@@ -8,6 +8,7 @@ import {
   HumanInputSubmitRequest,
   HumanInputSubmitResult,
   ModelsResponse,
+  PendingSteer,
   PermissionMode,
   QueuedPrompt,
   RevertResponse,
@@ -270,14 +271,15 @@ export class MelApiClient {
   queuePrompt(
     sessionId: string,
     prompt: string,
-  ): Promise<{ queue_id: string; queued: QueuedPrompt[] }> {
-    return this.requestJson<{ queue_id: string; queued: QueuedPrompt[] }>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/queue`,
-      {
-        method: "POST",
-        body: JSON.stringify({ prompt }),
-      },
-    );
+  ): Promise<{ status?: "queued" | "idle"; queue_id?: string; queued: QueuedPrompt[] }> {
+    return this.requestJson<{
+      status?: "queued" | "idle";
+      queue_id?: string;
+      queued: QueuedPrompt[];
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/queue`, {
+      method: "POST",
+      body: JSON.stringify({ prompt }),
+    });
   }
 
   removeQueuedPrompt(
@@ -293,21 +295,63 @@ export class MelApiClient {
   steerSession(
     sessionId: string,
     prompt: string,
-  ): Promise<{ status: string; killed_command?: boolean }> {
-    return this.requestJson<{ status: string; killed_command?: boolean }>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/steer`,
-      {
-        method: "POST",
-        body: JSON.stringify({ prompt }),
-      },
-    );
+  ): Promise<{
+    status: "steering" | "queued" | "idle" | string;
+    steer_id?: string;
+    queue_id?: string;
+    killed_command?: boolean;
+    queued?: QueuedPrompt[];
+    pending_steers?: PendingSteer[];
+  }> {
+    return this.requestJson<{
+      status: "steering" | "queued" | "idle" | string;
+      steer_id?: string;
+      queue_id?: string;
+      killed_command?: boolean;
+      queued?: QueuedPrompt[];
+      pending_steers?: PendingSteer[];
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/steer`, {
+      method: "POST",
+      body: JSON.stringify({ prompt }),
+    });
   }
 
-  cancelSession(sessionId: string): Promise<{ status: string }> {
-    return this.requestJson<{ status: string }>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/cancel`,
-      { method: "POST" },
-    );
+  interruptSession(
+    sessionId: string,
+    prompt: string,
+  ): Promise<{
+    status: "interrupting" | "idle" | string;
+    queue_id?: string;
+    killed_command?: boolean;
+    queued?: QueuedPrompt[];
+    returned_steers?: string[];
+  }> {
+    return this.requestJson<{
+      status: "interrupting" | "idle" | string;
+      queue_id?: string;
+      killed_command?: boolean;
+      queued?: QueuedPrompt[];
+      returned_steers?: string[];
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, {
+      method: "POST",
+      body: JSON.stringify({ prompt }),
+    });
+  }
+
+  cancelSession(sessionId: string): Promise<{
+    status: string;
+    killed_command?: boolean;
+    queued?: QueuedPrompt[];
+    pending_steers?: PendingSteer[];
+    returned_messages?: string[];
+  }> {
+    return this.requestJson<{
+      status: string;
+      killed_command?: boolean;
+      queued?: QueuedPrompt[];
+      pending_steers?: PendingSteer[];
+      returned_messages?: string[];
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: "POST" });
   }
 
   /**

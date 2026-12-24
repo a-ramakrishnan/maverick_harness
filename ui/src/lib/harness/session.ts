@@ -25,7 +25,21 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
     case "TurnStopped":
       return {
         ...info,
-        status: ev.reason === "steered" ? "running" : "idle",
+        status: ev.reason === "steered" || ev.reason === "interrupted" ? "running" : "idle",
+        pending_steers: [],
+      };
+    case "SteerQueued": {
+      const existing = info.pending_steers ?? [];
+      if (existing.some((s) => s.steer_id === ev.steer_id)) return info;
+      return {
+        ...info,
+        pending_steers: [...existing, { steer_id: ev.steer_id, text: ev.text }],
+      };
+    }
+    case "SteerDelivered":
+      return {
+        ...info,
+        pending_steers: (info.pending_steers ?? []).filter((s) => s.steer_id !== ev.steer_id),
       };
     case "QueueUpdated":
       return { ...info, queued_prompts: ev.queued };
@@ -54,6 +68,7 @@ export function applyEvent(info: SessionInfo, ev: TimelineEntry): SessionInfo {
               ? "running"
               : "idle"
             : "error",
+        pending_steers: [],
         input_tokens: info.input_tokens + ev.input_tokens,
         output_tokens: info.output_tokens + ev.output_tokens,
         cache_read_tokens: info.cache_read_tokens + ev.cache_read_tokens,

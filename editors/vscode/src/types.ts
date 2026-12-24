@@ -10,6 +10,8 @@ export interface ServerCapabilities {
   interaction?: boolean;
   plan_mode?: boolean;
   sleep?: boolean;
+  steer?: boolean;
+  interrupt?: boolean;
 }
 
 export interface HumanInputSubmitRequest {
@@ -99,6 +101,11 @@ export interface QueuedPrompt {
   created_at: string;
 }
 
+export interface PendingSteer {
+  steer_id: string;
+  text: string;
+}
+
 export interface TodoItem {
   text: string;
   status: "pending" | "in_progress" | "completed";
@@ -152,6 +159,7 @@ export interface SessionInfo {
   compactions?: number;
   checkpoints?: number[];
   queued_prompts?: QueuedPrompt[];
+  pending_steers?: PendingSteer[];
   verify_enabled?: boolean;
   verify_status?: string;
   todos?: TodoItem[];
@@ -323,6 +331,7 @@ export type WebviewToExtensionMessage =
   | { type: "queuePrompt"; prompt: string }
   | { type: "removeQueuedPrompt"; queueId: string }
   | { type: "steerPrompt"; prompt: string }
+  | { type: "interruptPrompt"; prompt: string }
   | { type: "cancelTurn" }
   | { type: "setModel"; model_spec: string }
   | { type: "setAgent"; agent_name: string }
@@ -341,4 +350,5 @@ export type WebviewToExtensionMessage =
 export type ExtensionToWebviewMessage =
   | { type: "state"; snapshot: PanelSnapshot }
   | { type: "event"; sessionId: string; event: HarnessEvent }
+  | { type: "restoreInput"; sessionId: string; messages: string[]; token: string }
   | { type: "error"; message: string };

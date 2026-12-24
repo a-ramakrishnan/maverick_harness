@@ -156,6 +156,8 @@ export interface ServerCapabilities {
   interaction?: boolean;
   plan_mode?: boolean;
   sleep?: boolean;
+  steer?: boolean;
+  interrupt?: boolean;
 }
 
 export interface HealthInfo {
@@ -212,6 +214,11 @@ export interface QueuedPrompt {
   queue_id: string;
   prompt: string;
   created_at: string;
+}
+
+export interface PendingSteer {
+  steer_id: string;
+  text: string;
 }
 
 export interface McpServerStatus {
@@ -303,6 +310,7 @@ export interface SessionInfo {
   compactions?: number;
   checkpoints?: number[];
   queued_prompts?: QueuedPrompt[];
+  pending_steers?: PendingSteer[];
   mcp_servers?: McpServerStatus[];
   project_mcp_approval?: ProjectMcpApprovalSummary | null;
   verify_enabled?: boolean;
@@ -574,6 +582,7 @@ export type HarnessEvent =
       requests: number;
       context_tokens?: number;
       context_window?: number;
+      returned_messages?: string[];
       duration_ms?: number;
       verify_status?: string;
       cost_usd?: number | null;
@@ -641,10 +650,23 @@ export type HarnessEvent =
       message: string;
     }
   | {
+      event_type: "SteerQueued";
+      ts: string;
+      steer_id: string;
+      text: string;
+    }
+  | {
+      event_type: "SteerDelivered";
+      ts: string;
+      steer_id: string;
+      text: string;
+    }
+  | {
       event_type: "TurnStopped";
       ts: string;
-      reason?: "cancelled" | "steered" | "server_restarted";
+      reason?: "cancelled" | "steered" | "interrupted" | "server_restarted";
       dropped_queue?: string[];
+      returned_messages?: string[];
     }
   | {
       event_type: "QueueUpdated";
@@ -748,6 +770,7 @@ export type HarnessEvent =
       requests: number;
       context_tokens?: number;
       context_window?: number;
+      returned_messages?: string[];
       duration_ms?: number;
       verify_status?: string;
       cost_usd?: number | null;
@@ -1620,20 +1643,58 @@ export const steerSession = (
   id: string,
   prompt: string,
 ): Promise<{
-  status: "steering" | "idle";
+  status: "steering" | "queued" | "idle";
+  steer_id?: string;
   queue_id?: string;
   killed_command: boolean;
   queued: QueuedPrompt[];
+  pending_steers?: PendingSteer[];
 }> =>
   USE_MOCK_DATA
-    ? Promise.resolve({ status: "idle", killed_command: false, queued: [] })
+    ? Promise.resolve({
+        status: "idle",
+        killed_command: false,
+        queued: [],
+        pending_steers: [],
+      })
     : post(`/api/sessions/${id}/steer`, { prompt });
+
+export const interruptSession = (
+  id: string,
+  prompt: string,
+): Promise<{
+  status: "interrupting" | "idle";
+  queue_id?: string;
+  killed_command: boolean;
+  queued: QueuedPrompt[];
+  returned_steers?: string[];
+}> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        status: "idle",
+        killed_command: false,
+        queued: [],
+        returned_steers: [],
+      })
+    : post(`/api/sessions/${id}/interrupt`, { prompt });
 
 export const cancelSessionTurn = (
   id: string,
-): Promise<{ status: "cancelled"; killed_command: boolean; queued: QueuedPrompt[] }> =>
+): Promise<{
+  status: "cancelled";
+  killed_command: boolean;
+  queued: QueuedPrompt[];
+  pending_steers?: PendingSteer[];
+  returned_messages?: string[];
+}> =>
   USE_MOCK_DATA
-    ? Promise.resolve({ status: "cancelled", killed_command: false, queued: [] })
+    ? Promise.resolve({
+        status: "cancelled",
+        killed_command: false,
+        queued: [],
+        pending_steers: [],
+        returned_messages: [],
+      })
     : post(`/api/sessions/${id}/cancel`);
 
 export const listSessionCheckpoints = (id: string): Promise<CheckpointRecord[]> =>

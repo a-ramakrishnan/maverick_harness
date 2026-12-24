@@ -107,11 +107,16 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     interaction: false,
     plan_mode: false,
     sleep: false,
+    steer: false,
+    interrupt: false,
   };
   private pendingApproval: ApprovalRequiredEvent | null = null;
   private pendingQuestion: QuestionAskedEvent | null = null;
   private notice: string | null = null;
   private unsubscribeServerState: (() => void) | null = null;
+  private stopRequestedForSession = new Set<string>();
+  private stopRestoredCount = new Map<string, number>();
+  private restoreSeq = 0;
 
   constructor(options: {
     extensionUri: vscode.Uri;
@@ -254,6 +259,18 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.post({ type: "error", message });
   }
 
+  private pushRestoreInput(sessionId: string, messages: readonly string[]): void {
+    const clean = messages.map((m) => m.trim()).filter(Boolean);
+    if (clean.length === 0) return;
+    this.restoreSeq += 1;
+    this.post({
+      type: "restoreInput",
+      sessionId,
+      messages: clean,
+      token: `vsc-restore-${this.restoreSeq}`,
+    });
+  }
+
   async ensureConnectedAndLoaded(): Promise<void> {
     this.pushState();
     try {
@@ -288,6 +305,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           interaction: false,
           plan_mode: false,
           sleep: false,
+          steer: false,
+          interrupt: false,
         };
         this.models = healthRes.value.models ?? this.models;
         this.unavailableProviders = healthRes.value.unavailable_providers ?? {};
@@ -691,6 +710,10 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         await this.steerPrompt(msg.prompt);
         return;
 
+      case "interruptPrompt":
+        await this.interruptPrompt(msg.prompt);
+        return;
+
       case "cancelTurn":
         await this.cancelTurn();
         return;
@@ -757,6 +780,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     if (!sid) return;
 
     this.streaming = true;
+    this.stopRequestedForSession.delete(sid);
+    this.stopRestoredCount.delete(sid);
     this.notice = null;
     if (this.activeSession) {
       this.activeSession = { ...this.activeSession, status: "running" };
@@ -844,6 +869,75 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
               }
               this.pushState();
               return;
+            } else if (ev.event_type === "SteerQueued") {
+              const steerId = typeof ev["steer_id"] === "string" ? ev["steer_id"] : "";
+              const text = typeof ev["text"] === "string" ? ev["text"] : "";
+              if (this.activeSession && steerId) {
+                const existing = this.activeSession.pending_steers ?? [];
+                if (!existing.some((s) => s.steer_id === steerId)) {
+                  this.activeSession = {
+                    ...this.activeSession,
+                    pending_steers: [...existing, { steer_id: steerId, text }],
+                  };
+                }
+              }
+            } else if (ev.event_type === "SteerDelivered") {
+              const steerId = typeof ev["steer_id"] === "string" ? ev["steer_id"] : "";
+              if (this.activeSession && steerId) {
+                this.activeSession = {
+                  ...this.activeSession,
+                  pending_steers: (this.activeSession.pending_steers ?? []).filter(
+                    (s) => s.steer_id !== steerId,
+                  ),
+                };
+              }
+            } else if (ev.event_type === "TurnStopped") {
+              const reason = typeof ev["reason"] === "string" ? ev["reason"] : "";
+              if (this.activeSession) {
+                this.activeSession = {
+                  ...this.activeSession,
+                  status:
+                    reason === "steered" || reason === "interrupted" ? "running" : "idle",
+                  pending_steers: [],
+                };
+              }
+              if (reason === "cancelled") {
+                if (this.stopRequestedForSession.has(sid)) {
+                  const already = this.stopRestoredCount.get(sid) ?? 0;
+                  const incoming = Array.isArray(ev["returned_messages"])
+                    ? (ev["returned_messages"] as unknown[]).filter(
+                        (x): x is string => typeof x === "string",
+                      )
+                    : [];
+                  if (incoming.length > already) {
+                    this.stopRestoredCount.set(sid, incoming.length);
+                    this.pushRestoreInput(sid, incoming.slice(already));
+                  }
+                }
+              }
+            } else if (ev.event_type === "RunError") {
+              if (this.activeSession) {
+                this.activeSession = {
+                  ...this.activeSession,
+                  status: "error",
+                  pending_steers: [],
+                };
+              }
+              const returned = Array.isArray(ev["returned_messages"])
+                ? (ev["returned_messages"] as unknown[]).filter(
+                    (x): x is string => typeof x === "string",
+                  )
+                : [];
+              if (returned.length > 0) {
+                this.pushRestoreInput(sid, returned);
+              }
+            } else if (ev.event_type === "AssistantReply") {
+              if (this.activeSession) {
+                this.activeSession = {
+                  ...this.activeSession,
+                  pending_steers: [],
+                };
+              }
             }
             this.post({ type: "event", sessionId: sid, event: ev });
           },
@@ -884,12 +978,17 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     if (!client || !sid || this.readOnly) return;
     try {
       const res = await client.queuePrompt(sid, prompt);
+      if (res.status === "idle") {
+        await this.sendPrompt(prompt);
+        return;
+      }
       if (this.activeSession) {
         this.activeSession = { ...this.activeSession, queued_prompts: res.queued };
       }
       this.pushState();
     } catch (err) {
       this.pushError(err instanceof Error ? err.message : String(err));
+      this.pushRestoreInput(sid, [prompt]);
     }
   }
 
@@ -913,9 +1012,51 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const sid = this.activeSessionId;
     if (!client || !sid || this.readOnly) return;
     try {
-      await client.steerSession(sid, prompt);
+      const res = await client.steerSession(sid, prompt);
+      if (res.status === "idle") {
+        await this.sendPrompt(prompt);
+        return;
+      }
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          ...(res.queued !== undefined ? { queued_prompts: res.queued } : {}),
+          ...(res.pending_steers !== undefined
+            ? { pending_steers: res.pending_steers }
+            : {}),
+        };
+      }
+      this.pushState();
     } catch (err) {
       this.pushError(err instanceof Error ? err.message : String(err));
+      this.pushRestoreInput(sid, [prompt]);
+    }
+  }
+
+  private async interruptPrompt(prompt: string): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const res = await client.interruptSession(sid, prompt);
+      if (res.status === "idle") {
+        await this.sendPrompt(prompt);
+        return;
+      }
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          ...(res.queued !== undefined ? { queued_prompts: res.queued } : {}),
+          pending_steers: [],
+        };
+      }
+      if (res.returned_steers && res.returned_steers.length > 0) {
+        this.pushRestoreInput(sid, res.returned_steers);
+      }
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+      this.pushRestoreInput(sid, [prompt]);
     }
   }
 
@@ -923,9 +1064,27 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const client = this.serverManager.getClient();
     const sid = this.activeSessionId;
     if (!client || !sid) return;
+    this.stopRequestedForSession.add(sid);
+    this.stopRestoredCount.set(sid, 0);
     try {
-      await client.cancelSession(sid);
+      const res = await client.cancelSession(sid);
+      const returned = res.returned_messages ?? [];
+      const already = this.stopRestoredCount.get(sid) ?? 0;
+      if (this.stopRequestedForSession.has(sid) && returned.length > already) {
+        this.stopRestoredCount.set(sid, returned.length);
+        this.pushRestoreInput(sid, returned.slice(already));
+      }
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          queued_prompts: [],
+          pending_steers: [],
+        };
+      }
+      this.pushState();
     } catch (err) {
+      this.stopRequestedForSession.delete(sid);
+      this.stopRestoredCount.delete(sid);
       this.pushError(err instanceof Error ? err.message : String(err));
     }
   }

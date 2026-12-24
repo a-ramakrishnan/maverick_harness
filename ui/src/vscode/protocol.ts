@@ -61,6 +61,7 @@ export type WebviewToExtensionMessage =
   | { type: "queuePrompt"; prompt: string }
   | { type: "removeQueuedPrompt"; queueId: string }
   | { type: "steerPrompt"; prompt: string }
+  | { type: "interruptPrompt"; prompt: string }
   | { type: "cancelTurn" }
   | { type: "setModel"; model_spec: string }
   | { type: "setAgent"; agent_name: string }
@@ -78,6 +79,7 @@ export type WebviewToExtensionMessage =
 export type ExtensionToWebviewMessage =
   | { type: "state"; snapshot: PanelSnapshot }
   | { type: "event"; sessionId: string; event: TimelineEntry }
+  | { type: "restoreInput"; sessionId: string; messages: string[]; token: string }
   | { type: "error"; message: string };
 
 export interface VsCodeApi {

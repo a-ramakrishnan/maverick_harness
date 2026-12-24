@@ -95,6 +95,8 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   TodoUpdated: "info",
   ContextCompacted: "compact",
   AssistantReply: "pinned",
+  SteerQueued: "info",
+  SteerDelivered: "success",
   TurnStopped: "warning",
   QueueUpdated: "neutral",
   ChecksNote: "warning",
@@ -152,12 +154,18 @@ function summarize(ev: HarnessEvent): string {
     }
     case "AssistantReply":
       return ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? "";
+    case "SteerQueued":
+      return `Steer queued: ${ev.text}`;
+    case "SteerDelivered":
+      return `Steer delivered: ${ev.text}`;
     case "TurnStopped":
-      return ev.reason === "steered"
-        ? "Turn steered by user"
-        : ev.reason === "server_restarted"
-          ? "Turn stopped by server restart"
-          : "Turn stopped";
+      return ev.reason === "interrupted"
+        ? "Turn interrupted by user"
+        : ev.reason === "steered"
+          ? "Turn steered by user"
+          : ev.reason === "server_restarted"
+            ? "Turn stopped by server restart"
+            : "Turn stopped";
     case "QueueUpdated":
       return `${ev.queued.length} queued message(s)`;
     case "ChecksNote":
