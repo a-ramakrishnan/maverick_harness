@@ -117,6 +117,11 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private stopRequestedForSession = new Set<string>();
   private stopRestoredCount = new Map<string, number>();
   private restoreSeq = 0;
+  private undeliveredRestores: Array<{
+    sessionId: string;
+    messages: string[];
+    token: string;
+  }> = [];
 
   constructor(options: {
     extensionUri: vscode.Uri;
@@ -263,12 +268,30 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const clean = messages.map((m) => m.trim()).filter(Boolean);
     if (clean.length === 0) return;
     this.restoreSeq += 1;
+    const token = `vsc-restore-${this.restoreSeq}`;
+    if (!this.view) {
+      this.undeliveredRestores.push({ sessionId, messages: clean, token });
+      return;
+    }
     this.post({
       type: "restoreInput",
       sessionId,
       messages: clean,
-      token: `vsc-restore-${this.restoreSeq}`,
+      token,
     });
+  }
+
+  private flushUndeliveredRestores(): void {
+    if (!this.view || this.undeliveredRestores.length === 0) return;
+    const queued = this.undeliveredRestores.splice(0, this.undeliveredRestores.length);
+    for (const item of queued) {
+      this.post({
+        type: "restoreInput",
+        sessionId: item.sessionId,
+        messages: item.messages,
+        token: item.token,
+      });
+    }
   }
 
   async ensureConnectedAndLoaded(): Promise<void> {
@@ -483,7 +506,20 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const client = this.serverManager.getClient();
     const sid = this.activeSessionId;
     if (client && sid) {
-      await client.cancelSession(sid).catch(() => {});
+      this.stopRequestedForSession.add(sid);
+      this.stopRestoredCount.set(sid, 0);
+      try {
+        const res = await client.cancelSession(sid);
+        const returned = res.returned_messages ?? [];
+        const already = this.stopRestoredCount.get(sid) ?? 0;
+        if (this.stopRequestedForSession.has(sid) && returned.length > already) {
+          this.stopRestoredCount.set(sid, returned.length);
+          this.pushRestoreInput(sid, returned.slice(already));
+        }
+      } catch {
+        this.stopRequestedForSession.delete(sid);
+        this.stopRestoredCount.delete(sid);
+      }
     }
     await this.waitForStreamEnd(10_000);
     return true;
@@ -661,6 +697,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     switch (msg.type) {
       case "ready":
         this.pushState();
+        this.flushUndeliveredRestores();
         if (this.serverManager.getState().state === "ready") {
           await this.refreshAll();
         }

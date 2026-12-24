@@ -86,7 +86,7 @@ export function VscodePanelApp({
 } = {}) {
   const api = useMemo(() => vscodeApi ?? getVsCodeApi(), [vscodeApi]);
   const [snapshot, setSnapshot] = useState<PanelSnapshot>(initialSnapshot ?? INITIAL_SNAPSHOT);
-  const [draft, setDraft] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const consumedRestoreTokensRef = useRef<Set<string>>(new Set());
@@ -103,7 +103,10 @@ export function VscodePanelApp({
     const stashed = pendingRestoresRef.current.get(sid);
     if (!stashed || stashed.length === 0) return;
     pendingRestoresRef.current.delete(sid);
-    setDraft((prev) => prependReturnedMessages(stashed, prev));
+    setDrafts((prev) => ({
+      ...prev,
+      [sid]: prependReturnedMessages(stashed, prev[sid] ?? ""),
+    }));
     setFocusTick((t) => t + 1);
   }, [snapshot.activeSessionId]);
 
@@ -117,12 +120,15 @@ export function VscodePanelApp({
       } else if (msg.type === "restoreInput") {
         if (consumedRestoreTokensRef.current.has(msg.token)) return;
         consumedRestoreTokensRef.current.add(msg.token);
-        if (activeSessionIdRef.current && msg.sessionId !== activeSessionIdRef.current) {
+        if (msg.sessionId !== activeSessionIdRef.current) {
           const prev = pendingRestoresRef.current.get(msg.sessionId) ?? [];
           pendingRestoresRef.current.set(msg.sessionId, [...prev, ...msg.messages]);
           return;
         }
-        setDraft((prev) => prependReturnedMessages(msg.messages, prev));
+        setDrafts((prev) => ({
+          ...prev,
+          [msg.sessionId]: prependReturnedMessages(msg.messages, prev[msg.sessionId] ?? ""),
+        }));
         setFocusTick((t) => t + 1);
       } else if (msg.type === "event") {
         setSnapshot((prev) => {
@@ -306,6 +312,9 @@ export function VscodePanelApp({
     session?.status === "running" ||
     session?.status === "awaiting_approval" ||
     session?.status === "awaiting_input";
+  const draftKey = snapshot.activeSessionId ?? "__none__";
+  const draft = drafts[draftKey] ?? "";
+  const setDraft = (value: string) => setDrafts((prev) => ({ ...prev, [draftKey]: value }));
   const currentPermMode = session ? resolvePermissionMode(session) : "supervised";
   const planModeSupported = Boolean(snapshot.serverCapabilities?.plan_mode);
   const interactionSupported = snapshot.serverCapabilities?.interaction !== false;

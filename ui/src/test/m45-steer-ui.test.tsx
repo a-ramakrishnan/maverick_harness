@@ -342,16 +342,26 @@ describe("M45 Phase 4 — VscodePanelApp live steer, interrupt, restoreInput, an
           data: {
             type: "restoreInput",
             sessionId: "other-session",
-            messages: ["returned for other session"],
+            messages: ["returned first"],
             token: "tok-2",
           } satisfies ExtensionToWebviewMessage,
         }),
       );
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            type: "restoreInput",
+            sessionId: "other-session",
+            messages: ["returned second"],
+            token: "tok-3",
+          } satisfies ExtensionToWebviewMessage,
+        }),
+      );
     });
+    // Current session's draft is untouched
     expect(input.value).toBe("unused steer\nunused queued\nmy draft");
 
-    // Clear draft, then switch to other-session -> stashed returned text appears once
-    fireEvent.change(input, { target: { value: "" } });
+    // Switch to other-session -> stashed returned text appears in order and does NOT leak sess-m45-1's draft
     const otherSess = makeSession({ session_id: "other-session", title: "Other" });
     act(() => {
       window.dispatchEvent(
@@ -368,9 +378,37 @@ describe("M45 Phase 4 — VscodePanelApp live steer, interrupt, restoreInput, an
         }),
       );
     });
-    expect(input.value).toBe("returned for other session");
+    expect(input.value).toBe("returned first\nreturned second");
 
-    // Switching away and back does not re-insert the already consumed restore
+    // Switching back to sess-m45-1 restores sess-m45-1's own draft intact; clearing other-session stays empty
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            type: "state",
+            snapshot: makePanelSnapshot({ activeSessionId: "sess-m45-1" }),
+          } satisfies ExtensionToWebviewMessage,
+        }),
+      );
+    });
+    expect(input.value).toBe("unused steer\nunused queued\nmy draft");
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          data: {
+            type: "state",
+            snapshot: makePanelSnapshot({
+              sessions: [makeSession(), otherSess],
+              activeSessionId: "other-session",
+              activeSession: otherSess,
+              streaming: false,
+            }),
+          } satisfies ExtensionToWebviewMessage,
+        }),
+      );
+    });
+    expect(input.value).toBe("returned first\nreturned second");
     fireEvent.change(input, { target: { value: "" } });
     act(() => {
       window.dispatchEvent(
