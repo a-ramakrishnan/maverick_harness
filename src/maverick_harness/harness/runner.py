@@ -686,6 +686,19 @@ _REJECTION_TEXT_MARKERS = (
 )
 
 
+_BILLING_ERROR_MARKERS = (
+    "credit balance is too low",
+    "insufficient_quota",
+    "insufficient credits",
+    "insufficient balance",
+    "out of credits",
+    "billing hard limit",
+    "billing_not_active",
+    "exceeded your current quota",
+    "payment required",
+)
+
+
 def _is_request_rejection_error(
     exc: BaseException,
     msg: str,
@@ -693,16 +706,20 @@ def _is_request_rejection_error(
     status_code: int | None,
     err_kind: str,
 ) -> bool:
-    """Return True when the provider rejected the request payload itself (F98).
+    """Return True when the provider rejected the request payload itself (F98/F99).
 
     Matches content filters, context limits, and HTTP 400/413/422 rejections.
-    Returns False for transient failures (429/5xx) and auth errors (401/403).
+    Returns False for transient failures (429/5xx), auth errors (401/403), and
+    billing/credit errors (e.g. Anthropic HTTP 400 "credit balance is too low").
     """
     if isinstance(exc, (ContentFilterError, _ContextLimitExceeded)):
         return True
     if err_kind == "policy_refusal":
         return True
     if err_kind in {"auth_error", "rate_limit", "server_error", "model_unreachable"}:
+        return False
+    lower = msg.lower()
+    if any(marker in lower for marker in _BILLING_ERROR_MARKERS):
         return False
     if status_code in {400, 413, 422}:
         return True
@@ -713,7 +730,6 @@ def _is_request_rejection_error(
     for pat in _REJECTION_STATUS_PATTERNS:
         if pat.search(msg):
             return True
-    lower = msg.lower()
     return any(marker in lower for marker in _REJECTION_TEXT_MARKERS)
 
 

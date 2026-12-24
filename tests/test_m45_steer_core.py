@@ -1085,12 +1085,17 @@ def test_f98_rejected_tool_result_is_withheld_so_later_turns_succeed(
         (503, "503 service unavailable"),
         (429, "429 rate limit exceeded"),
         (401, "401 unauthorized api key"),
+        (
+            400,
+            "Error code: 400 - Your credit balance is too low to access the Anthropic API",
+        ),
     ],
 )
 def test_f98_transient_and_auth_errors_keep_both_tool_results_unchanged(
     tmp_path: Path, status_code: int, err_msg: str
 ) -> None:
-    """F98: after transient (503/429) or auth (401) errors, both tool results stay unchanged."""
+    """F98/F99: after transient (503/429), auth (401), or billing (400 credit balance)
+    errors, both tool results stay unchanged."""
     (tmp_path / "ok.txt").write_text("SAFE_FIRST_CONTENT\n", encoding="utf-8")
     (tmp_path / "second.txt").write_text("SECOND_RESULT_CONTENT\n", encoding="utf-8")
 
