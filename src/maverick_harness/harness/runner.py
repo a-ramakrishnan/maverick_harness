@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
@@ -649,6 +650,137 @@ def _build_steer_request(item: PendingSteer) -> ModelRequest:
     )
 
 
+_REJECTED_TOOL_RESULT_NOTE = "[Tool output withheld: the provider rejected this result]"
+
+_REJECTION_STATUS_PATTERNS = (
+    re.compile(r"\bstatus[_\s-]*code\s*[:=]\s*(400|413|422)\b", re.IGNORECASE),
+    re.compile(
+        r"\bhttp(?:/\d+(?:\.\d+)?)?\s*(?:error|status)?\s*[:=]?\s*(400|413|422)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\berror\s+code\s*[:=]\s*(400|413|422)\b", re.IGNORECASE),
+    re.compile(r"\bstatus\s*[:=]\s*(400|413|422)\b", re.IGNORECASE),
+    re.compile(r"^\s*(400|413|422)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:returned|response|error|failed\s+with)\s*[:=(]?\s*(400|413|422)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_REJECTION_TEXT_MARKERS = (
+    "badrequesterror",
+    "unprocessableentityerror",
+    "invalid_request_error",
+    "content_filter",
+    "content filter",
+    "content policy",
+    "usage policy",
+    "cyber_policy",
+    "cybersecurity risk",
+    "prompt is too long",
+    "context_length_exceeded",
+    "maximum context length",
+    "request_too_large",
+    "payload too large",
+    "input is too long",
+)
+
+
+_BILLING_ERROR_MARKERS = (
+    "credit balance is too low",
+    "insufficient_quota",
+    "insufficient credits",
+    "insufficient balance",
+    "out of credits",
+    "billing hard limit",
+    "billing_not_active",
+    "exceeded your current quota",
+    "payment required",
+)
+
+
+def _is_request_rejection_error(
+    exc: BaseException,
+    msg: str,
+    *,
+    status_code: int | None,
+    err_kind: str,
+) -> bool:
+    """Return True when the provider rejected the request payload itself (F98/F99).
+
+    Matches content filters, context limits, and HTTP 400/413/422 rejections.
+    Returns False for transient failures (429/5xx), auth errors (401/403), and
+    billing/credit errors (e.g. Anthropic HTTP 400 "credit balance is too low").
+    """
+    if isinstance(exc, (ContentFilterError, _ContextLimitExceeded)):
+        return True
+    if err_kind == "policy_refusal":
+        return True
+    if err_kind in {"auth_error", "rate_limit", "server_error", "model_unreachable"}:
+        return False
+    lower = msg.lower()
+    if any(marker in lower for marker in _BILLING_ERROR_MARKERS):
+        return False
+    if status_code in {400, 413, 422}:
+        return True
+    if status_code is not None and (
+        status_code in {401, 403, 429} or status_code >= 500
+    ):
+        return False
+    for pat in _REJECTION_STATUS_PATTERNS:
+        if pat.search(msg):
+            return True
+    return any(marker in lower for marker in _REJECTION_TEXT_MARKERS)
+
+
+def _redact_newest_unanswered_tool_results(
+    messages: list[ModelMessage],
+    *,
+    note: str = _REJECTED_TOOL_RESULT_NOTE,
+) -> list[ModelMessage]:
+    """Replace ToolReturnPart contents after the last ModelResponse with ``note`` (F98).
+
+    Earlier tool results already succeeded in prior requests and are preserved.
+    """
+    last_resp_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[idx], ModelResponse):
+            last_resp_idx = idx
+            break
+    if last_resp_idx < 0 or last_resp_idx == len(messages) - 1:
+        return messages
+    updated = list(messages)
+    for idx in range(last_resp_idx + 1, len(updated)):
+        msg = updated[idx]
+        if not isinstance(msg, ModelRequest):
+            continue
+        if not any(isinstance(p, ToolReturnPart) for p in msg.parts):
+            continue
+        new_parts = [
+            (
+                ToolReturnPart(
+                    tool_name=p.tool_name,
+                    content=note,
+                    tool_call_id=p.tool_call_id,
+                    timestamp=p.timestamp,
+                    metadata=p.metadata,
+                    outcome=p.outcome,
+                )
+                if isinstance(p, ToolReturnPart)
+                else p
+            )
+            for p in msg.parts
+        ]
+        updated[idx] = ModelRequest(
+            parts=new_parts,
+            instructions=msg.instructions,
+            timestamp=msg.timestamp,
+            run_id=msg.run_id,
+            metadata=msg.metadata,
+        )
+    return updated
+
+
 def _strip_steer_messages(
     messages: list[ModelMessage], steer_ids: set[str]
 ) -> list[ModelMessage]:
@@ -1105,14 +1237,15 @@ class HarnessRunner:
         pre_turn_history: list[ModelMessage],
         completed_returns: dict[str, ToolReturnPart],
         cancel_message: str,
+        redact_newest_tool_results: bool = False,
     ) -> None:
-        """Preserve completed turn steps in history on cancel/error (F97), stripping drained steers."""
+        """Preserve completed turn steps in history on cancel/error (F97/F98), stripping drained steers."""
         partial_msgs = (
             list(active_run.all_messages())
             if active_run is not None
             else list(fallback_msgs)
         )
-        self.agent.message_history = _strip_steer_messages(
+        reconciled = _strip_steer_messages(
             _reconcile_cancelled_messages(
                 partial_msgs,
                 pre_turn_len=pre_turn_len,
@@ -1123,6 +1256,9 @@ class HarnessRunner:
             ),
             self._drained_steer_ids,
         )
+        if redact_newest_tool_results:
+            reconciled = _redact_newest_unanswered_tool_results(reconciled)
+        self.agent.message_history = reconciled
 
     def _build_final_assistant_reply(
         self,
@@ -3086,6 +3222,7 @@ class HarnessRunner:
                             pre_turn_history=pre_turn_history,
                             completed_returns=completed_returns,
                             cancel_message=f"Stopped: {limit_exc}",
+                            redact_newest_tool_results=True,
                         )
                         raise
                     except Exception as req_exc:
@@ -3145,6 +3282,12 @@ class HarnessRunner:
                             pre_turn_history=pre_turn_history,
                             completed_returns=completed_returns,
                             cancel_message="Stopped: model error.",
+                            redact_newest_tool_results=_is_request_rejection_error(
+                                req_exc,
+                                req_msg,
+                                status_code=_code,
+                                err_kind=err_kind,
+                            ),
                         )
                         self._active_run = None
                         raise

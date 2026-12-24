@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from pydantic_ai.exceptions import ContentFilterError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -962,3 +963,209 @@ def test_f97_max_steps_error_preserves_completed_steps_and_strips_drained_steer(
     ]
     assert "ms-1" in returned_ids
     assert "ms-2" in returned_ids
+
+
+@pytest.mark.parametrize(
+    "rejection_kind",
+    ["content_filter", "http_400", "http_413", "http_422"],
+)
+def test_f98_rejected_tool_result_is_withheld_so_later_turns_succeed(
+    tmp_path: Path, rejection_kind: str
+) -> None:
+    """F98: when the provider rejects a request (content filter / 400 / 413 / 422),
+    only the newest unanswered tool results are replaced with a withheld note so
+    subsequent 'continue' and unrelated turns succeed with earlier work preserved."""
+    (tmp_path / "ok.txt").write_text("SAFE_FIRST_CONTENT\n", encoding="utf-8")
+    (tmp_path / "bad.txt").write_text("FORBIDDEN_POISON_PAYLOAD\n", encoding="utf-8")
+
+    class _HttpErr(RuntimeError):
+        def __init__(self, msg: str, status_code: int) -> None:
+            super().__init__(msg)
+            self.status_code = status_code
+
+    step = 0
+    seen_on_continue: list[ModelMessage] = []
+
+    def _has_poison(messages: list[ModelMessage]) -> bool:
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(
+                        p, ToolReturnPart
+                    ) and "FORBIDDEN_POISON_PAYLOAD" in str(p.content):
+                        return True
+        return False
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        if _has_poison(messages):
+            if rejection_kind == "content_filter":
+                raise ContentFilterError("Blocked by content filter")
+            if rejection_kind == "http_400":
+                raise _HttpErr("HTTP 400 bad request: invalid content", 400)
+            if rejection_kind == "http_413":
+                raise _HttpErr("HTTP 413 payload too large", 413)
+            raise _HttpErr("HTTP 422 unprocessable entity", 422)
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "ok.txt"},
+                        tool_call_id="r-ok",
+                    )
+                ]
+            )
+        if step == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "bad.txt"},
+                        tool_call_id="r-bad",
+                    )
+                ]
+            )
+        prompts = _user_prompt_texts(messages)
+        if prompts[-1] == "continue":
+            seen_on_continue.extend(messages)
+            return ModelResponse(parts=[TextPart(content="Continued cleanly.")])
+        return ModelResponse(parts=[TextPart(content=f"Answered: {prompts[-1]}")])
+
+    async def _run() -> tuple[list[Any], list[ModelMessage], list[Any], list[Any]]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+        t1 = [ev async for ev in runner.run_turn("Read both files")]
+        hist_after_err = list(agent.message_history)
+        t2 = [ev async for ev in runner.run_turn("continue")]
+        t3 = [ev async for ev in runner.run_turn("unrelated question")]
+        return t1, hist_after_err, t2, t3
+
+    t1, hist_after_err, t2, t3 = asyncio.run(_run())
+    assert any(isinstance(e, RunError) for e in t1)
+
+    returns_by_id = {
+        p.tool_call_id: str(p.content)
+        for m in hist_after_err
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart)
+    }
+    assert "Read both files" in _user_prompt_texts(hist_after_err)
+    assert "SAFE_FIRST_CONTENT" in returns_by_id["r-ok"]
+    assert "FORBIDDEN_POISON_PAYLOAD" not in returns_by_id["r-bad"]
+    assert "withheld" in returns_by_id["r-bad"].lower()
+
+    # Follow-up "continue" and unrelated turns both succeed without error
+    assert not any(isinstance(e, RunError) for e in t2)
+    assert any(
+        isinstance(e, AssistantReply) and e.text == "Continued cleanly." for e in t2
+    )
+    assert "Read both files" in _user_prompt_texts(seen_on_continue)
+    continue_returns = {
+        p.tool_call_id: str(p.content)
+        for m in seen_on_continue
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart)
+    }
+    assert "SAFE_FIRST_CONTENT" in continue_returns["r-ok"]
+
+    assert not any(isinstance(e, RunError) for e in t3)
+    assert any(
+        isinstance(e, AssistantReply) and e.text == "Answered: unrelated question"
+        for e in t3
+    )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "err_msg"),
+    [
+        (503, "503 service unavailable"),
+        (429, "429 rate limit exceeded"),
+        (401, "401 unauthorized api key"),
+        (
+            400,
+            "Error code: 400 - Your credit balance is too low to access the Anthropic API",
+        ),
+    ],
+)
+def test_f98_transient_and_auth_errors_keep_both_tool_results_unchanged(
+    tmp_path: Path, status_code: int, err_msg: str
+) -> None:
+    """F98/F99: after transient (503/429), auth (401), or billing (400 credit balance)
+    errors, both tool results stay unchanged."""
+    (tmp_path / "ok.txt").write_text("SAFE_FIRST_CONTENT\n", encoding="utf-8")
+    (tmp_path / "second.txt").write_text("SECOND_RESULT_CONTENT\n", encoding="utf-8")
+
+    class _StatusErr(RuntimeError):
+        def __init__(self, msg: str, code: int) -> None:
+            super().__init__(msg)
+            self.status_code = code
+
+    calls = 0
+    seen_on_continue: list[ModelMessage] = []
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "ok.txt"},
+                        tool_call_id="t-1",
+                    )
+                ]
+            )
+        if calls == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="read_file",
+                        args={"path": "second.txt"},
+                        tool_call_id="t-2",
+                    )
+                ]
+            )
+        if calls == 3:
+            raise _StatusErr(err_msg, status_code)
+        seen_on_continue.extend(messages)
+        return ModelResponse(
+            parts=[TextPart(content="Recovered after transient error.")]
+        )
+
+    async def _run() -> tuple[list[Any], list[ModelMessage], list[Any]]:
+        agent = _make_agent(tmp_path, FunctionModel(model_fn))
+        runner = HarnessRunner(agent, verify_enabled=False)
+        t1 = [ev async for ev in runner.run_turn("Read two files")]
+        hist_after_err = list(agent.message_history)
+        t2 = [ev async for ev in runner.run_turn("continue")]
+        return t1, hist_after_err, t2
+
+    t1, hist_after_err, t2 = asyncio.run(_run())
+    assert any(isinstance(e, RunError) for e in t1)
+    returns_by_id = {
+        p.tool_call_id: str(p.content)
+        for m in hist_after_err
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart)
+    }
+    assert "SAFE_FIRST_CONTENT" in returns_by_id["t-1"]
+    assert "SECOND_RESULT_CONTENT" in returns_by_id["t-2"]
+    assert any(
+        isinstance(e, AssistantReply) and e.text == "Recovered after transient error."
+        for e in t2
+    )
+    continue_returns = {
+        p.tool_call_id: str(p.content)
+        for m in seen_on_continue
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart)
+    }
+    assert "SAFE_FIRST_CONTENT" in continue_returns["t-1"]
+    assert "SECOND_RESULT_CONTENT" in continue_returns["t-2"]
