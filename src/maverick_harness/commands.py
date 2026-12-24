@@ -24,6 +24,11 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
         "/plan on",
     ),
     (
+        "/queue",
+        "Hold a message to run as the next turn after Mel finishes",
+        "/queue run the linter next",
+    ),
+    (
         "/budget",
         "Inspect, set, raise, or turn off cost/token limits",
         "/budget +1",

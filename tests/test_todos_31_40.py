@@ -586,7 +586,7 @@ async def _test_39_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             assert r_21.status_code == 429
 
             r_steer_full = await client.post(
-                f"/api/sessions/{sid}/steer", json={"prompt": "overflow steer"}
+                f"/api/sessions/{sid}/interrupt", json={"prompt": "overflow interrupt"}
             )
             assert r_steer_full.status_code == 429
 
@@ -780,7 +780,7 @@ async def _test_40_impl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                 await asyncio.sleep(0.02)
 
             steer_resp = await client.post(
-                f"/api/sessions/{sid}/steer", json={"prompt": "Steer now"}
+                f"/api/sessions/{sid}/interrupt", json={"prompt": "Steer now"}
             )
             assert steer_resp.status_code == 200
             await asyncio.wait_for(stream_task, timeout=20.0)

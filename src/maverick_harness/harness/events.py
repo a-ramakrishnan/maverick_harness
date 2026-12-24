@@ -313,6 +313,20 @@ class SleepFinished(BaseModel):
     agent_name: str = ""
 
 
+class SteerQueued(BaseModel):
+    """Emitted when a user steer message is accepted during a running turn (M45)."""
+
+    steer_id: str
+    text: str
+
+
+class SteerDelivered(BaseModel):
+    """Emitted when a pending steer message is delivered to the model (M45)."""
+
+    steer_id: str
+    text: str
+
+
 class RunError(BaseModel):
     message: str
     kind: str = ""
@@ -353,5 +367,7 @@ HarnessEvent = (
     | PlanModeChanged
     | SleepStarted
     | SleepFinished
+    | SteerQueued
+    | SteerDelivered
     | RunError
 )

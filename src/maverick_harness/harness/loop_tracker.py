@@ -334,10 +334,10 @@ class RepeatTracker:
         self._consecutive_sleeps: int = 0
 
     def reset(self) -> None:
-        """Clear all per-call counts (called on new user turn or workspace change)."""
+        """Clear all per-call counts (called on new user turn, steer, or workspace change)."""
         self._counts.clear()
-        self._last_tool_name = None
         self._consecutive_sleeps = 0
+        self._last_tool_name = None
 
     def count_for(self, tool_name: str, args: str | dict[str, Any] | None) -> int:
         """Return the current repeat count for a specific (tool_name, args) pair."""

@@ -490,6 +490,7 @@ class SessionInfo(BaseModel):
     stripped_parts: int = 0
     checkpoints: list[int] = []
     queued_prompts: list[dict[str, str]] = []
+    pending_steers: list[dict[str, str]] = []
     mcp_servers: list[dict[str, Any]] = []
     project_mcp_approval: dict[str, Any] | None = None
     verify_enabled: bool = True
@@ -556,7 +557,8 @@ class _ManagedSession:
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
     active_turn_task: asyncio.Task[bool] | None = None
-    cancel_reason: Literal["", "cancelled", "steered"] = ""
+    cancel_reason: Literal["", "cancelled", "interrupted"] = ""
+    returned_messages_on_cancel: list[str] = field(default_factory=list)
     last_saved_len: int = 0
     mcp_session: McpSession | None = None
     tracer: TraceLogger | None = None
@@ -565,6 +567,12 @@ class _ManagedSession:
 
     def queued_list(self) -> list[dict[str, str]]:
         return [q.to_dict() for q in self.queued_prompts]
+
+    def pending_steers_list(self) -> list[dict[str, str]]:
+        return [
+            {"steer_id": s.steer_id, "text": s.text}
+            for s in self.runner.pending_steers()
+        ]
 
     def record_event(self, event: dict[str, Any]) -> None:
         event["seq"] = self.next_seq
@@ -633,6 +641,7 @@ class _ManagedSession:
             stripped_parts=stripped_parts,
             checkpoints=list(self.checkpoints),
             queued_prompts=self.queued_list(),
+            pending_steers=self.pending_steers_list(),
             mcp_servers=(
                 [s.to_dict() for s in self.mcp_session.status()]
                 if self.mcp_session is not None
@@ -1540,6 +1549,8 @@ def create_app(
                 "interaction": True,
                 "plan_mode": True,
                 "sleep": True,
+                "steer": True,
+                "interrupt": True,
             },
             "session_locks": session_locks,
             "agents": sorted(loaded_workers.workers),
@@ -3186,7 +3197,7 @@ def create_app(
     def _cancel_active_turn(
         sess: _ManagedSession,
         *,
-        reason: Literal["cancelled", "steered"],
+        reason: Literal["cancelled", "interrupted"],
     ) -> bool:
         sess.cancel_reason = reason
         for fut in list(sess.pending_approvals.values()):
@@ -3253,13 +3264,65 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/steer")
     async def steer_session(session_id: str, req: TurnRequest) -> dict[str, Any]:
+        """Inject a mid-turn steer message without cancelling the running turn (M45)."""
         sess = await _get_session(session_id)
         prompt = req.prompt.strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="Prompt must not be empty.")
         if len(prompt.encode("utf-8")) > MAX_QUEUED_PROMPT_BYTES:
             raise HTTPException(
-                status_code=413, detail="Queued message is too long (max 32 KB)."
+                status_code=413, detail="Steer message is too long (max 32 KB)."
+            )
+        if not sess.active_turn:
+            return {
+                "status": "idle",
+                "killed_command": False,
+                "queued": sess.queued_list(),
+                "pending_steers": [],
+            }
+        if len(sess.runner.pending_steers()) >= MAX_QUEUED_PROMPTS:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many waiting steer messages (max 20).",
+            )
+        item = sess.runner.steer(prompt)
+        if item is None:
+            # Session is still busy wrapping up the turn (final reply, checkpoint,
+            # or trace indexing), so the runner is no longer accepting steers.
+            # Queue the message for the next turn instead of returning "idle".
+            if len(sess.queued_prompts) >= MAX_QUEUED_PROMPTS:
+                raise HTTPException(
+                    status_code=429, detail="Queue is full (max 20 messages)."
+                )
+            q_item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
+            sess.queued_prompts.append(q_item)
+            await _emit_queue_updated(sess)
+            return {
+                "status": "queued",
+                "queue_id": q_item.queue_id,
+                "killed_command": False,
+                "queued": sess.queued_list(),
+                "pending_steers": sess.pending_steers_list(),
+            }
+        return {
+            "status": "steering",
+            "steer_id": item.steer_id,
+            "queue_id": item.steer_id,
+            "killed_command": False,
+            "queued": sess.queued_list(),
+            "pending_steers": sess.pending_steers_list(),
+        }
+
+    @app.post("/api/sessions/{session_id}/interrupt")
+    async def interrupt_session(session_id: str, req: TurnRequest) -> dict[str, Any]:
+        """Cancel the running turn (including any running command) and run ``req.prompt`` right away."""
+        sess = await _get_session(session_id)
+        prompt = req.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="Prompt must not be empty.")
+        if len(prompt.encode("utf-8")) > MAX_QUEUED_PROMPT_BYTES:
+            raise HTTPException(
+                status_code=413, detail="Interrupt message is too long (max 32 KB)."
             )
         if not sess.active_turn:
             return {
@@ -3271,27 +3334,39 @@ def create_app(
             raise HTTPException(
                 status_code=429, detail="Queue is full (max 20 messages)."
             )
+        returned_steers = sess.runner.drain_undelivered_steers()
         item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
         sess.queued_prompts.insert(0, item)
-        killed = _cancel_active_turn(sess, reason="steered")
+        killed = _cancel_active_turn(sess, reason="interrupted")
         await _emit_queue_updated(sess)
         return {
-            "status": "steering",
+            "status": "interrupting",
             "queue_id": item.queue_id,
             "killed_command": killed,
             "queued": sess.queued_list(),
+            "returned_steers": returned_steers,
         }
 
     @app.post("/api/sessions/{session_id}/cancel")
     async def cancel_session_turn(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        waiting_steers = sess.runner.drain_undelivered_steers()
+        waiting_queued = [q.prompt for q in sess.queued_prompts]
+        returned_messages = [*waiting_steers, *waiting_queued]
+        sess.returned_messages_on_cancel = list(returned_messages)
         sess.queued_prompts.clear()
         if sess.active_turn:
             killed = _cancel_active_turn(sess, reason="cancelled")
         else:
             killed = sess.runner.agent.sandbox.cancel_running()
         await _emit_queue_updated(sess)
-        return {"status": "cancelled", "killed_command": killed, "queued": []}
+        return {
+            "status": "cancelled",
+            "killed_command": killed,
+            "queued": [],
+            "pending_steers": [],
+            "returned_messages": returned_messages,
+        }
 
     @app.post("/api/sessions/{session_id}/todos/clear")
     async def clear_session_todos(session_id: str) -> dict[str, Any]:
@@ -3671,6 +3746,10 @@ def create_app(
                         record["context_tokens"] = sess.current_context_tokens()
                         record["context_window"] = sess.current_context_window()
                         record["budget"] = sess.runner.budget_tracker.snapshot()
+                    if isinstance(event, RunError):
+                        returned_steers = sess.runner.drain_undelivered_steers()
+                        if returned_steers:
+                            record["returned_messages"] = returned_steers
                     redacted_record = _record_and_persist_event(sess, record)
                     if isinstance(event, ToolCallFinished):
                         snapshot = list(
@@ -3751,6 +3830,15 @@ def create_app(
                             "event_type": "TurnStopped",
                             "reason": reason,
                         }
+                        if reason == "cancelled":
+                            extra_steers = sess.runner.drain_undelivered_steers()
+                            returned_all = [
+                                *sess.returned_messages_on_cancel,
+                                *extra_steers,
+                            ]
+                            sess.returned_messages_on_cancel = []
+                            if returned_all:
+                                stop_rec["returned_messages"] = returned_all
                         _record_and_persist_event(sess, stop_rec)
                         await queue.put(stop_rec)
                         _persist_session(sess)
