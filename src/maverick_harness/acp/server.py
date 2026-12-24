@@ -7,6 +7,7 @@ import shlex
 import sys
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError
@@ -74,6 +75,8 @@ from maverick_harness.harness.events import (
     RulePinned,
     RunError,
     SleepStarted,
+    SteerDelivered,
+    SteerQueued,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
@@ -379,6 +382,12 @@ def _stop_reason_for_error(message: str, kind: str = "") -> s.StopReason | None:
 
 
 @dataclass
+class _PendingNextTurn:
+    text: str
+    cancelled: bool = False
+
+
+@dataclass
 class _AcpSession:
     session_id: str
     workspace_root: Path
@@ -391,6 +400,10 @@ class _AcpSession:
     turns: int = 0
     created_at: str = field(default_factory=_utc_now)
     active_task: asyncio.Task[s.PromptResponse] | None = None
+    turn_done_event: asyncio.Event | None = None
+    turn_stop_reason: s.StopReason = "end_turn"
+    pending_next_turns: list[_PendingNextTurn] = field(default_factory=list)
+    cancelled_unused_messages: list[str] = field(default_factory=list)
     commands_task: asyncio.Task[None] | None = None
     notice_task: asyncio.Task[None] | None = None
     cancelled: bool = False
@@ -1821,6 +1834,23 @@ class MelAcpAgent:
             s.AgentPlanUpdate(entries=entries),
         )
 
+    async def _send_unused_messages(
+        self, session_id: str, messages: list[str], *, reason: str
+    ) -> None:
+        """Print unused steer/queued messages in the chat (Zed has no input-box restore API)."""
+        clean = [m.strip() for m in messages if m and m.strip()]
+        if not clean:
+            return
+        lines = [f"{reason} — unused message(s) (not sent):"]
+        for msg in clean:
+            lines.append(f"- {msg}")
+        await self._send_update(
+            session_id,
+            s.AgentMessageChunk(
+                content=s.TextContentBlock(type="text", text="\n".join(lines))
+            ),
+        )
+
     async def _run_prompt_turn(
         self, sess: _AcpSession, prompt_text: str
     ) -> s.PromptResponse:
@@ -1968,6 +1998,24 @@ class MelAcpAgent:
                             severity="info",
                             title=f"waiting {round(event.seconds)}s",
                             description=event.reason or "Waiting before next check",
+                        ),
+                    )
+                elif isinstance(event, SteerQueued):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="info",
+                            title="Steer queued",
+                            description=f"Waiting for next step: {event.text}",
+                        ),
+                    )
+                elif isinstance(event, SteerDelivered):
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="info",
+                            title="Steer delivered",
+                            description=event.text,
                         ),
                     )
                 elif isinstance(event, TodoUpdated):
@@ -2146,6 +2194,7 @@ class MelAcpAgent:
                         )
                     stop_reason = "end_turn"
                 elif isinstance(event, RunError):
+                    unused_on_err = sess.runner.drain_undelivered_steers()
                     await self._send_update(
                         sess.session_id,
                         s.SessionUpdateNotice(
@@ -2154,6 +2203,12 @@ class MelAcpAgent:
                             description=event.message,
                         ),
                     )
+                    if unused_on_err:
+                        await self._send_unused_messages(
+                            sess.session_id,
+                            unused_on_err,
+                            reason="Turn ended with an error",
+                        )
                     if event.input_tokens or event.output_tokens or usage is None:
                         usage = s.Usage(
                             total_tokens=event.input_tokens + event.output_tokens,
@@ -2294,6 +2349,9 @@ class MelAcpAgent:
             if status_cfg.fallback:
                 role_txt += f" | fallback={', '.join(status_cfg.fallback)}"
             reply += f"\nRoles: {role_txt}"
+            waiting_steers = sess.runner.pending_steers()
+            if waiting_steers:
+                reply += f"\nWaiting steers: {len(waiting_steers)}"
         elif cmd == "/plan":
             sub = arg.strip().lower()
             if sub == "status":
@@ -2613,12 +2671,67 @@ class MelAcpAgent:
             await sess.commands_task
         if sess.notice_task is not None and not sess.notice_task.done():
             await sess.notice_task
-        if sess.active_task is not None and not sess.active_task.done():
-            raise acp.RequestError.invalid_request(
-                {"message": f"Session '{session_id}' already has an active turn."}
-            )
-
         prompt_text = _extract_prompt_text(prompt)
+
+        while sess.active_task is not None and not sess.active_task.done():
+            # While Mel is working, only /status runs; other slash commands show a short hint.
+            if prompt_text.startswith("/"):
+                cmd = prompt_text.split(maxsplit=1)[0].lower()
+                if cmd == "/status":
+                    slash_resp = await self._maybe_handle_slash_command(
+                        sess, prompt_text
+                    )
+                    if slash_resp is not None:
+                        return slash_resp
+                await self._send_update(
+                    sess.session_id,
+                    s.AgentMessageChunk(
+                        content=s.TextContentBlock(
+                            type="text",
+                            text=(
+                                "Only /status works while Mel is running. "
+                                "Send a message to steer, or Stop to cancel."
+                            ),
+                        )
+                    ),
+                )
+                return s.PromptResponse(stop_reason="end_turn")
+
+            if not prompt_text:
+                return s.PromptResponse(stop_reason="end_turn")
+
+            turn_done = sess.turn_done_event
+            owner_task = sess.active_task
+
+            steered = sess.runner.steer(prompt_text)
+            if steered is not None:
+                # Keep this second request open until the running turn finishes so
+                # both finish together. Only the turn owner performs cleanup.
+                if turn_done is not None:
+                    await turn_done.wait()
+                else:
+                    with suppress(BaseException):
+                        await asyncio.shield(owner_task)
+                return s.PromptResponse(
+                    stop_reason="cancelled" if sess.cancelled else sess.turn_stop_reason
+                )
+
+            # Too late to steer (turn is wrapping up): wait for the active turn to
+            # finish, then run this message as the next turn unless Stop intervened.
+            pending_next = _PendingNextTurn(text=prompt_text)
+            sess.pending_next_turns.append(pending_next)
+            try:
+                if turn_done is not None:
+                    await turn_done.wait()
+                else:
+                    with suppress(BaseException):
+                        await asyncio.shield(owner_task)
+            finally:
+                if pending_next in sess.pending_next_turns:
+                    sess.pending_next_turns.remove(pending_next)
+            if pending_next.cancelled or sess.cancelled:
+                return s.PromptResponse(stop_reason="cancelled")
+
         slash_resp = await self._maybe_handle_slash_command(sess, prompt_text)
         if slash_resp is not None:
             return slash_resp
@@ -2636,21 +2749,39 @@ class MelAcpAgent:
                 )
         await self._maybe_prompt_project_mcp(sess)
         sess.cancelled = False
+        sess.cancelled_unused_messages.clear()
+        turn_done = asyncio.Event()
+        sess.turn_done_event = turn_done
+        sess.turn_stop_reason = "end_turn"
         task = asyncio.create_task(self._run_prompt_turn(sess, prompt_text))
         sess.active_task = task
         try:
-            return await task
+            resp = await task
+            sess.turn_stop_reason = resp.stop_reason
+            return resp
         except asyncio.CancelledError:
             if sess.cancelled:
+                more_unused = sess.runner.drain_undelivered_steers()
+                all_unused = [*sess.cancelled_unused_messages, *more_unused]
+                sess.cancelled_unused_messages.clear()
+                if all_unused:
+                    await self._send_unused_messages(
+                        sess.session_id, all_unused, reason="Stopped"
+                    )
+                await self._persist_session(sess)
+                sess.turn_stop_reason = "cancelled"
                 return s.PromptResponse(stop_reason="cancelled")
             raise
         finally:
             if sess.active_task is task:
                 sess.active_task = None
+            if sess.turn_done_event is turn_done:
+                sess.turn_done_event = None
             sess.pending_args.clear()
             sess.pending_diffs.clear()
             sess.pending_call_ids.clear()
             sess.claimed_perm_ids.clear()
+            turn_done.set()
 
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         del kwargs
@@ -2659,6 +2790,14 @@ class MelAcpAgent:
             return
         sess.cancelled = True
         sess.runner.agent.sandbox.cancel_running()
+        unused = sess.runner.drain_undelivered_steers()
+        for pending in sess.pending_next_turns:
+            if not pending.cancelled:
+                pending.cancelled = True
+                unused.append(pending.text)
+        sess.pending_next_turns.clear()
+        if unused:
+            sess.cancelled_unused_messages.extend(unused)
         if sess.active_task is not None and not sess.active_task.done():
             sess.active_task.cancel()
 
