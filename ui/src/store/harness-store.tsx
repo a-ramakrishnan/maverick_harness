@@ -31,6 +31,7 @@ export interface HarnessState {
   fallbackModels?: string[];
   allowApiAutoApprove: boolean;
   serverCapabilities?: api.ServerCapabilities;
+  pendingRestore?: Record<string, { token: string; messages: string[] }>;
   connectionError: string | null;
 }
 
@@ -55,7 +56,14 @@ function initialState(): HarnessState {
     roles: [],
     fallbackModels: [],
     allowApiAutoApprove: api.USE_MOCK_DATA,
-    serverCapabilities: { interaction: true, plan_mode: true, sleep: true },
+    serverCapabilities: {
+      interaction: true,
+      plan_mode: true,
+      sleep: true,
+      steer: true,
+      interrupt: true,
+    },
+    pendingRestore: {},
     connectionError: null,
   };
 }
@@ -65,6 +73,9 @@ export class HarnessStore {
   private listeners = new Set<() => void>();
   private controllers = new Map<string, AbortController>();
   private activeStreams = new Map<string, Promise<void>>();
+  private stopRequestedInWindow = new Set<string>();
+  private stopRestoredCount = new Map<string, number>();
+  private restoreSeq = 0;
   private started = false;
 
   subscribe = (listener: () => void) => {
@@ -96,6 +107,33 @@ export class HarnessStore {
 
   private info(id: string) {
     return this.state.sessions.find((s) => s.session_id === id);
+  }
+
+  private emitRestore(id: string, messages: readonly string[]) {
+    const clean = messages.map((m) => m.trim()).filter(Boolean);
+    if (clean.length === 0) return;
+    this.restoreSeq += 1;
+    const token = `restore-${this.restoreSeq}`;
+    this.set((s) => {
+      const existing = s.pendingRestore?.[id]?.messages ?? [];
+      return {
+        ...s,
+        pendingRestore: {
+          ...(s.pendingRestore ?? {}),
+          [id]: { token, messages: [...existing, ...clean] },
+        },
+      };
+    });
+  }
+
+  consumeRestore(id: string, token: string) {
+    const cur = this.state.pendingRestore?.[id];
+    if (!cur || cur.token !== token) return;
+    this.set((s) => {
+      const next = { ...(s.pendingRestore ?? {}) };
+      delete next[id];
+      return { ...s, pendingRestore: next };
+    });
   }
 
   /** Runs once in the browser: picks up live sessions (mock) or loads health + sessions + history. */
@@ -147,6 +185,8 @@ export class HarnessStore {
           interaction: false,
           plan_mode: false,
           sleep: false,
+          steer: false,
+          interrupt: false,
         },
         permissionMode:
           !health.allow_api_auto_approve && s.permissionMode === "full_access"
@@ -173,6 +213,23 @@ export class HarnessStore {
           if (ev.event_type === "QueueUpdated") {
             this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
             continue;
+          }
+          if (ev.event_type === "TurnStopped" && ev.reason === "cancelled") {
+            if (this.stopRequestedInWindow.has(id)) {
+              const already = this.stopRestoredCount.get(id) ?? 0;
+              const incoming = ev.returned_messages ?? [];
+              if (incoming.length > already) {
+                this.stopRestoredCount.set(id, incoming.length);
+                this.emitRestore(id, incoming.slice(already));
+              }
+            }
+          }
+          if (
+            ev.event_type === "RunError" &&
+            ev.returned_messages &&
+            ev.returned_messages.length > 0
+          ) {
+            this.emitRestore(id, ev.returned_messages);
           }
           if (ev.event_type === "ModelSwitch") {
             this.updateInfo(id, (i) => ({ ...i, model_spec: ev.to_model }));
@@ -217,7 +274,12 @@ export class HarnessStore {
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
-        this.updateInfo(id, (i) => ({ ...i, queued_prompts: [] }));
+        this.updateInfo(id, (i) => ({
+          ...i,
+          status: i.status === "running" ? "idle" : i.status,
+          queued_prompts: [],
+          pending_steers: [],
+        }));
         if (!api.USE_MOCK_DATA) {
           void api
             .listSessionCheckpoints(id)
@@ -311,6 +373,8 @@ export class HarnessStore {
     const info = this.info(id);
     const text = prompt.trim();
     if (!info || !text || this.isBusy(id)) return;
+    this.stopRequestedInWindow.delete(id);
+    this.stopRestoredCount.delete(id);
     if (info.turns === 0) {
       const title = text.split("\n").find((l) => l.trim() && !l.trim().startsWith("!PIN")) ?? text;
       this.updateInfo(id, (i) => ({ ...i, title: title.trim().slice(0, 60) }));
@@ -319,45 +383,101 @@ export class HarnessStore {
     void this.consume(id, api.streamTurn(id, text, controller.signal), controller);
   }
 
-  async queuePrompt(id: string, prompt: string) {
+  private isSessionActive(id: string): boolean {
+    if (this.isBusy(id)) return true;
+    const info = this.info(id);
+    return (
+      info?.status === "running" ||
+      info?.status === "awaiting_approval" ||
+      info?.status === "awaiting_input"
+    );
+  }
+
+  async queuePrompt(id: string, prompt: string): Promise<boolean> {
     const info = this.info(id);
     const text = prompt.trim();
-    if (!info || !text) return;
-    if (!this.isBusy(id)) {
+    if (!info || !text) return false;
+    if (!this.isSessionActive(id)) {
       this.sendPrompt(id, text);
-      return;
+      return true;
     }
     try {
       const res = await api.queueSessionPrompt(id, text);
       if (res.status === "idle") {
         this.sendPrompt(id, text);
-        return;
+        return true;
       }
       this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+      return true;
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Failed to queue message";
       toast.error(msg);
+      this.emitRestore(id, [text]);
+      return false;
     }
   }
 
-  async steerPrompt(id: string, prompt: string) {
+  async steerPrompt(id: string, prompt: string): Promise<boolean> {
     const info = this.info(id);
     const text = prompt.trim();
-    if (!info || !text) return;
-    if (!this.isBusy(id)) {
+    if (!info || !text) return false;
+    if (!this.isSessionActive(id)) {
       this.sendPrompt(id, text);
-      return;
+      return true;
     }
     try {
       const res = await api.steerSession(id, text);
       if (res.status === "idle") {
         this.sendPrompt(id, text);
-        return;
+        return true;
       }
-      this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+      this.updateInfo(id, (i) => ({
+        ...i,
+        queued_prompts: res.queued,
+        ...(res.pending_steers !== undefined ? { pending_steers: res.pending_steers } : {}),
+      }));
+      return true;
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Failed to steer turn";
       toast.error(msg);
+      this.emitRestore(id, [text]);
+      return false;
+    }
+  }
+
+  async interruptPrompt(id: string, prompt: string): Promise<boolean> {
+    const info = this.info(id);
+    const text = prompt.trim();
+    if (!info || !text) return false;
+    if (!this.isSessionActive(id)) {
+      this.sendPrompt(id, text);
+      return true;
+    }
+    try {
+      const res = await api.interruptSession(id, text);
+      if (res.status === "idle") {
+        this.sendPrompt(id, text);
+        return true;
+      }
+      this.updateInfo(id, (i) => ({
+        ...i,
+        // When a live SSE stream is attached, QueueUpdated events deliver the authoritative
+        // queue state in exact order — overwriting from the HTTP response can restore a stale
+        // queued item after an instant reply already drained it (F101).
+        ...(this.isBusy(id) || i.status === "idle" || i.status === "error"
+          ? {}
+          : { queued_prompts: res.queued }),
+        pending_steers: [],
+      }));
+      if (res.returned_steers && res.returned_steers.length > 0) {
+        this.emitRestore(id, res.returned_steers);
+      }
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to interrupt turn";
+      toast.error(msg);
+      this.emitRestore(id, [text]);
+      return false;
     }
   }
 
@@ -372,10 +492,25 @@ export class HarnessStore {
   }
 
   stop(id: string) {
+    this.stopRequestedInWindow.add(id);
+    this.stopRestoredCount.set(id, 0);
     if (!api.USE_MOCK_DATA) {
-      void api.cancelSessionTurn(id).catch(() => {
-        this.controllers.get(id)?.abort();
-      });
+      void api
+        .cancelSessionTurn(id)
+        .then((res) => {
+          const returned = res.returned_messages ?? [];
+          const already = this.stopRestoredCount.get(id) ?? 0;
+          if (this.stopRequestedInWindow.has(id) && returned.length > already) {
+            this.stopRestoredCount.set(id, returned.length);
+            this.emitRestore(id, returned.slice(already));
+          }
+          this.updateInfo(id, (i) => ({ ...i, queued_prompts: [], pending_steers: [] }));
+        })
+        .catch(() => {
+          this.stopRequestedInWindow.delete(id);
+          this.stopRestoredCount.delete(id);
+          this.controllers.get(id)?.abort();
+        });
       return;
     }
     this.controllers.get(id)?.abort();

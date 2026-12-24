@@ -29,6 +29,8 @@ import {
   buildTimeline,
   pendingApproval as findPendingApproval,
   pendingQuestion as findPendingQuestion,
+  pendingSteersFromEvents,
+  prependReturnedMessages,
 } from "@/lib/harness/timeline";
 import { formatCacheHitPct, sumUsage } from "@/lib/harness/usage";
 import {
@@ -56,7 +58,13 @@ const INITIAL_SNAPSHOT: PanelSnapshot = {
   roles: [],
   workers: [],
   allowApiAutoApprove: false,
-  serverCapabilities: { interaction: false, plan_mode: false, sleep: false },
+  serverCapabilities: {
+    interaction: false,
+    plan_mode: false,
+    sleep: false,
+    steer: false,
+    interrupt: false,
+  },
   pendingApproval: null,
   pendingQuestion: null,
   notice: null,
@@ -78,9 +86,30 @@ export function VscodePanelApp({
 } = {}) {
   const api = useMemo(() => vscodeApi ?? getVsCodeApi(), [vscodeApi]);
   const [snapshot, setSnapshot] = useState<PanelSnapshot>(initialSnapshot ?? INITIAL_SNAPSHOT);
-  const [draft, setDraft] = useState("");
+  const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
+  const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const consumedRestoreTokensRef = useRef<Set<string>>(new Set());
+  const pendingRestoresRef = useRef<Map<string, string[]>>(new Map());
+  const activeSessionIdRef = useRef<string | null>(
+    (initialSnapshot ?? INITIAL_SNAPSHOT).activeSessionId,
+  );
+  activeSessionIdRef.current = snapshot.activeSessionId;
   const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const sid = snapshot.activeSessionId;
+    if (!sid) return;
+    const stashed = pendingRestoresRef.current.get(sid);
+    if (!stashed || stashed.length === 0) return;
+    pendingRestoresRef.current.delete(sid);
+    setDrafts((prev) => {
+      const next = new Map(prev);
+      next.set(sid, prependReturnedMessages(stashed, prev.get(sid) ?? ""));
+      return next;
+    });
+    setFocusTick((t) => t + 1);
+  }, [snapshot.activeSessionId]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent<ExtensionToWebviewMessage>) => {
@@ -89,6 +118,23 @@ export function VscodePanelApp({
       if (msg.type === "state") {
         setSnapshot(msg.snapshot);
         setBannerError(null);
+      } else if (msg.type === "restoreInput") {
+        if (consumedRestoreTokensRef.current.has(msg.token)) return;
+        consumedRestoreTokensRef.current.add(msg.token);
+        if (msg.sessionId !== activeSessionIdRef.current) {
+          const prev = pendingRestoresRef.current.get(msg.sessionId) ?? [];
+          pendingRestoresRef.current.set(msg.sessionId, [...prev, ...msg.messages]);
+          return;
+        }
+        setDrafts((prev) => {
+          const next = new Map(prev);
+          next.set(
+            msg.sessionId,
+            prependReturnedMessages(msg.messages, prev.get(msg.sessionId) ?? ""),
+          );
+          return next;
+        });
+        setFocusTick((t) => t + 1);
       } else if (msg.type === "event") {
         setSnapshot((prev) => {
           if (prev.activeSessionId !== msg.sessionId) return prev;
@@ -106,6 +152,40 @@ export function VscodePanelApp({
                 ...nextSession,
                 plan_mode: msg.event.active,
                 permission_mode: msg.event.permission_mode ?? nextSession.permission_mode,
+              };
+            } else if (msg.event.event_type === "SteerQueued") {
+              const steerEv = msg.event;
+              const existing = nextSession.pending_steers ?? [];
+              if (!existing.some((s) => s.steer_id === steerEv.steer_id)) {
+                nextSession = {
+                  ...nextSession,
+                  pending_steers: [...existing, { steer_id: steerEv.steer_id, text: steerEv.text }],
+                };
+              }
+            } else if (msg.event.event_type === "SteerDelivered") {
+              const steerEv = msg.event;
+              nextSession = {
+                ...nextSession,
+                pending_steers: (nextSession.pending_steers ?? []).filter(
+                  (s) => s.steer_id !== steerEv.steer_id,
+                ),
+              };
+            } else if (msg.event.event_type === "TurnStopped") {
+              nextSession = {
+                ...nextSession,
+                status:
+                  msg.event.reason === "steered" || msg.event.reason === "interrupted"
+                    ? "running"
+                    : "idle",
+                pending_steers: [],
+              };
+            } else if (
+              msg.event.event_type === "AssistantReply" ||
+              msg.event.event_type === "RunError"
+            ) {
+              nextSession = {
+                ...nextSession,
+                pending_steers: [],
               };
             }
           }
@@ -152,6 +232,17 @@ export function VscodePanelApp({
     () =>
       snapshot.pendingQuestion ?? (session ? findPendingQuestion(events, session.status) : null),
     [snapshot.pendingQuestion, events, session],
+  );
+  const waitingSteers = useMemo(
+    () =>
+      session
+        ? pendingSteersFromEvents(
+            events,
+            snapshot.streaming ? "running" : session.status,
+            session.pending_steers,
+          )
+        : [],
+    [events, session, snapshot.streaming],
   );
   const todos = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
@@ -226,9 +317,19 @@ export function VscodePanelApp({
     session?.status === "running" ||
     session?.status === "awaiting_approval" ||
     session?.status === "awaiting_input";
+  const draftKey = snapshot.activeSessionId ?? "__none__";
+  const draft = drafts.get(draftKey) ?? "";
+  const setDraft = (value: string) =>
+    setDrafts((prev) => {
+      const next = new Map(prev);
+      next.set(draftKey, value);
+      return next;
+    });
   const currentPermMode = session ? resolvePermissionMode(session) : "supervised";
   const planModeSupported = Boolean(snapshot.serverCapabilities?.plan_mode);
   const interactionSupported = snapshot.serverCapabilities?.interaction !== false;
+  const supportsSteer = Boolean(snapshot.serverCapabilities?.steer);
+  const supportsInterrupt = Boolean(snapshot.serverCapabilities?.interrupt);
 
   const send = () => {
     const trimmed = draft.trim();
@@ -248,6 +349,13 @@ export function VscodePanelApp({
     const trimmed = draft.trim();
     if (!trimmed || snapshot.readOnly) return;
     api.postMessage({ type: "steerPrompt", prompt: trimmed });
+    setDraft("");
+  };
+
+  const interrupt = () => {
+    const trimmed = draft.trim();
+    if (!trimmed || snapshot.readOnly) return;
+    api.postMessage({ type: "interruptPrompt", prompt: trimmed });
     setDraft("");
   };
 
@@ -696,11 +804,16 @@ export function VscodePanelApp({
             onSend={send}
             onQueue={queue}
             onSteer={steer}
+            onInterrupt={interrupt}
             onStop={() => api.postMessage({ type: "cancelTurn" })}
+            pendingSteers={waitingSteers}
             queuedPrompts={session.queued_prompts}
             onRemoveQueued={(queueId) => api.postMessage({ type: "removeQueuedPrompt", queueId })}
+            supportsSteer={supportsSteer}
+            supportsInterrupt={supportsInterrupt}
             busy={busy}
             model={session.model_spec}
+            focusTick={focusTick}
           />
         </footer>
       )}

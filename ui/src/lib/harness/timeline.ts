@@ -2,6 +2,7 @@ import type {
   ApprovalDecision,
   FailureKind,
   HarnessEvent,
+  PendingSteer,
   PermissionDecider,
   PermissionOutcome,
   TodoItem,
@@ -16,8 +17,9 @@ export type LocalEvent =
   | {
       event_type: "TurnStopped";
       ts: string;
-      reason?: "cancelled" | "steered" | "server_restarted";
+      reason?: "cancelled" | "steered" | "interrupted" | "server_restarted";
       dropped_queue?: string[];
+      returned_messages?: string[];
     };
 
 export type TimelineEntry = HarnessEvent | LocalEvent;
@@ -187,13 +189,15 @@ export type TimelineItem =
       source?: string;
       permission_mode: string;
     }
+  | { kind: "steer_queued"; id: string; ts: string; steer_id: string; text: string }
+  | { kind: "steer_delivered"; id: string; ts: string; steer_id: string; text: string }
   | { kind: "model_switch"; id: string; ts: string; model_spec: string }
   | { kind: "pin"; id: string; ts: string; rules: string[]; dropped?: string[] }
   | {
       kind: "stopped";
       id: string;
       ts: string;
-      reason?: "cancelled" | "steered" | "server_restarted";
+      reason?: "cancelled" | "steered" | "interrupted" | "server_restarted";
       dropped_queue?: string[];
     };
 
@@ -480,6 +484,24 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         model = ev.model_spec;
         items.push({ kind: "model_switch", id, ts: ev.ts, model_spec: ev.model_spec });
         break;
+      case "SteerQueued":
+        items.push({
+          kind: "steer_queued",
+          id,
+          ts: ev.ts,
+          steer_id: ev.steer_id,
+          text: ev.text,
+        });
+        break;
+      case "SteerDelivered":
+        items.push({
+          kind: "steer_delivered",
+          id,
+          ts: ev.ts,
+          steer_id: ev.steer_id,
+          text: ev.text,
+        });
+        break;
       case "TurnStopped":
         stopRunning();
         items.push({
@@ -648,4 +670,63 @@ export function pendingQuestion(
     }
   }
   return null;
+}
+
+/**
+ * Rebuild waiting (undelivered) steers for the active turn from the event log,
+ * merged with any server-reported ``sessionPendingSteers``.
+ */
+export function pendingSteersFromEvents(
+  events: readonly TimelineEntry[],
+  status?: "idle" | "running" | "awaiting_approval" | "awaiting_input" | "error",
+  sessionPendingSteers?: readonly PendingSteer[],
+): PendingSteer[] {
+  if (status === "idle" || status === "error") return [];
+
+  let turnStartIdx = 0;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (
+      ev.event_type === "AssistantReply" ||
+      ev.event_type === "RunError" ||
+      ev.event_type === "TurnStopped"
+    ) {
+      turnStartIdx = i + 1;
+      break;
+    }
+  }
+
+  const delivered = new Set<string>();
+  const queued: PendingSteer[] = [];
+  for (let i = turnStartIdx; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (ev.event_type === "SteerDelivered") {
+      delivered.add(ev.steer_id);
+    } else if (ev.event_type === "SteerQueued") {
+      if (!queued.some((q) => q.steer_id === ev.steer_id)) {
+        queued.push({ steer_id: ev.steer_id, text: ev.text });
+      }
+    }
+  }
+  const fromEvents = queued.filter((q) => !delivered.has(q.steer_id));
+  if (!sessionPendingSteers || sessionPendingSteers.length === 0) {
+    return fromEvents;
+  }
+  const merged = [...fromEvents];
+  for (const s of sessionPendingSteers) {
+    if (!delivered.has(s.steer_id) && !merged.some((m) => m.steer_id === s.steer_id)) {
+      merged.push(s);
+    }
+  }
+  return merged;
+}
+
+/** Prepend returned messages in order before any existing half-typed draft text. */
+export function prependReturnedMessages(returned: readonly string[], currentDraft: string): string {
+  const clean = returned.map((m) => m.trim()).filter(Boolean);
+  if (clean.length === 0) return currentDraft;
+  const block = clean.join("\n");
+  return currentDraft.trim() ? `${block}\n${currentDraft}` : block;
 }

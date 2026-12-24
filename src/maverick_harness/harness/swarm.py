@@ -23,9 +23,12 @@ from maverick_harness.harness.events import (
     QuestionAsked,
     RepeatedCall,
     RunError,
+    SteerDelivered,
+    SteerQueued,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
+    TurnStarted,
     VerifyFinished,
 )
 from maverick_harness.harness.interaction import HumanInputHandler
@@ -57,12 +60,23 @@ from maverick_harness.tools.todo import (
 SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+class ScriptedSteer(BaseModel):
+    """One scripted mid-turn steer injected at a chosen point in an eval run (M45)."""
+
+    text: str
+    turn: int = Field(default=1, ge=1)
+    after_tool_calls: int = Field(default=1, ge=0)
+    on_tool: str | None = None
+    trigger_on: Literal["tool_start", "tool_finish"] = "tool_start"
+
+
 class SwarmTask(BaseModel):
     """One independent unit of work for a swarm worker."""
 
     id: str
     prompt: str
     turns: list[str] = Field(default_factory=list)
+    scripted_steers: list[ScriptedSteer] = Field(default_factory=list)
     agent_name: str = "explore"
     model_spec: str | None = None
     max_steps: int | None = None
@@ -133,6 +147,8 @@ class SwarmTaskResult(BaseModel):
     plan_approvals_requested: int = 0
     awaiting_input: bool = False
     awaiting_input_kind: str = ""
+    steers_queued: int = 0
+    steers_delivered: int = 0
     tool_calls: list[str] = Field(default_factory=list)
     decisions: list[DecisionRecord] = Field(default_factory=list)
     input_tokens: int = 0
@@ -506,6 +522,8 @@ class SwarmRunner:
                 plan_approvals_requested = 0
                 awaiting_input = False
                 awaiting_input_kind = ""
+                steers_queued = 0
+                steers_delivered = 0
                 tool_calls: list[str] = []
                 decisions: list[DecisionRecord] = []
                 total_in = total_out = total_cache = total_cw = total_cw_1h = (
@@ -513,19 +531,97 @@ class SwarmRunner:
                 ) = 0
 
                 prompts = [p for p in [task.prompt, *task.turns] if p]
-                for turn_prompt in prompts:
+                fired_steers: set[int] = set()
+
+                def _maybe_fire_steers(
+                    trigger: Literal["turn_start", "tool_start", "tool_finish"],
+                    *,
+                    cur_turn: int,
+                    starts_total: int,
+                    finishes_total: int,
+                    starts_by_name: Mapping[str, int],
+                    finishes_by_name: Mapping[str, int],
+                    tname: str = "",
+                ) -> None:
+                    for s_idx, steer_spec in enumerate(task.scripted_steers):
+                        if s_idx in fired_steers or steer_spec.turn != cur_turn:
+                            continue
+                        if steer_spec.after_tool_calls == 0:
+                            if (
+                                trigger == "turn_start"
+                                and runner.steer(steer_spec.text) is not None
+                            ):
+                                fired_steers.add(s_idx)
+                            continue
+                        if trigger != steer_spec.trigger_on:
+                            continue
+                        if (
+                            steer_spec.on_tool is not None
+                            and tname != steer_spec.on_tool
+                        ):
+                            continue
+                        if steer_spec.on_tool is not None:
+                            count = (
+                                starts_by_name.get(tname, 0)
+                                if trigger == "tool_start"
+                                else finishes_by_name.get(tname, 0)
+                            )
+                        else:
+                            count = (
+                                starts_total
+                                if trigger == "tool_start"
+                                else finishes_total
+                            )
+                        if (
+                            count >= steer_spec.after_tool_calls
+                            and runner.steer(steer_spec.text) is not None
+                        ):
+                            fired_steers.add(s_idx)
+
+                for turn_idx, turn_prompt in enumerate(prompts, start=1):
                     turn_in = turn_out = turn_cache = turn_cw = turn_cw_1h = (
                         turn_req
                     ) = 0
                     turn_errored = False
                     turn_verify_failed = False
+                    tool_starts_in_turn = 0
+                    tool_finishes_in_turn = 0
+                    tool_starts_by_name: dict[str, int] = {}
+                    tool_finishes_by_name: dict[str, int] = {}
+
                     async for event in runner.run_turn(turn_prompt):
                         if tracer is not None:
                             tracer.log_event(event)
-                        if isinstance(event, ToolCallStarted):
+                        if isinstance(event, TurnStarted):
+                            _maybe_fire_steers(
+                                "turn_start",
+                                cur_turn=turn_idx,
+                                starts_total=tool_starts_in_turn,
+                                finishes_total=tool_finishes_in_turn,
+                                starts_by_name=tool_starts_by_name,
+                                finishes_by_name=tool_finishes_by_name,
+                            )
+                        elif isinstance(event, SteerQueued):
+                            steers_queued += 1
+                        elif isinstance(event, SteerDelivered):
+                            steers_delivered += 1
+                        elif isinstance(event, ToolCallStarted):
                             tool_calls.append(event.tool_name)
                             if event.tool_name == "recall_output":
                                 recall_calls += 1
+                            tool_starts_in_turn += 1
+                            tool_starts_by_name[event.tool_name] = (
+                                tool_starts_by_name.get(event.tool_name, 0) + 1
+                            )
+                            _maybe_fire_steers(
+                                "tool_start",
+                                cur_turn=turn_idx,
+                                starts_total=tool_starts_in_turn,
+                                finishes_total=tool_finishes_in_turn,
+                                starts_by_name=tool_starts_by_name,
+                                finishes_by_name=tool_finishes_by_name,
+                                tname=event.tool_name,
+                            )
                         elif isinstance(event, RepeatedCall):
                             repeated_calls += 1
                         elif isinstance(event, TodoUpdated):
@@ -576,6 +672,19 @@ class SwarmRunner:
                             turn_cw = max(turn_cw, event.cache_write_tokens)
                             turn_cw_1h = max(turn_cw_1h, event.cache_write_1h_tokens)
                             turn_req = max(turn_req, event.requests)
+                            tool_finishes_in_turn += 1
+                            tool_finishes_by_name[event.tool_name] = (
+                                tool_finishes_by_name.get(event.tool_name, 0) + 1
+                            )
+                            _maybe_fire_steers(
+                                "tool_finish",
+                                cur_turn=turn_idx,
+                                starts_total=tool_starts_in_turn,
+                                finishes_total=tool_finishes_in_turn,
+                                starts_by_name=tool_starts_by_name,
+                                finishes_by_name=tool_finishes_by_name,
+                                tname=event.tool_name,
+                            )
                         elif isinstance(event, QuestionAsked):
                             if event.kind == "plan_approval":
                                 plan_approvals_requested += 1
@@ -647,6 +756,8 @@ class SwarmRunner:
                         plan_approvals_requested=plan_approvals_requested,
                         awaiting_input=awaiting_input,
                         awaiting_input_kind=awaiting_input_kind,
+                        steers_queued=steers_queued,
+                        steers_delivered=steers_delivered,
                         tool_calls=tool_calls,
                         decisions=decisions,
                         input_tokens=total_in,
@@ -685,6 +796,8 @@ class SwarmRunner:
                     plan_approvals_requested=plan_approvals_requested,
                     awaiting_input=awaiting_input,
                     awaiting_input_kind=awaiting_input_kind,
+                    steers_queued=steers_queued,
+                    steers_delivered=steers_delivered,
                     tool_calls=tool_calls,
                     decisions=decisions,
                     input_tokens=total_in,

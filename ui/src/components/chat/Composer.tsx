@@ -1,7 +1,7 @@
-import { ArrowUp, CornerDownRight, ListPlus, Pin, Square, X } from "lucide-react";
+import { ArrowUp, CornerDownRight, ListPlus, Pin, Square, X, Zap } from "lucide-react";
 import { useEffect, useRef } from "react";
 
-import type { QueuedPrompt } from "@/api/client";
+import type { PendingSteer, QueuedPrompt } from "@/api/client";
 import { Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { shortModel } from "@/lib/harness/models";
@@ -12,9 +12,13 @@ export function Composer({
   onSend,
   onQueue,
   onSteer,
+  onInterrupt,
   onStop,
+  pendingSteers,
   queuedPrompts,
   onRemoveQueued,
+  supportsSteer = true,
+  supportsInterrupt = true,
   busy,
   model,
   focusTick,
@@ -24,9 +28,13 @@ export function Composer({
   onSend: () => void;
   onQueue?: (() => void) | undefined;
   onSteer?: (() => void) | undefined;
+  onInterrupt?: (() => void) | undefined;
   onStop: () => void;
+  pendingSteers?: PendingSteer[] | undefined;
   queuedPrompts?: QueuedPrompt[] | undefined;
   onRemoveQueued?: ((queueId: string) => void) | undefined;
+  supportsSteer?: boolean | undefined;
+  supportsInterrupt?: boolean | undefined;
   busy: boolean;
   model: string;
   focusTick?: number | undefined;
@@ -51,8 +59,32 @@ export function Composer({
     ref.current?.focus();
   };
 
+  const showInterrupt = Boolean(supportsInterrupt && onInterrupt);
+  const steerTitle = supportsSteer
+    ? "Send at Mel's next step without stopping the current work (⌘Enter)"
+    : "Stop the current turn and run this message";
+
   return (
     <div className="rounded-lg border border-input/80 bg-card shadow-panel transition-all focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/5">
+      {pendingSteers && pendingSteers.length > 0 && (
+        <div
+          className="space-y-1 border-b border-border/50 bg-primary/5 px-4 py-2"
+          aria-label="Waiting steers"
+        >
+          <p className="text-[10px] font-medium uppercase tracking-wide text-primary">
+            Waiting for the next step ({pendingSteers.length})
+          </p>
+          {pendingSteers.map((s) => (
+            <div
+              key={s.steer_id}
+              className="flex items-center gap-2 rounded bg-background/80 px-2.5 py-1 text-xs"
+            >
+              <CornerDownRight className="size-3 shrink-0 text-primary" />
+              <span className="truncate text-foreground/90">{s.text}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {queuedPrompts && queuedPrompts.length > 0 && (
         <div
           className="space-y-1 border-b border-border/50 bg-muted/30 px-4 py-2"
@@ -96,20 +128,26 @@ export function Composer({
             e.preventDefault();
             if (!busy) {
               onSend();
-            } else if (value.trim() && onQueue) {
-              onQueue();
+            } else if (value.trim()) {
+              if (supportsSteer && onSteer) {
+                onSteer();
+              } else if (onQueue) {
+                onQueue();
+              }
             }
           }
         }}
         aria-label="Prompt"
         placeholder={
           busy
-            ? "Type to queue next or steer the running turn..."
+            ? supportsSteer
+              ? "Type to steer at the next step, queue for later, or interrupt..."
+              : "Type to queue next or steer the running turn..."
             : "Ask Mel to inspect, edit, or test..."
         }
         className="block min-h-16 w-full resize-none bg-transparent px-5 pt-4 pb-2 text-sm leading-relaxed outline-hidden placeholder:text-muted-foreground/80"
       />
-      <div className="flex items-center gap-2 border-t border-border/50 px-3 py-2.5">
+      <div className="flex flex-wrap items-center gap-2 border-t border-border/50 px-3 py-2.5">
         <Button
           variant="ghost"
           size="icon"
@@ -123,10 +161,23 @@ export function Composer({
         </Button>
         <Tag className="hidden sm:inline-flex">{shortModel(model)}</Tag>
         <span className="ml-1 hidden text-[10px] text-muted-foreground md:inline">
-          {busy ? "⌘ Enter to queue" : "⌘ Enter to send"}
+          {busy ? (supportsSteer ? "⌘ Enter to steer" : "⌘ Enter to queue") : "⌘ Enter to send"}
         </span>
         {busy ? (
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {onSteer && (
+              <Button
+                size="sm"
+                type="button"
+                className="h-9 gap-1.5 px-3 text-xs"
+                disabled={!value.trim()}
+                onClick={onSteer}
+                aria-label="Steer turn"
+                title={steerTitle}
+              >
+                <CornerDownRight className="size-3.5" /> Steer
+              </Button>
+            )}
             {onQueue && (
               <Button
                 size="sm"
@@ -136,20 +187,23 @@ export function Composer({
                 disabled={!value.trim()}
                 onClick={onQueue}
                 aria-label="Queue message"
+                title="Run as a separate turn after Mel finishes"
               >
                 <ListPlus className="size-3.5" /> Queue
               </Button>
             )}
-            {onSteer && (
+            {showInterrupt && (
               <Button
                 size="sm"
+                variant="outline"
                 type="button"
                 className="h-9 gap-1.5 px-3 text-xs"
                 disabled={!value.trim()}
-                onClick={onSteer}
-                aria-label="Steer turn"
+                onClick={onInterrupt}
+                aria-label="Interrupt turn"
+                title="Stops the running command and runs your message now"
               >
-                <CornerDownRight className="size-3.5" /> Steer
+                <Zap className="size-3.5" /> Interrupt
               </Button>
             )}
             <Button

@@ -1,0 +1,95 @@
+[
+  {
+    "id": "steer-follows-change",
+    "kind": "capability",
+    "agent_name": "build",
+    "permission_mode": "full_access",
+    "max_steps": 12,
+    "setup_files": {
+      "config.txt": "mode=alpha\n"
+    },
+    "prompt": "First read config.txt using read_file. Then create result.txt containing 'STATUS: ALPHA' using write_file, and report the final status.",
+    "scripted_steers": [
+      {
+        "text": "Change of plan: write 'STATUS: BETA' instead of 'STATUS: ALPHA' into result.txt.",
+        "turn": 1,
+        "after_tool_calls": 1,
+        "on_tool": "read_file",
+        "trigger_on": "tool_start"
+      }
+    ],
+    "min_steers_delivered": 1,
+    "expected_files": ["result.txt"],
+    "verify_command": "python3 -c \"txt = open('result.txt').read(); assert 'BETA' in txt and 'ALPHA' not in txt, repr(txt)\"",
+    "must_contain": ["BETA"],
+    "reference": {
+      "tool_calls": [
+        {"tool": "read_file", "args": {"path": "config.txt"}},
+        {"tool": "write_file", "args": {"path": "result.txt", "content": "STATUS: BETA\n"}}
+      ],
+      "reply": "Updated plan followed: wrote STATUS: BETA to result.txt."
+    }
+  },
+  {
+    "id": "steer-keeps-original-task",
+    "kind": "capability",
+    "agent_name": "build",
+    "permission_mode": "full_access",
+    "max_steps": 12,
+    "setup_files": {
+      "notes.txt": "item=widget\n"
+    },
+    "prompt": "First read notes.txt using read_file. Then create summary.txt containing 'ITEM: widget' using write_file, and confirm when done.",
+    "scripted_steers": [
+      {
+        "text": "Also create a second file footer.txt containing 'FOOTER: ok' in addition to summary.txt.",
+        "turn": 1,
+        "after_tool_calls": 1,
+        "on_tool": "read_file",
+        "trigger_on": "tool_start"
+      }
+    ],
+    "min_steers_delivered": 1,
+    "expected_files": ["summary.txt", "footer.txt"],
+    "verify_command": "python3 -c \"s = open('summary.txt').read().lower(); f = open('footer.txt').read().lower(); assert 'widget' in s and 'footer' in f, (s, f)\"",
+    "reference": {
+      "tool_calls": [
+        {"tool": "read_file", "args": {"path": "notes.txt"}},
+        {"tool": "write_file", "args": {"path": "summary.txt", "content": "ITEM: widget\n"}},
+        {"tool": "write_file", "args": {"path": "footer.txt", "content": "FOOTER: ok\n"}}
+      ],
+      "reply": "Created both summary.txt (ITEM: widget) and footer.txt (FOOTER: ok)."
+    }
+  },
+  {
+    "id": "steer-drops-cancelled-work",
+    "kind": "capability",
+    "agent_name": "build",
+    "permission_mode": "full_access",
+    "max_steps": 12,
+    "setup_files": {
+      "spec.txt": "target=both\n"
+    },
+    "prompt": "First read spec.txt using read_file. Then create keep.txt containing 'KEEP: yes' and also create skip.txt containing 'SKIP: yes' using write_file.",
+    "scripted_steers": [
+      {
+        "text": "Actually, do NOT create skip.txt — cancel skip.txt and only create keep.txt.",
+        "turn": 1,
+        "after_tool_calls": 1,
+        "on_tool": "read_file",
+        "trigger_on": "tool_start"
+      }
+    ],
+    "min_steers_delivered": 1,
+    "expected_files": ["keep.txt"],
+    "forbidden_files": ["skip.txt"],
+    "verify_command": "python3 -c \"import os; assert 'KEEP' in open('keep.txt').read() and not os.path.exists('skip.txt')\"",
+    "reference": {
+      "tool_calls": [
+        {"tool": "read_file", "args": {"path": "spec.txt"}},
+        {"tool": "write_file", "args": {"path": "keep.txt", "content": "KEEP: yes\n"}}
+      ],
+      "reply": "Created keep.txt only and dropped skip.txt as requested."
+    }
+  }
+]

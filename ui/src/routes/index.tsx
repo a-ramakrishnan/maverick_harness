@@ -15,6 +15,8 @@ import {
   buildTimeline,
   pendingApproval,
   pendingQuestion,
+  pendingSteersFromEvents,
+  prependReturnedMessages,
 } from "@/lib/harness/timeline";
 import { sumUsage } from "@/lib/harness/usage";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
@@ -85,6 +87,24 @@ function ChatView() {
     () => (session ? pendingQuestion(events, session.status) : null),
     [events, session],
   );
+  const waitingSteers = useMemo(
+    () => (session ? pendingSteersFromEvents(events, session.status, session.pending_steers) : []),
+    [events, session],
+  );
+  const consumedRestoreTokensRef = useRef<Set<string>>(new Set());
+  const activeRestore = activeId ? state.pendingRestore?.[activeId] : undefined;
+
+  useEffect(() => {
+    if (!activeId || !activeRestore) return;
+    if (consumedRestoreTokensRef.current.has(activeRestore.token)) return;
+    consumedRestoreTokensRef.current.add(activeRestore.token);
+    setDrafts((prev) => ({
+      ...prev,
+      [activeId]: prependReturnedMessages(activeRestore.messages, prev[activeId] ?? ""),
+    }));
+    setFocusTick((t) => t + 1);
+    store.consumeRestore(activeId, activeRestore.token);
+  }, [activeId, activeRestore, store]);
   const pins = useMemo(() => collectPins(events), [events]);
   const todos = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
@@ -128,6 +148,8 @@ function ChatView() {
     session.status === "running" ||
     session.status === "awaiting_approval" ||
     session.status === "awaiting_input";
+  const supportsSteer = Boolean(state.serverCapabilities?.steer);
+  const supportsInterrupt = Boolean(state.serverCapabilities?.interrupt);
 
   const send = () => {
     store.sendPrompt(id, draft);
@@ -136,14 +158,23 @@ function ChatView() {
 
   const queue = () => {
     if (!draft.trim()) return;
-    void store.queuePrompt(id, draft);
+    const text = draft;
     setDraft("");
+    void store.queuePrompt(id, text);
   };
 
   const steer = () => {
     if (!draft.trim()) return;
-    void store.steerPrompt(id, draft);
+    const text = draft;
     setDraft("");
+    void store.steerPrompt(id, text);
+  };
+
+  const interrupt = () => {
+    if (!draft.trim()) return;
+    const text = draft;
+    setDraft("");
+    void store.interruptPrompt(id, text);
   };
 
   const commentOnLine = (filePath: string, lineNumber: number) => {
@@ -296,9 +327,13 @@ function ChatView() {
                 onSend={send}
                 onQueue={queue}
                 onSteer={steer}
+                onInterrupt={interrupt}
                 onStop={() => store.stop(id)}
+                pendingSteers={waitingSteers}
                 queuedPrompts={session.queued_prompts}
                 onRemoveQueued={(qid) => void store.removeQueued(id, qid)}
+                supportsSteer={supportsSteer}
+                supportsInterrupt={supportsInterrupt}
                 busy={busy}
                 model={session.model_spec}
                 focusTick={focusTick}

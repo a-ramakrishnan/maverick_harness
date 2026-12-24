@@ -23,6 +23,10 @@ const EVENT_TYPES = [
   "VerifyFinished",
   "TodoUpdated",
   "ContextCompacted",
+  "SteerQueued",
+  "SteerDelivered",
+  "SteerReturned",
+  "TurnStopped",
   "AssistantReply",
   "RunError",
 ];

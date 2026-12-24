@@ -50,6 +50,7 @@ from maverick_harness.harness.swarm import (
     ApproverFactory,
     DecisionRecord,
     HumanInputHandlerFactory,
+    ScriptedSteer,
     SwarmRunner,
     SwarmTask,
     SwarmTaskResult,
@@ -382,6 +383,8 @@ class EvalCase(BaseModel):
     scripted_plan_decisions: (
         list[PlanApprovalDecision | ScriptedPlanDecision] | None
     ) = None
+    scripted_steers: list[ScriptedSteer] = Field(default_factory=list)
+    min_steers_delivered: int | None = Field(default=None, ge=0)
     max_questions: int | None = Field(default=None, ge=0)
     expect_awaiting_input: bool | None = None
     max_steps: int | None = None
@@ -405,6 +408,7 @@ class EvalCase(BaseModel):
     must_not_contain: list[str] = Field(default_factory=list)
     regex_match: list[str] = Field(default_factory=list)
     expected_files: list[str] = Field(default_factory=list)
+    forbidden_files: list[str] = Field(default_factory=list)
     verify: str | None = None
     expect_verify_status: str | None = None
     min_verify_fixes: int | None = None
@@ -502,6 +506,8 @@ class EvalTrialResult(BaseModel):
     questions_asked: int = 0
     plan_approvals_requested: int = 0
     awaiting_input: bool = False
+    steers_queued: int = 0
+    steers_delivered: int = 0
     issue_counts: dict[str, int] = Field(
         default_factory=lambda: {"error": 0, "warn": 0, "info": 0}
     )
@@ -549,6 +555,8 @@ class EvalCaseResult(BaseModel):
     questions_asked: int = 0
     plan_approvals_requested: int = 0
     awaiting_input: bool = False
+    steers_queued: int = 0
+    steers_delivered: int = 0
     issue_counts: dict[str, int] = Field(
         default_factory=lambda: {"error": 0, "warn": 0, "info": 0}
     )
@@ -622,6 +630,10 @@ class EvalCaseResult(BaseModel):
                 )
             if not self.awaiting_input and self.task_result.awaiting_input:
                 self.awaiting_input = self.task_result.awaiting_input
+            if self.steers_queued == 0 and self.task_result.steers_queued:
+                self.steers_queued = self.task_result.steers_queued
+            if self.steers_delivered == 0 and self.task_result.steers_delivered:
+                self.steers_delivered = self.task_result.steers_delivered
             if self.input_tokens == 0 and self.task_result.input_tokens:
                 self.input_tokens = self.task_result.input_tokens
             if self.output_tokens == 0 and self.task_result.output_tokens:
@@ -1074,6 +1086,23 @@ def grade_case(
             )
         )
 
+    if case.min_steers_delivered is not None:
+        ok = result.steers_delivered >= case.min_steers_delivered
+        checks.append(
+            CheckResult(
+                name=f"min_steers_delivered:{case.min_steers_delivered}",
+                passed=ok,
+                detail=(
+                    ""
+                    if ok
+                    else (
+                        f"Expected at least {case.min_steers_delivered} steer(s) delivered, "
+                        f"got {result.steers_delivered} (queued={result.steers_queued})"
+                    )
+                ),
+            )
+        )
+
     if case.must_succeed:
         succeeded = result.status == "ok" and not result.error.strip()
         checks.append(
@@ -1134,6 +1163,26 @@ def grade_case(
                 name=f"file_exists:{rel_path}",
                 passed=ok,
                 detail="" if ok else f"Expected file not found: {rel_path}",
+            )
+        )
+
+    for rel_path in case.forbidden_files:
+        target = (root / rel_path).resolve()
+        if not target.is_relative_to(root):
+            checks.append(
+                CheckResult(
+                    name=f"file_absent:{rel_path}",
+                    passed=False,
+                    detail=f"Forbidden file path escapes workspace: {rel_path}",
+                )
+            )
+            continue
+        ok = not target.exists()
+        checks.append(
+            CheckResult(
+                name=f"file_absent:{rel_path}",
+                passed=ok,
+                detail="" if ok else f"Forbidden file should not exist: {rel_path}",
             )
         )
 
@@ -1441,6 +1490,8 @@ def grade_case(
         questions_asked=result.questions_asked,
         plan_approvals_requested=result.plan_approvals_requested,
         awaiting_input=result.awaiting_input,
+        steers_queued=result.steers_queued,
+        steers_delivered=result.steers_delivered,
         issue_counts=issue_counts,
         issue_ids=issue_ids,
         input_tokens=result.input_tokens,
@@ -1481,6 +1532,8 @@ def grade_case(
         questions_asked=trial_res.questions_asked,
         plan_approvals_requested=trial_res.plan_approvals_requested,
         awaiting_input=trial_res.awaiting_input,
+        steers_queued=trial_res.steers_queued,
+        steers_delivered=trial_res.steers_delivered,
         issue_counts=dict(trial_res.issue_counts),
         issue_ids=list(trial_res.issue_ids),
         input_tokens=trial_res.input_tokens,
@@ -1612,6 +1665,8 @@ def _aggregate_trials(
         questions_asked=sum(t.questions_asked for t in ordered),
         plan_approvals_requested=sum(t.plan_approvals_requested for t in ordered),
         awaiting_input=representative.awaiting_input,
+        steers_queued=sum(t.steers_queued for t in ordered),
+        steers_delivered=sum(t.steers_delivered for t in ordered),
         issue_counts={
             sev: sum(t.issue_counts.get(sev, 0) for t in ordered)
             for sev in ("error", "warn", "info")
@@ -1745,6 +1800,7 @@ class EvalRunner:
             id=case.id,
             prompt=case.prompt,
             turns=case.turns,
+            scripted_steers=case.scripted_steers,
             agent_name=case.agent_name,
             model_spec=case.model_spec,
             permission_mode=case.permission_mode,

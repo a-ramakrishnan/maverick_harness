@@ -71,6 +71,7 @@ from maverick_harness.harness.events import (
     SleepStarted,
     SteerDelivered,
     SteerQueued,
+    SteerReturned,
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
@@ -1379,6 +1380,9 @@ async def _execute_tui_turn(
         if turn_had_error:
             leftover_steers = runner.drain_undelivered_steers()
             if leftover_steers:
+                if tracer is not None:
+                    for s_txt in leftover_steers:
+                        tracer.log_event(SteerReturned(text=s_txt, reason="error"))
                 waiting_all = [*leftover_steers, *queued_prompts]
                 queued_prompts.clear()
                 if next_draft.strip():
@@ -1399,6 +1403,9 @@ async def _execute_tui_turn(
         if live_ctrl is not None:
             draft_after = await live_ctrl.stop_turn()
         waiting_steers = runner.drain_undelivered_steers()
+        if waiting_steers and tracer is not None:
+            for s_txt in waiting_steers:
+                tracer.log_event(SteerReturned(text=s_txt, reason="cancelled"))
         waiting_all = [*waiting_steers, *queued_prompts]
         queued_prompts.clear()
         if draft_after.strip():

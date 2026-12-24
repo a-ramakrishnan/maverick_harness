@@ -99,6 +99,7 @@ from maverick_harness.harness.events import (
     PlanModeChanged,
     ProvenanceRecorded,
     RunError,
+    SteerReturned,
     ToolCallFinished,
 )
 from maverick_harness.harness.interaction import (
@@ -3335,15 +3336,19 @@ def create_app(
                 status_code=429, detail="Queue is full (max 20 messages)."
             )
         returned_steers = sess.runner.drain_undelivered_steers()
+        if returned_steers and sess.tracer is not None:
+            for s_txt in returned_steers:
+                sess.tracer.log_event(SteerReturned(text=s_txt, reason="interrupted"))
         item = _QueuedPrompt(queue_id=uuid.uuid4().hex[:8], prompt=prompt)
         sess.queued_prompts.insert(0, item)
-        killed = _cancel_active_turn(sess, reason="interrupted")
+        queued_snapshot = sess.queued_list()
         await _emit_queue_updated(sess)
+        killed = _cancel_active_turn(sess, reason="interrupted")
         return {
             "status": "interrupting",
             "queue_id": item.queue_id,
             "killed_command": killed,
-            "queued": sess.queued_list(),
+            "queued": queued_snapshot,
             "returned_steers": returned_steers,
         }
 
@@ -3351,6 +3356,9 @@ def create_app(
     async def cancel_session_turn(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
         waiting_steers = sess.runner.drain_undelivered_steers()
+        if waiting_steers and sess.tracer is not None:
+            for s_txt in waiting_steers:
+                sess.tracer.log_event(SteerReturned(text=s_txt, reason="cancelled"))
         waiting_queued = [q.prompt for q in sess.queued_prompts]
         returned_messages = [*waiting_steers, *waiting_queued]
         sess.returned_messages_on_cancel = list(returned_messages)
@@ -3750,6 +3758,11 @@ def create_app(
                         returned_steers = sess.runner.drain_undelivered_steers()
                         if returned_steers:
                             record["returned_messages"] = returned_steers
+                            if sess.tracer is not None:
+                                for s_txt in returned_steers:
+                                    sess.tracer.log_event(
+                                        SteerReturned(text=s_txt, reason="error")
+                                    )
                     redacted_record = _record_and_persist_event(sess, record)
                     if isinstance(event, ToolCallFinished):
                         snapshot = list(
@@ -3832,6 +3845,11 @@ def create_app(
                         }
                         if reason == "cancelled":
                             extra_steers = sess.runner.drain_undelivered_steers()
+                            if extra_steers and sess.tracer is not None:
+                                for s_txt in extra_steers:
+                                    sess.tracer.log_event(
+                                        SteerReturned(text=s_txt, reason="cancelled")
+                                    )
                             returned_all = [
                                 *sess.returned_messages_on_cancel,
                                 *extra_steers,

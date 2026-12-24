@@ -6,6 +6,7 @@ import {
   ChevronRight,
   CircleSlash,
   Clock,
+  CornerDownRight,
   ListTodo,
   Loader2,
   Package,
@@ -764,6 +765,20 @@ export function TimelineCard({
           </span>
         </Pill>
       );
+    case "steer_queued":
+      return (
+        <Pill className="border-primary/30 bg-primary/5 text-foreground">
+          <CornerDownRight className="size-3 shrink-0 text-primary" />
+          <span>Steer queued (waiting for next step): {item.text}</span>
+        </Pill>
+      );
+    case "steer_delivered":
+      return (
+        <Pill className="border-success/35 bg-success/10 text-success">
+          <CornerDownRight className="size-3 shrink-0" />
+          <span>Steer delivered: {item.text}</span>
+        </Pill>
+      );
     case "model_switch":
       return (
         <Pill className="border-border bg-card text-muted-foreground">
@@ -774,9 +789,11 @@ export function TimelineCard({
       const label =
         item.reason === "server_restarted"
           ? "Stopped by server restart"
-          : item.reason === "steered"
-            ? "Steered to new message"
-            : "Stopped by you";
+          : item.reason === "interrupted"
+            ? "Interrupted"
+            : item.reason === "steered"
+              ? "Steered to new message"
+              : "Stopped by you";
       const dropped = item.dropped_queue ?? [];
       if (dropped.length === 0) {
         return <Pill className="border-border bg-card text-muted-foreground">{label}</Pill>;

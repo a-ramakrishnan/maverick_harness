@@ -322,4 +322,328 @@ describe("MelPanelProvider session switching during active turn", () => {
     endStream();
     await turnPromise;
   });
+
+  it("M45: handles steer (steering/queued/idle/failure), interrupt, stop returned_messages once, RunError restore, and isolates read-only window", async () => {
+    const s1 = makeSession("s1", "Steer Test");
+    let emitStreamEvent!: (ev: HarnessEvent) => void;
+    let endStream!: () => void;
+
+    const posted: unknown[] = [];
+    const steerMock = vi.fn();
+    const interruptMock = vi.fn();
+    const cancelMock = vi.fn();
+    const queueMock = vi.fn();
+    const streamMock = vi.fn().mockImplementation(
+      async (_sid: string, _prompt: string, onEv: (e: HarnessEvent) => void) => {
+        emitStreamEvent = onEv;
+        await new Promise<void>((resolve) => {
+          endStream = resolve;
+        });
+      },
+    );
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.12.0",
+        api_version: 1,
+        capabilities: {
+          interaction: true,
+          plan_mode: true,
+          sleep: true,
+          steer: true,
+          interrupt: true,
+        },
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+      }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1]),
+      getSession: vi.fn().mockResolvedValue(s1),
+      getSessionEvents: vi.fn().mockResolvedValue([]),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      steerSession: steerMock,
+      interruptSession: interruptMock,
+      cancelSession: cancelMock,
+      queuePrompt: queueMock,
+      streamTurn: streamMock,
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.12.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 456,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+    });
+    // Attach fake webview to capture postMessage
+    (panel as unknown as { view: unknown }).view = {
+      visible: true,
+      webview: { postMessage: (m: unknown) => posted.push(m) },
+    };
+
+    await panel.refreshAll();
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    // Start a turn
+    const turnPromise = dispatch({ type: "sendPrompt", prompt: "initial" });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 1. Late steer answered with status "queued" updates queued_prompts
+    steerMock.mockResolvedValueOnce({
+      status: "queued",
+      queue_id: "q-late",
+      queued: [{ queue_id: "q-late", prompt: "late steer", created_at: "" }],
+      pending_steers: [],
+    });
+    await dispatch({ type: "steerPrompt", prompt: "late steer" });
+    expect(panel.getActiveSession()?.queued_prompts?.[0]?.prompt).toBe("late steer");
+
+    // 2. Failed steer restores text into input box
+    steerMock.mockRejectedValueOnce(new Error("network down"));
+    await dispatch({ type: "steerPrompt", prompt: "failed steer" });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "restoreInput",
+        sessionId: "s1",
+        messages: ["failed steer"],
+      }),
+    );
+
+    // 3. Interrupt returns returned_steers to input box
+    interruptMock.mockResolvedValueOnce({
+      status: "interrupting",
+      queue_id: "q-int",
+      queued: [{ queue_id: "q-int", prompt: "urgent", created_at: "" }],
+      returned_steers: ["dropped steer"],
+    });
+    await dispatch({ type: "interruptPrompt", prompt: "urgent" });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "restoreInput",
+        sessionId: "s1",
+        messages: ["dropped steer"],
+      }),
+    );
+
+    // 4. Stop returns returned_messages ONCE even when SSE TurnStopped echoes them
+    const restoresBeforeStop = posted.filter(
+      (m) => (m as { type?: string }).type === "restoreInput",
+    ).length;
+    cancelMock.mockResolvedValueOnce({
+      status: "cancelled",
+      returned_messages: ["s-a", "q-b"],
+      queued: [],
+      pending_steers: [],
+    });
+    await dispatch({ type: "cancelTurn" });
+    emitStreamEvent({
+      event_type: "TurnStopped",
+      ts: "2026-12-24T00:00:05Z",
+      reason: "cancelled",
+      returned_messages: ["s-a", "q-b"],
+    });
+    const restoresAfterStop = posted.filter(
+      (m) => (m as { type?: string }).type === "restoreInput",
+    );
+    expect(restoresAfterStop.length).toBe(restoresBeforeStop + 1);
+    expect(restoresAfterStop.at(-1)).toMatchObject({
+      type: "restoreInput",
+      messages: ["s-a", "q-b"],
+    });
+
+    // 5. Live RunError with returned_messages restores them to input box
+    emitStreamEvent({
+      event_type: "RunError",
+      ts: "2026-12-24T00:00:06Z",
+      message: "model error",
+      returned_messages: ["unsent on error"],
+    });
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "restoreInput",
+        sessionId: "s1",
+        messages: ["unsent on error"],
+      }),
+    );
+
+    endStream();
+    await turnPromise;
+
+    // 6. Second (read-only) window never emits restoreInput on reload with historical RunError/TurnStopped
+    const postedReadOnly: unknown[] = [];
+    const roClient = {
+      ...client,
+      getSession: vi.fn().mockRejectedValue(new MelApiError(409, "Open in another window")),
+      getSessionEvents: vi.fn().mockResolvedValue([
+        {
+          event_type: "TurnStopped",
+          ts: "2026-12-24T00:00:05Z",
+          reason: "cancelled",
+          returned_messages: ["should not leak"],
+        },
+      ]),
+    } as unknown as MelApiClient;
+    const roMgr = {
+      ...mgr,
+      getClient: () => roClient,
+      start: async () => roClient,
+    } as unknown as MelServerManager;
+    const roPanel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: roMgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+    });
+    (roPanel as unknown as { view: unknown }).view = {
+      visible: true,
+      webview: { postMessage: (m: unknown) => postedReadOnly.push(m) },
+    };
+    await roPanel.refreshAll();
+    expect(roPanel.isReadOnly()).toBe(true);
+    expect(
+      postedReadOnly.some((m) => (m as { type?: string }).type === "restoreInput"),
+    ).toBe(false);
+  });
+
+  it("F102: preserves returned messages when switching sessions via Stop Turn & Switch or when webview is temporarily disposed", async () => {
+    const s1 = makeSession("s1", "Session One");
+    const s2 = makeSession("s2", "Session Two");
+    let endStream!: () => void;
+
+    const posted: unknown[] = [];
+    const cancelMock = vi.fn().mockImplementation(async () => {
+      endStream();
+      return {
+        status: "cancelled",
+        returned_messages: ["waiting steer on s1"],
+        queued: [],
+        pending_steers: [],
+      };
+    });
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.12.0",
+        api_version: 1,
+        capabilities: {
+          interaction: true,
+          plan_mode: true,
+          sleep: true,
+          steer: true,
+          interrupt: true,
+        },
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+      }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1, s2]),
+      getSession: vi.fn().mockImplementation(async (id: string) => (id === "s2" ? s2 : s1)),
+      getSessionEvents: vi.fn().mockResolvedValue([]),
+      releaseSession: vi.fn().mockResolvedValue({ status: "released" }),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      cancelSession: cancelMock,
+      streamTurn: vi.fn().mockImplementation(async () => {
+        await new Promise<void>((resolve) => {
+          endStream = resolve;
+        });
+      }),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.12.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 789,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+    });
+    (panel as unknown as { view: unknown }).view = {
+      visible: true,
+      webview: { postMessage: (m: unknown) => posted.push(m) },
+    };
+
+    await panel.refreshAll();
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    const turnPromise = dispatch({ type: "sendPrompt", prompt: "running on s1" });
+    await new Promise((r) => setTimeout(r, 10));
+
+    showWarningMock.mockResolvedValueOnce("Stop Turn & Switch");
+    await dispatch({ type: "selectSession", sessionId: "s2" });
+    await turnPromise;
+
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "restoreInput",
+        sessionId: "s1",
+        messages: ["waiting steer on s1"],
+      }),
+    );
+  });
 });

@@ -695,6 +695,22 @@ Mel can pause to ask clarifying questions, lock itself into read-only planning b
 
 ---
 
+## Steer, Queue & Interrupt While Mel Works (M45)
+
+Send Mel course corrections on every screen without stopping a running command or losing context:
+
+- **Steer (non-cancelling):** Mel sees your message at its next model step while keeping the running command, cost limit, step limit, and undo point. Steers survive model fallbacks, context upgrades, and verify retries, and never answer an open approval or question (they arrive afterwards).
+- **Queue:** holds your message to run as a fresh turn (with its own reply, checks, cost line, and undo point) once Mel finishes.
+- **Interrupt:** stops the running command/turn immediately and runs your message now.
+- **Stop / `Ctrl-C`:** cancels the running turn and returns any unused steers or queued messages in order (into the input box before your half-typed draft in Terminal, Web UI, and VS Code, or printed in chat in Zed).
+- **Shortcuts & commands by screen:**
+  - **Terminal UI:** type while Mel works — **`Enter`** steers, `/queue <text>` queues for the next turn, `/status` runs immediately while busy, and `Ctrl-C` returns waiting messages to your prompt.
+  - **Web UI & VS Code panel:** while busy, **`⌘Enter`** (or **Steer**) steers, **Queue** queues, **Interrupt** cancels and runs your message now, and **Stop** cancels and restores unused messages once in the acting window. Pending steers show above the input box (`Waiting for the next step`) and clear as they are delivered.
+  - **Zed (ACP):** sending a second message while Mel works steers and stays open until the running turn completes so both finish together (or runs as the next turn if the running turn is already wrapping up); `/status` runs while busy and `Stop` prints any unused messages in chat.
+- **Telemetry & evals:** `telemetry.db` (`SCHEMA_VERSION = 9`, `steers` table) records every steer's outcome (`delivered` or `returned`) and wait time (`wait_ms`), summarized in `mel telemetry overview`. Eval cases can inject mid-turn steers with `scripted_steers`, `min_steers_delivered`, and `forbidden_files` (see `tests/fixtures/steer_evals.json`).
+
+---
+
 ## Troubleshooting
 
 Run `maverick-harness doctor` first. Common fixes:
