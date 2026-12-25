@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import time
 from collections import Counter
 from collections.abc import Sequence
@@ -30,6 +31,19 @@ class PreEditDiagnosticsState:
     before_diags: list[LspDiagnostic]
     deadline: float
     status: Literal["ready", "warming_up", "unconfirmed"] = "ready"
+    before_text: str | None = None
+
+
+def _changed_line_numbers(before_text: str, after_text: str) -> set[int]:
+    """Return 1-indexed line numbers in ``after_text`` that were inserted or modified."""
+    before_lines = before_text.splitlines()
+    after_lines = after_text.splitlines()
+    changed: set[int] = set()
+    matcher = difflib.SequenceMatcher(None, before_lines, after_lines)
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"replace", "insert"}:
+            changed.update(range(j1 + 1, j2 + 1))
+    return changed
 
 
 def is_missing_package_diagnostic(diag: LspDiagnostic) -> bool:
@@ -177,12 +191,21 @@ async def capture_pre_edit_diagnostics(
         return None
 
     if not confirmed:
-        # F115: Do not compare against an unconfirmed empty first push list.
+        # F115: Baseline wasn't confirmed (e.g. push-only server sent only a single
+        # empty `[]`). Save the pre-edit text so post-edit checking skips untouched
+        # lines (never misreporting pre-existing errors as new) while still catching
+        # errors introduced directly on edited lines in clean files (e.g. TypeScript).
+        before_text: str | None = None
+        try:
+            before_text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            before_text = None
         return PreEditDiagnosticsState(
             language=lang,
             before_diags=[],
             deadline=deadline,
             status="unconfirmed",
+            before_text=before_text,
         )
 
     return PreEditDiagnosticsState(
@@ -203,17 +226,32 @@ async def collect_post_edit_diagnostics(
         return ""
     lang = pre_state.language
     if pre_state.status == "warming_up":
+        manager.warm_file_in_background(lang, target)
         return (
             f"ℹ️ LSP note: {lang} language server is still warming up; "
             f"run lsp(action='diagnostics', path='{target.name}') to check for type errors."
         )
+
+    changed_lines: set[int] | None = None
     if pre_state.status == "unconfirmed":
-        # F115: Baseline wasn't confirmed (e.g. push-only server sent only an empty
-        # first list). Skip the diff so pre-existing errors are never shown as new.
-        return ""
+        # F115: Baseline wasn't confirmed. Skip full-file comparison so untouched
+        # pre-existing errors are never reported as new; only check lines directly
+        # inserted or modified by this edit.
+        if pre_state.before_text is None:
+            return ""
+        try:
+            after_text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        changed_lines = _changed_line_numbers(pre_state.before_text, after_text)
+        if not changed_lines:
+            return ""
 
     remaining = pre_state.deadline - time.monotonic()
     if remaining <= 0.05:
+        if pre_state.status == "unconfirmed":
+            return ""
+        manager.warm_file_in_background(lang, target)
         return (
             f"ℹ️ LSP note: {lang} LSP check did not finish within "
             f"{manager.config.edit_diagnostics_timeout_seconds:g}s; "
@@ -226,6 +264,9 @@ async def collect_post_edit_diagnostics(
             timeout=remaining,
         )
     except TimeoutError:
+        if pre_state.status == "unconfirmed":
+            return ""
+        manager.warm_file_in_background(lang, target)
         return (
             f"ℹ️ LSP note: {lang} LSP check did not finish within "
             f"{manager.config.edit_diagnostics_timeout_seconds:g}s; "
@@ -235,12 +276,21 @@ async def collect_post_edit_diagnostics(
         return ""
 
     hide_missing = lang == "python" and has_unapproved_project_python(manager)
-    new_errors, total_new = diff_new_edit_errors(
-        pre_state.before_diags,
-        after_diags,
-        hide_missing_packages=hide_missing,
-        max_errors=MAX_EDIT_DIAGNOSTICS,
-    )
+    if changed_lines is not None:
+        scoped_after = [d for d in after_diags if d.line in changed_lines]
+        new_errors, total_new = diff_new_edit_errors(
+            [],
+            scoped_after,
+            hide_missing_packages=hide_missing,
+            max_errors=MAX_EDIT_DIAGNOSTICS,
+        )
+    else:
+        new_errors, total_new = diff_new_edit_errors(
+            pre_state.before_diags,
+            after_diags,
+            hide_missing_packages=hide_missing,
+            max_errors=MAX_EDIT_DIAGNOSTICS,
+        )
     if not new_errors:
         return ""
 

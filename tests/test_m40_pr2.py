@@ -1140,9 +1140,16 @@ def test_f114_real_pyright_large_file_edit_warms_up_and_reports_errors(
             assert "Successfully edited app.py" in out1
             assert ("New LSP errors" in out1) or ("LSP note:" in out1)
 
-            # Give Pyright a brief moment if it was still finishing startup, then verify warm edit catches errors
+            # Wait for background file warmup to finish caching confirmed diagnostics
+            # (on a busy CI runner Pyright may take several seconds to analyze 4,300+ lines).
             if "LSP note:" in out1:
-                await asyncio.sleep(1.5)
+                warm_deadline = time.monotonic() + 15.0
+                while time.monotonic() < warm_deadline:
+                    cached = mgr.get_cached_diagnostics("python", dst_app)
+                    if cached is not None and cached[1]:
+                        break
+                    await asyncio.sleep(0.1)
+                assert mgr.get_cached_diagnostics("python", dst_app) is not None
             out2 = await edit_tool(
                 "app.py",
                 "_f114_anchor_2 = 2",

@@ -51,6 +51,7 @@ class _ManagedServer:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     idle_task: asyncio.Task[None] | None = None
     start_task: asyncio.Task[LspClient] | None = None
+    warmup_tasks: dict[Path, asyncio.Task[None]] = field(default_factory=dict)
     starting_client: LspClient | None = None
     starting_config: (
         tuple[tuple[str, ...] | None, Path | None, Path | None, bool] | None
@@ -249,6 +250,40 @@ class LspManager:
         if client is None or not client.is_alive:
             return None
         return client.get_cached_diagnostics(path)
+
+    def warm_file_in_background(self, language: LspLanguage, path: Path) -> None:
+        """Warm up ``path`` diagnostics in a shielded background task (F114).
+
+        When an edit check times out while the server is starting or analyzing
+        a large file for the first time, this task finishes syncing and caching
+        confirmed diagnostics in the background so the next edit gets a 0ms
+        baseline cache hit.
+        """
+        state = self._servers[language]
+        if state.disabled_after_crash or self.is_docker_sandbox:
+            return
+        resolved = path.resolve()
+        existing = state.warmup_tasks.get(resolved)
+        if existing is not None and not existing.done():
+            return
+
+        async def _warm() -> None:
+            try:
+                await self.diagnostics_with_status(
+                    language,
+                    resolved,
+                    timeout=max(5.0, float(self.config.request_timeout_seconds)),
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001
+                return
+            finally:
+                if state.warmup_tasks.get(resolved) is task:
+                    state.warmup_tasks.pop(resolved, None)
+
+        task = asyncio.create_task(_warm(), name=f"lsp-warm-{language}")
+        state.warmup_tasks[resolved] = task
 
     async def _ensure_client(self, language: LspLanguage) -> LspClient:
         state = self._servers[language]
@@ -509,6 +544,13 @@ class LspManager:
                 with suppress(asyncio.CancelledError, Exception):
                     await state.start_task
             state.start_task = None
+            warm_tasks = list(state.warmup_tasks.values())
+            state.warmup_tasks.clear()
+            for wt in warm_tasks:
+                if not wt.done():
+                    wt.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await wt
             async with state.lock:
                 starting = state.starting_client
                 state.starting_client = None
@@ -533,6 +575,11 @@ class LspManager:
                 with suppress(Exception):
                     state.start_task.cancel()
             state.start_task = None
+            for wt in list(state.warmup_tasks.values()):
+                if not wt.done():
+                    with suppress(Exception):
+                        wt.cancel()
+            state.warmup_tasks.clear()
             if state.starting_client is not None:
                 state.starting_client.force_kill_sync()
                 state.starting_client = None
