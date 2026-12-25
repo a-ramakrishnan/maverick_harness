@@ -176,7 +176,7 @@ class LspClient:
 
         init_options: dict[str, Any] = {}
         if self.language == "typescript" and self.tsdk_path is not None:
-            init_options["tsserver"] = {"path": str(self.tsdk_path / "tsserver.js")}
+            init_options["tsserver"] = {"path": str(self.tsdk_path)}
 
         root_uri = path_to_uri(self.workspace_root)
         init_params: dict[str, Any] = {
