@@ -262,6 +262,21 @@ export interface ProjectMcpApprovalSummary {
   servers: ProjectMcpServerPromptInfo[];
 }
 
+export interface ProjectLspArtifactInfo {
+  kind: string;
+  label: string;
+  path: string;
+}
+
+export interface ProjectLspApprovalSummary {
+  status: "not_needed" | "approved" | "declined" | "unknown" | "changed";
+  needs_approval: boolean;
+  fingerprint: string;
+  artifacts: ProjectLspArtifactInfo[];
+  summary: string;
+  workspace_root: string;
+}
+
 export interface BudgetLimitsInfo {
   max_turn_cost_usd: number | null;
   max_session_cost_usd: number | null;
@@ -313,6 +328,7 @@ export interface SessionInfo {
   pending_steers?: PendingSteer[];
   mcp_servers?: McpServerStatus[];
   project_mcp_approval?: ProjectMcpApprovalSummary | null;
+  project_lsp_approval?: ProjectLspApprovalSummary | null;
   verify_enabled?: boolean;
   verify_status?: string;
   todos?: TodoItem[];
@@ -1827,6 +1843,49 @@ export async function resolveProjectMcpApproval(
       throw new ProjectMcpConflictError(detail, updatedSummary);
     }
     throw new Error(`POST /api/sessions/${id}/mcp/project-approval failed (${detail})`);
+  }
+  return (await res.json()) as SessionInfo;
+}
+
+export class ProjectLspConflictError extends Error {
+  projectLspApproval?: ProjectLspApprovalSummary;
+
+  constructor(message: string, summary?: ProjectLspApprovalSummary) {
+    super(message);
+    this.name = "ProjectLspConflictError";
+    if (summary !== undefined) {
+      this.projectLspApproval = summary;
+    }
+  }
+}
+
+export async function resolveProjectLspApproval(
+  id: string,
+  decision: "approve" | "decline",
+  fingerprint?: string,
+): Promise<SessionInfo> {
+  const res = await fetch(`${BASE_URL}/api/sessions/${id}/lsp/project-approval`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(fingerprint === undefined ? { decision } : { decision, fingerprint }),
+  });
+  if (!res.ok) {
+    let detail = `${res.status}`;
+    let updatedSummary: ProjectLspApprovalSummary | undefined;
+    try {
+      const body = (await res.json()) as {
+        detail?: string;
+        project_lsp_approval?: ProjectLspApprovalSummary;
+      };
+      if (body.detail) detail = body.detail;
+      if (body.project_lsp_approval) updatedSummary = body.project_lsp_approval;
+    } catch {
+      // ignore non-JSON body
+    }
+    if (res.status === 409 && updatedSummary) {
+      throw new ProjectLspConflictError(detail, updatedSummary);
+    }
+    throw new Error(`POST /api/sessions/${id}/lsp/project-approval failed (${detail})`);
   }
   return (await res.json()) as SessionInfo;
 }

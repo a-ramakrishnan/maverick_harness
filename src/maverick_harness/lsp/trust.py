@@ -1008,3 +1008,106 @@ def has_any_available_lsp_server(
         if res.command is not None:
             return True
     return False
+
+
+def has_any_discoverable_lsp_server(
+    workspace_root: Path,
+    *,
+    config: LspConfig | None = None,
+    approvals_path: Path | None = None,
+    search_path: str | None = None,
+    is_docker_sandbox: bool = False,
+) -> bool:
+    """Return True if a language server is ready OR waiting for project approval (M40 PR 2).
+
+    Used to decide whether to expose the ``lsp`` tool at session start so that a
+    project-local server awaiting user approval is not hidden from the agent.
+    """
+    if is_docker_sandbox:
+        return False
+    cfg = config if config is not None else load_lsp_config(workspace_root)
+    if not cfg.enabled:
+        return False
+    root = workspace_root.resolve()
+    artifacts = discover_project_lsp_artifacts(root)
+    for lang in SUPPORTED_LANGUAGES:
+        res = resolve_lsp_server(
+            lang,
+            root,
+            config=cfg,
+            approvals_path=approvals_path,
+            search_path=search_path,
+            is_docker_sandbox=is_docker_sandbox,
+        )
+        if res.command is not None:
+            return True
+        if res.approval_state in {"unknown", "changed"}:
+            if lang in artifacts.project_servers:
+                return True
+            if (
+                lang == "typescript"
+                and artifacts.project_tsdk is not None
+                and _find_global_executable(
+                    "typescript-language-server", root, search_path=search_path
+                )
+                is not None
+            ):
+                return True
+    return False
+
+
+def build_project_lsp_approval_info(
+    workspace_root: Path,
+    *,
+    approvals_path: Path | None = None,
+    config: LspConfig | None = None,
+    is_docker_sandbox: bool = False,
+) -> dict[str, Any] | None:
+    """Build structured project-LSP approval metadata for UI/server/Zed/CLI screens.
+
+    Returns ``None`` when LSP is disabled, running in Docker, or the workspace
+    contains no project-local LSP servers or runtimes.
+    """
+    if is_docker_sandbox:
+        return None
+    root = workspace_root.resolve()
+    cfg = config if config is not None else load_lsp_config(root)
+    if not cfg.enabled:
+        return None
+    artifacts = discover_project_lsp_artifacts(root)
+    if not artifacts.has_any:
+        return None
+    state = approval_state_for_workspace(
+        root, approvals_path=approvals_path, artifacts=artifacts
+    )
+    summary_text, fp_digest = build_project_lsp_approval_summary(
+        root, artifacts=artifacts
+    )
+    items: list[dict[str, str]] = []
+    for lang in sorted(artifacts.project_servers):
+        srv_path, _args = artifacts.project_servers[lang]
+        try:
+            rel = srv_path.relative_to(root).as_posix()
+        except ValueError:
+            rel = str(srv_path)
+        items.append({"kind": f"{lang}_server", "label": f"{lang} server", "path": rel})
+    if artifacts.project_python is not None:
+        try:
+            rel = artifacts.project_python.relative_to(root).as_posix()
+        except ValueError:
+            rel = str(artifacts.project_python)
+        items.append({"kind": "python", "label": "project Python", "path": rel})
+    if artifacts.project_tsdk is not None:
+        try:
+            rel = artifacts.project_tsdk.relative_to(root).as_posix()
+        except ValueError:
+            rel = str(artifacts.project_tsdk)
+        items.append({"kind": "typescript", "label": "project TypeScript", "path": rel})
+    return {
+        "status": state,
+        "needs_approval": state in {"unknown", "changed"},
+        "fingerprint": fp_digest,
+        "artifacts": items,
+        "summary": summary_text,
+        "workspace_root": str(root),
+    }

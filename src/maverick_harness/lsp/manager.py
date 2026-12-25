@@ -28,6 +28,7 @@ from maverick_harness.lsp.protocol import LspDiagnostic, LspLocation
 from maverick_harness.lsp.trust import (
     ResolvedLspServer,
     has_any_available_lsp_server,
+    has_any_discoverable_lsp_server,
     resolve_lsp_server,
 )
 
@@ -85,6 +86,8 @@ class LspManager:
         self.is_docker_sandbox: bool = is_docker_sandbox
         self.max_restarts: int = max(0, max_restarts)
         self._env_override: dict[str, str] | None = env
+        self._session_count: int = 0
+        self._shared_key: tuple[Path, bool, Path | None] | None = None
         self._servers: dict[LspLanguage, _ManagedServer] = {
             lang: _ManagedServer(language=lang) for lang in SUPPORTED_LANGUAGES
         }
@@ -114,6 +117,71 @@ class LspManager:
             search_path=self.search_path,
             is_docker_sandbox=self.is_docker_sandbox,
         )
+
+    def has_any_discoverable_server(self) -> bool:
+        """Return True if a server is available now OR only waiting for project approval."""
+        return has_any_discoverable_lsp_server(
+            self.workspace_root,
+            config=self.config,
+            approvals_path=self.approvals_path,
+            search_path=self.search_path,
+            is_docker_sandbox=self.is_docker_sandbox,
+        )
+
+    @property
+    def session_count(self) -> int:
+        with _REGISTRY_LOCK:
+            return self._session_count
+
+    def acquire_session(self) -> int:
+        """Register an active session using this shared manager (F109)."""
+        with _REGISTRY_LOCK:
+            self._session_count += 1
+            return self._session_count
+
+    def _evict_if_shared(self) -> None:
+        with _REGISTRY_LOCK:
+            if (
+                self._shared_key is not None
+                and _SHARED_MANAGERS.get(self._shared_key) is self
+            ):
+                _SHARED_MANAGERS.pop(self._shared_key, None)
+            _LIVE_MANAGERS.discard(self)
+
+    def _reset_crash_state(self) -> None:
+        for state in self._servers.values():
+            state.crashes = 0
+            state.disabled_after_crash = False
+
+    def release_session(self) -> int:
+        """Release one session synchronously; stops servers when last session closes (F109)."""
+        should_stop = False
+        with _REGISTRY_LOCK:
+            if self._session_count > 0:
+                self._session_count -= 1
+            remaining = self._session_count
+            if remaining == 0:
+                should_stop = True
+                self._evict_if_shared()
+        if should_stop:
+            self.force_kill_sync()
+            self._reset_crash_state()
+        return remaining
+
+    async def release_session_async(self) -> int:
+        """Release one session asynchronously; gracefully shuts down when last closes (F109)."""
+        should_stop = False
+        with _REGISTRY_LOCK:
+            if self._session_count > 0:
+                self._session_count -= 1
+            remaining = self._session_count
+            if remaining == 0:
+                should_stop = True
+                self._evict_if_shared()
+        if should_stop:
+            await self.shutdown()
+            self._reset_crash_state()
+        return remaining
 
     def is_running(self, language: LspLanguage) -> bool:
         state = self._servers[language]
@@ -218,6 +286,7 @@ class LspManager:
                 tsdk_path=resolved.tsdk_path,
                 allow_project_paths=allow_project_paths,
                 env=self._env_override,
+                startup_timeout=self.config.startup_timeout_seconds,
             )
             await client.start()
 
@@ -366,8 +435,12 @@ class LspManager:
             _LIVE_MANAGERS.discard(self)
 
     def force_kill_sync(self) -> None:
-        """Synchronous process cleanup for atexit / abrupt exit."""
+        """Synchronous process cleanup for atexit / last-session close / abrupt exit."""
         for state in self._servers.values():
+            if state.idle_task is not None and not state.idle_task.done():
+                with suppress(Exception):
+                    state.idle_task.cancel()
+            state.idle_task = None
             if state.client is not None:
                 state.client.force_kill_sync()
                 state.client = None
@@ -415,6 +488,7 @@ def get_shared_lsp_manager(
             search_path=search_path,
             is_docker_sandbox=is_docker_sandbox,
         )
+        mgr._shared_key = key
         _SHARED_MANAGERS[key] = mgr
         return mgr
 

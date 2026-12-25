@@ -116,6 +116,13 @@ from maverick_harness.harness.trace import (
     resolve_session_tracer,
 )
 from maverick_harness.harness.verify import format_verify_status_line
+from maverick_harness.lsp.trust import (
+    LSP_APPROVAL_MISMATCH_DETAIL,
+    LspApprovalFingerprintMismatchError,
+    build_project_lsp_approval_info,
+    discover_project_lsp_artifacts,
+    record_lsp_approval,
+)
 from maverick_harness.mcp.approval import (
     APPROVAL_MISMATCH_DETAIL,
     ApprovalFingerprintMismatchError,
@@ -371,6 +378,11 @@ class ProjectMcpApprovalRequest(BaseModel):
     fingerprint: str | None = None
 
 
+class ProjectLspApprovalRequest(BaseModel):
+    decision: Literal["approve", "decline"]
+    fingerprint: str | None = None
+
+
 class RevertRequest(BaseModel):
     force: bool = False
 
@@ -494,6 +506,7 @@ class SessionInfo(BaseModel):
     pending_steers: list[dict[str, str]] = []
     mcp_servers: list[dict[str, Any]] = []
     project_mcp_approval: dict[str, Any] | None = None
+    project_lsp_approval: dict[str, Any] | None = None
     verify_enabled: bool = True
     verify_status: str = ""
     todos: list[dict[str, Any]] = []
@@ -649,6 +662,10 @@ class _ManagedSession:
                 else []
             ),
             project_mcp_approval=project_approval_info,
+            project_lsp_approval=build_project_lsp_approval_info(
+                self.workspace_root,
+                is_docker_sandbox=(self.sandbox_type == "docker"),
+            ),
             verify_enabled=self.runner.verify_enabled,
             verify_status=format_verify_status_line(
                 self.workspace_root,
@@ -1552,6 +1569,7 @@ def create_app(
                 "sleep": True,
                 "steer": True,
                 "interrupt": True,
+                "lsp_approval": True,
             },
             "session_locks": session_locks,
             "agents": sorted(loaded_workers.workers),
@@ -2569,7 +2587,7 @@ def create_app(
                     )
             if sess.mcp_session is not None:
                 await sess.mcp_session.aclose()
-            sess.runner.agent.close()
+            await sess.runner.agent.aclose()
             if sess.session_lock is not None:
                 sess.session_lock.release()
                 sess.session_lock = None
@@ -3033,6 +3051,77 @@ def create_app(
         new_agent.summarizer = old_agent.summarizer or default_summarizer
         sess.runner.agent = new_agent
         old_agent.close()
+        return sess.to_info()
+
+    @app.post(
+        "/api/sessions/{session_id}/lsp/project-approval",
+        response_model=SessionInfo,
+    )
+    async def resolve_project_lsp_approval(
+        session_id: str, req: ProjectLspApprovalRequest
+    ) -> Any:
+        sess = await _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot change project LSP approval while a turn is running.",
+            )
+        is_docker = sess.sandbox_type == "docker"
+        if is_docker:
+            raise HTTPException(
+                status_code=400,
+                detail="LSP is disabled in the Docker sandbox.",
+            )
+        artifacts = discover_project_lsp_artifacts(sess.workspace_root)
+        if not artifacts.has_any:
+            raise HTTPException(
+                status_code=404,
+                detail="No project-local LSP servers or runtimes found for this session.",
+            )
+        if req.decision == "decline":
+            try:
+                record_lsp_approval(
+                    sess.workspace_root,
+                    "declined",
+                    expected_fingerprint=req.fingerprint,
+                    artifacts=artifacts,
+                )
+            except LspApprovalFingerprintMismatchError:
+                fresh = build_project_lsp_approval_info(
+                    sess.workspace_root, is_docker_sandbox=False
+                )
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "detail": LSP_APPROVAL_MISMATCH_DETAIL,
+                        "project_lsp_approval": fresh,
+                    },
+                )
+            return sess.to_info()
+
+        if not req.fingerprint:
+            raise HTTPException(
+                status_code=400,
+                detail="fingerprint is required when approving project LSP artifacts.",
+            )
+        try:
+            record_lsp_approval(
+                sess.workspace_root,
+                "approved",
+                expected_fingerprint=req.fingerprint,
+                artifacts=artifacts,
+            )
+        except LspApprovalFingerprintMismatchError:
+            fresh = build_project_lsp_approval_info(
+                sess.workspace_root, is_docker_sandbox=False
+            )
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": LSP_APPROVAL_MISMATCH_DETAIL,
+                    "project_lsp_approval": fresh,
+                },
+            )
         return sess.to_info()
 
     @app.post("/api/sessions/{session_id}/approvals/{call_id}")

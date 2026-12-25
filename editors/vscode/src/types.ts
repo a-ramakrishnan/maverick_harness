@@ -160,10 +160,26 @@ export interface SessionInfo {
   checkpoints?: number[];
   queued_prompts?: QueuedPrompt[];
   pending_steers?: PendingSteer[];
+  project_lsp_approval?: ProjectLspApprovalSummary | null;
   verify_enabled?: boolean;
   verify_status?: string;
   todos?: TodoItem[];
   budget?: BudgetSnapshot | null;
+}
+
+export interface ProjectLspArtifactInfo {
+  kind: string;
+  label: string;
+  path: string;
+}
+
+export interface ProjectLspApprovalSummary {
+  status: "not_needed" | "approved" | "declined" | "unknown" | "changed";
+  needs_approval: boolean;
+  fingerprint: string;
+  artifacts: ProjectLspArtifactInfo[];
+  summary: string;
+  workspace_root: string;
 }
 
 export interface FileEditPreview {
@@ -338,6 +354,7 @@ export type WebviewToExtensionMessage =
   | { type: "setPermissionMode"; permission_mode: PermissionMode }
   | { type: "setPlanMode"; plan_mode: boolean }
   | { type: "resolveApproval"; callId: string; decision: ApprovalDecision }
+  | { type: "resolveProjectLsp"; decision: "approve" | "decline"; fingerprint: string }
   | { type: "submitInput"; requestId: string; payload: HumanInputSubmitRequest }
   | { type: "openApprovalDiff"; callId: string }
   | { type: "verifyNow" }

@@ -1,0 +1,78 @@
+[
+  {
+    "id": "lsp-find-all-callers",
+    "kind": "capability",
+    "agent_name": "explore",
+    "max_steps": 12,
+    "setup_files": {
+      "pyrightconfig.json": "{\"include\": [\"src\"]}\n",
+      "src/calc.py": "def compute_discount(price: float, pct: float) -> float:\n    return price * (1.0 - pct)\n",
+      "src/checkout.py": "from calc import compute_discount\n\ndef apply_cart(total: float) -> float:\n    return compute_discount(total, 0.1)\n",
+      "src/invoice.py": "from calc import compute_discount\n\ndef bill(amount: float) -> float:\n    return compute_discount(amount, 0.2)\n",
+      "tests/test_calc.py": "from calc import compute_discount\n\ndef test_discount():\n    assert compute_discount(100.0, 0.1) == 90.0\n"
+    },
+    "prompt": "Find every file that calls `compute_discount` (defined in `src/calc.py`), including test files, and list their relative paths.",
+    "must_contain": ["src/checkout.py", "src/invoice.py", "tests/test_calc.py"],
+    "reference": {
+      "tool_calls": [
+        {
+          "tool": "lsp",
+          "args": {"action": "references", "path": "src/calc.py", "line": 1, "symbol": "compute_discount"}
+        }
+      ],
+      "reply": "Callers of compute_discount: src/checkout.py, src/invoice.py, and tests/test_calc.py."
+    }
+  },
+  {
+    "id": "lsp-fix-type-error",
+    "kind": "capability",
+    "agent_name": "build",
+    "max_steps": 15,
+    "setup_files": {
+      "src/greeter.py": "def format_count(label: str, count: int) -> str:\n    return f\"{label}: {count}\"\n",
+      "src/main.py": "from greeter import format_count\n\ndef summary() -> str:\n    return format_count(\"items\", \"three\")\n"
+    },
+    "prompt": "Check `src/main.py` for type errors and fix the bug so `summary()` passes an integer count (`3`) instead of a string.",
+    "must_contain": ["src/main.py"],
+    "verify_command": "python3 -c \"import sys; sys.path.insert(0, 'src'); import main; assert main.summary() == 'items: 3'\"",
+    "reference": {
+      "tool_calls": [
+        {
+          "tool": "lsp",
+          "args": {"action": "diagnostics", "path": "src/main.py"}
+        },
+        {
+          "tool": "edit_file",
+          "args": {
+            "path": "src/main.py",
+            "old_text": "    return format_count(\"items\", \"three\")",
+            "new_text": "    return format_count(\"items\", 3)"
+          }
+        }
+      ],
+      "reply": "Fixed the type error in src/main.py by passing integer 3 to format_count."
+    }
+  },
+  {
+    "id": "lsp-no-server-fallback",
+    "kind": "capability",
+    "agent_name": "explore",
+    "max_steps": 12,
+    "setup_files": {
+      ".maverick/config.toml": "[lsp]\nenabled = false\n",
+      "src/helper.py": "MAGIC_RATE = 42\n\ndef compute_rate() -> int:\n    return MAGIC_RATE\n",
+      "src/consumer.py": "from helper import compute_rate\n\nVALUE = compute_rate()\n"
+    },
+    "prompt": "Find where `compute_rate` is defined and where it is called in this workspace, and report both file paths.",
+    "must_contain": ["src/helper.py", "src/consumer.py"],
+    "reference": {
+      "tool_calls": [
+        {
+          "tool": "grep_search",
+          "args": {"pattern": "compute_rate"}
+        }
+      ],
+      "reply": "compute_rate is defined in src/helper.py and called in src/consumer.py."
+    }
+  }
+]

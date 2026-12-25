@@ -18,6 +18,7 @@ import {
   workspaceContext,
   type McpServerStatus,
   type PermissionMode,
+  type ProjectLspApprovalSummary,
   type ProjectMcpApprovalSummary,
   type RiskClass,
   type Sandbox,
@@ -68,8 +69,10 @@ export function Inspector({
   usage,
   mcpServers = [],
   projectMcpApproval = null,
+  projectLspApproval = null,
   busy = false,
   onResolveProjectMcp,
+  onResolveProjectLsp,
   sandbox = "local",
   permissionMode,
   activeTab,
@@ -85,8 +88,11 @@ export function Inspector({
   usage: Usage;
   mcpServers?: McpServerStatus[] | undefined;
   projectMcpApproval?: ProjectMcpApprovalSummary | null | undefined;
+  projectLspApproval?: ProjectLspApprovalSummary | null | undefined;
   busy?: boolean | undefined;
   onResolveProjectMcp?:
+    ((decision: "approve" | "decline", fingerprint: string) => void) | undefined;
+  onResolveProjectLsp?:
     ((decision: "approve" | "decline", fingerprint: string) => void) | undefined;
   sandbox?: Sandbox | undefined;
   permissionMode?: PermissionMode | undefined;
@@ -383,6 +389,58 @@ export function Inspector({
                       type="button"
                       disabled={busy}
                       onClick={() => onResolveProjectMcp("decline", projectMcpApproval.fingerprint)}
+                      className="h-7 flex-1 text-xs"
+                    >
+                      Decline
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+            {projectLspApproval && projectLspApproval.needs_approval && (
+              <div className="mb-2.5 space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-medium text-foreground">
+                    {projectLspApproval.status === "changed"
+                      ? "Project LSP changed since approval"
+                      : "Project LSP awaiting approval"}
+                  </div>
+                  <Tag tone="warning">{projectLspApproval.status}</Tag>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  Approve once to allow project-local language servers, Python, and TypeScript in
+                  this workspace.
+                </p>
+                <ul className="space-y-1">
+                  {projectLspApproval.artifacts.map((art) => (
+                    <li
+                      key={`${art.kind}-${art.path}`}
+                      className="rounded border border-border/60 bg-background/60 px-2 py-1 text-[11px]"
+                    >
+                      <span className="font-medium">{art.label}: </span>
+                      <span className="break-all font-mono text-[10px] text-muted-foreground">
+                        {art.path}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                {onResolveProjectLsp && (
+                  <div className="flex items-center gap-1.5 pt-1">
+                    <Button
+                      size="sm"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onResolveProjectLsp("approve", projectLspApproval.fingerprint)}
+                      className="h-7 flex-1 text-xs"
+                    >
+                      Approve LSP
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onResolveProjectLsp("decline", projectLspApproval.fingerprint)}
                       className="h-7 flex-1 text-xs"
                     >
                       Decline

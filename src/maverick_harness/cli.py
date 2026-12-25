@@ -145,6 +145,21 @@ from maverick_harness.harness.verify import (
     suggest_verify_command,
     verify_config_path,
 )
+from maverick_harness.lsp import (
+    INSTALL_HINTS,
+    SUPPORTED_LANGUAGES,
+    LspApprovalFingerprintMismatchError,
+    LspApprovalState,
+    approval_state_for_workspace,
+    build_project_lsp_approval_info,
+    build_project_lsp_approval_summary,
+    default_lsp_approvals_path,
+    discover_project_lsp_artifacts,
+    load_lsp_config,
+    record_lsp_approval,
+    resolve_lsp_server,
+    revoke_lsp_approval,
+)
 from maverick_harness.mcp.approval import (
     ApprovalFingerprintMismatchError,
     ApprovalState,
@@ -1117,6 +1132,74 @@ def _resolve_project_approval_for_cli(
     return state
 
 
+def _resolve_project_lsp_approval_for_cli(
+    workspace_root: Path,
+    *,
+    interactive: bool,
+    is_docker_sandbox: bool,
+    console: Console,
+) -> LspApprovalState | None:
+    """Resolve project LSP approval at CLI startup; prompt in interactive TUI, note in headless."""
+    info = build_project_lsp_approval_info(
+        workspace_root, is_docker_sandbox=is_docker_sandbox
+    )
+    if info is None:
+        return None
+    state: LspApprovalState = info["status"]
+    if not info["needs_approval"]:
+        return state
+    if not interactive:
+        click.echo(
+            f"[lsp] Project LSP artifacts awaiting approval ({state}); "
+            "using host server/defaults or skipping project server. "
+            "Run 'mel lsp approve' to enable project LSP.",
+            err=True,
+        )
+        return state
+
+    console.print()
+    console.print(f"[bold yellow]{rich_escape(info['summary'])}[/bold yellow]")
+    try:
+        ans = (
+            console.input(
+                "[bold]Approve project LSP server/runtimes? "
+                "[a]pprove / [n]ot now / [d]ecline (default: n): [/bold]"
+            )
+            .strip()
+            .lower()
+        )
+    except (EOFError, KeyboardInterrupt):
+        ans = "n"
+    if ans in {"a", "approve", "y", "yes"}:
+        try:
+            record_lsp_approval(
+                workspace_root,
+                "approved",
+                expected_fingerprint=info["fingerprint"],
+            )
+        except LspApprovalFingerprintMismatchError as e:
+            console.print(f"[bold red]{rich_escape(str(e))}[/bold red]")
+            return "changed"
+        console.print("[green]Approved project LSP server/runtimes.[/green]")
+        return "approved"
+    if ans in {"d", "decline"}:
+        try:
+            record_lsp_approval(
+                workspace_root,
+                "declined",
+                expected_fingerprint=info["fingerprint"],
+            )
+        except LspApprovalFingerprintMismatchError as e:
+            console.print(f"[bold red]{rich_escape(str(e))}[/bold red]")
+            return "changed"
+        console.print(
+            "[dim]Declined project LSP server/runtimes (remembered until changed).[/dim]"
+        )
+        return "declined"
+    console.print("[dim]Skipped project LSP approval for this session.[/dim]")
+    return state
+
+
 async def _probe_mcp_servers_for_doctor(
     cfg: McpConfigLoadResult,
     *,
@@ -1510,6 +1593,58 @@ def _run_doctor(
                 "[green]OK[/green]" if all_ok else "[yellow]WARN[/yellow]",
                 "\n".join(rich_escape(line) for line in detail_lines),
             )
+
+    cwd_lsp = Path.cwd().resolve()
+    lsp_cfg = load_lsp_config(cwd_lsp)
+    if not lsp_cfg.enabled:
+        table.add_row(
+            "LSP", "[dim]Disabled[/dim]", "Disabled via [lsp].enabled = false"
+        )
+    else:
+        lsp_lines: list[str] = []
+        any_lsp_ready = False
+        any_lsp_pending = False
+        for lang in SUPPORTED_LANGUAGES:
+            res = resolve_lsp_server(lang, cwd_lsp, config=lsp_cfg)
+            if res.command is not None:
+                any_lsp_ready = True
+                exe = Path(res.command[0]).name
+                extra_bits: list[str] = [res.source]
+                if lang == "python" and res.python_path is not None:
+                    extra_bits.append("project Python")
+                elif lang == "typescript" and res.tsdk_path is not None:
+                    extra_bits.append(
+                        "project TS" if res.uses_project_code else "global TS"
+                    )
+                lsp_lines.append(f"{lang}: {exe} ({', '.join(extra_bits)})")
+            elif (
+                res.approval_state in {"unknown", "changed"}
+                and res.project_artifacts_present
+            ):
+                any_lsp_pending = True
+                lsp_lines.append(
+                    f"{lang}: awaiting project approval ({res.approval_state}; run `mel lsp approve`)"
+                )
+            else:
+                lsp_lines.append(f"{lang}: missing (install: {INSTALL_HINTS[lang]})")
+        lsp_info = build_project_lsp_approval_info(cwd_lsp, config=lsp_cfg)
+        if lsp_info is not None and lsp_info["needs_approval"] and not any_lsp_pending:
+            any_lsp_pending = True
+            lsp_lines.append(
+                f"project approval: {lsp_info['status']} (run `mel lsp approve`)"
+            )
+        for warn in lsp_cfg.warnings:
+            lsp_lines.append(f"warning: {warn}")
+        lsp_status = (
+            "[green]OK[/green]"
+            if any_lsp_ready and not any_lsp_pending
+            else "[yellow]WARN[/yellow]"
+        )
+        table.add_row(
+            "LSP",
+            lsp_status,
+            "\n".join(rich_escape(line) for line in lsp_lines),
+        )
 
     policy_check = build_policy(mode="supervised", workspace_root=Path.cwd())
     policy_lines = format_policy_status(policy_check.evaluators, policy_check.warnings)
@@ -2873,6 +3008,12 @@ def main(
                 auto_approve=auto_approve,
                 console=console,
             )
+            _resolve_project_lsp_approval_for_cli(
+                cwd,
+                interactive=False,
+                is_docker_sandbox=(sandbox_type == "docker"),
+                console=console,
+            )
             mcp_session = McpSession.from_config(
                 mcp_cfg,
                 policy=policy,
@@ -3061,6 +3202,12 @@ def main(
             cwd,
             interactive=True,
             auto_approve=auto_approve or resolved_permission_mode == "full_access",
+            console=console,
+        )
+        _resolve_project_lsp_approval_for_cli(
+            cwd,
+            interactive=True,
+            is_docker_sandbox=(sandbox_type == "docker"),
             console=console,
         )
         if proj_approval == "approved":
@@ -3703,6 +3850,118 @@ def mcp_revoke_cmd(config_path: Path | None, workspace: Path | None) -> None:
         click.echo(f"Revoked approval for: {target}")
     else:
         click.echo(f"No stored approval found for: {target}")
+
+
+@main.group("lsp")
+def lsp_group() -> None:
+    """Inspect language servers and manage project LSP approvals."""
+
+
+@lsp_group.command("status")
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder to inspect (defaults to current directory).",
+)
+def lsp_status_cmd(workspace: Path | None) -> None:
+    """Show detected language servers, config, and project LSP approval status."""
+    ws = (workspace or Path.cwd()).resolve()
+    cfg = load_lsp_config(ws)
+    artifacts = discover_project_lsp_artifacts(ws)
+    state = approval_state_for_workspace(ws, artifacts=artifacts)
+
+    click.echo(f"Workspace:           {ws}")
+    click.echo(f"Enabled:             {cfg.enabled}")
+    click.echo(f"Diagnostics on edit: {cfg.diagnostics_on_edit}")
+    click.echo(
+        f"Timeouts:            lookup={cfg.request_timeout_seconds:g}s, "
+        f"edit={cfg.edit_diagnostics_timeout_seconds:g}s, "
+        f"startup={cfg.startup_timeout_seconds:g}s, "
+        f"idle={cfg.idle_timeout_seconds:g}s"
+    )
+    click.echo(f"Approvals store:     {default_lsp_approvals_path()}")
+    click.echo(f"Project approval:    {state}")
+    for warn in cfg.warnings:
+        click.echo(f"[warning] {warn}", err=True)
+
+    click.echo("Servers:")
+    for lang in SUPPORTED_LANGUAGES:
+        res = resolve_lsp_server(lang, ws, config=cfg)
+        if res.command is not None:
+            extras: list[str] = [res.source]
+            if lang == "python" and res.python_path is not None:
+                extras.append(f"python={res.python_path}")
+            if lang == "typescript" and res.tsdk_path is not None:
+                kind = "project" if res.uses_project_code else "global"
+                extras.append(f"{kind}_tsdk={res.tsdk_path}")
+            click.echo(f"  - {lang}: {res.command[0]} ({', '.join(extras)})")
+        else:
+            click.echo(f"  - {lang}: unavailable — {res.unavailable_reason}")
+
+    if artifacts.has_any:
+        summary_text, _fp = build_project_lsp_approval_summary(ws, artifacts=artifacts)
+        click.echo(summary_text)
+
+
+@lsp_group.command("approve")
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder to approve (defaults to current directory).",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Approve without interactive confirmation prompt.",
+)
+def lsp_approve_cmd(workspace: Path | None, yes: bool) -> None:
+    """Inspect a project's local LSP servers/runtimes and approve their fingerprint."""
+    ws = (workspace or Path.cwd()).resolve()
+    artifacts = discover_project_lsp_artifacts(ws)
+    if not artifacts.has_any:
+        click.echo(f"No project-local LSP servers or runtimes found in {ws}.")
+        return
+    summary_text, fp_digest = build_project_lsp_approval_summary(
+        ws, artifacts=artifacts
+    )
+    click.echo(summary_text)
+    if yes or click.confirm(
+        "Approve these project LSP servers/runtimes?", default=False
+    ):
+        try:
+            record_lsp_approval(
+                ws,
+                "approved",
+                expected_fingerprint=fp_digest,
+                artifacts=artifacts,
+            )
+        except LspApprovalFingerprintMismatchError as e:
+            click.echo(f"[error] {e}", err=True)
+            sys.exit(1)
+        click.echo(f"Approved project LSP for: {ws}")
+    else:
+        click.echo("Not approved.")
+
+
+@lsp_group.command("revoke")
+@click.option(
+    "--workspace",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Workspace folder to revoke (defaults to current directory).",
+)
+def lsp_revoke_cmd(workspace: Path | None) -> None:
+    """Remove a stored approval or decline for a workspace's project LSP."""
+    ws = (workspace or Path.cwd()).resolve()
+    removed = revoke_lsp_approval(ws)
+    if removed:
+        click.echo(f"Revoked project LSP approval for: {ws}")
+    else:
+        click.echo(f"No stored project LSP approval found for: {ws}")
 
 
 @main.group("sessions")

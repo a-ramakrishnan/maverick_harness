@@ -668,6 +668,29 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  async resolveProjectLspApproval(
+    decision: "approve" | "decline",
+    fingerprint: string,
+  ): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const updated = await client.resolveProjectLspApproval(sid, decision, fingerprint);
+      this.activeSession = updated;
+      this.upsertSessionList(updated);
+      this.pushState();
+    } catch (err) {
+      try {
+        await this.refreshActiveSession(client, sid);
+        this.pushState();
+      } catch {
+        // ignore secondary refresh failure
+      }
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async openApprovalDiff(callId: string): Promise<void> {
     const approval =
       this.approvalCoordinator.getPendingApproval(callId) ??
@@ -775,6 +798,10 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
 
       case "resolveApproval":
         await this.resolveApproval(msg.callId, msg.decision);
+        return;
+
+      case "resolveProjectLsp":
+        await this.resolveProjectLspApproval(msg.decision, msg.fingerprint);
         return;
 
       case "submitInput":

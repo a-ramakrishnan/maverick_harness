@@ -220,6 +220,12 @@ class LspClient:
             res = await self.request(
                 "initialize", init_params, timeout=self._startup_timeout
             )
+        except LspTimeoutError as exc:
+            await self.close()
+            raise LspProcessExitedError(
+                f"{self.language} language server timed out during startup "
+                f"({self._startup_timeout:.1f}s)."
+            ) from exc
         except BaseException:
             await self.close()
             raise
@@ -797,25 +803,36 @@ class LspClient:
         """Gracefully shut down the server, then kill its process group if needed."""
         if self._closed:
             return
+        was_initialized = self._initialized
         self._closed = True
         self._initialized = False
 
         proc = self._proc
         if proc is not None and proc.returncode is None:
-            with suppress(Exception):
-                await self.request("shutdown", None, timeout=1.0)
-            with suppress(Exception):
-                await self.notify("exit", None)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=1.5)
-            except TimeoutError:
+            if was_initialized:
+                with suppress(Exception):
+                    await self.request("shutdown", None, timeout=1.0)
+                with suppress(Exception):
+                    await self.notify("exit", None)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except TimeoutError:
+                    self._terminate_process_group(proc)
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    if proc.returncode is None:
+                        self._kill_process_group(proc)
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(proc.wait(), timeout=1.0)
+            else:
+                # F108: Never finished initialize (e.g. hung at startup) — terminate immediately.
                 self._terminate_process_group(proc)
                 with suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    await asyncio.wait_for(proc.wait(), timeout=0.3)
                 if proc.returncode is None:
                     self._kill_process_group(proc)
                     with suppress(TimeoutError):
-                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                        await asyncio.wait_for(proc.wait(), timeout=0.5)
 
         self._fail_all_pending(
             LspProcessExitedError(f"{self.language} language server closed.")

@@ -1,7 +1,12 @@
+from __future__ import annotations
+
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from maverick_harness.lsp.manager import LspManager
 
 from maverick_harness.context.diagnostics import check_file_diagnostics
 
@@ -423,7 +428,8 @@ def make_file_tools(
     *,
     allow_outside_workspace: bool = False,
     workspace_root: Path | None = None,
-) -> tuple[list[Callable[..., str]], list[Callable[..., str]]]:
+    lsp_manager: LspManager | None = None,
+) -> tuple[list[Callable[..., Any]], list[Callable[..., Any]]]:
     """Build (read_only_file_tools, write_file_tools) bound to a workspace root and policy."""
     bound_root = workspace_root.resolve() if workspace_root is not None else None
 
@@ -462,13 +468,7 @@ def make_file_tools(
         header = f"[{path} — lines {start_idx + 1}..{end_idx} of {total}]\n"
         return (header + "\n".join(numbered))[:MAX_OUTPUT_CHARS]
 
-    def write_file(path: str, content: str) -> str:
-        """Create a new file or overwrite an existing file with full content.
-
-        Args:
-            path: Target file path (relative to workspace root).
-            content: Complete text content to write.
-        """
+    def _write_file_sync(path: str, content: str) -> str:
         target = _resolve_path(
             path,
             allow_outside_workspace=allow_outside_workspace,
@@ -485,14 +485,7 @@ def make_file_tools(
         except OSError as e:
             return f"Error writing {path}: {e}"
 
-    def edit_file(path: str, old_text: str, new_text: str) -> str:
-        """Replace an exact snippet of text in an existing file.
-
-        Args:
-            path: Target file path (relative to workspace root).
-            old_text: Exact existing text to find (must match once).
-            new_text: Replacement text.
-        """
+    def _edit_file_sync(path: str, old_text: str, new_text: str) -> str:
         target = _resolve_path(
             path,
             allow_outside_workspace=allow_outside_workspace,
@@ -508,6 +501,81 @@ def make_file_tools(
         diag = check_file_diagnostics(target)
         msg = f"Successfully edited {path}"
         return f"{msg}\n⚠️ Diagnostics:\n{diag}" if diag else msg
+
+    if lsp_manager is None:
+
+        def write_file(path: str, content: str) -> str:
+            """Create a new file or overwrite an existing file with full content.
+
+            Args:
+                path: Target file path (relative to workspace root).
+                content: Complete text content to write.
+            """
+            return _write_file_sync(path, content)
+
+        def edit_file(path: str, old_text: str, new_text: str) -> str:
+            """Replace an exact snippet of text in an existing file.
+
+            Args:
+                path: Target file path (relative to workspace root).
+                old_text: Exact existing text to find (must match once).
+                new_text: Replacement text.
+            """
+            return _edit_file_sync(path, old_text, new_text)
+
+        rw_tools: list[Callable[..., Any]] = [write_file, edit_file]
+    else:
+        from maverick_harness.lsp.edit_diagnostics import (
+            capture_pre_edit_diagnostics,
+            collect_post_edit_diagnostics,
+        )
+
+        async def write_file_async(path: str, content: str) -> str:
+            """Create a new file or overwrite an existing file with full content.
+
+            Args:
+                path: Target file path (relative to workspace root).
+                content: Complete text content to write.
+            """
+            target = _resolve_path(
+                path,
+                allow_outside_workspace=allow_outside_workspace,
+                workspace_root=_root(),
+            )
+            if isinstance(target, str):
+                return target
+            pre = await capture_pre_edit_diagnostics(lsp_manager, target)
+            result = _write_file_sync(path, content)
+            if result.startswith("Error"):
+                return result
+            lsp_diag = await collect_post_edit_diagnostics(lsp_manager, target, pre)
+            return f"{result}\n⚠️ New LSP errors:\n{lsp_diag}" if lsp_diag else result
+
+        async def edit_file_async(path: str, old_text: str, new_text: str) -> str:
+            """Replace an exact snippet of text in an existing file.
+
+            Args:
+                path: Target file path (relative to workspace root).
+                old_text: Exact existing text to find (must match once).
+                new_text: Replacement text.
+            """
+            target = _resolve_path(
+                path,
+                allow_outside_workspace=allow_outside_workspace,
+                workspace_root=_root(),
+            )
+            if isinstance(target, str):
+                return target
+            pre = await capture_pre_edit_diagnostics(lsp_manager, target)
+            result = _edit_file_sync(path, old_text, new_text)
+            if result.startswith("Error"):
+                return result
+            lsp_diag = await collect_post_edit_diagnostics(lsp_manager, target, pre)
+            return f"{result}\n⚠️ New LSP errors:\n{lsp_diag}" if lsp_diag else result
+
+        write_file_async.__name__ = "write_file"
+        edit_file_async.__name__ = "edit_file"
+        rw_tools = [write_file_async, edit_file_async]
 
     def glob_files(pattern: str = "**/*") -> str:
         """Find files matching a glob pattern in the workspace.
@@ -592,7 +660,7 @@ def make_file_tools(
 
         return "\n".join(hits) if hits else f"No matches found for pattern '{pattern}'."
 
-    return [read_file, glob_files, grep_search], [write_file, edit_file]
+    return [read_file, glob_files, grep_search], rw_tools
 
 
 # Default host-confined file tools for direct imports/tests

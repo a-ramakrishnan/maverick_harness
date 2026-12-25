@@ -15,6 +15,7 @@ from maverick_harness.lsp.config import (
     extensions_for_language,
     language_for_path,
 )
+from maverick_harness.lsp.edit_diagnostics import has_unapproved_project_python
 from maverick_harness.lsp.manager import LspManager, LspUnavailableError
 from maverick_harness.lsp.protocol import (
     LspDiagnostic,
@@ -310,14 +311,24 @@ def make_lsp_tool(
 
             # action == "diagnostics"
             diags = await manager.diagnostics(lang, target, raise_on_timeout=True)
+            unapproved_py_note = (
+                'Note: project Python (.venv) is not approved yet, so "package missing" '
+                "errors may be false. Approve project LSP (or run 'mel lsp approve') "
+                "to use the project's environment."
+                if lang == "python" and has_unapproved_project_python(manager)
+                else ""
+            )
             if not diags:
-                return f"No diagnostics (0 errors) in {path}."
+                base = f"No diagnostics (0 errors) in {path}."
+                return f"{base}\n{unapproved_py_note}" if unapproved_py_note else base
             formatted_d, truncated = _format_diagnostics(diags, max_results=max_results)
             out = [f"Diagnostics in {path} ({len(diags)}):", *formatted_d]
             if truncated:
                 out.append(
                     f"  ... (truncated to {max_results} of {len(diags)} diagnostics)"
                 )
+            if unapproved_py_note:
+                out.append(unapproved_py_note)
             return "\n".join(out)[:MAX_OUTPUT_CHARS]
 
         except LspUnavailableError as exc:

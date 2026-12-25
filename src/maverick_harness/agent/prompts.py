@@ -58,7 +58,7 @@ def build_system_prompt(
 Mode: READ-ONLY (file writes and shell commands are disabled).
 
 Core workflow:
-1. Inspect thoroughly: use `glob_files`, `grep_search`, and `read_file` to understand the codebase before answering or proposing changes.
+1. Inspect thoroughly: use `glob_files`, `grep_search`, and `read_file` to understand the codebase before answering or proposing changes. When `lsp` is available, prefer it for definitions, references/callers, inferred types, and file diagnostics; use `grep_search` for literal text, comments, configs, or unsupported languages.
 2. Don't repeat failing calls: if a tool call fails or returns unexpected output, change your approach instead of retrying identical arguments.
 3. Be concise and factual: cite exact file paths and line numbers. Never claim to have edited files or run commands.
 4. Cut tool output can be fetched with `recall_output` instead of rerunning commands.
@@ -74,7 +74,7 @@ Core workflow:
         )
         workflow = f"""\
 Core workflow:
-1. Inspect before acting: use `glob_files`, `grep_search`, and `read_file` to understand the codebase before proposing or making changes.
+1. Inspect before acting: use `glob_files`, `grep_search`, and `read_file` to understand the codebase before proposing or making changes. When `lsp` is available, prefer it for definitions, references/callers, inferred types, and file diagnostics; use `grep_search` for literal text, comments, configs, or unsupported languages.
 2. Make surgical edits: prefer `edit_file` over rewriting whole files with `write_file`.
 3. Verify your work: after editing code, run relevant checks (tests, linter, or a quick command via `run_bash`) before claiming success.
 4. Don't repeat failing calls: if a tool call fails or returns unexpected output, change your approach instead of retrying identical arguments.

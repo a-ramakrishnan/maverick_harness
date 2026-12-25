@@ -804,15 +804,27 @@ def test_lsp_tool_registration_risk_plan_mode_and_worker_narrowing(
     ]
     assert set(names_with_lsp) == {"read_file", "lsp"}
 
-    # 5. Creating CodingAgent does NOT start any server process (lazy start)
+    # 5. Creating CodingAgent does NOT start any server process (lazy start; F113: no real API key needed)
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    )
     agent = CodingAgent(
         model_spec="openai:gpt-4o-mini",
         read_only=True,
         workspace_root=ws,
     )
-    shared_mgr = get_shared_lsp_manager(ws)
-    assert shared_mgr.running_pids() == {}
-    assert agent is not None
+    try:
+        shared_mgr = get_shared_lsp_manager(ws)
+        assert shared_mgr.running_pids() == {}
+        assert agent is not None
+    finally:
+        agent.close()
 
 
 def test_lsp_tool_refuses_secrets_outside_workspace_and_explains_unavailable(

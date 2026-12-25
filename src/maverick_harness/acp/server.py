@@ -93,6 +93,11 @@ from maverick_harness.harness.interaction import (
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger, resolve_session_tracer
 from maverick_harness.harness.verify import format_verify_status_line
+from maverick_harness.lsp.trust import (
+    LspApprovalFingerprintMismatchError,
+    build_project_lsp_approval_info,
+    record_lsp_approval,
+)
 from maverick_harness.mcp.approval import (
     ApprovalFingerprintMismatchError,
     ApprovalState,
@@ -397,6 +402,7 @@ class _AcpSession:
     tracer: TraceLogger | None = None
     checks_enabled: bool = True
     project_mcp_prompted: bool = False
+    project_lsp_prompted_fingerprint: str = ""
     title: str = ""
     turns: int = 0
     created_at: str = field(default_factory=_utc_now)
@@ -1709,7 +1715,7 @@ class MelAcpAgent:
                 sess.active_task.cancel()
             if sess.mcp_session is not None:
                 await sess.mcp_session.aclose()
-            sess.runner.agent.close()
+            await sess.runner.agent.aclose()
         await asyncio.to_thread(self._store.delete_session, session_id)
         if self._provenance_store is not None:
             try:
@@ -2663,6 +2669,102 @@ class MelAcpAgent:
                     return
                 sess.mcp_session.decline_pending_project_servers()
 
+    async def _maybe_prompt_project_lsp(self, sess: _AcpSession) -> None:
+        """Ask via request_permission before a prompt if project LSP artifacts await approval (M40)."""
+        if self._conn is None:
+            return
+        info = build_project_lsp_approval_info(
+            sess.workspace_root,
+            is_docker_sandbox=(self._sandbox_type == "docker"),
+        )
+        if info is None or not info["needs_approval"]:
+            return
+        fp = str(info["fingerprint"])
+        if sess.project_lsp_prompted_fingerprint == fp:
+            return
+
+        sess.project_lsp_prompted_fingerprint = fp
+        title = (
+            "Re-approve changed project LSP server/runtimes"
+            if info["status"] == "changed"
+            else "Approve project LSP server/runtimes"
+        )
+        tool_update = s.ToolCallUpdate(
+            tool_call_id=f"{sess.session_id}-lsp-project-approval-{fp[:8]}",
+            title=title,
+            name="lsp_project_approval",
+            kind="other",
+            status="pending",
+            raw_input={
+                "workspace_root": str(sess.workspace_root),
+                "status": info["status"],
+                "artifacts": info["artifacts"],
+            },
+            content=[
+                s.ContentToolCallContent(
+                    content=s.TextContentBlock(type="text", text=str(info["summary"]))
+                )
+            ],
+        )
+        options = [
+            s.PermissionOption(
+                option_id="approve",
+                name="Approve project LSP",
+                kind="allow_always",
+            ),
+            s.PermissionOption(
+                option_id="not_now",
+                name="Not now (ask next session)",
+                kind="reject_once",
+            ),
+            s.PermissionOption(
+                option_id="decline",
+                name="Decline (remember until changed)",
+                kind="reject_always",
+            ),
+        ]
+        try:
+            resp = await self._conn.request_permission(
+                session_id=sess.session_id,
+                tool_call=tool_update,
+                options=options,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("ACP project LSP approval request failed: %s", e)
+            return
+
+        outcome = resp.outcome
+        if isinstance(outcome, s.AllowedOutcome):
+            opt_id = outcome.option_id
+            if opt_id in {"approve", "allow_always", "allow_once"}:
+                try:
+                    record_lsp_approval(
+                        sess.workspace_root,
+                        "approved",
+                        expected_fingerprint=fp,
+                    )
+                except LspApprovalFingerprintMismatchError as e:
+                    sess.project_lsp_prompted_fingerprint = ""
+                    await self._send_update(
+                        sess.session_id,
+                        s.SessionUpdateNotice(
+                            severity="warning",
+                            title="Project LSP binaries changed",
+                            description=str(e),
+                        ),
+                    )
+                    return
+            elif opt_id in {"decline", "reject_always"}:
+                try:
+                    record_lsp_approval(
+                        sess.workspace_root,
+                        "declined",
+                        expected_fingerprint=fp,
+                    )
+                except LspApprovalFingerprintMismatchError:
+                    sess.project_lsp_prompted_fingerprint = ""
+                    return
+
     async def prompt(
         self,
         session_id: str,
@@ -2754,6 +2856,7 @@ class MelAcpAgent:
                     f"Answer to your question ({pending_req.question}):\n{prompt_text}"
                 )
         await self._maybe_prompt_project_mcp(sess)
+        await self._maybe_prompt_project_lsp(sess)
         sess.cancelled = False
         sess.cancelled_unused_messages.clear()
         turn_done = asyncio.Event()
@@ -2825,7 +2928,7 @@ class MelAcpAgent:
                 sess.active_task.cancel()
             if sess.mcp_session is not None:
                 await sess.mcp_session.aclose()
-            sess.runner.agent.close()
+            await sess.runner.agent.aclose()
         self._sessions.clear()
         self._store.close()
 

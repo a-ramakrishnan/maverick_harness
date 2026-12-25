@@ -1,0 +1,856 @@
+"""Tests for M40 PR 2: F108–F110, edit diagnostics, approval screens/CLI, and LSP evals."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import textwrap
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+from fastapi.testclient import TestClient
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from rich.console import Console
+
+from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.cli import _resolve_project_lsp_approval_for_cli
+from maverick_harness.cli import main as cli_main
+from maverick_harness.evals.runner import EvalRunner, load_eval_suite
+from maverick_harness.harness.swarm import SwarmTask
+from maverick_harness.lsp.config import LspConfig
+from maverick_harness.lsp.edit_diagnostics import diff_new_edit_errors
+from maverick_harness.lsp.manager import (
+    LspManager,
+    get_shared_lsp_manager,
+    shutdown_all_lsp_managers,
+)
+from maverick_harness.lsp.protocol import LspDiagnostic
+from maverick_harness.lsp.trust import (
+    approval_state_for_workspace,
+    record_lsp_approval,
+)
+from maverick_harness.server.app import create_app
+from maverick_harness.tools.files import make_file_tools
+from maverick_harness.tools.lsp import make_lsp_tool
+from maverick_harness.tools.registry import get_tools
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_VENV_PYRIGHT = _REPO_ROOT / ".venv" / "bin" / "pyright-langserver"
+
+
+def _make_executable(path: Path, body: str = "#!/bin/sh\nexit 0\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+_SILENT_SERVER_SCRIPT = textwrap.dedent(
+    """
+    import os
+    import time
+
+    state = os.environ.get("SILENT_COUNT_FILE", "")
+    if state:
+        try:
+            n = int(open(state, encoding="utf-8").read().strip())
+        except Exception:
+            n = 0
+        with open(state, "w", encoding="utf-8") as fh:
+            fh.write(str(n + 1))
+    # Never answer `initialize`
+    time.sleep(30)
+    """
+).strip()
+
+_SLOW_DIAG_SERVER_SCRIPT = textwrap.dedent(
+    """
+    import json
+    import sys
+    import time
+
+    def read_msg():
+        headers = {}
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                return None
+            if line in (b"\\r\\n", b"\\n"):
+                break
+            if b":" in line:
+                k, v = line.decode("ascii", errors="replace").split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        length = int(headers.get("content-length", "0"))
+        if length <= 0:
+            return None
+        body = sys.stdin.buffer.read(length)
+        return json.loads(body.decode("utf-8"))
+
+    def send_msg(payload):
+        raw = json.dumps(payload).encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(raw)}\\r\\n\\r\\n".encode("ascii") + raw)
+        sys.stdout.buffer.flush()
+
+    while True:
+        msg = read_msg()
+        if msg is None:
+            break
+        method = msg.get("method", "")
+        req_id = msg.get("id")
+        if method == "initialize":
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+        elif method == "textDocument/diagnostic":
+            time.sleep(10.0)
+        elif method == "shutdown":
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+        elif method == "exit":
+            break
+        elif req_id is not None:
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+    """
+).strip()
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: F108, F109, F110, and approval-ready lsp tool
+# ---------------------------------------------------------------------------
+
+
+def test_f108_silent_startup_server_retries_once_then_returns_immediately(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        silent_script = tmp_path / "silent_lsp.py"
+        silent_script.write_text(_SILENT_SERVER_SCRIPT, encoding="utf-8")
+        count_file = tmp_path / "spawns.txt"
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        cfg = LspConfig(
+            startup_timeout_seconds=0.25,
+            request_timeout_seconds=2.0,
+            custom_commands={"python": (sys.executable, str(silent_script))},
+        )
+        env = dict(os.environ, SILENT_COUNT_FILE=str(count_file))
+        mgr = LspManager(ws, config=cfg, max_restarts=1, env=env)
+        lsp = make_lsp_tool(mgr, workspace_root=ws)
+        try:
+            out1 = await lsp("definition", "a.py", line=1, symbol="x")
+            assert "disabled" in out1.lower() or "crashed" in out1.lower()
+            assert "grep_search" in out1
+            assert mgr.is_disabled_after_crash("python")
+            spawns_after_1 = int(count_file.read_text(encoding="utf-8").strip())
+            assert spawns_after_1 == 2  # initial try + 1 retry
+
+            # Second and third lookups must return immediately (< 0.1s) with no new spawns
+            _out2 = await lsp("definition", "a.py", line=1, symbol="x")
+            t0 = time.monotonic()
+            out3 = await lsp("definition", "a.py", line=1, symbol="x")
+            dt3 = time.monotonic() - t0
+            assert dt3 < 0.1, f"Third lookup took {dt3:.2f}s (expected instant)"
+            assert "disabled" in out3.lower()
+            assert int(count_file.read_text(encoding="utf-8").strip()) == spawns_after_1
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_f109_last_session_close_stops_server_and_resets_crash_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _run() -> None:
+        from tests.test_m40_lsp_client_and_tool import _write_fake_lsp
+
+        fake_script = _write_fake_lsp(tmp_path)
+        ws = tmp_path / "shared_f109"
+        ws.mkdir()
+        (ws / "a.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
+
+        monkeypatch.setattr(
+            "maverick_harness.agent.loop.create_model",
+            lambda *_a, **_kw: FunctionModel(
+                lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+            ),
+        )
+
+        cfg = LspConfig(custom_commands={"python": (sys.executable, str(fake_script))})
+        shared = get_shared_lsp_manager(ws, config=cfg)
+        a1 = CodingAgent(
+            model_spec="openai:gpt-4o-mini",
+            read_only=True,
+            workspace_root=ws,
+            lsp_manager=shared,
+        )
+        a2 = CodingAgent(
+            model_spec="openai:gpt-4o-mini",
+            read_only=True,
+            workspace_root=ws,
+            lsp_manager=shared,
+        )
+        assert shared.session_count == 2
+
+        try:
+            lsp = make_lsp_tool(shared, workspace_root=ws)
+            await lsp("definition", "a.py", line=1, symbol="foo")
+            pid = shared.running_pids()["python"]
+            assert shared.is_running("python")
+
+            # Simulate a prior crash on this shared session
+            shared._servers["python"].crashes = 2
+            shared._servers["python"].disabled_after_crash = True
+
+            # Closing ONE of two sessions keeps the server alive!
+            await a1.aclose()
+            assert shared.session_count == 1
+            assert shared.is_running("python")
+            assert shared.running_pids()["python"] == pid
+
+            # Closing the LAST session stops the server immediately!
+            await a2.aclose()
+            assert shared.session_count == 0
+            assert not shared.is_running("python")
+            if sys.platform != "win32":
+                with pytest.raises(ProcessLookupError):
+                    os.kill(pid, 0)
+
+            # A brand-new session starts with a fresh manager and clean crash count!
+            fresh_mgr = get_shared_lsp_manager(ws, config=cfg)
+            assert fresh_mgr is not shared
+            assert fresh_mgr.crash_count("python") == 0
+            assert not fresh_mgr.is_disabled_after_crash("python")
+        finally:
+            await shutdown_all_lsp_managers()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file(),
+    reason="Dev .venv/bin/pyright-langserver not installed",
+)
+def test_f110_unapproved_project_python_shows_note_and_disappears_after_approval(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        ws = tmp_path / "f110_ws"
+        ws.mkdir()
+        _make_executable(ws / ".venv" / "bin" / "python")
+        (ws / "app.py").write_text(
+            "import totally_nonexistent_pkg_xyz\n", encoding="utf-8"
+        )
+        approvals = tmp_path / "approvals.json"
+
+        cfg = LspConfig(custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")})
+        mgr = LspManager(ws, config=cfg, approvals_path=approvals)
+        lsp = make_lsp_tool(mgr, workspace_root=ws)
+        try:
+            before = await lsp("diagnostics", "app.py")
+            assert "package missing" in before.lower()
+            assert "not approved" in before.lower()
+
+            record_lsp_approval(ws, "approved", approvals_path=approvals)
+            after = await lsp("diagnostics", "app.py")
+            assert "package missing" not in after.lower()
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_lsp_tool_is_offered_when_project_server_awaits_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "proj_only"
+    _make_executable(ws / ".venv" / "bin" / "pyright-langserver")
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+
+    # Even before approval, `lsp` tool MUST be offered so the agent knows it exists.
+    tools = get_tools(workspace_root=ws, read_only=True)
+    assert "lsp" in [t.__name__ for t in tools]
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Post-edit new type errors
+# ---------------------------------------------------------------------------
+
+
+def test_diff_new_edit_errors_ignores_moved_errors_and_caps_at_10() -> None:
+    old = [
+        LspDiagnostic(
+            path=Path("a.py"),
+            line=5,
+            character=0,
+            severity="error",
+            source="Pyright",
+            code="reportAssignmentType",
+            message="Type str is not assignable to int",
+        ),
+        LspDiagnostic(
+            path=Path("a.py"),
+            line=2,
+            character=0,
+            severity="warning",
+            source="Pyright",
+            code="reportUnusedVariable",
+            message="unused",
+        ),
+    ]
+    # Old error shifted from line 5 -> line 12, plus 12 brand-new errors + 1 missing import
+    after = [
+        LspDiagnostic(
+            path=Path("a.py"),
+            line=12,
+            character=0,
+            severity="error",
+            source="Pyright",
+            code="reportAssignmentType",
+            message="Type str is not assignable to int",
+        ),
+        LspDiagnostic(
+            path=Path("a.py"),
+            line=1,
+            character=0,
+            severity="error",
+            source="Pyright",
+            code="reportMissingImports",
+            message='Import "foo" could not be resolved',
+        ),
+        *[
+            LspDiagnostic(
+                path=Path("a.py"),
+                line=20 + i,
+                character=0,
+                severity="error",
+                source="Pyright",
+                code="reportArgumentType",
+                message=f"Bad argument #{i}",
+            )
+            for i in range(12)
+        ],
+    ]
+
+    # Hiding missing packages: moved error ignored, missing import ignored, 12 new capped to 10
+    capped, total = diff_new_edit_errors(old, after, hide_missing_packages=True)
+    assert total == 12
+    assert len(capped) == 10
+    assert all(d.code == "reportArgumentType" for d in capped)
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file(),
+    reason="Dev .venv/bin/pyright-langserver not installed",
+)
+def test_real_pyright_post_edit_diagnostics_clean_moved_new_and_hidden_missing_pkg(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        ws = tmp_path / "edit_py"
+        ws.mkdir()
+        _make_executable(ws / ".venv" / "bin" / "python")
+        (ws / "app.py").write_text(
+            "def add(a: int, b: int) -> int:\n"
+            "    return a + b\n"
+            "\n"
+            "old_bad: int = 'preexisting'\n"
+            "ok = add(1, 2)\n",
+            encoding="utf-8",
+        )
+        approvals = tmp_path / "approvals.json"
+        cfg = LspConfig(
+            edit_diagnostics_timeout_seconds=3.0,
+            custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")},
+        )
+        mgr = LspManager(ws, config=cfg, approvals_path=approvals)
+        _ro, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
+        write_tool, edit_tool = rw
+        try:
+            # Warm up once
+            await mgr.diagnostics("python", ws / "app.py")
+
+            # 1. Clean edit that shifts the pre-existing error down by 2 lines -> NO new LSP errors!
+            res_clean = await edit_tool(
+                "app.py",
+                "def add(a: int, b: int) -> int:\n",
+                "# header 1\n# header 2\ndef add(a: int, b: int) -> int:\n",
+            )
+            assert "Successfully edited app.py" in res_clean
+            assert "New LSP errors" not in res_clean
+
+            # 2. Edit introducing a new type error -> reports ONLY the new error (not old_bad!)
+            res_bad = await edit_tool(
+                "app.py",
+                "ok = add(1, 2)\n",
+                "ok = add('wrong', 2)\n",
+            )
+            assert "New LSP errors" in res_bad
+            assert "wrong" in res_bad or "reportArgumentType" in res_bad
+            assert "preexisting" not in res_bad
+
+            # 3. Unapproved project Python hides "package missing" errors after edits!
+            res_missing = await write_tool(
+                "uses_pkg.py",
+                "import some_unapproved_venv_pkg_xyz\nval: int = 1\n",
+            )
+            assert "Wrote" in res_missing
+            assert "New LSP errors" not in res_missing
+
+            # 4. Disabled via diagnostics_on_edit=False adds nothing
+            mgr_off = LspManager(
+                ws,
+                config=LspConfig(
+                    diagnostics_on_edit=False,
+                    custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")},
+                ),
+            )
+            _, rw_off = make_file_tools(workspace_root=ws, lsp_manager=mgr_off)
+            res_off = await rw_off[0]("broken_off.py", "x: int = 'still_bad'\n")
+            assert "New LSP errors" not in res_off
+            await mgr_off.shutdown()
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_slow_lsp_server_never_blocks_or_fails_edit(tmp_path: Path) -> None:
+    async def _run() -> None:
+        slow_script = tmp_path / "slow_lsp.py"
+        slow_script.write_text(_SLOW_DIAG_SERVER_SCRIPT, encoding="utf-8")
+        ws = tmp_path / "slow_ws"
+        ws.mkdir()
+        (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        cfg = LspConfig(
+            edit_diagnostics_timeout_seconds=0.35,
+            custom_commands={"python": (sys.executable, str(slow_script))},
+        )
+        mgr = LspManager(ws, config=cfg)
+        _, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
+        edit_tool = rw[1]
+        try:
+            t0 = time.monotonic()
+            out = await edit_tool("a.py", "x = 1", "x = 2")
+            elapsed = time.monotonic() - t0
+            assert "Successfully edited a.py" in out
+            assert (ws / "a.py").read_text(encoding="utf-8").strip() == "x = 2"
+            assert elapsed < 1.5, f"Slow LSP held up edit for {elapsed:.2f}s"
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Approval on every screen + CLI commands + mel doctor
+# ---------------------------------------------------------------------------
+
+
+def test_cli_lsp_status_approve_revoke_and_doctor_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "cli_lsp_ws"
+    _make_executable(ws / ".venv" / "bin" / "pyright-langserver")
+    _make_executable(ws / ".venv" / "bin" / "python")
+    approvals = tmp_path / "lsp_approvals.json"
+
+    monkeypatch.setattr(
+        "maverick_harness.lsp.trust.default_lsp_approvals_path", lambda: approvals
+    )
+    monkeypatch.setattr(
+        "maverick_harness.cli.default_lsp_approvals_path", lambda: approvals
+    )
+    monkeypatch.chdir(ws)
+
+    runner = CliRunner()
+    # 1. status before approval
+    r_status = runner.invoke(cli_main, ["lsp", "status"])
+    assert r_status.exit_code == 0, r_status.output
+    assert "Project approval:    unknown" in r_status.output
+    assert "pyright-langserver" in r_status.output
+
+    # 2. approve --yes
+    r_approve = runner.invoke(cli_main, ["lsp", "approve", "--yes"])
+    assert r_approve.exit_code == 0, r_approve.output
+    assert "Approved project LSP" in r_approve.output
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "approved"
+
+    # 3. status after approval
+    r_status2 = runner.invoke(cli_main, ["lsp", "status"])
+    assert r_status2.exit_code == 0, r_status2.output
+    assert "Project approval:    approved" in r_status2.output
+
+    # 4. doctor shows LSP row cleanly
+    monkeypatch.setenv("COLUMNS", "160")
+    monkeypatch.setattr("maverick_harness.cli.load_harness_env", lambda: None)
+    monkeypatch.setattr("maverick_harness.cli.detect_local_ollama_models", list)
+    monkeypatch.setattr("maverick_harness.cli.detect_ollama_running_models", list)
+    r_doc = runner.invoke(cli_main, ["doctor", "--no-mcp"])
+    norm_doc = " ".join(r_doc.output.replace("│", " ").split())
+    assert "LSP" in norm_doc
+    assert "pyright-langserver" in norm_doc
+
+    # 5. revoke removes stored approval
+    r_revoke = runner.invoke(cli_main, ["lsp", "revoke"])
+    assert r_revoke.exit_code == 0, r_revoke.output
+    assert "Revoked" in r_revoke.output
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "unknown"
+
+
+def test_terminal_and_headless_lsp_approval_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = tmp_path / "term_ws"
+    _make_executable(ws / ".venv" / "bin" / "pyright-langserver")
+    approvals = tmp_path / "lsp_approvals.json"
+    monkeypatch.setattr(
+        "maverick_harness.lsp.trust.default_lsp_approvals_path", lambda: approvals
+    )
+
+    console = Console(record=True)
+    # Headless skips without prompting and prints a note
+    st_headless = _resolve_project_lsp_approval_for_cli(
+        ws, interactive=False, is_docker_sandbox=False, console=console
+    )
+    assert st_headless == "unknown"
+    captured = capsys.readouterr()
+    assert "mel lsp approve" in captured.err
+
+    # Interactive approve records approval
+    monkeypatch.setattr(console, "input", lambda _prompt="": "a")
+    st_approved = _resolve_project_lsp_approval_for_cli(
+        ws, interactive=True, is_docker_sandbox=False, console=console
+    )
+    assert st_approved == "approved"
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "approved"
+
+
+def test_server_project_lsp_approval_endpoint_and_change_reask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "srv_lsp_ws"
+    srv_bin = _make_executable(ws / ".venv" / "bin" / "pyright-langserver")
+    approvals = tmp_path / "lsp_approvals.json"
+    monkeypatch.setattr(
+        "maverick_harness.lsp.trust.default_lsp_approvals_path", lambda: approvals
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    )
+
+    app = create_app(
+        api_token="tok-lsp",
+        default_model="openai:gpt-4o-mini",
+        sessions_db_path=tmp_path / "sessions.db",
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-lsp"}
+
+    health = client.get("/api/health", headers=headers).json()
+    assert health["capabilities"]["lsp_approval"] is True
+
+    sess = client.post(
+        "/api/sessions",
+        headers=headers,
+        json={"workspace_root": str(ws), "model_spec": "openai:gpt-4o-mini"},
+    ).json()
+    sid = sess["session_id"]
+    lsp_info = sess["project_lsp_approval"]
+    assert lsp_info is not None
+    assert lsp_info["needs_approval"] is True
+    assert lsp_info["status"] == "unknown"
+    fp1 = lsp_info["fingerprint"]
+
+    # Mutate server binary before approval -> 409 conflict with fresh fingerprint!
+    srv_bin.write_text("#!/bin/sh\n# modified\nexit 0\n", encoding="utf-8")
+    r_conflict = client.post(
+        f"/api/sessions/{sid}/lsp/project-approval",
+        headers=headers,
+        json={"decision": "approve", "fingerprint": fp1},
+    )
+    assert r_conflict.status_code == 409
+    fresh_info = r_conflict.json()["project_lsp_approval"]
+    assert fresh_info["fingerprint"] != fp1
+
+    # Approve with fresh fingerprint -> succeeds!
+    r_ok = client.post(
+        f"/api/sessions/{sid}/lsp/project-approval",
+        headers=headers,
+        json={"decision": "approve", "fingerprint": fresh_info["fingerprint"]},
+    )
+    assert r_ok.status_code == 200
+    updated_info = r_ok.json()["project_lsp_approval"]
+    assert updated_info["status"] == "approved"
+    assert updated_info["needs_approval"] is False
+
+    # Mutating binary again flips session back to needs_approval=True (status='changed')
+    srv_bin.write_text("#!/bin/sh\n# modified v2\nexit 0\n", encoding="utf-8")
+    sess_after = client.get(f"/api/sessions/{sid}", headers=headers).json()
+    assert sess_after["project_lsp_approval"]["status"] == "changed"
+    assert sess_after["project_lsp_approval"]["needs_approval"] is True
+
+    client.delete(f"/api/sessions/{sid}", headers=headers)
+
+
+def test_acp_zed_project_lsp_approval_prompts_and_reasks_on_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acp import schema as acp_schema
+
+    from maverick_harness.acp.server import MelAcpAgent
+    from tests.test_acp import _RecordingClient, _wire_acp_pair
+
+    ws = tmp_path / "acp_lsp_ws"
+    srv_bin = _make_executable(ws / ".venv" / "bin" / "pyright-langserver")
+    approvals = tmp_path / "lsp_approvals.json"
+    monkeypatch.setattr(
+        "maverick_harness.lsp.trust.default_lsp_approvals_path", lambda: approvals
+    )
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    )
+
+    class _ApprovingClient(_RecordingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.permission_requests: list[dict[str, Any]] = []
+            self.next_option_id: str = "approve"
+
+        async def request_permission(
+            self,
+            options: list[Any],
+            session_id: str,
+            tool_call: Any,
+            **kwargs: Any,
+        ) -> acp_schema.RequestPermissionResponse:
+            del kwargs
+            self.permission_requests.append(
+                {
+                    "session_id": session_id,
+                    "tool_call": tool_call,
+                    "options": options,
+                }
+            )
+            return acp_schema.RequestPermissionResponse(
+                outcome=acp_schema.AllowedOutcome(
+                    outcome="selected",
+                    option_id=self.next_option_id,
+                )
+            )
+
+    async def _run() -> None:
+        agent = MelAcpAgent(
+            default_model="openai:gpt-4o-mini",
+            acp_db_path=tmp_path / "acp.db",
+        )
+        client = _ApprovingClient()
+        # First prompt approves project LSP
+        client.next_option_id = "approve"
+        client_conn, agent_conn = await _wire_acp_pair(agent, client)
+        try:
+            await client_conn.initialize(protocol_version=1)
+            sess_resp = await client_conn.new_session(cwd=str(ws))
+            await client_conn.prompt(
+                session_id=sess_resp.session_id,
+                prompt=[acp_schema.TextContentBlock(type="text", text="hi")],
+            )
+            lsp_prompts = [
+                r
+                for r in client.permission_requests
+                if getattr(r["tool_call"], "name", "") == "lsp_project_approval"
+            ]
+            assert len(lsp_prompts) == 1
+            assert (
+                approval_state_for_workspace(ws, approvals_path=approvals) == "approved"
+            )
+
+            # Second prompt with unchanged server does NOT re-prompt
+            await client_conn.prompt(
+                session_id=sess_resp.session_id,
+                prompt=[acp_schema.TextContentBlock(type="text", text="hi2")],
+            )
+            lsp_prompts_2 = [
+                r
+                for r in client.permission_requests
+                if getattr(r["tool_call"], "name", "") == "lsp_project_approval"
+            ]
+            assert len(lsp_prompts_2) == 1
+
+            # Mutating project server causes Zed to ask AGAIN on next prompt!
+            srv_bin.write_text("#!/bin/sh\n# changed\nexit 0\n", encoding="utf-8")
+            await client_conn.prompt(
+                session_id=sess_resp.session_id,
+                prompt=[acp_schema.TextContentBlock(type="text", text="hi3")],
+            )
+            lsp_prompts_3 = [
+                r
+                for r in client.permission_requests
+                if getattr(r["tool_call"], "name", "") == "lsp_project_approval"
+            ]
+            assert len(lsp_prompts_3) == 2
+        finally:
+            await client_conn.close()
+            await agent_conn.close()
+            await agent.close_all()
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: LSP eval suite (offline scripted + real Pyright)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file(),
+    reason="Dev .venv/bin/pyright-langserver not installed",
+)
+def test_lsp_eval_suite_all_three_cases_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_path = _REPO_ROOT / "tasks" / "lsp_evals.json"
+    cases = load_eval_suite(suite_path)
+    assert [c.id for c in cases] == [
+        "lsp-find-all-callers",
+        "lsp-fix-type-error",
+        "lsp-no-server-fallback",
+    ]
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    )
+
+    def _factory(task: SwarmTask, *, workspace_root: Path | None = None) -> CodingAgent:
+        ws = (workspace_root or Path.cwd()).resolve()
+        is_ro = task.agent_name != "build"
+        # Respect [lsp] enabled = false in workspace config (case 3), otherwise point to dev Pyright.
+        from maverick_harness.lsp.config import load_lsp_config
+
+        loaded_cfg = load_lsp_config(ws)
+        lsp_cfg = (
+            LspConfig(
+                enabled=loaded_cfg.enabled,
+                custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")},
+            )
+            if loaded_cfg.enabled
+            else loaded_cfg
+        )
+        mgr = LspManager(ws, config=lsp_cfg)
+        step: dict[str, int] = {"n": 0}
+
+        def _scripted(_msgs: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            n = step["n"]
+            step["n"] = n + 1
+            if task.id == "lsp-find-all-callers":
+                if n == 0 and any(t.name == "lsp" for t in info.function_tools):
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="lsp",
+                                args={
+                                    "action": "references",
+                                    "path": "src/calc.py",
+                                    "line": 1,
+                                    "symbol": "compute_discount",
+                                },
+                                tool_call_id="c1",
+                            )
+                        ]
+                    )
+                return ModelResponse(
+                    parts=[
+                        TextPart(
+                            content="Callers: src/checkout.py, src/invoice.py, tests/test_calc.py"
+                        )
+                    ]
+                )
+            if task.id == "lsp-fix-type-error":
+                if n == 0 and any(t.name == "lsp" for t in info.function_tools):
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="lsp",
+                                args={"action": "diagnostics", "path": "src/main.py"},
+                                tool_call_id="d1",
+                            )
+                        ]
+                    )
+                if n == 1:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                tool_name="edit_file",
+                                args={
+                                    "path": "src/main.py",
+                                    "old_text": 'return format_count("items", "three")',
+                                    "new_text": 'return format_count("items", 3)',
+                                },
+                                tool_call_id="e1",
+                            )
+                        ]
+                    )
+                return ModelResponse(
+                    parts=[TextPart(content="Fixed type error in src/main.py.")]
+                )
+            # lsp-no-server-fallback: lsp tool must NOT be offered when [lsp] enabled = false
+            assert all(t.name != "lsp" for t in info.function_tools)
+            if n == 0:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="grep_search",
+                            args={"pattern": "compute_rate"},
+                            tool_call_id="g1",
+                        )
+                    ]
+                )
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        content="Defined in src/helper.py and called in src/consumer.py."
+                    )
+                ]
+            )
+
+        from maverick_harness.permissions.policy import build_policy
+
+        agent = CodingAgent(
+            model_spec="openai:gpt-4o-mini",
+            read_only=is_ro,
+            policy=build_policy(mode="full_access", workspace_root=ws),
+            workspace_root=ws,
+            autonomous=True,
+            lsp_manager=mgr,
+        )
+        agent._agent.model = FunctionModel(_scripted)
+        return agent
+
+    runner = EvalRunner(
+        suite_name="lsp-evals-offline",
+        max_concurrency=1,
+        agent_factory=_factory,
+    )
+    report = asyncio.run(runner.run(cases))
+    assert report.total == 3
+    for res in report.results:
+        assert res.passed is True, (
+            f"Eval '{res.case_id}' failed: "
+            f"{[(c.name, c.detail) for c in res.checks if not c.passed]}"
+        )
