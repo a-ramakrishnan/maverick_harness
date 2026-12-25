@@ -47,6 +47,7 @@ def test_risk_class_enum_values() -> None:
         ("grep_search", RiskClass.READ),
         ("load_skill", RiskClass.READ),
         ("recall_output", RiskClass.READ),
+        ("lsp", RiskClass.READ),
         ("write_file", RiskClass.WRITE_LOCAL),
         ("edit_file", RiskClass.WRITE_LOCAL),
         ("run_bash", RiskClass.EXEC),
@@ -103,6 +104,18 @@ def test_registry_rejects_empty_tool_name_and_table_is_immutable() -> None:
 def test_completeness_guard_all_builtin_tools_classified(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Make a dummy global LSP server discoverable so the conditional `lsp` tool
+    # is included in the completeness audit regardless of host PATH.
+    fake_bin_dir = tmp_path / "_fake_global_bin"
+    fake_bin_dir.mkdir()
+    fake_pyright = fake_bin_dir / "pyright-langserver"
+    fake_pyright.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_pyright.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin_dir))
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
     stub_model = FunctionModel(
         lambda _messages, _info: ModelResponse(parts=[TextPart(content="ok")])
     )
@@ -113,7 +126,7 @@ def test_completeness_guard_all_builtin_tools_classified(
     discovered_all: set[str] = set()
     discovered_ro: set[str] = set()
     for agent_name, spec in BUILTIN_AGENTS.items():
-        agent = build_agent_from_spec(agent_name, workspace_root=tmp_path)
+        agent = build_agent_from_spec(agent_name, workspace_root=ws)
         try:
             toolset = agent._agent._function_toolset
             agent_tool_names = set(toolset.tools.keys())
@@ -127,12 +140,10 @@ def test_completeness_guard_all_builtin_tools_classified(
     # Also cross-check get_tools() directly so tools outside agent specs can't slip through.
     store = OutputStore()
     registry_all = {
-        fn.__name__
-        for fn in get_tools(read_only=False, store=store, workspace_root=tmp_path)
+        fn.__name__ for fn in get_tools(read_only=False, store=store, workspace_root=ws)
     }
     registry_ro = {
-        fn.__name__
-        for fn in get_tools(read_only=True, store=store, workspace_root=tmp_path)
+        fn.__name__ for fn in get_tools(read_only=True, store=store, workspace_root=ws)
     }
     discovered_all |= registry_all
     discovered_ro |= registry_ro
@@ -159,6 +170,7 @@ def test_legacy_tool_name_sets_match_exact_members() -> None:
         "enter_plan_mode",
         "exit_plan_mode",
         "sleep",
+        "lsp",
     }
     assert EDIT_TOOL_NAMES == {
         "write_file",
