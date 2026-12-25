@@ -613,6 +613,9 @@ def make_file_tools(
     def grep_search(pattern: str, glob_pattern: str = "**/*") -> str:
         """Search workspace files using a Python regular expression.
 
+        For finding semantic callers/references, definitions, or static type errors
+        in Python or TypeScript/JavaScript, prefer the `lsp` tool when available.
+
         Args:
             pattern: Regex pattern to search for (e.g. 'def create_model', 'class .*Event').
             glob_pattern: Limit search to files matching this glob (default: all files).

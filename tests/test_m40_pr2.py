@@ -21,7 +21,11 @@ from rich.console import Console
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.cli import _resolve_project_lsp_approval_for_cli
 from maverick_harness.cli import main as cli_main
-from maverick_harness.evals.runner import EvalRunner, load_eval_suite
+from maverick_harness.evals.runner import (
+    EvalRunner,
+    load_eval_suite,
+    make_reference_model,
+)
 from maverick_harness.harness.swarm import SwarmTask
 from maverick_harness.lsp.config import LspConfig
 from maverick_harness.lsp.edit_diagnostics import diff_new_edit_errors
@@ -730,7 +734,11 @@ def test_lsp_eval_suite_all_three_cases_pass(
         "lsp-find-all-callers",
         "lsp-fix-type-error",
         "lsp-no-server-fallback",
+        "lsp-disambiguate-method-callers",
+        "lsp-multifile-type-error",
+        "lsp-aliased-import-callers",
     ]
+    cases_by_id = {c.id: c for c in cases}
 
     monkeypatch.setattr(
         "maverick_harness.agent.loop.create_model",
@@ -839,9 +847,19 @@ def test_lsp_eval_suite_all_three_cases_pass(
             policy=build_policy(mode="full_access", workspace_root=ws),
             workspace_root=ws,
             autonomous=True,
+            max_steps=task.max_steps if task.max_steps is not None else 15,
             lsp_manager=mgr,
         )
-        agent._agent.model = FunctionModel(_scripted)
+        case_obj = cases_by_id[task.id]
+        if task.id in {
+            "lsp-disambiguate-method-callers",
+            "lsp-multifile-type-error",
+            "lsp-aliased-import-callers",
+        }:
+            assert case_obj.reference is not None
+            agent._agent.model = make_reference_model(case_obj.reference)
+        else:
+            agent._agent.model = FunctionModel(_scripted)
         return agent
 
     runner = EvalRunner(
@@ -850,7 +868,7 @@ def test_lsp_eval_suite_all_three_cases_pass(
         agent_factory=_factory,
     )
     report = asyncio.run(runner.run(cases))
-    assert report.total == 3
+    assert report.total == 6
     for res in report.results:
         assert res.passed is True, (
             f"Eval '{res.case_id}' failed: "
@@ -1546,5 +1564,62 @@ def test_f120_lsp_warmup_and_timeout_hints_use_subfolder_relative_path(
             assert "path='new_mod.py'" not in out_timeout
         finally:
             await mgr2.shutdown()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file(),
+    reason="Dev .venv/bin/pyright-langserver not installed",
+)
+def test_f118_lsp_references_optional_line_and_in_scope_decoy_filtering(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        ws = tmp_path / "f118_ws"
+        (ws / "src").mkdir(parents=True)
+        (ws / "tests").mkdir(parents=True)
+        (ws / "pyrightconfig.json").write_text(
+            '{"include": ["src"]}\n', encoding="utf-8"
+        )
+        (ws / "src" / "billing.py").write_text(
+            "class BillingEngine:\n    def dispatch(self) -> str:\n        return 'bill'\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "audit.py").write_text(
+            "class AuditEngine:\n    def dispatch(self) -> str:\n        return 'audit'\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "good_caller.py").write_text(
+            "from billing import BillingEngine\ndef run(): return BillingEngine().dispatch()\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "decoy_caller.py").write_text(
+            "from audit import AuditEngine\ndef run(): return AuditEngine().dispatch()\n",
+            encoding="utf-8",
+        )
+        (ws / "tests" / "test_billing.py").write_text(
+            "from billing import BillingEngine\ndef test_x(): assert BillingEngine().dispatch() == 'bill'\n",
+            encoding="utf-8",
+        )
+
+        mgr = LspManager(
+            ws,
+            config=LspConfig(
+                custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")}
+            ),
+        )
+        lsp = make_lsp_tool(mgr, workspace_root=ws)
+        try:
+            # Calling without `line` auto-locates `def dispatch` on line 2!
+            refs = await lsp("references", "src/billing.py", symbol="dispatch")
+            assert "src/good_caller.py:2" in refs
+            # Out-of-scope tests/ file IS still surfaced as text-only fallback
+            assert "tests/test_billing.py" in refs
+            # In-scope decoy inside `src/` (AuditEngine.dispatch) is NOT dumped as noise!
+            assert "src/decoy_caller.py" not in refs
+            assert "src/audit.py" not in refs
+        finally:
+            await mgr.shutdown()
 
     asyncio.run(_run())

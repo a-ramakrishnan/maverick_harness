@@ -36,6 +36,7 @@ def build_system_prompt(
     *,
     read_only: bool = False,
     autonomous: bool = False,
+    has_lsp: bool = False,
 ) -> str:
     """Build the core system instructions for the coding agent."""
     cwd = (workspace or Path.cwd()).resolve()
@@ -48,6 +49,14 @@ def build_system_prompt(
     skills_catalog = format_skills_catalog(cwd)
     skills_block = f"\n{skills_catalog}\n" if skills_catalog else ""
 
+    lsp_block = (
+        "\nCode intelligence (`lsp` tool is ACTIVE for this workspace):\n"
+        "- For finding callers/references of a function or method (especially same-name methods on different classes or aliased imports), jumping to definitions, checking inferred types, or finding static type errors in Python/TypeScript: call `lsp` FIRST.\n"
+        "- If you need a 1-based line number for `lsp(action='references'|'definition'|'hover')`, call `read_file` on the single definition file first, then call `lsp`. Trust the semantic results returned by `lsp` instead of re-verifying or scanning dozens of files with `grep_search`/`read_file`.\n"
+        if has_lsp
+        else ""
+    )
+
     if read_only:
         interactive_rule = (
             ""
@@ -58,7 +67,7 @@ def build_system_prompt(
 Mode: READ-ONLY (file writes and shell commands are disabled).
 
 Core workflow:
-1. Inspect thoroughly: use `glob_files`, `grep_search`, and `read_file` to understand the codebase before answering or proposing changes. When `lsp` is available, prefer it for definitions, references/callers, inferred types, and file diagnostics; use `grep_search` for literal text, comments, configs, or unsupported languages.
+1. Inspect thoroughly: use `glob_files`, `grep_search`, and `read_file` for literal text, comments, configs, or unsupported languages; when `lsp` is active, prefer `lsp` FIRST for definitions, references/callers, inferred types, and file diagnostics.
 2. Don't repeat failing calls: if a tool call fails or returns unexpected output, change your approach instead of retrying identical arguments.
 3. Be concise and factual: cite exact file paths and line numbers. Never claim to have edited files or run commands.
 4. Cut tool output can be fetched with `recall_output` instead of rerunning commands.
@@ -74,7 +83,7 @@ Core workflow:
         )
         workflow = f"""\
 Core workflow:
-1. Inspect before acting: use `glob_files`, `grep_search`, and `read_file` to understand the codebase before proposing or making changes. When `lsp` is available, prefer it for definitions, references/callers, inferred types, and file diagnostics; use `grep_search` for literal text, comments, configs, or unsupported languages.
+1. Inspect before acting: use `glob_files`, `grep_search`, and `read_file` for literal text, comments, configs, or unsupported languages; when `lsp` is active, prefer `lsp` FIRST for definitions, references/callers, inferred types, and file diagnostics.
 2. Make surgical edits: prefer `edit_file` over rewriting whole files with `write_file`.
 3. Verify your work: after editing code, run relevant checks (tests, linter, or a quick command via `run_bash`) before claiming success.
 4. Don't repeat failing calls: if a tool call fails or returns unexpected output, change your approach instead of retrying identical arguments.
@@ -99,7 +108,7 @@ Environment snapshot:
 {env_snapshot}
 
 {workflow}
-{autonomy_block}
+{lsp_block}{autonomy_block}
 {memory_block}
 {skills_block}
 """

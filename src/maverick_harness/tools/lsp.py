@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
+import tomllib
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Literal
@@ -57,6 +59,53 @@ def _read_line_preview(path: Path, line_one_based: int) -> str:
     return ""
 
 
+def _python_server_include_roots(workspace_root: Path) -> list[Path]:
+    """Return resolved ``include`` directories from pyrightconfig.json or pyproject.toml.
+
+    When a Python project configures explicit ``include`` paths (e.g. ``["src"]``),
+    Pyright already indexes every file inside those roots, so text-only matches
+    inside them belong to different symbols with the same name rather than missed
+    callers outside server scope (such as ``tests/``).
+    """
+    root = workspace_root.resolve()
+    raw_includes: list[str] = []
+    pyright_cfg = root / "pyrightconfig.json"
+    if pyright_cfg.is_file():
+        try:
+            parsed = json.loads(pyright_cfg.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("include"), list):
+                raw_includes = [x for x in parsed["include"] if isinstance(x, str)]
+        except (OSError, json.JSONDecodeError):
+            pass
+    if not raw_includes:
+        pyproject = root / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                parsed_toml = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+                tool_cfg = parsed_toml.get("tool", {})
+                if isinstance(tool_cfg, dict):
+                    for key in ("pyright", "basedpyright"):
+                        sec = tool_cfg.get(key)
+                        if isinstance(sec, dict) and isinstance(
+                            sec.get("include"), list
+                        ):
+                            raw_includes = [
+                                x for x in sec["include"] if isinstance(x, str)
+                            ]
+                            break
+            except (OSError, tomllib.TOMLDecodeError):
+                pass
+    roots: list[Path] = []
+    for entry in raw_includes:
+        cleaned = entry.strip()
+        if not cleaned or any(ch in cleaned for ch in "*?["):
+            continue
+        cand = (root / cleaned).resolve()
+        if cand != root and cand.is_relative_to(root):
+            roots.append(cand)
+    return roots
+
+
 def _find_text_only_reference_files(
     workspace_root: Path,
     symbol: str,
@@ -67,7 +116,9 @@ def _find_text_only_reference_files(
     """Find workspace files matching ``symbol`` by text search that LSP did not return.
 
     This catches callers outside a server's configured scope (for example, test files
-    when ``pyproject.toml`` configures Pyright with ``include = ["src"]``).
+    when ``pyproject.toml`` configures Pyright with ``include = ["src"]``), while
+    skipping files already inside configured ``include`` roots so same-name methods
+    on other classes don't flood the references output.
     """
     clean = symbol.strip()
     if not clean:
@@ -75,6 +126,7 @@ def _find_text_only_reference_files(
     pattern = re.compile(rf"(?<!\w){re.escape(clean)}(?!\w)")
     exts = extensions_for_language(language)
     root = workspace_root.resolve()
+    include_roots = _python_server_include_roots(root) if language == "python" else []
     extra: list[tuple[str, list[int]]] = []
     scanned = 0
 
@@ -90,6 +142,10 @@ def _find_text_only_reference_files(
                 continue
             resolved = p.resolve()
             if resolved in lsp_files:
+                continue
+            if include_roots and any(
+                resolved.is_relative_to(inc) for inc in include_roots
+            ):
                 continue
             scanned += 1
             if scanned > _TEXT_FALLBACK_MAX_FILES:
@@ -175,14 +231,16 @@ def make_lsp_tool(
     ) -> str:
         """Query a local language server for code intelligence (read-only).
 
-        Prefer this over text search when you need exact definitions, all callers,
-        inferred types, or type-checker diagnostics in Python or TypeScript/JavaScript.
+        ALWAYS prefer this over grep_search/read_file when you need exact definitions,
+        all callers/references (including aliased imports or same-name methods on
+        different classes), inferred types, or static type diagnostics in Python or
+        TypeScript/JavaScript.
 
         Args:
             action: One of ``"definition"``, ``"references"``, ``"hover"``, or ``"diagnostics"``.
             path: Path to the file (relative to workspace root).
-            line: 1-based line number (required for definition, references, and hover).
-            symbol: Exact identifier name on ``line`` (required for definition, references, and hover; no column number needed).
+            line: Optional 1-based line number (if omitted, automatically locates the definition or first occurrence of ``symbol`` in ``path``).
+            symbol: Exact identifier name (required for definition, references, and hover; no column number needed).
         """
         valid_actions = {"definition", "references", "hover", "diagnostics"}
         if action not in valid_actions:
@@ -214,8 +272,6 @@ def make_lsp_tool(
         utf16_col = 0
         line_zero = 0
         if action != "diagnostics":
-            if line is None or isinstance(line, bool) or not isinstance(line, int):
-                return f"Error: lsp '{action}' requires a 1-based integer 'line'."
             clean_sym = (symbol or "").strip()
             if not clean_sym:
                 return f"Error: lsp '{action}' requires a non-empty 'symbol' name."
@@ -225,6 +281,30 @@ def make_lsp_tool(
                 ).splitlines()
             except OSError as exc:
                 return f"Error reading {path}: {exc}"
+            if line is None:
+                def_re = re.compile(
+                    rf"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"
+                    rf"(?:def|class|function|const|let|var|type|interface)\s+"
+                    rf"{re.escape(clean_sym)}(?!\w)"
+                )
+                matched_line: int | None = None
+                for idx, txt in enumerate(file_lines, start=1):
+                    if def_re.search(txt) and find_symbol_utf16_col(txt, clean_sym):
+                        matched_line = idx
+                        break
+                if matched_line is None:
+                    for idx, txt in enumerate(file_lines, start=1):
+                        if find_symbol_utf16_col(txt, clean_sym) is not None:
+                            matched_line = idx
+                            break
+                if matched_line is None:
+                    return (
+                        f"Error: symbol '{clean_sym}' not found anywhere in {path}. "
+                        "Use read_file to check the exact symbol name."
+                    )
+                line = matched_line
+            elif isinstance(line, bool) or not isinstance(line, int):
+                return f"Error: lsp '{action}' requires a 1-based integer 'line'."
             if line < 1 or line > len(file_lines):
                 return (
                     f"Error: line {line} is out of range for {path} "
@@ -289,7 +369,7 @@ def make_lsp_tool(
                     )
                 if extra_text_files:
                     out.append(
-                        "Also mentioned in files not returned by LSP (text search — check if outside server config):"
+                        "Also mentioned in files not returned by LSP (text-only matches: usually a different class/symbol with the same name, or files outside server config like tests/):"
                     )
                     for rel_p, matched_lines in extra_text_files:
                         lns = ", ".join(str(n) for n in matched_lines)

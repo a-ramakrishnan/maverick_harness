@@ -487,12 +487,14 @@ class LspClient:
         watched_changes: list[dict[str, Any]] = []
         changed_paths: list[Path] = []
 
+        created_paths: list[Path] = []
         if self._has_initial_scan:
             for p, sig in current.items():
                 old = self._known_files.get(p)
                 if old is None:
                     watched_changes.append({"uri": path_to_uri(p), "type": 1})
                     changed_paths.append(p)
+                    created_paths.append(p)
                 elif old != sig:
                     watched_changes.append({"uri": path_to_uri(p), "type": 2})
                     changed_paths.append(p)
@@ -503,6 +505,38 @@ class LspClient:
 
         self._known_files = current
         self._has_initial_scan = True
+
+        # Open newly created files directly (up to 10) so servers without dynamic
+        # file-watcher registration (such as Pyright) immediately index them.
+        for new_path in created_paths[:10]:
+            if new_path in self._open_docs or not new_path.is_file():
+                continue
+            try:
+                st = new_path.stat()
+                raw = new_path.read_bytes()
+            except OSError:
+                continue
+            sha = hashlib.sha256(raw).hexdigest()
+            text = raw.decode("utf-8", errors="replace")
+            self._open_docs[new_path] = _OpenDocState(
+                version=1,
+                mtime_ns=st.st_mtime_ns,
+                size=st.st_size,
+                sha256=sha,
+            )
+            self._diag_confirmed[new_path] = False
+            self._diag_pushes_since_sync[new_path] = 0
+            await self.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": path_to_uri(new_path),
+                        "languageId": language_id_for_path(new_path),
+                        "version": 1,
+                        "text": text,
+                    }
+                },
+            )
 
         # Sync any already-open documents whose disk contents changed (or vanished).
         for doc_path, state in list(self._open_docs.items()):

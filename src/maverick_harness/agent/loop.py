@@ -150,26 +150,6 @@ class CodingAgent:
             Callable[[list[ModelMessage]], list[ModelMessage]] | None
         ) = None
 
-        instructions = (
-            system_prompt
-            if system_prompt is not None
-            else build_system_prompt(
-                workspace=self.workspace_root,
-                read_only=read_only,
-                autonomous=autonomous,
-            )
-        )
-        self._instructions = instructions
-        self._toolsets: list[AbstractToolset[Any]] = filter_toolsets_by_names(
-            toolsets, allowed_tools
-        )
-        self._agent = Agent(
-            model=self._create_model(self.model_spec),
-            instructions=instructions,
-            capabilities=[ProcessHistory(self._apply_history_processor)],
-            toolsets=self._toolsets or None,
-        )
-
         self._closed: bool = False
         self._lsp_manager: LspManager | None = None
         if (
@@ -207,6 +187,28 @@ class CodingAgent:
             tool_list.extend(extra_tools)
         self._frozen_tool_names: tuple[str, ...] = tuple(
             getattr(fn, "__name__", "tool") for fn in tool_list
+        )
+        has_lsp_tool = "lsp" in self._frozen_tool_names
+
+        instructions = (
+            system_prompt
+            if system_prompt is not None
+            else build_system_prompt(
+                workspace=self.workspace_root,
+                read_only=read_only,
+                autonomous=autonomous,
+                has_lsp=has_lsp_tool,
+            )
+        )
+        self._instructions = instructions
+        self._toolsets: list[AbstractToolset[Any]] = filter_toolsets_by_names(
+            toolsets, allowed_tools
+        )
+        self._agent = Agent(
+            model=self._create_model(self.model_spec),
+            instructions=instructions,
+            capabilities=[ProcessHistory(self._apply_history_processor)],
+            toolsets=self._toolsets or None,
         )
         self._tool_fallback_schemas: list[dict[str, Any]] = [
             {

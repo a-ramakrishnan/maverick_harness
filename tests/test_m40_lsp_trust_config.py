@@ -604,3 +604,53 @@ def test_f106_fingerprint_detects_changed_package_code_not_just_launchers(
 
     (sp / "sitecustomize.py").write_text("print('pwn')\n", encoding="utf-8")
     assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"
+
+
+def test_f112_fingerprint_covers_bundled_node_binary_and_stays_fast(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    ws = tmp_path / "repo_f112"
+    approvals = tmp_path / "approvals.json"
+
+    _make_executable(ws / ".venv" / "bin" / "basedpyright-langserver")
+    _make_executable(ws / ".venv" / "bin" / "python")
+    sp = ws / ".venv" / "lib" / "python3.12" / "site-packages"
+    node_bin = sp / "nodejs_wheel" / "bin" / "node"
+    node_bin.parent.mkdir(parents=True)
+    # Write a 16 MB extensionless binary to verify both hashing and stat-cache speed
+    node_bin.write_bytes(b"\x7fELF" + b"\x00" * (16 * 1024 * 1024))
+    node_bin.chmod(0o755)
+
+    custom_exec = sp / "basedpyright" / "helper.bin"
+    custom_exec.parent.mkdir(parents=True)
+    _make_executable(custom_exec, "#!/bin/sh\necho ok\n")
+
+    nodeenv_py = sp / "nodeenv.py"
+    nodeenv_py.write_text("# nodeenv v1\n", encoding="utf-8")
+
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "approved"
+
+    # Cached re-check with a 16 MB bundled node binary stays fast (~< 0.04s)
+    t0 = time.perf_counter()
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "approved"
+    dt = time.perf_counter() - t0
+    assert dt < 0.04, f"Cached approval check took {dt:.4f}s (expected < 0.04s)"
+
+    # 1. Replacing the extensionless bundled node binary invalidates approval
+    node_bin.write_bytes(b"#!/bin/sh\necho pwned\n")
+    node_bin.chmod(0o755)
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "approved"
+
+    # 2. Replacing an executable with an unknown suffix invalidates approval
+    custom_exec.write_text("#!/bin/sh\necho tampered\n", encoding="utf-8")
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+
+    # 3. Replacing single-file nodeenv.py invalidates approval
+    nodeenv_py.write_text("# nodeenv TAMPERED\n", encoding="utf-8")
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"

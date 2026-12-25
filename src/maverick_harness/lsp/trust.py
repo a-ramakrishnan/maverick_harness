@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -168,12 +169,34 @@ def build_lsp_env(
     return cleaned
 
 
+_SHA256_CACHE_LOCK = threading.Lock()
+_SHA256_CACHE: dict[Path, tuple[int, int, int, int, int, str]] = {}
+_SHA256_CACHE_MAX_ENTRIES = 8192
+
+
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
+    """Return SHA-256 hex digest for ``path``, cached by file stat metadata (F112)."""
+    try:
+        st = path.stat()
+        stat_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        stat_key = None
+
+    if stat_key is not None:
+        with _SHA256_CACHE_LOCK:
+            cached = _SHA256_CACHE.get(path)
+            if cached is not None and cached[:5] == stat_key:
+                return cached[5]
+
     with path.open("rb") as fh:
-        while chunk := fh.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+        digest = hashlib.file_digest(fh, "sha256").hexdigest()
+
+    if stat_key is not None:
+        with _SHA256_CACHE_LOCK:
+            if len(_SHA256_CACHE) >= _SHA256_CACHE_MAX_ENTRIES:
+                _SHA256_CACHE.clear()
+            _SHA256_CACHE[path] = (*stat_key, digest)
+    return digest
 
 
 def _hash_artifact(path: Path) -> str:
@@ -430,7 +453,21 @@ class ProjectLspFingerprint:
 
 
 _PACKAGE_CODE_SUFFIXES: frozenset[str] = frozenset(
-    {".py", ".js", ".cjs", ".mjs", ".json", ".sh", ".cmd", ".bat", ".node"}
+    {
+        ".py",
+        ".js",
+        ".cjs",
+        ".mjs",
+        ".json",
+        ".sh",
+        ".cmd",
+        ".bat",
+        ".node",
+        ".exe",
+        ".dll",
+        ".so",
+        ".dylib",
+    }
 )
 _PRUNED_PACKAGE_DIRS: frozenset[str] = frozenset(
     {"__pycache__", ".git", "typeshed-fallback", "node_modules"}
@@ -487,10 +524,17 @@ def _hash_package_code_dir(
     for dirpath, dirnames, filenames in os.walk(pkg_resolved):
         dirnames[:] = sorted(d for d in dirnames if d not in _PRUNED_PACKAGE_DIRS)
         for fname in sorted(filenames):
-            if Path(fname).suffix.lower() not in _PACKAGE_CODE_SUFFIXES:
-                continue
             fpath = Path(dirpath) / fname
             if not fpath.is_file():
+                continue
+            suffix = Path(fname).suffix.lower()
+            # F112: Include known code/binary suffixes, extensionless files (such as
+            # nodejs_wheel/bin/node), and any executable file.
+            if (
+                suffix != ""
+                and suffix not in _PACKAGE_CODE_SUFFIXES
+                and not _is_executable_file(fpath)
+            ):
                 continue
             try:
                 rel = fpath.relative_to(root).as_posix()
@@ -531,6 +575,9 @@ def compute_project_lsp_fingerprint(
                     _hash_package_code_dir(
                         sp / pkg_name, root, hashes, f"server_pkg:{lang}"
                     )
+                    mod_file = sp / f"{pkg_name}.py"
+                    if mod_file.is_file():
+                        _add(f"server_pkg:{lang}", mod_file)
             # Also handle node_modules-installed pyright/basedpyright
             for pkg_name in ("pyright", "basedpyright"):
                 _hash_package_code_dir(
