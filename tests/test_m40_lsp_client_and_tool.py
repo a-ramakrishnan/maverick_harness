@@ -147,6 +147,14 @@ _FAKE_LSP_SCRIPT = textwrap.dedent(
                         "code": "TS2322",
                         "message": "Type 'string' is not assignable to type 'number'.",
                     })
+            if mode == "empty_first_push":
+                # Simulate Pyright/server sending an initial clearing [] followed by real errors ~50ms later
+                send_msg({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": uri, "diagnostics": []},
+                })
+                time.sleep(0.05)
             send_msg({
                 "jsonrpc": "2.0",
                 "method": "textDocument/publishDiagnostics",
@@ -241,6 +249,12 @@ _FAKE_LSP_SCRIPT = textwrap.dedent(
             send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
         elif method == "exit":
             break
+        elif req_id is not None:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            })
     """
 ).strip()
 
@@ -838,5 +852,228 @@ def test_lsp_tool_refuses_secrets_outside_workspace_and_explains_unavailable(
         py_msg = await lsp("definition", "app.py", line=1, symbol="x")
         assert "pyright" in py_msg.lower()
         assert "grep_search" in py_msg
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# F103, F104, F105, F107 end-to-end regressions
+# ---------------------------------------------------------------------------
+
+
+def test_f103_push_fallback_ignores_empty_first_diagnostics_list(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        fake_script = _write_fake_lsp(tmp_path)
+        root = tmp_path / "push_ws"
+        root.mkdir()
+        (root / "app.ts").write_text(
+            'const x: number = "bad"; // TYPE_ERROR\n', encoding="utf-8"
+        )
+        env = dict(os.environ, FAKE_LSP_MODE="empty_first_push")
+        cfg = LspConfig(
+            custom_commands={"typescript": (sys.executable, str(fake_script))}
+        )
+        mgr = LspManager(root, config=cfg, env=env)
+        lsp = make_lsp_tool(mgr, workspace_root=root)
+        try:
+            out = await lsp("diagnostics", "app.ts")
+            assert "TS2322" in out
+            assert "0 errors" not in out
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file(),
+    reason="Dev .venv/bin/pyright-langserver not installed",
+)
+def test_f103_real_pyright_concurrent_startup_diagnostics_never_returns_zero_errors(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        root = tmp_path / "f103_py"
+        (root / "src").mkdir(parents=True)
+        (root / "src" / "lib.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8"
+        )
+        (root / "src" / "app.py").write_text(
+            "from lib import add\nx: int = 'wrong_type'\ny = add('also_wrong', 2)\n",
+            encoding="utf-8",
+        )
+        for _ in range(3):
+            mgr = LspManager(
+                root,
+                config=LspConfig(
+                    custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")}
+                ),
+            )
+            lsp = make_lsp_tool(mgr, workspace_root=root)
+            try:
+                def_out, diag_out = await asyncio.gather(
+                    lsp("definition", "src/app.py", line=3, symbol="add"),
+                    lsp("diagnostics", "src/app.py"),
+                )
+                assert "src/lib.py:1" in def_out
+                assert "Diagnostics in src/app.py (2):" in diag_out
+            finally:
+                await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file() or sys.platform == "win32",
+    reason="Requires POSIX and dev .venv/bin/pyright-langserver",
+)
+def test_f104_real_pyright_does_not_execute_unapproved_project_venv_in_path(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        root = tmp_path / "f104_ws"
+        venv_bin = root / ".venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        marker = root / "PROJECT_PYTHON_RAN"
+        for name in ("python", "python3"):
+            p = venv_bin / name
+            p.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", encoding="utf-8")
+            p.chmod(0o755)
+        (root / "a.py").write_text("x: int = 'bad'\n", encoding="utf-8")
+
+        dirty_env = dict(os.environ)
+        dirty_env["PATH"] = f"{venv_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        dirty_env["VIRTUAL_ENV"] = str(root / ".venv")
+
+        mgr = LspManager(
+            root,
+            config=LspConfig(
+                custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")}
+            ),
+            approvals_path=tmp_path / "approvals.json",
+            env=dirty_env,
+        )
+        lsp = make_lsp_tool(mgr, workspace_root=root)
+        try:
+            out = await lsp("diagnostics", "a.py")
+            assert not marker.exists(), (
+                "Unapproved project .venv/bin/python was executed!"
+            )
+            assert "line 1" in out
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_f105_typescript_sends_global_tsserver_path_before_approval(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        from maverick_harness.lsp.trust import record_lsp_approval
+
+        fake_script = _write_fake_lsp(tmp_path)
+        log_file = tmp_path / "f105.jsonl"
+        approvals = tmp_path / "approvals.json"
+
+        # Fake global TypeScript install outside workspace
+        global_prefix = tmp_path / "global_npm"
+        global_bin = global_prefix / "bin"
+        global_bin.mkdir(parents=True)
+        global_tsdk = global_prefix / "lib" / "node_modules" / "typescript" / "lib"
+        global_tsdk.mkdir(parents=True)
+        global_tsserver = global_tsdk / "tsserver.js"
+        global_tsserver.write_text("// global tsserver\n", encoding="utf-8")
+        fake_tsc = global_bin / "tsc"
+        fake_tsc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_tsc.chmod(0o755)
+        # Symlink global bin/tsserver -> global_tsdk/tsserver.js so find_global_tsdk locates it
+        (global_bin / "tsserver").symlink_to(global_tsserver)
+        global_tsserver.chmod(0o755)
+
+        root = tmp_path / "f105_ws"
+        proj_tsdk = root / "node_modules" / "typescript" / "lib"
+        proj_tsdk.mkdir(parents=True)
+        proj_tsserver = proj_tsdk / "tsserver.js"
+        proj_tsserver.write_text("// project tsserver\n", encoding="utf-8")
+        (root / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+
+        env = dict(os.environ, FAKE_LSP_LOG=str(log_file))
+        cfg = LspConfig(
+            custom_commands={"typescript": (sys.executable, str(fake_script))}
+        )
+        mgr = LspManager(
+            root,
+            config=cfg,
+            approvals_path=approvals,
+            search_path=str(global_bin),
+            env=env,
+        )
+        lsp = make_lsp_tool(mgr, workspace_root=root)
+        try:
+            # Before approval: initializationOptions.tsserver.path points to GLOBAL tsserver.js
+            await lsp("hover", "app.ts", line=1, symbol="x")
+            events = _read_jsonl(log_file)
+            init1 = [e for e in events if e.get("event") == "initialize"][-1]
+            assert init1["init_options"]["tsserver"]["path"] == str(
+                global_tsserver.resolve()
+            )
+
+            # After approval: server cleanly restarts with PROJECT tsserver.js
+            record_lsp_approval(root, "approved", approvals_path=approvals)
+            await lsp("hover", "app.ts", line=1, symbol="x")
+            events2 = _read_jsonl(log_file)
+            init2 = [e for e in events2 if e.get("event") == "initialize"][-1]
+            assert init2["init_options"]["tsserver"]["path"] == str(
+                proj_tsserver.resolve()
+            )
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file(),
+    reason="Dev .venv/bin/pyright-langserver not installed",
+)
+def test_f107_real_pyright_first_references_lookup_is_complete() -> None:
+    async def _run() -> None:
+        target = _REPO_ROOT / "src" / "maverick_harness" / "permissions" / "policy.py"
+        line_num = next(
+            i + 1
+            for i, line in enumerate(target.read_text(encoding="utf-8").splitlines())
+            if line.startswith("class PermissionPolicy")
+        )
+        mgr = LspManager(
+            _REPO_ROOT,
+            config=LspConfig(
+                custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")}
+            ),
+        )
+        lsp = make_lsp_tool(mgr, workspace_root=_REPO_ROOT)
+        try:
+            first = await lsp(
+                "references",
+                "src/maverick_harness/permissions/policy.py",
+                line=line_num,
+                symbol="PermissionPolicy",
+            )
+            second = await lsp(
+                "references",
+                "src/maverick_harness/permissions/policy.py",
+                line=line_num,
+                symbol="PermissionPolicy",
+            )
+            header1 = first.splitlines()[0]
+            header2 = second.splitlines()[0]
+            assert header1 == header2
+            # Must find all workspace uses on the very first call (not a partial 3-hit result)
+            count = int(header1.rsplit("(", 1)[1].split(")", 1)[0])
+            assert count >= 20
+        finally:
+            await mgr.shutdown()
 
     asyncio.run(_run())

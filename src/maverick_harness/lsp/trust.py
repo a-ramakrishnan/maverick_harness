@@ -101,10 +101,71 @@ def _is_scrubbed_env_var(name: str) -> bool:
     return any(upper.startswith(prefix) for prefix in _SCRUBBED_ENV_PREFIXES)
 
 
-def build_lsp_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Build a child environment for an LSP subprocess with all API keys/secrets removed."""
+def _path_entry_is_project_or_relative(entry: str, workspace_root: Path) -> bool:
+    """Return True if a PATH/PYTHONPATH/NODE_PATH entry is relative or inside workspace_root."""
+    stripped = entry.strip()
+    if not stripped:
+        return True
+    try:
+        p = Path(stripped).expanduser()
+    except OSError:
+        return True
+    if not p.is_absolute():
+        return True
+    return _is_inside_workspace(p, workspace_root)
+
+
+def _filter_path_list(raw: str, workspace_root: Path) -> str:
+    kept = [
+        entry
+        for entry in raw.split(os.pathsep)
+        if not _path_entry_is_project_or_relative(entry, workspace_root)
+    ]
+    return os.pathsep.join(kept)
+
+
+_PROJECT_ENV_PATH_VARS: tuple[str, ...] = (
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONHOME",
+    "UV_PROJECT_ENVIRONMENT",
+)
+
+
+def build_lsp_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    workspace_root: Path | None = None,
+    allow_project_paths: bool = False,
+) -> dict[str, str]:
+    """Build a child environment for an LSP subprocess.
+
+    Always removes API keys/tokens/secrets. When ``workspace_root`` is provided and
+    ``allow_project_paths`` is False (F104), also strips workspace directories from
+    ``PATH``, ``PYTHONPATH``, ``NODE_PATH``, and ``VIRTUAL_ENV`` / ``CONDA_PREFIX`` /
+    ``PYTHONHOME`` so an unapproved project's ``.venv`` or ``node_modules/.bin`` cannot
+    be executed implicitly by a global language server.
+    """
     source = os.environ if base_env is None else base_env
-    return {k: v for k, v in source.items() if not _is_scrubbed_env_var(k)}
+    cleaned = {k: v for k, v in source.items() if not _is_scrubbed_env_var(k)}
+    if workspace_root is None or allow_project_paths:
+        return cleaned
+
+    root = workspace_root.resolve()
+    if "PATH" in cleaned:
+        cleaned["PATH"] = _filter_path_list(cleaned["PATH"], root)
+    for list_var in ("PYTHONPATH", "NODE_PATH"):
+        if list_var in cleaned:
+            filtered = _filter_path_list(cleaned[list_var], root)
+            if filtered:
+                cleaned[list_var] = filtered
+            else:
+                cleaned.pop(list_var, None)
+    for var in _PROJECT_ENV_PATH_VARS:
+        val = cleaned.get(var)
+        if val is not None and _path_entry_is_project_or_relative(val, root):
+            cleaned.pop(var, None)
+    return cleaned
 
 
 def _sha256_file(path: Path) -> str:
@@ -187,6 +248,85 @@ def _find_global_executable(
             if _is_inside_workspace(cand, workspace_root):
                 continue
             return cand
+    return None
+
+
+def find_global_tsdk(
+    workspace_root: Path,
+    *,
+    server_binary: Path | None = None,
+    search_path: str | None = None,
+) -> Path | None:
+    """Locate a global ``typescript/lib`` directory (containing ``tsserver.js``) strictly outside ``workspace_root``.
+
+    Used to pin ``typescript-language-server``'s ``initializationOptions.tsserver.path`` to
+    a host TypeScript install until the project is explicitly approved (F105).
+    """
+    root = workspace_root.resolve()
+    candidates: list[Path] = []
+
+    def _add_if_outside(tsserver_js: Path) -> Path | None:
+        if not tsserver_js.is_file():
+            return None
+        try:
+            resolved = tsserver_js.resolve()
+        except OSError:
+            return None
+        if _is_inside_workspace(tsserver_js, root) or _is_inside_workspace(
+            resolved, root
+        ):
+            return None
+        return resolved.parent
+
+    # 1. Sibling / ancestor node_modules relative to the global server binary
+    if server_binary is not None:
+        try:
+            resolved_srv = server_binary.resolve()
+        except OSError:
+            resolved_srv = server_binary
+        cur = resolved_srv.parent
+        for _ in range(5):
+            candidates.append(
+                cur / "node_modules" / "typescript" / "lib" / "tsserver.js"
+            )
+            candidates.append(cur / "typescript" / "lib" / "tsserver.js")
+            candidates.append(
+                cur / "lib" / "node_modules" / "typescript" / "lib" / "tsserver.js"
+            )
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    # 2. Global `tsserver` or `tsc` on PATH (strictly outside workspace_root)
+    for exe_name in ("tsserver", "tsc"):
+        exe = _find_global_executable(exe_name, root, search_path=search_path)
+        if exe is not None:
+            try:
+                res_exe = exe.resolve()
+            except OSError:
+                res_exe = exe
+            candidates.append(res_exe.parent / "tsserver.js")
+            candidates.append(res_exe.parent.parent / "lib" / "tsserver.js")
+            candidates.append(
+                res_exe.parent / "node_modules" / "typescript" / "lib" / "tsserver.js"
+            )
+
+    # 3. Global `node` / `npm` prefixes on PATH
+    for exe_name in ("node", "npm"):
+        exe = _find_global_executable(exe_name, root, search_path=search_path)
+        if exe is not None:
+            for base in (exe.parent.parent, exe.resolve().parent.parent):
+                candidates.append(
+                    base / "lib" / "node_modules" / "typescript" / "lib" / "tsserver.js"
+                )
+                candidates.append(
+                    base / "node_modules" / "typescript" / "lib" / "tsserver.js"
+                )
+
+    for cand in candidates:
+        found = _add_if_outside(cand)
+        if found is not None:
+            return found
     return None
 
 
@@ -289,12 +429,84 @@ class ProjectLspFingerprint:
     digest: str
 
 
+_PACKAGE_CODE_SUFFIXES: frozenset[str] = frozenset(
+    {".py", ".js", ".cjs", ".mjs", ".json", ".sh", ".cmd", ".bat", ".node"}
+)
+_PRUNED_PACKAGE_DIRS: frozenset[str] = frozenset(
+    {"__pycache__", ".git", "typeshed-fallback", "node_modules"}
+)
+
+
+def _venv_site_packages_dirs(venv_root: Path) -> list[Path]:
+    dirs: list[Path] = []
+    lib_dir = venv_root / "lib"
+    if lib_dir.is_dir():
+        for py_dir in sorted(lib_dir.glob("python*")):
+            sp = py_dir / "site-packages"
+            if sp.is_dir():
+                dirs.append(sp)
+    win_sp = venv_root / "Lib" / "site-packages"
+    if win_sp.is_dir():
+        dirs.append(win_sp)
+    return dirs
+
+
+def _find_node_package_root(path: Path, workspace_root: Path) -> Path | None:
+    """Walk up from a resolved JS entry file to its containing package dir inside workspace_root."""
+    try:
+        cur = path.resolve()
+    except OSError:
+        return None
+    if cur.is_file():
+        cur = cur.parent
+    root = workspace_root.resolve()
+    while _is_inside_workspace(cur, root) and cur != root:
+        if (cur / "package.json").is_file():
+            return cur
+        if cur.parent.name == "node_modules":
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _hash_package_code_dir(
+    pkg_dir: Path,
+    workspace_root: Path,
+    hashes: dict[str, str],
+    label_prefix: str,
+) -> None:
+    """Hash executable/code/manifest files inside a project package directory (F106)."""
+    if not pkg_dir.is_dir():
+        return
+    root = workspace_root.resolve()
+    pkg_resolved = pkg_dir.resolve()
+    if not _is_inside_workspace(pkg_resolved, root):
+        return
+    for dirpath, dirnames, filenames in os.walk(pkg_resolved):
+        dirnames[:] = sorted(d for d in dirnames if d not in _PRUNED_PACKAGE_DIRS)
+        for fname in sorted(filenames):
+            if Path(fname).suffix.lower() not in _PACKAGE_CODE_SUFFIXES:
+                continue
+            fpath = Path(dirpath) / fname
+            if not fpath.is_file():
+                continue
+            try:
+                rel = fpath.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(fpath)
+            key = f"{label_prefix}:{rel}"
+            if key not in hashes:
+                hashes[key] = _hash_artifact(fpath)
+
+
 def compute_project_lsp_fingerprint(
     workspace_root: Path,
     *,
     artifacts: ProjectLspArtifacts | None = None,
 ) -> ProjectLspFingerprint:
-    """Hash every project-local server binary, Python runtime, and TypeScript runtime."""
+    """Hash project-local server launchers, underlying package code, Python hooks, and TypeScript lib (F106)."""
     root = workspace_root.resolve()
     art = artifacts if artifacts is not None else discover_project_lsp_artifacts(root)
     hashes: dict[str, str] = {}
@@ -304,25 +516,60 @@ def compute_project_lsp_fingerprint(
             rel = path.relative_to(root).as_posix()
         except ValueError:
             rel = str(path)
-        hashes[f"{label}:{rel}"] = _hash_artifact(path)
+        key = f"{label}:{rel}"
+        if key not in hashes:
+            hashes[key] = _hash_artifact(path)
 
     for lang in sorted(art.project_servers):
         srv_path, _args = art.project_servers[lang]
         _add(f"server:{lang}", srv_path)
+        if lang == "python":
+            # Hash underlying Python package code (pyright / basedpyright / nodejs_wheel)
+            venv_root = srv_path.parent.parent
+            for sp in _venv_site_packages_dirs(venv_root):
+                for pkg_name in ("pyright", "basedpyright", "nodejs_wheel", "nodeenv"):
+                    _hash_package_code_dir(
+                        sp / pkg_name, root, hashes, f"server_pkg:{lang}"
+                    )
+            # Also handle node_modules-installed pyright/basedpyright
+            for pkg_name in ("pyright", "basedpyright"):
+                _hash_package_code_dir(
+                    root / "node_modules" / pkg_name, root, hashes, f"server_pkg:{lang}"
+                )
+        elif lang == "typescript":
+            # Hash resolved target package + node_modules/typescript-language-server
+            pkg_root = _find_node_package_root(srv_path, root)
+            if pkg_root is not None:
+                _hash_package_code_dir(pkg_root, root, hashes, "server_pkg:typescript")
+            _hash_package_code_dir(
+                root / "node_modules" / "typescript-language-server",
+                root,
+                hashes,
+                "server_pkg:typescript",
+            )
 
     if art.project_python is not None:
         _add("python", art.project_python)
-        pyvenv_cfg = art.project_python.parent.parent / "pyvenv.cfg"
+        venv_root = art.project_python.parent.parent
+        pyvenv_cfg = venv_root / "pyvenv.cfg"
         if pyvenv_cfg.is_file():
             _add("pyvenv", pyvenv_cfg)
+        # Hash Python startup hooks (*.pth, sitecustomize.py, usercustomize.py)
+        for sp in _venv_site_packages_dirs(venv_root):
+            for pth in sorted(sp.glob("*.pth")):
+                if pth.is_file():
+                    _add("python_hook", pth)
+            for hook_name in ("sitecustomize.py", "usercustomize.py"):
+                hook = sp / hook_name
+                if hook.is_file():
+                    _add("python_hook", hook)
 
     if art.project_tsdk is not None:
-        tsserver_js = art.project_tsdk / "tsserver.js"
-        if tsserver_js.is_file():
-            _add("tsserver", tsserver_js)
         ts_pkg = art.project_tsdk.parent / "package.json"
         if ts_pkg.is_file():
             _add("typescript_pkg", ts_pkg)
+        # Hash all executable JS/JSON files inside node_modules/typescript/lib/
+        _hash_package_code_dir(art.project_tsdk, root, hashes, "typescript_lib")
 
     combined = hashlib.sha256()
     for key in sorted(hashes):
@@ -585,20 +832,64 @@ def resolve_lsp_server(
     python_path = (
         artifacts.project_python if (language == "python" and approved) else None
     )
-    tsdk_path = (
+    project_tsdk = (
         artifacts.project_tsdk if (language == "typescript" and approved) else None
     )
+
+    def _resolve_tsdk_for_non_project_server(
+        srv_bin: Path | None,
+    ) -> tuple[Path | None, bool, str]:
+        """Return ``(tsdk_path, blocked_by_unapproved_project_ts, block_reason)`` (F105)."""
+        if language != "typescript":
+            return None, False, ""
+        if project_tsdk is not None:
+            return project_tsdk, False, ""
+        global_tsdk = find_global_tsdk(
+            root, server_binary=srv_bin, search_path=search_path
+        )
+        if global_tsdk is not None:
+            return global_tsdk, False, ""
+        if artifacts.project_tsdk is not None and not approved:
+            if state == "changed":
+                msg = (
+                    "Project TypeScript (node_modules/typescript) changed since approval "
+                    "and no global TypeScript install was found to isolate it; "
+                    "re-approve the project LSP or install global TypeScript (npm install -g typescript)."
+                )
+            else:
+                msg = (
+                    "Found unapproved project TypeScript (node_modules/typescript) and no "
+                    "global TypeScript install to isolate typescript-language-server; "
+                    "approve the project LSP or install global TypeScript (npm install -g typescript)."
+                )
+            return None, True, msg
+        return None, False, ""
 
     # 1. Explicit user config server command
     user_cmd = cfg.custom_commands.get(language)
     if user_cmd is not None:
+        user_bin = Path(user_cmd[0]) if user_cmd else None
+        tsdk_path, blocked, block_reason = _resolve_tsdk_for_non_project_server(
+            user_bin
+        )
+        if blocked:
+            return ResolvedLspServer(
+                language=language,
+                command=None,
+                source="none",
+                uses_project_code=False,
+                approval_state=state,
+                project_artifacts_present=True,
+                unavailable_reason=block_reason,
+                install_hint=hint,
+            )
         return ResolvedLspServer(
             language=language,
             command=user_cmd,
             source="user_config",
             python_path=python_path,
             tsdk_path=tsdk_path,
-            uses_project_code=bool(python_path or tsdk_path),
+            uses_project_code=bool(python_path or project_tsdk),
             approval_state=state,
             project_artifacts_present=artifacts.has_any,
             install_hint=hint,
@@ -608,13 +899,27 @@ def resolve_lsp_server(
     for exe_name, stdio_args in SERVER_CANDIDATES[language]:
         found = _find_global_executable(exe_name, root, search_path=search_path)
         if found is not None:
+            tsdk_path, blocked, block_reason = _resolve_tsdk_for_non_project_server(
+                found
+            )
+            if blocked:
+                return ResolvedLspServer(
+                    language=language,
+                    command=None,
+                    source="none",
+                    uses_project_code=False,
+                    approval_state=state,
+                    project_artifacts_present=True,
+                    unavailable_reason=block_reason,
+                    install_hint=hint,
+                )
             return ResolvedLspServer(
                 language=language,
                 command=(str(found), *stdio_args),
                 source="global",
                 python_path=python_path,
                 tsdk_path=tsdk_path,
-                uses_project_code=bool(python_path or tsdk_path),
+                uses_project_code=bool(python_path or project_tsdk),
                 approval_state=state,
                 project_artifacts_present=artifacts.has_any,
                 install_hint=hint,
@@ -630,7 +935,7 @@ def resolve_lsp_server(
                 command=(str(srv_path), *stdio_args),
                 source="project",
                 python_path=python_path,
-                tsdk_path=tsdk_path,
+                tsdk_path=project_tsdk,
                 uses_project_code=True,
                 approval_state=state,
                 project_artifacts_present=True,

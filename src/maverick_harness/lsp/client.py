@@ -8,6 +8,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,6 +79,7 @@ class LspClient:
         workspace_root: Path,
         python_path: Path | None = None,
         tsdk_path: Path | None = None,
+        allow_project_paths: bool = False,
         env: dict[str, str] | None = None,
         startup_timeout: float = 15.0,
     ) -> None:
@@ -86,7 +88,12 @@ class LspClient:
         self.workspace_root: Path = workspace_root.resolve()
         self.python_path: Path | None = python_path
         self.tsdk_path: Path | None = tsdk_path
-        self._env: dict[str, str] = build_lsp_env(env)
+        self.allow_project_paths: bool = allow_project_paths
+        self._env: dict[str, str] = build_lsp_env(
+            env,
+            workspace_root=self.workspace_root,
+            allow_project_paths=allow_project_paths,
+        )
         self._startup_timeout: float = startup_timeout
 
         self._proc: asyncio.subprocess.Process | None = None
@@ -94,11 +101,20 @@ class LspClient:
         self._stderr_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
+        self._ready_lock = asyncio.Lock()
         self._next_id: int = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._server_capabilities: dict[str, Any] = {}
         self._closed: bool = False
         self._initialized: bool = False
+        self._workspace_ready: bool = False
+        self._pull_diagnostics_supported: bool | None = None
+
+        # Server work-done progress tracking (F107)
+        self._active_progress: set[str] = set()
+        self._progress_idle_event = asyncio.Event()
+        self._progress_idle_event.set()
+        self._server_loaded_event = asyncio.Event()
 
         # Open document & workspace change tracking
         self._extensions: frozenset[str] = extensions_for_language(language)
@@ -173,6 +189,9 @@ class LspClient:
             ],
             "initializationOptions": init_options,
             "capabilities": {
+                "window": {
+                    "workDoneProgress": True,
+                },
                 "workspace": {
                     "configuration": True,
                     "workspaceFolders": True,
@@ -369,6 +388,26 @@ class LspClient:
             return
 
         # Server notification
+        if method == "$/progress" and isinstance(params, dict):
+            token = str(params.get("token") or "")
+            value = params.get("value")
+            if isinstance(value, dict):
+                kind = value.get("kind")
+                if kind == "begin":
+                    self._active_progress.add(token)
+                    self._progress_idle_event.clear()
+                elif kind == "end":
+                    self._active_progress.discard(token)
+                    if not self._active_progress:
+                        self._progress_idle_event.set()
+            return
+
+        if method == "window/logMessage" and isinstance(params, dict):
+            log_msg = str(params.get("message") or "")
+            if "source file" in log_msg.lower():
+                self._server_loaded_event.set()
+            return
+
         if method == "textDocument/publishDiagnostics" and isinstance(params, dict):
             uri = str(params.get("uri") or "")
             path = uri_to_path(uri)
@@ -542,8 +581,51 @@ class LspClient:
             return target_changed, other_changed, text
 
     # ------------------------------------------------------------------
-    # High-level LSP queries
+    # Initial workspace readiness (F107) & high-level LSP queries (F103)
     # ------------------------------------------------------------------
+
+    async def _ensure_workspace_ready(self, path: Path, *, timeout: float) -> None:
+        """Wait for initial workspace indexing before the first lookup (F107).
+
+        On a fresh server (especially Pyright), issuing ``textDocument/references``
+        immediately after ``initialized`` can run before the server finishes loading
+        ``pyproject.toml`` and indexing workspace files, returning incomplete results.
+        """
+        if self._workspace_ready:
+            return
+        async with self._ready_lock:
+            if self._workspace_ready:
+                return
+            resolved = path.resolve()
+            await self.ensure_file_synced(resolved)
+
+            warmup_timeout = min(timeout, 5.0)
+            if self._pull_diagnostics_supported is not False:
+                uri = path_to_uri(resolved)
+                try:
+                    res = await self.request(
+                        "textDocument/diagnostic",
+                        {"textDocument": {"uri": uri}},
+                        timeout=warmup_timeout,
+                    )
+                    if isinstance(res, dict):
+                        self._pull_diagnostics_supported = True
+                        if isinstance(res.get("items"), list):
+                            self._diagnostics[resolved] = parse_diagnostics(
+                                uri, res["items"]
+                            )
+                except LspResponseError:
+                    self._pull_diagnostics_supported = False
+                except LspTimeoutError:
+                    pass
+
+            if self._active_progress:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._progress_idle_event.wait(), timeout=warmup_timeout
+                    )
+
+            self._workspace_ready = True
 
     async def definition(
         self,
@@ -553,6 +635,7 @@ class LspClient:
         *,
         timeout: float = 10.0,
     ) -> list[LspLocation]:
+        await self._ensure_workspace_ready(path, timeout=timeout)
         await self.ensure_file_synced(path)
         res = await self.request(
             "textDocument/definition",
@@ -573,6 +656,7 @@ class LspClient:
         include_declaration: bool = True,
         timeout: float = 10.0,
     ) -> list[LspLocation]:
+        await self._ensure_workspace_ready(path, timeout=timeout)
         await self.ensure_file_synced(path)
         res = await self.request(
             "textDocument/references",
@@ -593,6 +677,7 @@ class LspClient:
         *,
         timeout: float = 10.0,
     ) -> str:
+        await self._ensure_workspace_ready(path, timeout=timeout)
         await self.ensure_file_synced(path)
         res = await self.request(
             "textDocument/hover",
@@ -614,6 +699,7 @@ class LspClient:
         raise_on_timeout: bool = False,
     ) -> list[LspDiagnostic]:
         resolved = path.resolve()
+        deadline = time.monotonic() + timeout
         waiter = asyncio.Event()
         waiters = self._diag_waiters.setdefault(resolved, [])
         waiters.append(waiter)
@@ -622,52 +708,80 @@ class LspClient:
             target_changed, other_changed, _ = await self.ensure_file_synced(resolved)
             uri = path_to_uri(resolved)
 
-            # Prefer pull diagnostics when advertised by the server.
-            if self._server_capabilities.get("diagnosticProvider"):
+            # F103: Always try pull diagnostics (`textDocument/diagnostic`) directly
+            # unless the server explicitly rejected it (e.g. -32601 Method not found).
+            # Pyright supports pull diagnostics even though it omits `diagnosticProvider`
+            # from initialize capabilities, avoiding the empty-first-push race.
+            if self._pull_diagnostics_supported is not False:
+                rem = max(0.2, deadline - time.monotonic())
                 try:
                     res = await self.request(
                         "textDocument/diagnostic",
                         {"textDocument": {"uri": uri}},
-                        timeout=timeout,
+                        timeout=rem,
                     )
-                    if isinstance(res, dict) and isinstance(res.get("items"), list):
-                        parsed = parse_diagnostics(uri, res["items"])
-                        self._diagnostics[resolved] = parsed
-                        return parsed
+                    if isinstance(res, dict):
+                        self._pull_diagnostics_supported = True
+                        self._workspace_ready = True
+                        if isinstance(res.get("items"), list):
+                            parsed = parse_diagnostics(uri, res["items"])
+                            self._diagnostics[resolved] = parsed
+                            return parsed
+                        if (
+                            res.get("kind") == "unchanged"
+                            and resolved in self._diagnostics
+                        ):
+                            return list(self._diagnostics[resolved])
                 except LspResponseError:
-                    pass
+                    self._pull_diagnostics_supported = False
 
-            # Already received a fresh push notification during sync
-            if self._diag_seq.get(resolved, 0) > prev_seq:
-                return list(self._diagnostics.get(resolved, []))
-
-            # File and workspace unchanged and we already have cached diagnostics
-            if (
-                not target_changed
-                and not other_changed
-                and resolved in self._diagnostics
-            ):
-                return list(self._diagnostics[resolved])
-
-            # If only another file changed and we already have cached diagnostics,
-            # wait briefly for a cross-file republish without stalling the full timeout
-            # on unrelated workspace edits.
-            wait_timeout = (
-                min(timeout, 1.5)
+            # Push diagnostics fallback (servers without `textDocument/diagnostic`)
+            got_fresh_push = self._diag_seq.get(resolved, 0) > prev_seq
+            if not got_fresh_push:
+                # File and workspace unchanged and we already have cached diagnostics
                 if (
                     not target_changed
-                    and other_changed
+                    and not other_changed
                     and resolved in self._diagnostics
+                ):
+                    return list(self._diagnostics[resolved])
+
+                rem = max(0.05, deadline - time.monotonic())
+                wait_timeout = (
+                    min(rem, 1.5)
+                    if (
+                        not target_changed
+                        and other_changed
+                        and resolved in self._diagnostics
+                    )
+                    else rem
                 )
-                else timeout
-            )
-            try:
-                await asyncio.wait_for(waiter.wait(), timeout=wait_timeout)
-            except TimeoutError as exc:
-                if raise_on_timeout and resolved not in self._diagnostics:
-                    raise LspTimeoutError(
-                        f"{self.language} language server timed out waiting for diagnostics ({timeout:.1f}s)."
-                    ) from exc
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=wait_timeout)
+                except TimeoutError as exc:
+                    if raise_on_timeout and resolved not in self._diagnostics:
+                        raise LspTimeoutError(
+                            f"{self.language} language server timed out waiting for diagnostics ({timeout:.1f}s)."
+                        ) from exc
+
+            # F103: Do not trust an empty first push list immediately after opening
+            # or editing a file; some servers send an initial clearing `[]` followed
+            # ~10-150ms later by the real diagnostics.
+            if (
+                target_changed
+                and self._diag_seq.get(resolved, 0) == prev_seq + 1
+                and not self._diagnostics.get(resolved)
+            ):
+                rem = deadline - time.monotonic()
+                if rem > 0.05:
+                    waiter.clear()
+                    # Re-check in case a second push arrived before clear()
+                    if self._diag_seq.get(resolved, 0) == prev_seq + 1:
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                waiter.wait(), timeout=min(rem, 0.35)
+                            )
+
             return list(self._diagnostics.get(resolved, []))
         finally:
             with suppress(ValueError):

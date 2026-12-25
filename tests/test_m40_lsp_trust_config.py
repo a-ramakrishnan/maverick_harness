@@ -24,6 +24,7 @@ from maverick_harness.lsp.trust import (
     build_project_lsp_approval_summary,
     compute_project_lsp_fingerprint,
     discover_project_lsp_artifacts,
+    find_global_tsdk,
     has_any_available_lsp_server,
     record_lsp_approval,
     resolve_lsp_server,
@@ -429,3 +430,177 @@ def test_docker_sandbox_disables_lsp_completely(
         read_only=True,
     )
     assert "lsp" not in [t.__name__ for t in tools_docker]
+
+
+# ---------------------------------------------------------------------------
+# F104, F105, F106 security regressions
+# ---------------------------------------------------------------------------
+
+
+def test_f104_build_lsp_env_strips_project_paths_until_approved(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    venv_bin = ws / ".venv" / "bin"
+    nm_bin = ws / "node_modules" / ".bin"
+    venv_bin.mkdir(parents=True)
+    nm_bin.mkdir(parents=True)
+
+    dirty_env = {
+        "PATH": os.pathsep.join([str(venv_bin), str(nm_bin), ".", "./bin", "/usr/bin"]),
+        "VIRTUAL_ENV": str(ws / ".venv"),
+        "CONDA_PREFIX": str(ws / ".conda"),
+        "PYTHONPATH": os.pathsep.join([str(ws / "src"), "/opt/shared_py"]),
+        "NODE_PATH": os.pathsep.join([str(ws / "node_modules"), "/opt/shared_node"]),
+        "OPENAI_API_KEY": "dummy-openai-val",
+    }
+
+    # Unapproved: project & relative dirs stripped, host dirs preserved, API keys stripped
+    unapproved = build_lsp_env(dirty_env, workspace_root=ws, allow_project_paths=False)
+    assert unapproved["PATH"] == "/usr/bin"
+    assert "VIRTUAL_ENV" not in unapproved
+    assert "CONDA_PREFIX" not in unapproved
+    assert unapproved["PYTHONPATH"] == "/opt/shared_py"
+    assert unapproved["NODE_PATH"] == "/opt/shared_node"
+    assert "OPENAI_API_KEY" not in unapproved
+
+    # Approved: project paths kept, API keys STILL stripped
+    approved = build_lsp_env(dirty_env, workspace_root=ws, allow_project_paths=True)
+    assert str(venv_bin) in approved["PATH"]
+    assert approved["VIRTUAL_ENV"] == str(ws / ".venv")
+    assert "OPENAI_API_KEY" not in approved
+
+
+def test_f105_typescript_pins_global_tsdk_before_approval_and_blocks_without_global(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    proj_tsdk = ws / "node_modules" / "typescript" / "lib"
+    proj_tsdk.mkdir(parents=True)
+    (proj_tsdk / "tsserver.js").write_text("// project tsserver\n", encoding="utf-8")
+    approvals = tmp_path / "approvals.json"
+
+    # Case 1: Global server WITH global TypeScript install -> pins to global tsdk before approval
+    global_prefix = tmp_path / "global_npm"
+    global_bin = global_prefix / "bin"
+    _make_executable(global_bin / "typescript-language-server")
+    global_tsdk = global_prefix / "lib" / "node_modules" / "typescript" / "lib"
+    global_tsdk.mkdir(parents=True)
+    (global_tsdk / "tsserver.js").write_text("// global tsserver\n", encoding="utf-8")
+
+    assert (
+        find_global_tsdk(
+            ws,
+            server_binary=global_bin / "typescript-language-server",
+            search_path=str(global_bin),
+        )
+        == global_tsdk.resolve()
+    )
+
+    before = resolve_lsp_server(
+        "typescript",
+        ws,
+        config=LspConfig(),
+        approvals_path=approvals,
+        search_path=str(global_bin),
+    )
+    assert before.command is not None
+    assert before.source == "global"
+    assert before.tsdk_path == global_tsdk.resolve()
+    assert before.uses_project_code is False
+
+    # After approval -> switches to project's TypeScript
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+    after = resolve_lsp_server(
+        "typescript",
+        ws,
+        config=LspConfig(),
+        approvals_path=approvals,
+        search_path=str(global_bin),
+    )
+    assert after.tsdk_path == proj_tsdk.resolve()
+    assert after.uses_project_code is True
+
+    # Case 2: Global server WITHOUT any global TypeScript + unapproved project TypeScript -> blocked!
+    isolated_bin = tmp_path / "isolated_bin"
+    _make_executable(isolated_bin / "typescript-language-server")
+    approvals2 = tmp_path / "approvals2.json"
+    blocked = resolve_lsp_server(
+        "typescript",
+        ws,
+        config=LspConfig(),
+        approvals_path=approvals2,
+        search_path=str(isolated_bin),
+    )
+    assert blocked.command is None
+    assert "global typescript" in blocked.unavailable_reason.lower()
+    assert not has_any_available_lsp_server(
+        ws, config=LspConfig(), approvals_path=approvals2, search_path=str(isolated_bin)
+    )
+
+    # Once approved -> allowed with project tsdk
+    record_lsp_approval(ws, "approved", approvals_path=approvals2)
+    unblocked = resolve_lsp_server(
+        "typescript",
+        ws,
+        config=LspConfig(),
+        approvals_path=approvals2,
+        search_path=str(isolated_bin),
+    )
+    assert unblocked.command is not None
+    assert unblocked.tsdk_path == proj_tsdk.resolve()
+
+
+def test_f106_fingerprint_detects_changed_package_code_not_just_launchers(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "repo"
+    approvals = tmp_path / "approvals.json"
+
+    # Launchers + real package code files
+    _make_executable(ws / ".venv" / "bin" / "pyright-langserver")
+    _make_executable(ws / ".venv" / "bin" / "python")
+    sp = ws / ".venv" / "lib" / "python3.12" / "site-packages"
+    pyright_internal = sp / "pyright" / "dist" / "dist" / "pyright-internal.js"
+    pyright_internal.parent.mkdir(parents=True)
+    pyright_internal.write_text("// pyright v1\n", encoding="utf-8")
+    pth_file = sp / "editable.pth"
+    pth_file.write_text("/some/path\n", encoding="utf-8")
+
+    _make_executable(ws / "node_modules" / ".bin" / "typescript-language-server")
+    tsls_cli = ws / "node_modules" / "typescript-language-server" / "lib" / "cli.mjs"
+    tsls_cli.parent.mkdir(parents=True)
+    tsls_cli.write_text("// tsls v1\n", encoding="utf-8")
+
+    ts_lib = ws / "node_modules" / "typescript" / "lib"
+    ts_lib.mkdir(parents=True)
+    (ts_lib / "tsserver.js").write_text("// tsserver v1\n", encoding="utf-8")
+    ts_core = ts_lib / "typescript.js"
+    ts_core.write_text("// typescript v1\n", encoding="utf-8")
+
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "approved"
+
+    # 1. Replacing pyright-internal.js (launcher untouched) invalidates approval
+    pyright_internal.write_text("// pyright TAMPERED\n", encoding="utf-8")
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "approved"
+
+    # 2. Replacing typescript-language-server/lib/cli.mjs (launcher untouched) invalidates approval
+    tsls_cli.write_text("// tsls TAMPERED\n", encoding="utf-8")
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+
+    # 3. Replacing typescript/lib/typescript.js (tsserver.js untouched) invalidates approval
+    ts_core.write_text("// typescript TAMPERED\n", encoding="utf-8")
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+
+    # 4. Modifying a .pth hook or adding sitecustomize.py invalidates approval
+    pth_file.write_text("import evil\n", encoding="utf-8")
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"
+    record_lsp_approval(ws, "approved", approvals_path=approvals)
+
+    (sp / "sitecustomize.py").write_text("print('pwn')\n", encoding="utf-8")
+    assert approval_state_for_workspace(ws, approvals_path=approvals) == "changed"

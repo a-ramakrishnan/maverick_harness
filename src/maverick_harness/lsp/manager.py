@@ -52,6 +52,7 @@ class _ManagedServer:
     active_command: tuple[str, ...] | None = None
     active_python_path: Path | None = None
     active_tsdk_path: Path | None = None
+    active_allow_project_paths: bool = False
 
 
 class LspManager:
@@ -178,12 +179,15 @@ class LspManager:
                     "disabled for this session. Use grep_search instead."
                 )
 
+            allow_project_paths = resolved.approval_state == "approved"
+
             # If an existing client matches the resolved command/runtimes and is alive, reuse it.
             if state.client is not None and state.client.is_alive:
                 if (
                     state.active_command == resolved.command
                     and state.active_python_path == resolved.python_path
                     and state.active_tsdk_path == resolved.tsdk_path
+                    and state.active_allow_project_paths == allow_project_paths
                 ):
                     state.last_used = time.monotonic()
                     self._schedule_idle_shutdown(state)
@@ -212,6 +216,7 @@ class LspManager:
                 workspace_root=self.workspace_root,
                 python_path=resolved.python_path,
                 tsdk_path=resolved.tsdk_path,
+                allow_project_paths=allow_project_paths,
                 env=self._env_override,
             )
             await client.start()
@@ -220,6 +225,7 @@ class LspManager:
             state.active_command = resolved.command
             state.active_python_path = resolved.python_path
             state.active_tsdk_path = resolved.tsdk_path
+            state.active_allow_project_paths = allow_project_paths
             state.last_used = time.monotonic()
             self._schedule_idle_shutdown(state)
             return client
