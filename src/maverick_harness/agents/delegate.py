@@ -375,7 +375,7 @@ def make_delegate_tool(
                 on_usage(in_tok, out_tok, cache_tok, reqs)
             subagent.output_store.clear()
             if sandbox is None:
-                subagent.close()
+                await subagent.aclose()
 
         if error_kind == "doom_loop":
             header = f"[Subagent '{agent_name}' stopped by doom loop: {error_msg}]"

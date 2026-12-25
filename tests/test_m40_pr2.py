@@ -1393,3 +1393,158 @@ def test_f117_doctor_does_not_mark_typescript_awaiting_approval_in_python_only_r
     assert "python: awaiting project approval" in norm
     assert "typescript: missing" in norm
     assert "typescript: awaiting project approval" not in norm
+
+
+def test_f119_headless_prompt_closes_lsp_cleanly_without_event_loop_traceback(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from tests.test_m40_lsp_client_and_tool import _write_fake_lsp
+
+    fake_script = _write_fake_lsp(tmp_path)
+    ws = tmp_path / "f119_ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("x: int = 1\n", encoding="utf-8")
+    (ws / ".maverick").mkdir()
+    # Configure the fake LSP server via user home config (project config can't override command)
+    fake_home = tmp_path / "home"
+    (fake_home / ".maverick").mkdir(parents=True)
+    cmd_json = f'["{sys.executable}", "{fake_script}"]'
+    (fake_home / ".maverick" / "config.toml").write_text(
+        f"[lsp.servers]\npython = {cmd_json}\n",
+        encoding="utf-8",
+    )
+
+    driver = textwrap.dedent(
+        """
+        import sys
+        from pathlib import Path
+        from unittest.mock import patch
+        from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+        from maverick_harness.cli import main as cli_main
+
+        step = {"n": 0}
+        def _scripted(_msgs, _info):
+            n = step["n"]
+            step["n"] = n + 1
+            if n == 0:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="lsp",
+                            args={"action": "diagnostics", "path": "a.py"},
+                            tool_call_id="c1",
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content="all clean")])
+
+        with patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(_scripted),
+        ):
+            try:
+                cli_main.main(
+                    args=[
+                        "--model",
+                        "openai:gpt-4o-mini",
+                        "--no-mcp",
+                        "--no-trace",
+                        "--prompt",
+                        "check a.py",
+                    ],
+                    standalone_mode=False,
+                )
+            except SystemExit as exc:
+                sys.exit(exc.code)
+        """
+    ).strip()
+
+    env = dict(os.environ)
+    env["HOME"] = str(fake_home)
+    env["OPENAI_API_KEY"] = "sk-test-f119"
+    env["PYTHONPATH"] = str(_REPO_ROOT / "src") + os.pathsep + str(_REPO_ROOT)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", driver],
+        cwd=str(ws),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "Event loop is closed" not in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_f120_lsp_warmup_and_timeout_hints_use_subfolder_relative_path(
+    tmp_path: Path,
+) -> None:
+    from maverick_harness.lsp.edit_diagnostics import (
+        PreEditDiagnosticsState,
+        collect_post_edit_diagnostics,
+    )
+
+    async def _run() -> None:
+        slow_start = tmp_path / "slow_start_f120.py"
+        slow_start.write_text(_SLOW_START_PULL_SERVER_SCRIPT, encoding="utf-8")
+        slow_diag = tmp_path / "slow_diag_f120.py"
+        slow_diag.write_text(_SLOW_DIAG_SERVER_SCRIPT, encoding="utf-8")
+
+        ws = tmp_path / "f120_ws"
+        sub = ws / "src" / "pkg"
+        sub.mkdir(parents=True)
+        target = sub / "a.py"
+        target.write_text("x = 1\n", encoding="utf-8")
+
+        # 1. warming_up hint uses 'src/pkg/a.py' (not just 'a.py')
+        mgr1 = LspManager(
+            ws,
+            config=LspConfig(
+                edit_diagnostics_timeout_seconds=0.5,
+                startup_timeout_seconds=5.0,
+                custom_commands={"python": (sys.executable, str(slow_start))},
+            ),
+        )
+        _, rw1 = make_file_tools(workspace_root=ws, lsp_manager=mgr1)
+        try:
+            out_warm = await rw1[1]("src/pkg/a.py", "x = 1", "x = 2")
+            assert "path='src/pkg/a.py'" in out_warm
+            assert "path='a.py'" not in out_warm
+
+            # 2. remaining <= 0.05 timeout hint uses 'src/pkg/a.py'
+            expired_state = PreEditDiagnosticsState(
+                language="python",
+                before_diags=[],
+                deadline=time.monotonic() - 1.0,
+                status="ready",
+            )
+            out_budget = await collect_post_edit_diagnostics(
+                mgr1, target, expired_state
+            )
+            assert "path='src/pkg/a.py'" in out_budget
+            assert "path='a.py'" not in out_budget
+        finally:
+            await mgr1.shutdown()
+
+        # 3. post-edit TimeoutError hint on a new subfolder file uses 'src/pkg/new_mod.py'
+        mgr2 = LspManager(
+            ws,
+            config=LspConfig(
+                edit_diagnostics_timeout_seconds=0.4,
+                custom_commands={"python": (sys.executable, str(slow_diag))},
+            ),
+        )
+        _, rw2 = make_file_tools(workspace_root=ws, lsp_manager=mgr2)
+        try:
+            out_timeout = await rw2[0]("src/pkg/new_mod.py", "y: int = 1\n")
+            assert "path='src/pkg/new_mod.py'" in out_timeout
+            assert "path='new_mod.py'" not in out_timeout
+        finally:
+            await mgr2.shutdown()
+
+    asyncio.run(_run())

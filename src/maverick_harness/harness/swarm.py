@@ -829,7 +829,7 @@ class SwarmRunner:
                 if mcp_session is not None:
                     await mcp_session.aclose()
                 if agent is not None:
-                    agent.close()
+                    await agent.aclose()
 
     async def run_all(
         self,

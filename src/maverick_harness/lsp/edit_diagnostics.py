@@ -213,6 +213,14 @@ async def capture_pre_edit_diagnostics(
     )
 
 
+def _display_path(target: Path, workspace_root: Path) -> str:
+    """Return ``target`` relative to ``workspace_root`` as POSIX path (F120)."""
+    try:
+        return target.resolve().relative_to(workspace_root.resolve()).as_posix()
+    except ValueError:
+        return target.name
+
+
 async def collect_post_edit_diagnostics(
     manager: LspManager | None,
     target: Path,
@@ -225,11 +233,12 @@ async def collect_post_edit_diagnostics(
     if manager is None or pre_state is None:
         return ""
     lang = pre_state.language
+    display_path = _display_path(target, manager.workspace_root)
     if pre_state.status == "warming_up":
         manager.warm_file_in_background(lang, target)
         return (
             f"ℹ️ LSP note: {lang} language server is still warming up; "
-            f"run lsp(action='diagnostics', path='{target.name}') to check for type errors."
+            f"run lsp(action='diagnostics', path='{display_path}') to check for type errors."
         )
 
     changed_lines: set[int] | None = None
@@ -255,7 +264,7 @@ async def collect_post_edit_diagnostics(
         return (
             f"ℹ️ LSP note: {lang} LSP check did not finish within "
             f"{manager.config.edit_diagnostics_timeout_seconds:g}s; "
-            f"run lsp(action='diagnostics', path='{target.name}') to check for type errors."
+            f"run lsp(action='diagnostics', path='{display_path}') to check for type errors."
         )
 
     try:
@@ -270,7 +279,7 @@ async def collect_post_edit_diagnostics(
         return (
             f"ℹ️ LSP note: {lang} LSP check did not finish within "
             f"{manager.config.edit_diagnostics_timeout_seconds:g}s; "
-            f"run lsp(action='diagnostics', path='{target.name}') to check for type errors."
+            f"run lsp(action='diagnostics', path='{display_path}') to check for type errors."
         )
     except Exception:  # noqa: BLE001
         return ""

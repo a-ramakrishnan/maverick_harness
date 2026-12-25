@@ -3180,7 +3180,7 @@ def main(
                         tui_manager.save_session(updated_rec)
                     return rc
                 finally:
-                    agent.close()
+                    await agent.aclose()
 
         try:
             code = asyncio.run(_run_headless_with_mcp())
@@ -3318,7 +3318,7 @@ def main(
                     explicit_permission_mode=explicit_permission_mode,
                 )
             finally:
-                agent.close()
+                await agent.aclose()
 
     try:
         asyncio.run(_run_tui_with_mcp())

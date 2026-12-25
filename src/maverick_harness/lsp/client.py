@@ -913,6 +913,14 @@ class LspClient:
                 task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await task
+        if proc is not None:
+            if proc.stdin is not None:
+                with suppress(Exception):
+                    proc.stdin.close()
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                with suppress(Exception):
+                    transport.close()
         self._reader_task = None
         self._stderr_task = None
         self._proc = None
