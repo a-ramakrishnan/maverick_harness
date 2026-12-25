@@ -1056,17 +1056,39 @@ def has_any_discoverable_lsp_server(
     return False
 
 
+def _has_any_server_for_language(
+    language: LspLanguage,
+    workspace_root: Path,
+    *,
+    config: LspConfig,
+    artifacts: ProjectLspArtifacts,
+    search_path: str | None = None,
+) -> bool:
+    """Return True if a server exists for ``language`` (user config, global, or project-local)."""
+    if language in config.custom_commands:
+        return True
+    if language in artifacts.project_servers:
+        return True
+    for exe_name, _args in SERVER_CANDIDATES[language]:
+        if _find_global_executable(exe_name, workspace_root, search_path=search_path):
+            return True
+    return False
+
+
 def build_project_lsp_approval_info(
     workspace_root: Path,
     *,
     approvals_path: Path | None = None,
     config: LspConfig | None = None,
+    search_path: str | None = None,
     is_docker_sandbox: bool = False,
 ) -> dict[str, Any] | None:
     """Build structured project-LSP approval metadata for UI/server/Zed/CLI screens.
 
-    Returns ``None`` when LSP is disabled, running in Docker, or the workspace
-    contains no project-local LSP servers or runtimes.
+    Returns ``None`` when LSP is disabled, running in Docker, the workspace
+    contains no project-local LSP servers or runtimes, OR no language server
+    exists for the discovered runtimes (F116: don't prompt on a plain ``.venv``
+    when no Python language server is installed anywhere).
     """
     if is_docker_sandbox:
         return None
@@ -1077,32 +1099,60 @@ def build_project_lsp_approval_info(
     artifacts = discover_project_lsp_artifacts(root)
     if not artifacts.has_any:
         return None
+
+    has_py_server = _has_any_server_for_language(
+        "python", root, config=cfg, artifacts=artifacts, search_path=search_path
+    )
+    has_ts_server = _has_any_server_for_language(
+        "typescript", root, config=cfg, artifacts=artifacts, search_path=search_path
+    )
+
+    items: list[dict[str, str]] = []
+    if has_py_server:
+        if "python" in artifacts.project_servers:
+            srv_path, _args = artifacts.project_servers["python"]
+            try:
+                rel = srv_path.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(srv_path)
+            items.append(
+                {"kind": "python_server", "label": "python server", "path": rel}
+            )
+        if artifacts.project_python is not None:
+            try:
+                rel = artifacts.project_python.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(artifacts.project_python)
+            items.append({"kind": "python", "label": "project Python", "path": rel})
+    if has_ts_server:
+        if "typescript" in artifacts.project_servers:
+            srv_path, _args = artifacts.project_servers["typescript"]
+            try:
+                rel = srv_path.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(srv_path)
+            items.append(
+                {"kind": "typescript_server", "label": "typescript server", "path": rel}
+            )
+        if artifacts.project_tsdk is not None:
+            try:
+                rel = artifacts.project_tsdk.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(artifacts.project_tsdk)
+            items.append(
+                {"kind": "typescript", "label": "project TypeScript", "path": rel}
+            )
+
+    # F116: No server exists for any discovered project runtime -> nothing to approve.
+    if not items:
+        return None
+
     state = approval_state_for_workspace(
         root, approvals_path=approvals_path, artifacts=artifacts
     )
     summary_text, fp_digest = build_project_lsp_approval_summary(
         root, artifacts=artifacts
     )
-    items: list[dict[str, str]] = []
-    for lang in sorted(artifacts.project_servers):
-        srv_path, _args = artifacts.project_servers[lang]
-        try:
-            rel = srv_path.relative_to(root).as_posix()
-        except ValueError:
-            rel = str(srv_path)
-        items.append({"kind": f"{lang}_server", "label": f"{lang} server", "path": rel})
-    if artifacts.project_python is not None:
-        try:
-            rel = artifacts.project_python.relative_to(root).as_posix()
-        except ValueError:
-            rel = str(artifacts.project_python)
-        items.append({"kind": "python", "label": "project Python", "path": rel})
-    if artifacts.project_tsdk is not None:
-        try:
-            rel = artifacts.project_tsdk.relative_to(root).as_posix()
-        except ValueError:
-            rel = str(artifacts.project_tsdk)
-        items.append({"kind": "typescript", "label": "project TypeScript", "path": rel})
     return {
         "status": state,
         "needs_approval": state in {"unknown", "changed"},

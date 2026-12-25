@@ -24,6 +24,7 @@ from maverick_harness.lsp.config import (
 )
 from maverick_harness.lsp.edit_diagnostics import (
     MAX_EDIT_DIAGNOSTICS,
+    PreEditDiagnosticsState,
     capture_pre_edit_diagnostics,
     collect_post_edit_diagnostics,
     diff_new_edit_errors,
@@ -88,6 +89,7 @@ __all__ = [
     "LspResponseError",
     "LspTimeoutError",
     "LspUnavailableError",
+    "PreEditDiagnosticsState",
     "ProjectLspArtifacts",
     "ProjectLspFingerprint",
     "ResolvedLspServer",

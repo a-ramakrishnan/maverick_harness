@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sys
 import textwrap
 import time
@@ -32,6 +33,7 @@ from maverick_harness.lsp.manager import (
 from maverick_harness.lsp.protocol import LspDiagnostic
 from maverick_harness.lsp.trust import (
     approval_state_for_workspace,
+    build_project_lsp_approval_info,
     record_lsp_approval,
 )
 from maverick_harness.server.app import create_app
@@ -854,3 +856,525 @@ def test_lsp_eval_suite_all_three_cases_pass(
             f"Eval '{res.case_id}' failed: "
             f"{[(c.name, c.detail) for c in res.checks if not c.passed]}"
         )
+
+
+# ---------------------------------------------------------------------------
+# F114, F115, F116, F117 regressions
+# ---------------------------------------------------------------------------
+
+_SLOW_START_PULL_SERVER_SCRIPT = textwrap.dedent(
+    """
+    import json
+    import os
+    import sys
+    import time
+
+    count_file = os.environ.get("SLOW_START_COUNT_FILE", "")
+    if count_file:
+        try:
+            n = int(open(count_file, encoding="utf-8").read().strip())
+        except Exception:
+            n = 0
+        with open(count_file, "w", encoding="utf-8") as fh:
+            fh.write(str(n + 1))
+
+    docs = {}
+
+    def read_msg():
+        headers = {}
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                return None
+            if line in (b"\\r\\n", b"\\n"):
+                break
+            if b":" in line:
+                k, v = line.decode("ascii", errors="replace").split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        length = int(headers.get("content-length", "0"))
+        if length <= 0:
+            return None
+        body = sys.stdin.buffer.read(length)
+        return json.loads(body.decode("utf-8"))
+
+    def send_msg(payload):
+        raw = json.dumps(payload).encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(raw)}\\r\\n\\r\\n".encode("ascii") + raw)
+        sys.stdout.buffer.flush()
+
+    def compute_diags(uri):
+        text = docs.get(uri, "")
+        items = []
+        for idx, line in enumerate(text.splitlines()):
+            if "TYPE_ERROR" in line:
+                items.append({
+                    "range": {
+                        "start": {"line": idx, "character": 0},
+                        "end": {"line": idx, "character": len(line)},
+                    },
+                    "severity": 1,
+                    "source": "FakePull",
+                    "code": "TS2322",
+                    "message": "Type mismatch on line",
+                })
+        return items
+
+    while True:
+        msg = read_msg()
+        if msg is None:
+            break
+        method = msg.get("method", "")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            time.sleep(0.9)
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+        elif method == "textDocument/didOpen":
+            td = params.get("textDocument") or {}
+            docs[td.get("uri", "")] = td.get("text", "")
+        elif method == "textDocument/didChange":
+            td = params.get("textDocument") or {}
+            changes = params.get("contentChanges") or []
+            if changes:
+                docs[td.get("uri", "")] = changes[-1].get("text", "")
+        elif method == "textDocument/diagnostic":
+            uri = (params.get("textDocument") or {}).get("uri", "")
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"kind": "full", "items": compute_diags(uri)}})
+        elif method == "shutdown":
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+        elif method == "exit":
+            break
+        elif req_id is not None:
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+    """
+).strip()
+
+_DELAYED_PUSH_SERVER_SCRIPT = textwrap.dedent(
+    """
+    import json
+    import sys
+    import threading
+    import time
+
+    write_lock = threading.Lock()
+    docs = {}
+
+    def read_msg():
+        headers = {}
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                return None
+            if line in (b"\\r\\n", b"\\n"):
+                break
+            if b":" in line:
+                k, v = line.decode("ascii", errors="replace").split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        length = int(headers.get("content-length", "0"))
+        if length <= 0:
+            return None
+        body = sys.stdin.buffer.read(length)
+        return json.loads(body.decode("utf-8"))
+
+    def send_msg(payload):
+        raw = json.dumps(payload).encode("utf-8")
+        with write_lock:
+            sys.stdout.buffer.write(f"Content-Length: {len(raw)}\\r\\n\\r\\n".encode("ascii") + raw)
+            sys.stdout.buffer.flush()
+
+    def compute_diags(uri):
+        text = docs.get(uri, "")
+        items = []
+        for idx, line in enumerate(text.splitlines()):
+            if "OLD_ERROR" in line:
+                items.append({
+                    "range": {
+                        "start": {"line": idx, "character": 0},
+                        "end": {"line": idx, "character": len(line)},
+                    },
+                    "severity": 1,
+                    "source": "FakePush",
+                    "code": "TS2322",
+                    "message": "Pre-existing type error",
+                })
+            if "NEW_ERROR" in line:
+                items.append({
+                    "range": {
+                        "start": {"line": idx, "character": 0},
+                        "end": {"line": idx, "character": len(line)},
+                    },
+                    "severity": 1,
+                    "source": "FakePush",
+                    "code": "TS2345",
+                    "message": "Newly introduced type error",
+                })
+        return items
+
+    while True:
+        msg = read_msg()
+        if msg is None:
+            break
+        method = msg.get("method", "")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+        elif method == "textDocument/diagnostic":
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": "Method not found"},
+            })
+        elif method == "textDocument/didOpen":
+            td = params.get("textDocument") or {}
+            uri = td.get("uri", "")
+            docs[uri] = td.get("text", "")
+            # First push is immediately empty; real diagnostics arrive 0.95s later (> 0.75s settle window)
+            send_msg({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}})
+            def _delayed(u=uri):
+                time.sleep(0.95)
+                send_msg({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": u, "diagnostics": compute_diags(u)}})
+            threading.Thread(target=_delayed, daemon=True).start()
+        elif method == "textDocument/didChange":
+            td = params.get("textDocument") or {}
+            uri = td.get("uri", "")
+            changes = params.get("contentChanges") or []
+            if changes:
+                docs[uri] = changes[-1].get("text", "")
+            send_msg({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": compute_diags(uri)}})
+        elif method == "shutdown":
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+        elif method == "exit":
+            break
+        elif req_id is not None:
+            send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+    """
+).strip()
+
+
+def test_f114_slow_starting_server_runs_in_background_and_reports_errors_once_warm(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        script = tmp_path / "slow_start_lsp.py"
+        script.write_text(_SLOW_START_PULL_SERVER_SCRIPT, encoding="utf-8")
+        count_file = tmp_path / "spawns.txt"
+        ws = tmp_path / "f114_ws"
+        ws.mkdir()
+        (ws / "a.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+
+        # pre_budget = 0.36s < 0.9s server startup: Edit 1 & Edit 2 time out while starting,
+        # but MUST NOT cancel/kill the background startup task!
+        cfg = LspConfig(
+            edit_diagnostics_timeout_seconds=0.6,
+            startup_timeout_seconds=5.0,
+            custom_commands={"python": (sys.executable, str(script))},
+        )
+        env = dict(os.environ, SLOW_START_COUNT_FILE=str(count_file))
+        mgr = LspManager(ws, config=cfg, env=env)
+        _, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
+        edit_tool = rw[1]
+        try:
+            out1 = await edit_tool("a.py", "x = 1", "x = 10")
+            assert "Successfully edited a.py" in out1
+            assert "warming up" in out1.lower()
+            assert int(count_file.read_text(encoding="utf-8").strip()) == 1
+
+            # Second edit while still warming up reuses the SAME in-flight startup task
+            out2 = await edit_tool("a.py", "x = 10", "x = 20")
+            assert "Successfully edited a.py" in out2
+            assert int(count_file.read_text(encoding="utf-8").strip()) == 1
+
+            # Wait for the single background startup to finish
+            await asyncio.sleep(0.75)
+            assert mgr.is_running("python")
+
+            # Third edit introduces a type error -> reported cleanly!
+            out3 = await edit_tool("a.py", "y = 2", "y = 'bad'  # TYPE_ERROR")
+            assert "New LSP errors" in out3
+            assert "TS2322" in out3
+
+            # Fourth clean edit -> no errors, no warming-up note, STILL only 1 server start!
+            out4 = await edit_tool("a.py", "x = 20", "x = 30")
+            assert "Successfully edited a.py" in out4
+            assert "New LSP errors" not in out4
+            assert "warming up" not in out4.lower()
+            assert int(count_file.read_text(encoding="utf-8").strip()) == 1
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file(),
+    reason="Dev .venv/bin/pyright-langserver not installed",
+)
+def test_f114_real_pyright_large_file_edit_warms_up_and_reports_errors(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        ws = tmp_path / "f114_large_ws"
+        ws.mkdir()
+        src_app = _REPO_ROOT / "src" / "maverick_harness" / "server" / "app.py"
+        dst_app = ws / "app.py"
+        dst_app.write_text(
+            src_app.read_text(encoding="utf-8")
+            + "\n_f114_anchor_1 = 1\n_f114_anchor_2 = 2\n",
+            encoding="utf-8",
+        )
+        cfg = LspConfig(
+            edit_diagnostics_timeout_seconds=3.0,
+            custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")},
+        )
+        mgr = LspManager(ws, config=cfg)
+        _, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
+        edit_tool = rw[1]
+        try:
+            # Cold edit on a 4,300+ line file: must either report the error OR print a warming-up note
+            out1 = await edit_tool(
+                "app.py",
+                "_f114_anchor_1 = 1",
+                "_f114_anchor_1: int = 'wrong_type_1'",
+            )
+            assert "Successfully edited app.py" in out1
+            assert ("New LSP errors" in out1) or ("LSP note:" in out1)
+
+            # Give Pyright a brief moment if it was still finishing startup, then verify warm edit catches errors
+            if "LSP note:" in out1:
+                await asyncio.sleep(1.5)
+            out2 = await edit_tool(
+                "app.py",
+                "_f114_anchor_2 = 2",
+                "_f114_anchor_2: int = 'wrong_type_2'",
+            )
+            assert "New LSP errors" in out2
+            assert "reportAssignmentType" in out2 or "str" in out2
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_f115_unconfirmed_empty_first_push_never_reports_old_error_as_new(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        script = tmp_path / "delayed_push_lsp.py"
+        script.write_text(_DELAYED_PUSH_SERVER_SCRIPT, encoding="utf-8")
+        ws = tmp_path / "f115_ws"
+        ws.mkdir()
+        (ws / "app.ts").write_text(
+            'const existing: number = "old"; // OLD_ERROR\nconst ok = 1;\n',
+            encoding="utf-8",
+        )
+
+        cfg = LspConfig(
+            edit_diagnostics_timeout_seconds=3.0,
+            custom_commands={"typescript": (sys.executable, str(script))},
+        )
+        mgr = LspManager(ws, config=cfg)
+        _, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
+        edit_tool = rw[1]
+        try:
+            # Edit 1: baseline push is only an unconfirmed empty [] -> must skip comparison
+            # and NEVER report OLD_ERROR as a new error!
+            out1 = await edit_tool("app.ts", "const ok = 1;", "const ok = 2;")
+            assert "Successfully edited app.ts" in out1
+            assert "New LSP errors" not in out1
+            assert "Pre-existing type error" not in out1
+
+            # Once the delayed OLD_ERROR push arrives, baseline is confirmed so a genuinely
+            # NEW error IS reported while OLD_ERROR is still excluded!
+            await asyncio.sleep(0.5)
+            out2 = await edit_tool(
+                "app.ts",
+                "const ok = 2;",
+                'const ok: number = "bad"; // NEW_ERROR',
+            )
+            assert "New LSP errors" in out2
+            assert "Newly introduced type error" in out2
+            assert "Pre-existing type error" not in out2
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    shutil.which("typescript-language-server") is None,
+    reason="typescript-language-server not installed on PATH",
+)
+def test_f115_real_typescript_language_server_post_edit_diagnostics(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        ws = tmp_path / "ts_edit_ws"
+        ws.mkdir()
+        (ws / "tsconfig.json").write_text(
+            '{"compilerOptions": {"target": "ES2020", "strict": true, "noEmit": true}}\n',
+            encoding="utf-8",
+        )
+        (ws / "app.ts").write_text(
+            "export function add(a: number, b: number): number {\n"
+            "  return a + b;\n"
+            "}\n"
+            'export const oldBad: number = "preexisting";\n'
+            "export const ok = add(1, 2);\n",
+            encoding="utf-8",
+        )
+        (ws / "clean.ts").write_text(
+            "export const value: number = 42;\n",
+            encoding="utf-8",
+        )
+
+        cfg = LspConfig(edit_diagnostics_timeout_seconds=5.0)
+        mgr = LspManager(ws, config=cfg, approvals_path=tmp_path / "approvals.json")
+        _, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
+        edit_tool = rw[1]
+        try:
+            # Warm up tsserver on app.ts
+            before = await mgr.diagnostics("typescript", ws / "app.ts", timeout=10.0)
+            assert any(d.severity == "error" for d in before)
+
+            # 1. Clean edit shifting the pre-existing error down by 2 lines -> NO new LSP errors!
+            res_clean = await edit_tool(
+                "app.ts",
+                "export function add(a: number, b: number): number {\n",
+                "// header 1\n// header 2\nexport function add(a: number, b: number): number {\n",
+            )
+            assert "Successfully edited app.ts" in res_clean
+            assert "New LSP errors" not in res_clean
+
+            # 2. Edit introducing a brand-new type error -> reports ONLY the new error!
+            res_bad = await edit_tool(
+                "app.ts",
+                "export const ok = add(1, 2);",
+                'export const ok = add("wrong", 2);',
+            )
+            assert "New LSP errors" in res_bad
+            assert "2345" in res_bad or "not assignable" in res_bad
+            assert "preexisting" not in res_bad
+
+            # 3. Fixing the new error -> NO new LSP errors!
+            res_fixed = await edit_tool(
+                "app.ts",
+                'export const ok = add("wrong", 2);',
+                "export const ok = add(3, 4);",
+            )
+            assert "Successfully edited app.ts" in res_fixed
+            assert "New LSP errors" not in res_fixed
+
+            # 4. Introducing a new error into a previously clean .ts file -> reports it!
+            res_clean_to_bad = await edit_tool(
+                "clean.ts",
+                "export const value: number = 42;",
+                'export const value: number = "oops";',
+            )
+            assert "New LSP errors" in res_clean_to_bad
+            assert "2322" in res_clean_to_bad or "not assignable" in res_clean_to_bad
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_f116_plain_venv_without_language_server_does_not_prompt_for_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "plain_venv_ws"
+    _make_executable(ws / ".venv" / "bin" / "python")
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    approvals = tmp_path / "lsp_approvals.json"
+
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setattr(
+        "maverick_harness.lsp.trust.default_lsp_approvals_path", lambda: approvals
+    )
+
+    # 1. No language server anywhere -> no approval info at all
+    assert (
+        build_project_lsp_approval_info(
+            ws, approvals_path=approvals, search_path=str(empty_bin)
+        )
+        is None
+    )
+
+    # 2. Interactive CLI startup must NOT prompt when no server exists
+    console = Console(record=True)
+
+    def _must_not_prompt(_prompt: str = "") -> str:
+        raise AssertionError("Should not prompt for LSP approval without a server")
+
+    monkeypatch.setattr(console, "input", _must_not_prompt)
+    assert (
+        _resolve_project_lsp_approval_for_cli(
+            ws, interactive=True, is_docker_sandbox=False, console=console
+        )
+        is None
+    )
+
+    # 3. Server session creation returns project_lsp_approval = None
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda *_a, **_kw: FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    )
+    app = create_app(
+        api_token="tok-f116",
+        default_model="openai:gpt-4o-mini",
+        sessions_db_path=tmp_path / "sessions.db",
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+    headers = {"Authorization": "Bearer tok-f116"}
+    sess = client.post(
+        "/api/sessions",
+        headers=headers,
+        json={"workspace_root": str(ws), "model_spec": "openai:gpt-4o-mini"},
+    ).json()
+    assert sess["project_lsp_approval"] is None
+    client.delete(f"/api/sessions/{sess['session_id']}", headers=headers)
+
+    # 4. Once a global pyright-langserver IS on PATH, .venv/bin/python DOES ask for approval
+    global_bin = tmp_path / "global_bin"
+    _make_executable(global_bin / "pyright-langserver")
+    info_with_server = build_project_lsp_approval_info(
+        ws, approvals_path=approvals, search_path=str(global_bin)
+    )
+    assert info_with_server is not None
+    assert info_with_server["needs_approval"] is True
+    assert any(a["kind"] == "python" for a in info_with_server["artifacts"])
+
+
+def test_f117_doctor_does_not_mark_typescript_awaiting_approval_in_python_only_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "py_only_ws"
+    _make_executable(ws / ".venv" / "bin" / "pyright-langserver")
+    _make_executable(ws / ".venv" / "bin" / "python")
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    approvals = tmp_path / "lsp_approvals.json"
+
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(
+        "maverick_harness.lsp.trust.default_lsp_approvals_path", lambda: approvals
+    )
+    monkeypatch.setattr(
+        "maverick_harness.cli.default_lsp_approvals_path", lambda: approvals
+    )
+    monkeypatch.setattr("maverick_harness.cli.load_harness_env", lambda: None)
+    monkeypatch.setattr("maverick_harness.cli.detect_local_ollama_models", list)
+    monkeypatch.setattr("maverick_harness.cli.detect_ollama_running_models", list)
+    monkeypatch.chdir(ws)
+
+    runner = CliRunner()
+    res = runner.invoke(cli_main, ["doctor", "--no-mcp"])
+    assert res.exit_code == 0, res.output
+    norm = " ".join(res.output.replace("│", " ").split()).lower()
+    assert "python: awaiting project approval" in norm
+    assert "typescript: missing" in norm
+    assert "typescript: awaiting project approval" not in norm

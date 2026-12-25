@@ -549,7 +549,7 @@ def make_file_tools(
             if result.startswith("Error"):
                 return result
             lsp_diag = await collect_post_edit_diagnostics(lsp_manager, target, pre)
-            return f"{result}\n⚠️ New LSP errors:\n{lsp_diag}" if lsp_diag else result
+            return f"{result}\n{lsp_diag}" if lsp_diag else result
 
         async def edit_file_async(path: str, old_text: str, new_text: str) -> str:
             """Replace an exact snippet of text in an existing file.
@@ -571,7 +571,7 @@ def make_file_tools(
             if result.startswith("Error"):
                 return result
             lsp_diag = await collect_post_edit_diagnostics(lsp_manager, target, pre)
-            return f"{result}\n⚠️ New LSP errors:\n{lsp_diag}" if lsp_diag else result
+            return f"{result}\n{lsp_diag}" if lsp_diag else result
 
         write_file_async.__name__ = "write_file"
         edit_file_async.__name__ = "edit_file"

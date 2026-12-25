@@ -50,6 +50,11 @@ class _ManagedServer:
     last_used: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     idle_task: asyncio.Task[None] | None = None
+    start_task: asyncio.Task[LspClient] | None = None
+    starting_client: LspClient | None = None
+    starting_config: (
+        tuple[tuple[str, ...] | None, Path | None, Path | None, bool] | None
+    ) = None
     active_command: tuple[str, ...] | None = None
     active_python_path: Path | None = None
     active_tsdk_path: Path | None = None
@@ -235,8 +240,19 @@ class LspManager:
             _reap(), name=f"lsp-idle-{state.language}"
         )
 
+    def get_cached_diagnostics(
+        self, language: LspLanguage, path: Path
+    ) -> tuple[list[LspDiagnostic], bool] | None:
+        """Return cached ``(diags, confirmed)`` if server is alive and file is unchanged."""
+        state = self._servers[language]
+        client = state.client
+        if client is None or not client.is_alive:
+            return None
+        return client.get_cached_diagnostics(path)
+
     async def _ensure_client(self, language: LspLanguage) -> LspClient:
         state = self._servers[language]
+        start_task: asyncio.Task[LspClient] | None = None
         async with state.lock:
             resolved = self.resolve(language)
             if resolved.command is None:
@@ -248,6 +264,12 @@ class LspManager:
                 )
 
             allow_project_paths = resolved.approval_state == "approved"
+            desired_config = (
+                resolved.command,
+                resolved.python_path,
+                resolved.tsdk_path,
+                allow_project_paths,
+            )
 
             # If an existing client matches the resolved command/runtimes and is alive, reuse it.
             if state.client is not None and state.client.is_alive:
@@ -278,26 +300,64 @@ class LspManager:
                         "disabled for this session. Use grep_search instead."
                     )
 
-            client = LspClient(
-                language=language,
-                command=resolved.command,
-                workspace_root=self.workspace_root,
-                python_path=resolved.python_path,
-                tsdk_path=resolved.tsdk_path,
-                allow_project_paths=allow_project_paths,
-                env=self._env_override,
-                startup_timeout=self.config.startup_timeout_seconds,
-            )
-            await client.start()
+            # F114: Reuse an in-flight background startup if config matches so a
+            # short edit-diagnostics timeout never cancels and kills a warming server.
+            if (
+                state.start_task is not None
+                and not state.start_task.done()
+                and state.starting_config == desired_config
+            ):
+                start_task = state.start_task
+            else:
+                if state.start_task is not None and not state.start_task.done():
+                    state.start_task.cancel()
+                    if state.starting_client is not None:
+                        with suppress(Exception):
+                            await state.starting_client.close()
+                client = LspClient(
+                    language=language,
+                    command=resolved.command,
+                    workspace_root=self.workspace_root,
+                    python_path=resolved.python_path,
+                    tsdk_path=resolved.tsdk_path,
+                    allow_project_paths=allow_project_paths,
+                    env=self._env_override,
+                    startup_timeout=self.config.startup_timeout_seconds,
+                )
+                state.starting_client = client
+                state.starting_config = desired_config
 
-            state.client = client
-            state.active_command = resolved.command
-            state.active_python_path = resolved.python_path
-            state.active_tsdk_path = resolved.tsdk_path
-            state.active_allow_project_paths = allow_project_paths
-            state.last_used = time.monotonic()
-            self._schedule_idle_shutdown(state)
-            return client
+                async def _do_start(c: LspClient = client) -> LspClient:
+                    try:
+                        await c.start()
+                    except BaseException:
+                        with suppress(Exception):
+                            await c.close()
+                        raise
+                    finally:
+                        if state.starting_client is c:
+                            state.starting_client = None
+                    async with state.lock:
+                        state.client = c
+                        state.active_command = resolved.command
+                        state.active_python_path = resolved.python_path
+                        state.active_tsdk_path = resolved.tsdk_path
+                        state.active_allow_project_paths = allow_project_paths
+                        state.last_used = time.monotonic()
+                        self._schedule_idle_shutdown(state)
+                    return c
+
+                start_task = asyncio.create_task(
+                    _do_start(), name=f"lsp-start-{language}"
+                )
+                # Prevent "Task exception was never retrieved" if a caller times out
+                # while awaiting asyncio.shield(start_task).
+                start_task.add_done_callback(
+                    lambda t: t.exception() if not t.cancelled() else None
+                )
+                state.start_task = start_task
+
+        return await asyncio.shield(start_task)
 
     async def _run_with_restart(
         self,
@@ -418,6 +478,24 @@ class LspManager:
             ),
         )
 
+    async def diagnostics_with_status(
+        self,
+        language: LspLanguage,
+        path: Path,
+        *,
+        timeout: float | None = None,
+        raise_on_timeout: bool = False,
+    ) -> tuple[list[LspDiagnostic], bool]:
+        eff_timeout = (
+            self.config.request_timeout_seconds if timeout is None else timeout
+        )
+        return await self._run_with_restart(
+            language,
+            lambda c: c.diagnostics_with_status(
+                path, timeout=eff_timeout, raise_on_timeout=raise_on_timeout
+            ),
+        )
+
     async def shutdown(self) -> None:
         """Stop all running language servers owned by this manager."""
         for state in self._servers.values():
@@ -426,7 +504,17 @@ class LspManager:
                 with suppress(asyncio.CancelledError, Exception):
                     await state.idle_task
             state.idle_task = None
+            if state.start_task is not None and not state.start_task.done():
+                state.start_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await state.start_task
+            state.start_task = None
             async with state.lock:
+                starting = state.starting_client
+                state.starting_client = None
+                if starting is not None:
+                    with suppress(Exception):
+                        await starting.close()
                 client = state.client
                 state.client = None
                 if client is not None:
@@ -441,6 +529,13 @@ class LspManager:
                 with suppress(Exception):
                     state.idle_task.cancel()
             state.idle_task = None
+            if state.start_task is not None and not state.start_task.done():
+                with suppress(Exception):
+                    state.start_task.cancel()
+            state.start_task = None
+            if state.starting_client is not None:
+                state.starting_client.force_kill_sync()
+                state.starting_client = None
             if state.client is not None:
                 state.client.force_kill_sync()
                 state.client = None

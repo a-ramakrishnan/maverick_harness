@@ -124,6 +124,8 @@ class LspClient:
 
         # Push diagnostics tracking per resolved file path
         self._diagnostics: dict[Path, list[LspDiagnostic]] = {}
+        self._diag_confirmed: dict[Path, bool] = {}
+        self._diag_pushes_since_sync: dict[Path, int] = {}
         self._diag_seq: dict[Path, int] = {}
         self._diag_waiters: dict[Path, list[asyncio.Event]] = {}
 
@@ -420,6 +422,10 @@ class LspClient:
             if path is not None:
                 diags = parse_diagnostics(uri, params.get("diagnostics"))
                 self._diagnostics[path] = diags
+                pushes = self._diag_pushes_since_sync.get(path, 0) + 1
+                self._diag_pushes_since_sync[path] = pushes
+                if diags or pushes >= 2:
+                    self._diag_confirmed[path] = True
                 self._diag_seq[path] = self._diag_seq.get(path, 0) + 1
                 for ev in list(self._diag_waiters.get(path, ())):
                     ev.set()
@@ -503,6 +509,7 @@ class LspClient:
             if not doc_path.is_file():
                 del self._open_docs[doc_path]
                 self._diagnostics.pop(doc_path, None)
+                self._diag_confirmed.pop(doc_path, None)
                 await self.notify(
                     "textDocument/didClose",
                     {"textDocument": {"uri": path_to_uri(doc_path)}},
@@ -529,6 +536,8 @@ class LspClient:
                     size=st.st_size,
                     sha256=sha,
                 )
+                self._diag_confirmed[doc_path] = False
+                self._diag_pushes_since_sync[doc_path] = 0
                 uri = path_to_uri(doc_path)
                 await self.notify(
                     "textDocument/didChange",
@@ -570,6 +579,8 @@ class LspClient:
                     size=st.st_size,
                     sha256=sha,
                 )
+                self._diag_confirmed[resolved] = False
+                self._diag_pushes_since_sync[resolved] = 0
                 await self.notify(
                     "textDocument/didOpen",
                     {
@@ -697,6 +708,25 @@ class LspClient:
             return ""
         return format_hover_contents(res.get("contents"))
 
+    def get_cached_diagnostics(
+        self, path: Path
+    ) -> tuple[list[LspDiagnostic], bool] | None:
+        """Return ``(diags, confirmed)`` immediately if ``path`` is open and unchanged on disk."""
+        resolved = path.resolve()
+        state = self._open_docs.get(resolved)
+        if state is None or resolved not in self._diagnostics:
+            return None
+        try:
+            st = resolved.stat()
+        except OSError:
+            return None
+        if st.st_mtime_ns != state.mtime_ns or st.st_size != state.size:
+            return None
+        return (
+            list(self._diagnostics[resolved]),
+            self._diag_confirmed.get(resolved, False),
+        )
+
     async def diagnostics(
         self,
         path: Path,
@@ -704,6 +734,28 @@ class LspClient:
         timeout: float = 10.0,
         raise_on_timeout: bool = False,
     ) -> list[LspDiagnostic]:
+        diags, _confirmed = await self.diagnostics_with_status(
+            path, timeout=timeout, raise_on_timeout=raise_on_timeout
+        )
+        return diags
+
+    async def diagnostics_with_status(
+        self,
+        path: Path,
+        *,
+        timeout: float = 10.0,
+        raise_on_timeout: bool = False,
+    ) -> tuple[list[LspDiagnostic], bool]:
+        """Return ``(diagnostics, confirmed)`` for ``path`` (F103, F115).
+
+        ``confirmed`` is True when diagnostics came from pull diagnostics
+        (``textDocument/diagnostic``), a non-empty push list, or a push-only
+        server that sent at least two notifications after opening/editing
+        (for example, ``tsserver``'s ``syntaxDiag`` followed by ``semanticDiag``).
+        When a push-only server sends only a single empty ``[]`` and the settle
+        window expires before a second notification arrives, ``confirmed`` is
+        False so post-edit diffing will never misreport old errors as new.
+        """
         resolved = path.resolve()
         deadline = time.monotonic() + timeout
         waiter = asyncio.Event()
@@ -732,12 +784,14 @@ class LspClient:
                         if isinstance(res.get("items"), list):
                             parsed = parse_diagnostics(uri, res["items"])
                             self._diagnostics[resolved] = parsed
-                            return parsed
+                            self._diag_confirmed[resolved] = True
+                            return parsed, True
                         if (
                             res.get("kind") == "unchanged"
                             and resolved in self._diagnostics
                         ):
-                            return list(self._diagnostics[resolved])
+                            self._diag_confirmed[resolved] = True
+                            return list(self._diagnostics[resolved]), True
                 except LspResponseError:
                     self._pull_diagnostics_supported = False
 
@@ -750,7 +804,10 @@ class LspClient:
                     and not other_changed
                     and resolved in self._diagnostics
                 ):
-                    return list(self._diagnostics[resolved])
+                    return (
+                        list(self._diagnostics[resolved]),
+                        self._diag_confirmed.get(resolved, False),
+                    )
 
                 rem = max(0.05, deadline - time.monotonic())
                 wait_timeout = (
@@ -769,26 +826,40 @@ class LspClient:
                         raise LspTimeoutError(
                             f"{self.language} language server timed out waiting for diagnostics ({timeout:.1f}s)."
                         ) from exc
+                    if resolved not in self._diagnostics:
+                        return [], False
 
-            # F103: Do not trust an empty first push list immediately after opening
-            # or editing a file; some servers send an initial clearing `[]` followed
-            # ~10-150ms later by the real diagnostics.
-            if (
-                target_changed
-                and self._diag_seq.get(resolved, 0) == prev_seq + 1
-                and not self._diagnostics.get(resolved)
-            ):
+            cur_diags = list(self._diagnostics.get(resolved, []))
+            if cur_diags:
+                self._diag_confirmed[resolved] = True
+                return cur_diags, True
+
+            # F103 + F115: Do not trust an empty first push list immediately after
+            # opening or editing a file; some servers (including tsserver's syntaxDiag
+            # -> semanticDiag flow) send an initial empty `[]` followed by the real
+            # diagnostics. Wait for a second notification; if none arrives, treat the
+            # empty first list as unconfirmed so edit diffing won't falsely report
+            # pre-existing errors as newly introduced.
+            if target_changed and self._diag_seq.get(resolved, 0) == prev_seq + 1:
                 rem = deadline - time.monotonic()
                 if rem > 0.05:
                     waiter.clear()
-                    # Re-check in case a second push arrived before clear()
                     if self._diag_seq.get(resolved, 0) == prev_seq + 1:
                         with suppress(TimeoutError):
                             await asyncio.wait_for(
-                                waiter.wait(), timeout=min(rem, 0.35)
+                                waiter.wait(), timeout=min(rem, 0.75)
                             )
+                cur_diags = list(self._diagnostics.get(resolved, []))
+                if cur_diags or self._diag_seq.get(resolved, 0) >= prev_seq + 2:
+                    self._diag_confirmed[resolved] = True
+                    return cur_diags, True
+                self._diag_confirmed[resolved] = False
+                return cur_diags, False
 
-            return list(self._diagnostics.get(resolved, []))
+            if self._diag_seq.get(resolved, 0) >= prev_seq + 2:
+                self._diag_confirmed[resolved] = True
+                return cur_diags, True
+            return cur_diags, self._diag_confirmed.get(resolved, False)
         finally:
             with suppress(ValueError):
                 waiters.remove(waiter)

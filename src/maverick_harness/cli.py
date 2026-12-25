@@ -1604,8 +1604,17 @@ def _run_doctor(
         lsp_lines: list[str] = []
         any_lsp_ready = False
         any_lsp_pending = False
+        lsp_artifacts = discover_project_lsp_artifacts(cwd_lsp)
         for lang in SUPPORTED_LANGUAGES:
             res = resolve_lsp_server(lang, cwd_lsp, config=lsp_cfg)
+            lang_pending = res.approval_state in {"unknown", "changed"} and (
+                lang in lsp_artifacts.project_servers
+                or (
+                    lang == "typescript"
+                    and lsp_artifacts.project_tsdk is not None
+                    and "global typescript" in res.unavailable_reason.lower()
+                )
+            )
             if res.command is not None:
                 any_lsp_ready = True
                 exe = Path(res.command[0]).name
@@ -1617,10 +1626,7 @@ def _run_doctor(
                         "project TS" if res.uses_project_code else "global TS"
                     )
                 lsp_lines.append(f"{lang}: {exe} ({', '.join(extra_bits)})")
-            elif (
-                res.approval_state in {"unknown", "changed"}
-                and res.project_artifacts_present
-            ):
+            elif lang_pending:
                 any_lsp_pending = True
                 lsp_lines.append(
                     f"{lang}: awaiting project approval ({res.approval_state}; run `mel lsp approve`)"

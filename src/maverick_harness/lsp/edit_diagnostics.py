@@ -1,4 +1,4 @@
-"""Post-edit LSP diagnostics diffing and filtering (M40 Phase 2 / F110)."""
+"""Post-edit LSP diagnostics diffing and filtering (M40 Phase 2 / F110, F114, F115)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ import asyncio
 import time
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
-from maverick_harness.lsp.config import language_for_path
+from maverick_harness.lsp.config import LspLanguage, language_for_path
 from maverick_harness.lsp.manager import LspManager
 from maverick_harness.lsp.protocol import LspDiagnostic
 from maverick_harness.lsp.trust import discover_project_lsp_artifacts
@@ -18,6 +20,16 @@ MAX_EDIT_DIAGNOSTICS: int = 10
 _PYTHON_MISSING_PACKAGE_CODES: frozenset[str] = frozenset(
     {"reportMissingImports", "reportMissingModuleSource"}
 )
+
+
+@dataclass(frozen=True)
+class PreEditDiagnosticsState:
+    """State captured before writing a file for post-edit LSP error diffing."""
+
+    language: LspLanguage
+    before_diags: list[LspDiagnostic]
+    deadline: float
+    status: Literal["ready", "warming_up", "unconfirmed"] = "ready"
 
 
 def is_missing_package_diagnostic(diag: LspDiagnostic) -> bool:
@@ -104,11 +116,14 @@ def diff_new_edit_errors(
 async def capture_pre_edit_diagnostics(
     manager: LspManager | None,
     target: Path,
-) -> tuple[list[LspDiagnostic], float] | None:
+) -> PreEditDiagnosticsState | None:
     """Capture baseline diagnostics before writing ``target``, bounded by the edit timeout.
 
-    Returns ``(before_diags, deadline_monotonic)`` or ``None`` if edit diagnostics
-    are disabled, unavailable, or could not be captured safely. Never raises.
+    F114: Server startup runs in a shielded background task on ``LspManager`` so
+    timing out here NEVER cancels or kills a server that is still starting.
+    F115: If a push-only server returns an unconfirmed empty first list, marks
+    status ``"unconfirmed"`` so post-edit diffing skips comparison rather than
+    reporting pre-existing errors as new.
     """
     if manager is None or manager.is_docker_sandbox:
         return None
@@ -126,52 +141,102 @@ async def capture_pre_edit_diagnostics(
 
     # Brand-new file: baseline is empty (0 errors before creation).
     if not target.is_file():
-        return [], deadline
+        return PreEditDiagnosticsState(
+            language=lang, before_diags=[], deadline=deadline, status="ready"
+        )
 
-    # Existing file: capture baseline diagnostics using at most half the budget.
-    # If baseline capture fails or times out, skip the diff cleanly so we never
-    # misreport pre-existing errors as newly introduced.
-    pre_budget = min(total_budget * 0.5, max(0.15, deadline - time.monotonic()))
+    # Fast path: reuse already-confirmed cached diagnostics in 0ms when file is unchanged!
+    cached = manager.get_cached_diagnostics(lang, target)
+    if cached is not None:
+        cached_diags, cached_confirmed = cached
+        if cached_confirmed:
+            return PreEditDiagnosticsState(
+                language=lang,
+                before_diags=cached_diags,
+                deadline=deadline,
+                status="ready",
+            )
+
+    # Existing file: capture baseline diagnostics using at most ~60% of total budget.
+    # Because LspManager._ensure_client shields its start_task, timing out here
+    # leaves a warming server running in the background instead of killing it (F114).
+    pre_budget = min(total_budget * 0.6, max(0.15, deadline - time.monotonic()))
     try:
-        before = await asyncio.wait_for(
-            manager.diagnostics(lang, target, timeout=pre_budget),
+        before, confirmed = await asyncio.wait_for(
+            manager.diagnostics_with_status(lang, target, timeout=pre_budget),
             timeout=pre_budget,
         )
-        return before, deadline
+    except TimeoutError:
+        return PreEditDiagnosticsState(
+            language=lang,
+            before_diags=[],
+            deadline=deadline,
+            status="warming_up",
+        )
     except Exception:  # noqa: BLE001
         return None
+
+    if not confirmed:
+        # F115: Do not compare against an unconfirmed empty first push list.
+        return PreEditDiagnosticsState(
+            language=lang,
+            before_diags=[],
+            deadline=deadline,
+            status="unconfirmed",
+        )
+
+    return PreEditDiagnosticsState(
+        language=lang, before_diags=before, deadline=deadline, status="ready"
+    )
 
 
 async def collect_post_edit_diagnostics(
     manager: LspManager | None,
     target: Path,
-    pre_state: tuple[list[LspDiagnostic], float] | None,
+    pre_state: PreEditDiagnosticsState | None,
 ) -> str:
     """Compute newly introduced LSP errors on ``target`` after an edit, within the 3s budget.
 
-    Never raises and never returns anything if there are no new errors.
+    Never raises and never blocks an edit beyond the configured timeout.
     """
     if manager is None or pre_state is None:
         return ""
-    lang = language_for_path(target)
-    if lang is None:
-        return ""
-    before_diags, deadline = pre_state
-    remaining = deadline - time.monotonic()
-    if remaining <= 0.05:
+    lang = pre_state.language
+    if pre_state.status == "warming_up":
+        return (
+            f"ℹ️ LSP note: {lang} language server is still warming up; "
+            f"run lsp(action='diagnostics', path='{target.name}') to check for type errors."
+        )
+    if pre_state.status == "unconfirmed":
+        # F115: Baseline wasn't confirmed (e.g. push-only server sent only an empty
+        # first list). Skip the diff so pre-existing errors are never shown as new.
         return ""
 
+    remaining = pre_state.deadline - time.monotonic()
+    if remaining <= 0.05:
+        return (
+            f"ℹ️ LSP note: {lang} LSP check did not finish within "
+            f"{manager.config.edit_diagnostics_timeout_seconds:g}s; "
+            f"run lsp(action='diagnostics', path='{target.name}') to check for type errors."
+        )
+
     try:
-        after_diags = await asyncio.wait_for(
-            manager.diagnostics(lang, target, timeout=remaining),
+        after_diags, _confirmed = await asyncio.wait_for(
+            manager.diagnostics_with_status(lang, target, timeout=remaining),
             timeout=remaining,
+        )
+    except TimeoutError:
+        return (
+            f"ℹ️ LSP note: {lang} LSP check did not finish within "
+            f"{manager.config.edit_diagnostics_timeout_seconds:g}s; "
+            f"run lsp(action='diagnostics', path='{target.name}') to check for type errors."
         )
     except Exception:  # noqa: BLE001
         return ""
 
     hide_missing = lang == "python" and has_unapproved_project_python(manager)
     new_errors, total_new = diff_new_edit_errors(
-        before_diags,
+        pre_state.before_diags,
         after_diags,
         hide_missing_packages=hide_missing,
         max_errors=MAX_EDIT_DIAGNOSTICS,
@@ -179,7 +244,7 @@ async def collect_post_edit_diagnostics(
     if not new_errors:
         return ""
 
-    lines: list[str] = []
+    lines: list[str] = ["⚠️ New LSP errors:"]
     for d in new_errors:
         meta_parts = [p for p in (d.source, d.code) if p]
         meta = f" ({':'.join(meta_parts)})" if meta_parts else ""
