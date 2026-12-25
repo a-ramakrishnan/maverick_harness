@@ -717,7 +717,7 @@ Mel can query local language servers for Python (`pyright-langserver` / `basedpy
 
 - **Install a language server (optional):**
   - Python: `uv tool install pyright`
-  - TypeScript / JavaScript: `npm install -g typescript typescript-language-server`
+  - TypeScript / JavaScript: `npm install -g typescript@6 typescript-language-server`
   - Run `mel doctor` or `mel lsp status` to see which servers were found and which project binaries need approval.
 - **Read-only `lsp` tool:** supports `definition`, `references` (plus extra text-search files outside the server's config, such as tests), `hover`, and `diagnostics` using a 1-based `line` and `symbol` name (no column numbers needed, UTF-16 safe for non-English and emoji lines). Works in plan mode and for read-only workers, enforces `read_file` secret/workspace limits, and is offered only when a server is found or awaiting approval (disabled in `--sandbox docker`).
 - **New type errors after edits:** `write_file` and `edit_file` compare LSP errors before and after each edit (capped at 3 seconds and 10 new errors) and append only newly introduced errors—old errors that shifted lines are ignored, missing-package errors are hidden until project Python is approved, and a slow or crashed server never blocks an edit.

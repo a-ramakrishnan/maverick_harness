@@ -33,7 +33,7 @@ jobs:
           node-version: "22"
 
       - name: Install global TypeScript language server for LSP tests
-        run: npm install -g typescript typescript-language-server
+        run: npm install -g typescript@6 typescript-language-server
 
       - name: Sync dependencies
         run: uv sync --frozen --extra bench
@@ -74,7 +74,7 @@ jobs:
           node-version: "22"
 
       - name: Install global TypeScript language server for LSP tests
-        run: npm install -g typescript typescript-language-server
+        run: npm install -g typescript@6 typescript-language-server
 
       - name: Sync dependencies
         run: uv sync --frozen --extra bench

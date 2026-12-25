@@ -48,7 +48,7 @@ LANGUAGE_ID_FOR_EXTENSION: dict[str, str] = {
 
 INSTALL_HINTS: dict[LspLanguage, str] = {
     "python": "uv tool install pyright",
-    "typescript": "npm install -g typescript typescript-language-server",
+    "typescript": "npm install -g typescript@6 typescript-language-server",
 }
 
 # Candidate server executables in preference order (binary name, stdio args)

@@ -491,7 +491,7 @@ def test_typescript_lookup_utf16_tsdk_env_scrubbing_and_text_refs(
 
             init_ev = next(e for e in events if e.get("event") == "initialize")
             ts_opts = (init_ev.get("init_options") or {}).get("tsserver") or {}
-            assert ts_opts.get("path") == str(tsdk_dir.resolve())
+            assert ts_opts.get("path") == str((tsdk_dir / "tsserver.js").resolve())
         finally:
             await mgr.shutdown()
 
@@ -1025,20 +1025,22 @@ def test_f105_typescript_sends_global_tsserver_path_before_approval(
         )
         lsp = make_lsp_tool(mgr, workspace_root=root)
         try:
-            # Before approval: initializationOptions.tsserver.path points to GLOBAL typescript/lib dir
+            # Before approval: initializationOptions.tsserver.path points to GLOBAL tsserver.js
             await lsp("hover", "app.ts", line=1, symbol="x")
             events = _read_jsonl(log_file)
             init1 = [e for e in events if e.get("event") == "initialize"][-1]
             assert init1["init_options"]["tsserver"]["path"] == str(
-                global_tsdk.resolve()
+                global_tsserver.resolve()
             )
 
-            # After approval: server cleanly restarts with PROJECT typescript/lib dir
+            # After approval: server cleanly restarts with PROJECT tsserver.js
             record_lsp_approval(root, "approved", approvals_path=approvals)
             await lsp("hover", "app.ts", line=1, symbol="x")
             events2 = _read_jsonl(log_file)
             init2 = [e for e in events2 if e.get("event") == "initialize"][-1]
-            assert init2["init_options"]["tsserver"]["path"] == str(proj_tsdk.resolve())
+            assert init2["init_options"]["tsserver"]["path"] == str(
+                proj_tsserver.resolve()
+            )
         finally:
             await mgr.shutdown()
 
