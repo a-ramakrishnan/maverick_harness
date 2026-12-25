@@ -272,7 +272,7 @@ class LspManager:
                 await self.diagnostics_with_status(
                     language,
                     resolved,
-                    timeout=max(5.0, float(self.config.request_timeout_seconds)),
+                    timeout=max(15.0, float(self.config.request_timeout_seconds)),
                 )
             except asyncio.CancelledError:
                 return

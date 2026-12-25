@@ -1116,11 +1116,19 @@ def test_f114_real_pyright_large_file_edit_warms_up_and_reports_errors(
     async def _run() -> None:
         ws = tmp_path / "f114_large_ws"
         ws.mkdir()
-        src_app = _REPO_ROOT / "src" / "maverick_harness" / "server" / "app.py"
-        dst_app = ws / "app.py"
+        # Generate a 2,000-line typed Python module (pure stdlib so CI doesn't spend
+        # >15s indexing FastAPI/Pydantic under pytest -n auto CPU contention).
+        chunks = [
+            f"def compute_{i}(x: int, y: int) -> int:\n"
+            f"    total: int = x + y + {i}\n"
+            f"    if total > 100:\n"
+            f"        return total - 1\n"
+            f"    return total\n"
+            for i in range(400)
+        ]
+        dst_app = ws / "large_mod.py"
         dst_app.write_text(
-            src_app.read_text(encoding="utf-8")
-            + "\n_f114_anchor_1 = 1\n_f114_anchor_2 = 2\n",
+            "\n".join(chunks) + "\n_f114_anchor_1 = 1\n_f114_anchor_2 = 2\n",
             encoding="utf-8",
         )
         cfg = LspConfig(
@@ -1131,27 +1139,27 @@ def test_f114_real_pyright_large_file_edit_warms_up_and_reports_errors(
         _, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
         edit_tool = rw[1]
         try:
-            # Cold edit on a 4,300+ line file: must either report the error OR print a warming-up note
+            # Cold edit on a 2,000+ line file: must either report the error OR print a warming-up note
             out1 = await edit_tool(
-                "app.py",
+                "large_mod.py",
                 "_f114_anchor_1 = 1",
                 "_f114_anchor_1: int = 'wrong_type_1'",
             )
-            assert "Successfully edited app.py" in out1
+            assert "Successfully edited large_mod.py" in out1
             assert ("New LSP errors" in out1) or ("LSP note:" in out1)
 
             # Wait for background file warmup to finish caching confirmed diagnostics
-            # (on a busy CI runner Pyright may take several seconds to analyze 4,300+ lines).
             if "LSP note:" in out1:
                 warm_deadline = time.monotonic() + 15.0
+                cached = None
                 while time.monotonic() < warm_deadline:
                     cached = mgr.get_cached_diagnostics("python", dst_app)
                     if cached is not None and cached[1]:
                         break
                     await asyncio.sleep(0.1)
-                assert mgr.get_cached_diagnostics("python", dst_app) is not None
+                assert cached is not None and cached[1]
             out2 = await edit_tool(
-                "app.py",
+                "large_mod.py",
                 "_f114_anchor_2 = 2",
                 "_f114_anchor_2: int = 'wrong_type_2'",
             )
