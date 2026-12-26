@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Terminal } from "lucide-react";
+import { AlertTriangle, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -321,6 +321,26 @@ function ChatView() {
                   onDecide={(d) => void store.decide(id, d)}
                 />
               )}
+              {session.workspace_missing && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-lg border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-foreground"
+                >
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-medium text-destructive">
+                      This chat&apos;s folder was deleted
+                    </p>
+                    <p className="text-muted-foreground">
+                      <span className="break-all font-mono text-[11px] text-foreground/80">
+                        {session.workspace_root}
+                      </span>{" "}
+                      no longer exists on disk. You can still read this conversation, or start a new
+                      session in an existing folder.
+                    </p>
+                  </div>
+                </div>
+              )}
               <Composer
                 value={draft}
                 onChange={setDraft}
@@ -335,6 +355,8 @@ function ChatView() {
                 supportsSteer={supportsSteer}
                 supportsInterrupt={supportsInterrupt}
                 busy={busy}
+                disabled={Boolean(session.workspace_missing)}
+                disabledReason="This chat's folder was deleted. Start a new session in an existing folder."
                 model={session.model_spec}
                 focusTick={focusTick}
               />
@@ -361,6 +383,7 @@ function ChatView() {
             }
             sandbox={session.sandbox}
             permissionMode={session.permission_mode}
+            workspaceMissing={Boolean(session.workspace_missing)}
             activeTab={inspectorTab}
             onTabChange={setInspectorTab}
             focusDiffFile={focusDiffFile}

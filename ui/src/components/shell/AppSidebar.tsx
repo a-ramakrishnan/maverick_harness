@@ -4,16 +4,16 @@ import {
   BarChart3,
   ExternalLink,
   FlaskConical,
+  Folder,
   GitBranch,
   KeyRound,
   MessageSquare,
   Network,
   PanelLeft,
-  Plus,
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import {
   BASE_URL,
@@ -22,6 +22,7 @@ import {
   USE_MOCK_DATA,
   type PermissionMode,
   type Sandbox,
+  type SessionInfo,
 } from "@/api/client";
 import { AgentTag, StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
@@ -32,6 +33,7 @@ import { shortModel } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 import { Logo } from "./Logo";
+import { NewSessionMenu } from "./NewSessionMenu";
 import { SettingsModal } from "./SettingsModal";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -60,6 +62,43 @@ function enginePortLabel(): string {
 
 const SANDBOXES: Sandbox[] = ["local", "docker"];
 
+function sessionProjectKey(s: SessionInfo): string {
+  return (s.project_root || s.workspace_root || "").trim();
+}
+
+function projectDisplayName(projectPath: string): string {
+  if (!projectPath) return "Workspace";
+  return projectPath.split("/").filter(Boolean).pop() ?? projectPath;
+}
+
+interface SessionProjectGroup {
+  key: string;
+  name: string;
+  path: string;
+  sessions: SessionInfo[];
+}
+
+function groupSessionsByProject(sessions: SessionInfo[]): SessionProjectGroup[] {
+  const byKey = new Map<string, SessionProjectGroup>();
+  const ordered: SessionProjectGroup[] = [];
+  for (const s of sessions) {
+    const key = sessionProjectKey(s);
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        key: key || "__default__",
+        name: projectDisplayName(key),
+        path: key,
+        sessions: [],
+      };
+      byKey.set(key, group);
+      ordered.push(group);
+    }
+    group.sessions.push(s);
+  }
+  return ordered;
+}
+
 export function AppSidebar() {
   const store = useHarnessStore();
   const {
@@ -87,6 +126,7 @@ export function AppSidebar() {
   const activeSession = onChat
     ? ((location.search as { session?: string }).session ?? sessions[0]?.session_id)
     : undefined;
+  const sessionGroups = useMemo(() => groupSessionsByProject(sessions), [sessions]);
 
   const applyToken = (value: string) => {
     const trimmed = value.trim();
@@ -213,47 +253,64 @@ export function AppSidebar() {
               </span>
             </div>
             <div className="px-3">
-              <Button
-                variant="outline"
-                type="button"
-                onClick={async () => {
-                  const info = await store.createSession();
-                  if (info) void navigate({ to: "/", search: { session: info.session_id } });
+              <NewSessionMenu
+                onCreated={(info) => {
+                  void navigate({ to: "/", search: { session: info.session_id } });
                 }}
-                className="mt-2 h-9 w-full justify-start gap-2 border-dashed bg-transparent px-3 text-xs text-muted-foreground hover:border-primary/50 hover:bg-primary/5 hover:text-primary"
-              >
-                <Plus className="size-3.5" /> New Session
-              </Button>
+              />
             </div>
-            <ul className="mt-4 min-h-0 flex-1 space-y-1.5 overflow-y-auto px-3 pb-3">
-              {sessions.map((s) => (
-                <li key={s.session_id}>
-                  <Link
-                    to="/"
-                    search={{ session: s.session_id }}
-                    aria-current={s.session_id === activeSession ? "page" : undefined}
-                    className={cn(
-                      "block rounded-lg border border-transparent px-3 py-2.5 transition-all hover:bg-sidebar-accent/70",
-                      s.session_id === activeSession && "border-border/80 bg-card shadow-xs",
-                    )}
+            <div
+              aria-label="Sessions grouped by project"
+              className="mt-4 min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-3"
+            >
+              {sessionGroups.map((group) => (
+                <div key={group.key} className="space-y-1">
+                  <div
+                    className="flex items-center gap-1.5 px-1.5 pt-0.5 text-[10px] font-medium text-muted-foreground"
+                    title={group.path || group.name}
                   >
-                    <span className="flex items-center gap-2">
-                      <StatusDot status={s.status} />
-                      <span className="min-w-0 flex-1 truncate text-xs font-medium">{s.title}</span>
-                      <span className="font-mono text-[10px] text-muted-foreground" title="Turns">
-                        {s.turns}t
-                      </span>
-                    </span>
-                    <span className="mt-2 flex items-center gap-1 pl-4">
-                      <AgentTag agent={s.agent_name} />
-                      <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
-                        {shortModel(s.model_spec)}
-                      </Tag>
-                    </span>
-                  </Link>
-                </li>
+                    <Folder className="size-3 shrink-0" />
+                    <span className="min-w-0 flex-1 truncate font-mono">{group.name}</span>
+                    <span className="font-mono text-[9px] opacity-75">{group.sessions.length}</span>
+                  </div>
+                  <ul className="space-y-1">
+                    {group.sessions.map((s) => (
+                      <li key={s.session_id}>
+                        <Link
+                          to="/"
+                          search={{ session: s.session_id }}
+                          aria-current={s.session_id === activeSession ? "page" : undefined}
+                          className={cn(
+                            "block rounded-lg border border-transparent px-3 py-2.5 transition-all hover:bg-sidebar-accent/70",
+                            s.session_id === activeSession && "border-border/80 bg-card shadow-xs",
+                          )}
+                        >
+                          <span className="flex items-center gap-2">
+                            <StatusDot status={s.status} />
+                            <span className="min-w-0 flex-1 truncate text-xs font-medium">
+                              {s.title}
+                            </span>
+                            <span
+                              className="font-mono text-[10px] text-muted-foreground"
+                              title="Turns"
+                            >
+                              {s.turns}t
+                            </span>
+                          </span>
+                          <span className="mt-2 flex flex-wrap items-center gap-1 pl-4">
+                            <AgentTag agent={s.agent_name} />
+                            <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
+                              {shortModel(s.model_spec)}
+                            </Tag>
+                            {s.workspace_missing && <Tag tone="danger">folder deleted</Tag>}
+                          </span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               ))}
-            </ul>
+            </div>
             {terminalSessions.length > 0 && (
               <div
                 aria-label="Terminal sessions"

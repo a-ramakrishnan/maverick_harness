@@ -81,18 +81,22 @@ export function ControlBar({
             {session.plan_mode && <Tag tone="pinned">planning</Tag>}
             <span aria-hidden>·</span>
             <span>{session.turns} turns</span>
-            {session.workspace_root && (
+            {(session.project_root || session.workspace_root) && (
               <>
                 <span aria-hidden>·</span>
                 <span
                   className="inline-flex max-w-[28ch] items-center gap-1 truncate font-mono text-[10.5px]"
-                  title={session.workspace_root}
+                  title={session.workspace_root || session.project_root}
                 >
                   <Folder className="size-3 shrink-0" />
                   <span className="truncate">
-                    {session.workspace_root.split("/").filter(Boolean).pop()}
+                    {(session.project_root || session.workspace_root || "")
+                      .split("/")
+                      .filter(Boolean)
+                      .pop()}
                   </span>
                 </span>
+                {session.workspace_missing && <Tag tone="danger">folder deleted</Tag>}
               </>
             )}
             {session.use_worktree && session.worktree_branch && (

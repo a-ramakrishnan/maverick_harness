@@ -407,10 +407,14 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionI
     messages: 0,
     contextTokens: 6000,
   });
+  const wsRoot = req.workspace_root || WORKSPACE_CONTEXT.workspace;
   return {
     session_id,
     title: "New session",
     ...req,
+    workspace_root: wsRoot,
+    project_root: wsRoot,
+    workspace_missing: false,
     model_spec,
     permission_mode,
     auto_approve,
@@ -421,6 +425,36 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionI
     cache_read_tokens: 0,
     requests: 0,
   };
+}
+
+export async function getWorkspaceContext(_sessionId?: string) {
+  return {
+    ...WORKSPACE_CONTEXT,
+    project_root: WORKSPACE_CONTEXT.workspace,
+    exists: true,
+    is_git_repo: true,
+    missing_reason: "",
+  };
+}
+
+export async function getRecentWorkspaces() {
+  const ws = WORKSPACE_CONTEXT.workspace;
+  const name = ws.split("/").filter(Boolean).pop() ?? ws;
+  return {
+    current: {
+      path: ws,
+      name,
+      is_git_repo: true,
+      is_current: true,
+      session_count: SEED_SESSION_INFOS.length,
+    },
+    recent: [],
+    picker_supported: false,
+  };
+}
+
+export async function pickWorkspaceFolder(_initialDir?: string) {
+  return { cancelled: true, path: null, workspace: null };
 }
 
 export async function patchSession(id: string, req: PatchSessionRequest): Promise<void> {

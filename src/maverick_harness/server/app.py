@@ -150,6 +150,12 @@ from maverick_harness.permissions.summary import describe_policy
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.server.workspaces import (
+    collect_recent_workspaces,
+    is_git_project,
+    pick_macos_folder,
+    workspace_entry_dict,
+)
 from maverick_harness.store.sessions import (
     SessionLock,
     SessionLockedError,
@@ -467,6 +473,10 @@ class EvalRunRequest(BaseModel):
         return self.eval_file or self.suite or "tasks/maverick_evals.json"
 
 
+class PickWorkspaceRequest(BaseModel):
+    initial_dir: str | None = None
+
+
 class BudgetUpdateRequest(BaseModel):
     command: str | None = None
     max_turn_cost_usd: float | None = None
@@ -482,6 +492,8 @@ class SessionInfo(BaseModel):
     model_spec: str
     sandbox: Literal["local", "docker"]
     workspace_root: str = ""
+    project_root: str = ""
+    workspace_missing: bool = False
     use_worktree: bool = False
     worktree_branch: str = ""
     permission_mode: PermissionMode = "supervised"
@@ -622,6 +634,11 @@ class _ManagedSession:
                 self.mcp_session.project_config_path,
                 self.workspace_root,
             ).to_dict()
+        project_root = (
+            str(self.worktree_repo_root)
+            if self.worktree_repo_root is not None
+            else str(self.workspace_root)
+        )
         return SessionInfo(
             session_id=self.session_id,
             title=self.title,
@@ -629,6 +646,8 @@ class _ManagedSession:
             model_spec=self.runner.agent.model_spec,
             sandbox=self.sandbox_type,
             workspace_root=str(self.workspace_root),
+            project_root=project_root,
+            workspace_missing=not self.workspace_root.is_dir(),
             use_worktree=self.worktree_path is not None,
             worktree_branch=self.worktree_branch,
             permission_mode=self.runner.agent.policy.mode,
@@ -716,10 +735,12 @@ def create_app(
     max_turn_tokens: int | None = None,
     max_session_tokens: int | None = None,
     cache_ttl: str | None = None,
+    workspace_picker_fn: Callable[[Path | None], Any] | None = None,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     sessions: dict[str, _ManagedSession] = {}
     hydrating_locks: dict[str, asyncio.Lock] = {}
+    workspace_pick_lock = asyncio.Lock()
     mcp_warnings_shown: set[str] = set()
     provenance_store: ProvenanceStore | None = None
     try:
@@ -1099,13 +1120,23 @@ def create_app(
             )
         )
         effective_mode = _effective_stored_mode(stored)
+        stored_ws = stored.workspace_root
+        stored_project = stored.worktree_repo_root or stored_ws
+        ws_missing = False
+        if stored_ws:
+            try:
+                ws_missing = not Path(stored_ws).expanduser().is_dir()
+            except OSError:
+                ws_missing = True
         return SessionInfo(
             session_id=stored.session_id,
             title=stored.title,
             agent_name=stored.agent_name,
             model_spec=stored.model_spec,
             sandbox=stored.sandbox_type,
-            workspace_root=stored.workspace_root,
+            workspace_root=stored_ws,
+            project_root=stored_project,
+            workspace_missing=ws_missing,
             use_worktree=bool(stored.worktree_path),
             worktree_branch=stored.worktree_branch,
             permission_mode=effective_mode,
@@ -1270,6 +1301,16 @@ def create_app(
             except SessionLockedError as e:
                 raise HTTPException(status_code=409, detail=str(e)) from e
         raw_root = Path(stored.workspace_root).expanduser().resolve()
+        if not raw_root.is_dir():
+            if sess_lock is not None:
+                sess_lock.release()
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"This chat's folder no longer exists: '{stored.workspace_root}'. "
+                    "Start a new session in an existing folder."
+                ),
+            )
         if raw_root == server_workspace_root and server_workspace_root.is_dir():
             session_root = server_workspace_root
         else:
@@ -1559,10 +1600,13 @@ def create_app(
     async def health() -> dict[str, Any]:
         loaded_workers = load_worker_catalog(server_workspace_root)
         pool = build_model_pool(default_model or None)
+        picker_supported = workspace_picker_fn is not None or sys.platform == "darwin"
         return {
             "status": "ok",
             "version": app_version,
             "api_version": API_VERSION,
+            "workspace_root": str(server_workspace_root),
+            "workspace_is_git": is_git_project(server_workspace_root),
             "capabilities": {
                 "interaction": True,
                 "plan_mode": True,
@@ -1570,6 +1614,8 @@ def create_app(
                 "steer": True,
                 "interrupt": True,
                 "lsp_approval": True,
+                "workspaces": True,
+                "workspace_picker": picker_supported,
             },
             "session_locks": session_locks,
             "agents": sorted(loaded_workers.workers),
@@ -1704,18 +1750,113 @@ def create_app(
 
     @app.get("/api/workspace")
     async def workspace_context(session_id: str | None = None) -> dict[str, Any]:
-        root = (
-            (await _get_session(session_id)).workspace_root
-            if session_id is not None
-            else server_workspace_root
-        )
+        project_root: Path = server_workspace_root
+        if session_id is not None:
+            live = sessions.get(session_id)
+            if live is not None:
+                root = live.workspace_root
+                project_root = live.worktree_repo_root or live.workspace_root
+            else:
+                stored = store.get_session(session_id)
+                if stored is None:
+                    raise HTTPException(
+                        status_code=404, detail=f"Session '{session_id}' not found."
+                    )
+                root = Path(stored.workspace_root).expanduser()
+                with suppress(OSError):
+                    root = root.resolve()
+                proj_raw = stored.worktree_repo_root or stored.workspace_root
+                project_root = Path(proj_raw).expanduser()
+                with suppress(OSError):
+                    project_root = project_root.resolve()
+        else:
+            root = server_workspace_root
+        exists = root.is_dir()
         return {
             "workspace": str(root),
-            "instruction_files": [
-                {"name": name, "detected": (root / name).is_file()}
-                for name in DEFAULT_MEMORY_FILENAMES
-            ],
-            "skills": sorted(discover_skills(root)),
+            "project_root": str(project_root),
+            "exists": exists,
+            "is_git_repo": is_git_project(root) if exists else False,
+            "instruction_files": (
+                [
+                    {"name": name, "detected": (root / name).is_file()}
+                    for name in DEFAULT_MEMORY_FILENAMES
+                ]
+                if exists
+                else []
+            ),
+            "skills": sorted(discover_skills(root)) if exists else [],
+            "missing_reason": (
+                "" if exists else f"This chat's folder no longer exists: '{root}'."
+            ),
+        }
+
+    @app.get("/api/workspaces/recent")
+    async def get_recent_workspaces() -> dict[str, Any]:
+        current_entry, recent_entries = collect_recent_workspaces(
+            server_workspace_root=server_workspace_root,
+            stored_sessions=store.list_sessions(),
+            live_sessions=sessions,
+        )
+        return {
+            "current": current_entry,
+            "recent": recent_entries,
+            "picker_supported": (
+                workspace_picker_fn is not None or sys.platform == "darwin"
+            ),
+        }
+
+    @app.post("/api/workspaces/pick")
+    async def pick_workspace_folder(
+        req: PickWorkspaceRequest | None = None,
+    ) -> dict[str, Any]:
+        picker = workspace_picker_fn or (
+            pick_macos_folder if sys.platform == "darwin" else None
+        )
+        if picker is None:
+            raise HTTPException(
+                status_code=501,
+                detail="Native folder picker is only available on macOS.",
+            )
+        if workspace_pick_lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail="A folder window is already open. Finish or cancel it first.",
+            )
+        initial_dir: Path | None = None
+        if req is not None and req.initial_dir and req.initial_dir.strip():
+            cand = Path(req.initial_dir.strip()).expanduser()
+            with suppress(OSError):
+                cand = cand.resolve()
+            if cand.is_dir():
+                initial_dir = cand
+        if initial_dir is None and server_workspace_root.is_dir():
+            initial_dir = server_workspace_root
+
+        async with workspace_pick_lock:
+            try:
+                picked = await picker(initial_dir)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Could not open folder picker: {exc}",
+                ) from exc
+
+        if picked is None or not str(picked).strip():
+            return {"cancelled": True, "path": None, "workspace": None}
+
+        try:
+            validated = validate_workspace_root(picked)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return {
+            "cancelled": False,
+            "path": str(validated),
+            "workspace": workspace_entry_dict(
+                validated,
+                is_current=validated == server_workspace_root,
+            ),
         }
 
     @app.get("/api/sessions", response_model=list[SessionInfo])
@@ -1727,14 +1868,16 @@ def create_app(
             # Pure string normalization (no filesystem syscalls on user input).
             filter_norm = os.path.normpath(workspace_root.strip())
 
-        def _matches_workspace(info_ws: str) -> bool:
+        def _matches_workspace(info: SessionInfo) -> bool:
             if filter_norm is None:
                 return True
-            if not info_ws:
-                return False
-            candidates = {os.path.normpath(info_ws)}
-            with suppress(OSError):
-                candidates.add(os.path.normpath(str(Path(info_ws).resolve())))
+            candidates: set[str] = set()
+            for raw_ws in (info.workspace_root, info.project_root):
+                if not raw_ws:
+                    continue
+                candidates.add(os.path.normpath(raw_ws))
+                with suppress(OSError):
+                    candidates.add(os.path.normpath(str(Path(raw_ws).resolve())))
             return filter_norm in candidates
 
         result: list[SessionInfo] = []
@@ -1751,13 +1894,13 @@ def create_app(
                     else False
                 )
                 info = _stored_to_info(stored, locked_by_other=locked)
-            if not _matches_workspace(info.workspace_root):
+            if not _matches_workspace(info):
                 continue
             result.append(info)
         for sid, live in sessions.items():
             if sid not in seen:
                 info = live.to_info()
-                if not _matches_workspace(info.workspace_root):
+                if not _matches_workspace(info):
                     continue
                 result.append(info)
         return result
@@ -1831,9 +1974,21 @@ def create_app(
         wt_info: WorktreeInfo | None = None
         if req.use_worktree:
             if req.sandbox == "docker":
+                if sess_lock is not None:
+                    sess_lock.release()
                 raise HTTPException(
                     status_code=400,
                     detail="Worktrees aren't supported with the Docker sandbox yet; use sandbox=local.",
+                )
+            if not is_git_project(session_root):
+                if sess_lock is not None:
+                    sess_lock.release()
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Worktree requires a Git project, but '{session_root.name or session_root}' "
+                        "is not a Git repository. Turn off Worktree or choose a Git folder."
+                    ),
                 )
             try:
                 wt_info = create_session_worktree(session_root, session_id)
@@ -3570,6 +3725,14 @@ def create_app(
     @app.post("/api/sessions/{session_id}/turns")
     async def stream_turn(session_id: str, req: TurnRequest) -> StreamingResponse:
         sess = await _get_session(session_id)
+        if not sess.workspace_root.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"This chat's folder no longer exists: '{sess.workspace_root}'. "
+                    "Start a new session in an existing folder."
+                ),
+            )
         if sess.active_turn:
             raise HTTPException(
                 status_code=409,
