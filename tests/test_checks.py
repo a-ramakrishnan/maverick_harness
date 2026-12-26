@@ -1602,7 +1602,7 @@ sql = "SELECT 1 AS trace_id, 1 AS turn_index, load_extension('evil') AS detail"
     assert "blocked_fn" not in {c.id for c in loaded_blocked.active_checks}
 
     # Part 2: slow check times out on Turn 1, is skipped immediately on Turn 2 so later checks
-    # still run within the 0.5s budget, and retries once checks.toml is edited!
+    # still run without waiting on the slow check, and retries once checks.toml is edited!
     proj_toml.write_text(
         """
 [[checks]]
@@ -1611,7 +1611,7 @@ title = "Slow recursive project check"
 severity = "warn"
 description = "Loops forever"
 sql = '''
-WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000)
+WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200000000)
 SELECT 1 AS trace_id, 1 AS turn_index, CAST(MAX(x) AS TEXT) AS detail FROM cnt
 '''
 
@@ -1646,24 +1646,39 @@ sql = "SELECT trace_id, turn_index, 'fast ok' AS detail FROM turns"
         ],
     )
 
-    # Turn 1: slow_proj_check times out and exhausts the small budget (0.12s) -> fast_after_slow skipped
+    from unittest.mock import patch
+
+    import maverick_harness.telemetry.checks as checks_mod
+
+    # Turn 1: slow_proj_check times out and exhausts the budget (0.5s) -> cached as timed out
     issues_t1 = index_and_check_trace_safe(
         t_path,
         db_path=db_path,
         traces_root=traces_dir,
         workspace_root=repo,
-        budget_seconds=0.12,
+        budget_seconds=0.5,
     )
     assert "slow_proj_check" not in {i.check_id for i in issues_t1}
+    timed_out_after_t1 = checks_mod._load_timed_out_map(db_path)
+    assert any(cid == "slow_proj_check" for (_src, cid) in timed_out_after_t1)
 
     # Turn 2 (checks.toml unchanged): slow_proj_check is skipped in 0ms -> fast_after_slow runs!
-    issues_t2 = index_and_check_trace_safe(
-        t_path,
-        db_path=db_path,
-        traces_root=traces_dir,
-        workspace_root=repo,
-        budget_seconds=0.12,
-    )
+    executed_t2: list[str] = []
+    orig_exec = checks_mod._execute_check_sql
+
+    def _spy_exec(db: Path, check: checks_mod.CheckSpec, **kwargs):
+        executed_t2.append(check.id)
+        return orig_exec(db, check, **kwargs)
+
+    with patch.object(checks_mod, "_execute_check_sql", side_effect=_spy_exec):
+        issues_t2 = index_and_check_trace_safe(
+            t_path,
+            db_path=db_path,
+            traces_root=traces_dir,
+            workspace_root=repo,
+            budget_seconds=2.0,
+        )
+    assert "slow_proj_check" not in executed_t2
     assert "fast_after_slow" in {i.check_id for i in issues_t2}
     assert "slow_proj_check" not in {i.check_id for i in issues_t2}
 
@@ -1691,7 +1706,7 @@ sql = "SELECT trace_id, turn_index, 'fast ok' AS detail FROM turns"
         db_path=db_path,
         traces_root=traces_dir,
         workspace_root=repo,
-        budget_seconds=0.5,
+        budget_seconds=2.0,
     )
     ids_t3 = {i.check_id for i in issues_t3}
     assert "slow_proj_check" in ids_t3
