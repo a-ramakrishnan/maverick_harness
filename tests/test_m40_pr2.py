@@ -1743,3 +1743,153 @@ def test_f111_shared_server_works_across_two_asyncio_run_event_loops_with_no_lea
         for pid in pids:
             with pytest.raises(ProcessLookupError):
                 os.kill(pid, 0)
+
+
+def test_f123_concurrent_threads_sequential_loops_and_parallel_lookups_leave_no_leaks(
+    tmp_path: Path,
+) -> None:
+    """F123: 3 threads running asyncio.run concurrently on one manager return correct answers
+    and leave 0 servers after shutdown(); 3 sequential loops leave 0 servers; 4 parallel
+    lookups on one loop share 1 server."""
+    import threading
+
+    from tests.test_m40_lsp_client_and_tool import _write_fake_lsp
+
+    fake_script = _write_fake_lsp(tmp_path)
+    pid_log = tmp_path / "f123_pids.txt"
+    wrapper = tmp_path / "f123_pid_wrapper.py"
+    wrapper.write_text(
+        f"""\
+import os, runpy, sys, time
+with open({str(pid_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(f"{{os.getpid()}}\\n")
+    fh.flush()
+time.sleep(0.05)
+sys.argv = [{str(fake_script)!r}, *sys.argv[1:]]
+runpy.run_path({str(fake_script)!r}, run_name="__main__")
+""",
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "f123_ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
+
+    def _read_pids() -> list[int]:
+        if not pid_log.exists():
+            return []
+        return [
+            int(line.strip())
+            for line in pid_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    def _assert_all_dead(pids: list[int]) -> None:
+        if sys.platform == "win32":
+            return
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            alive = False
+            for pid in pids:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except ProcessLookupError:
+                    pass
+            if not alive:
+                break
+            time.sleep(0.05)
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    cfg = LspConfig(custom_commands={"python": (sys.executable, str(wrapper))})
+
+    # Case 1: 3 concurrent threads, each with its own asyncio.run on one shared manager
+    mgr_threads = get_shared_lsp_manager(ws, config=cfg)
+    barrier = threading.Barrier(3)
+    thread_results: list[str] = ["", "", ""]
+    thread_errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+
+            async def _run_one() -> str:
+                lsp = make_lsp_tool(mgr_threads, workspace_root=ws)
+                return await lsp("definition", "a.py", line=1, symbol="foo")
+
+            thread_results[idx] = asyncio.run(_run_one())
+        except BaseException as exc:  # noqa: BLE001
+            thread_errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(3)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20.0)
+        assert not thread_errors, f"Thread errors: {thread_errors!r}"
+        for out in thread_results:
+            assert "a.py:1" in out
+        asyncio.run(mgr_threads.shutdown())
+    finally:
+        mgr_threads.force_kill_sync()
+        asyncio.run(shutdown_all_lsp_managers())
+
+    pids_case1 = _read_pids()
+    assert len(pids_case1) >= 1
+    assert mgr_threads.running_pids() == {}
+    assert mgr_threads._tracked_clients == {}
+    _assert_all_dead(pids_case1)
+
+    # Case 2: 3 loops in a row on one manager leave no servers behind
+    pid_log.write_text("", encoding="utf-8")
+    mgr_seq = get_shared_lsp_manager(ws, config=cfg)
+    try:
+        for _ in range(3):
+
+            async def _seq_once() -> str:
+                lsp = make_lsp_tool(mgr_seq, workspace_root=ws)
+                return await lsp("definition", "a.py", line=1, symbol="foo")
+
+            assert "a.py:1" in asyncio.run(_seq_once())
+        asyncio.run(mgr_seq.shutdown())
+    finally:
+        mgr_seq.force_kill_sync()
+        asyncio.run(shutdown_all_lsp_managers())
+
+    pids_case2 = _read_pids()
+    assert len(pids_case2) == 3
+    assert mgr_seq.running_pids() == {}
+    assert mgr_seq._tracked_clients == {}
+    _assert_all_dead(pids_case2)
+
+    # Case 3: 4 parallel lookups on one loop share exactly 1 server
+    pid_log.write_text("", encoding="utf-8")
+    mgr_par = get_shared_lsp_manager(ws, config=cfg)
+
+    async def _four_parallel() -> list[str]:
+        try:
+            lsp = make_lsp_tool(mgr_par, workspace_root=ws)
+            return list(
+                await asyncio.gather(
+                    *(lsp("definition", "a.py", line=1, symbol="foo") for _ in range(4))
+                )
+            )
+        finally:
+            await mgr_par.shutdown()
+
+    try:
+        outs = asyncio.run(_four_parallel())
+    finally:
+        mgr_par.force_kill_sync()
+        asyncio.run(shutdown_all_lsp_managers())
+
+    assert len(outs) == 4
+    assert all("a.py:1" in o for o in outs)
+    pids_case3 = _read_pids()
+    assert len(pids_case3) == 1
+    assert mgr_par.running_pids() == {}
+    assert mgr_par._tracked_clients == {}
+    _assert_all_dead(pids_case3)
