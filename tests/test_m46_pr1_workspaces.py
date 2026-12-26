@@ -483,6 +483,7 @@ def test_m46_worktree_chat_shows_original_project_in_recent_folders_and_rejects_
         provenance_db_path=tmp_path / "prov.db",
         trace_sessions=False,
         mcp_enabled=False,
+        agent_builder=_make_writer_builder("noop.txt", ""),
     )
     client = TestClient(app, base_url="http://127.0.0.1:8420")
 
@@ -551,6 +552,7 @@ def test_m46_loaded_context_follows_open_chat_and_handles_deleted_folder(
         provenance_db_path=tmp_path / "prov.db",
         trace_sessions=False,
         mcp_enabled=False,
+        agent_builder=_make_writer_builder("noop.txt", ""),
     )
     client = TestClient(app, base_url="http://127.0.0.1:8420")
 
