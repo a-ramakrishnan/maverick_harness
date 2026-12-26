@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
@@ -166,6 +167,7 @@ from maverick_harness.store.sessions import (
     StoredCheckpoint,
     StoredSession,
     deserialize_messages,
+    normalize_session_title,
     serialize_messages,
     session_locks_dir_for_db,
 )
@@ -490,6 +492,7 @@ class BudgetUpdateRequest(BaseModel):
 class SessionInfo(BaseModel):
     session_id: str
     title: str
+    title_user_set: bool = False
     agent_name: str
     model_spec: str
     sandbox: Literal["local", "docker"]
@@ -526,6 +529,8 @@ class SessionInfo(BaseModel):
     todos: list[dict[str, Any]] = []
     budget: dict[str, Any] | None = None
     locked_by_other: bool = False
+    created_at: str = ""
+    updated_at: str = ""
 
 
 @dataclass
@@ -549,6 +554,7 @@ class _ManagedSession:
     sandbox_type: Literal["local", "docker"]
     max_steps_override: int | None
     runner: HarnessRunner
+    title_user_set: bool = False
     workspace_root: Path = field(default_factory=lambda: Path.cwd().resolve())
     worktree_path: Path | None = None
     worktree_repo_root: Path | None = None
@@ -569,6 +575,7 @@ class _ManagedSession:
     requests: int = 0
     compactions: int = 0
     created_at: str = field(default_factory=_utc_now)
+    updated_at: str = field(default_factory=_utc_now)
     checkpoints: list[int] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     next_seq: int = 1
@@ -585,6 +592,7 @@ class _ManagedSession:
     event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
     active_turn_task: asyncio.Task[bool] | None = None
+    producer_task: asyncio.Task[None] | None = None
     cancel_reason: Literal["", "cancelled", "interrupted"] = ""
     returned_messages_on_cancel: list[str] = field(default_factory=list)
     last_saved_len: int = 0
@@ -644,6 +652,7 @@ class _ManagedSession:
         return SessionInfo(
             session_id=self.session_id,
             title=self.title,
+            title_user_set=self.title_user_set,
             agent_name=self.runner.agent.agent_name,
             model_spec=self.runner.agent.model_spec,
             sandbox=self.sandbox_type,
@@ -696,6 +705,8 @@ class _ManagedSession:
             ),
             todos=[item.model_dump() for item in self.runner.todos],
             budget=self.runner.budget_tracker.snapshot(),
+            created_at=self.created_at,
+            updated_at=self.updated_at,
         )
 
 
@@ -809,17 +820,99 @@ def create_app(
                 managed.session_lock.release()
                 managed.session_lock = None
 
+    def _cancel_active_turn(
+        sess: _ManagedSession,
+        *,
+        reason: Literal["cancelled", "interrupted"],
+    ) -> bool:
+        sess.cancel_reason = reason
+        for fut in list(sess.pending_approvals.values()):
+            if not fut.done():
+                fut.cancel()
+        for in_fut in list(sess.pending_inputs.values()):
+            if not in_fut.done():
+                in_fut.cancel()
+        if sess.active_turn_task is not None and not sess.active_turn_task.done():
+            sess.active_turn_task.cancel()
+        return sess.runner.agent.sandbox.cancel_running()
+
+    server_loop: asyncio.AbstractEventLoop | None = None
+    shutting_down = False
+    shutdown_lock = threading.Lock()
+    shutdown_scheduled = False
+    shutdown_wait_task: asyncio.Task[None] | None = None
+
+    async def _cancel_all_active_sessions() -> None:
+        nonlocal shutting_down
+        shutting_down = True
+        active_producers: list[asyncio.Task[None]] = []
+        for managed in list(sessions.values()):
+            if managed.active_turn or (
+                managed.producer_task is not None and not managed.producer_task.done()
+            ):
+                waiting_steers = managed.runner.drain_undelivered_steers()
+                if waiting_steers and managed.tracer is not None:
+                    for s_txt in waiting_steers:
+                        managed.tracer.log_event(
+                            SteerReturned(text=s_txt, reason="cancelled")
+                        )
+                managed.returned_messages_on_cancel = [
+                    *waiting_steers,
+                    *(q.prompt for q in managed.queued_prompts),
+                ]
+                managed.queued_prompts.clear()
+                _cancel_active_turn(managed, reason="cancelled")
+                if (
+                    managed.producer_task is not None
+                    and not managed.producer_task.done()
+                ):
+                    active_producers.append(managed.producer_task)
+            else:
+                with suppress(Exception):
+                    managed.runner.agent.sandbox.cancel_running()
+        if active_producers:
+            with suppress(Exception):
+                await asyncio.wait(active_producers, timeout=4.0)
+
+    def _begin_graceful_shutdown() -> None:
+        nonlocal shutting_down, shutdown_scheduled
+        with shutdown_lock:
+            shutting_down = True
+            if shutdown_scheduled:
+                return
+            shutdown_scheduled = True
+            loop = server_loop
+        # Kill any running shell subprocesses right away, even before the loop ticks.
+        for managed in list(sessions.values()):
+            with suppress(Exception):
+                managed.runner.agent.sandbox.cancel_running()
+        if loop is not None and not loop.is_closed():
+
+            def _schedule() -> None:
+                nonlocal shutdown_wait_task
+                if shutdown_wait_task is None or shutdown_wait_task.done():
+                    shutdown_wait_task = asyncio.create_task(
+                        _cancel_all_active_sessions()
+                    )
+
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(_schedule)
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal server_loop
+        server_loop = asyncio.get_running_loop()
         try:
             yield
         finally:
             terminate_active_folder_pickers()
+            await _cancel_all_active_sessions()
             for managed in list(sessions.values()):
                 if managed.mcp_session is not None:
-                    await managed.mcp_session.aclose()
+                    with suppress(Exception):
+                        await managed.mcp_session.aclose()
                 with suppress(Exception):
-                    managed.runner.agent.close()
+                    await managed.runner.agent.aclose()
                 if managed.session_lock is not None:
                     managed.session_lock.release()
                     managed.session_lock = None
@@ -899,6 +992,7 @@ def create_app(
     app.state.session_locks = session_locks
     app.state.session_lock_manager = session_lock_mgr
     app.state.release_all_session_locks = _release_all_session_locks
+    app.state.begin_graceful_shutdown = _begin_graceful_shutdown
     app.state.api_version = API_VERSION
     app.state.app_version = app_version
     app.state.hydrating_locks = hydrating_locks
@@ -1028,10 +1122,13 @@ def create_app(
             if conversation_override is not None
             else sess.runner.agent.message_history
         )
+        now = _utc_now()
+        sess.updated_at = now
         store.save_session(
             StoredSession(
                 session_id=sess.session_id,
                 title=sess.title,
+                title_user_set=sess.title_user_set,
                 agent_name=sess.runner.agent.agent_name,
                 model_spec=sess.runner.agent.model_spec,
                 sandbox_type=sess.sandbox_type,
@@ -1065,6 +1162,7 @@ def create_app(
                 approved_plan=sess.runner.agent.approved_plan,
                 conversation_json=serialize_messages(history),
                 created_at=sess.created_at,
+                updated_at=now,
             )
         )
 
@@ -1134,6 +1232,7 @@ def create_app(
         return SessionInfo(
             session_id=stored.session_id,
             title=stored.title,
+            title_user_set=stored.title_user_set,
             agent_name=stored.agent_name,
             model_spec=stored.model_spec,
             sandbox=stored.sandbox_type,
@@ -1167,6 +1266,8 @@ def create_app(
             stripped_parts=0,
             checkpoints=[c.turn for c in store.list_checkpoints(stored.session_id)],
             locked_by_other=locked_by_other,
+            created_at=stored.created_at,
+            updated_at=stored.updated_at or stored.created_at,
         )
 
     def _resolve_workspace_root(raw: str | None) -> Path:
@@ -1416,6 +1517,7 @@ def create_app(
         sess = _ManagedSession(
             session_id=stored.session_id,
             title=stored.title,
+            title_user_set=stored.title_user_set,
             sandbox_type=stored.sandbox_type,
             max_steps_override=stored.max_steps,
             workspace_root=session_root,
@@ -1436,6 +1538,7 @@ def create_app(
             requests=stored.requests,
             compactions=stored.compactions,
             created_at=stored.created_at or _utc_now(),
+            updated_at=stored.updated_at or stored.created_at or _utc_now(),
             checkpoints=[c.turn for c in stored_checkpoints],
             events=loaded_events,
             next_seq=max(max_event_seq, max_cp_seq) + 1,
@@ -1918,6 +2021,10 @@ def create_app(
                 if not _matches_workspace(info):
                     continue
                 result.append(info)
+        result.sort(
+            key=lambda item: (item.updated_at or item.created_at, item.created_at),
+            reverse=True,
+        )
         return result
 
     @app.get("/api/sessions/{session_id}", response_model=SessionInfo)
@@ -2115,9 +2222,15 @@ def create_app(
                 session_outputs_dir("web", session_id, base_dir=resolved_outputs_dir),
                 base_dir=resolved_outputs_dir,
             )
+        normalized_req_title = normalize_session_title(req.title)
+        initial_title = normalized_req_title or "New session"
+        initial_title_user_set = bool(
+            normalized_req_title and normalized_req_title != "New session"
+        )
         sess = _ManagedSession(
             session_id=session_id,
-            title=req.title.strip() or "New session",
+            title=initial_title,
+            title_user_set=initial_title_user_set,
             sandbox_type=req.sandbox,
             max_steps_override=req.max_steps,
             workspace_root=session_root,
@@ -2385,9 +2498,14 @@ def create_app(
             agent_name=agent.agent_name,
             model_spec=agent.model_spec,
         )
+        normalized_term_title = normalize_session_title(stored.title)
         sess = _ManagedSession(
             session_id=new_session_id,
-            title=stored.title or "Terminal session",
+            title=normalized_term_title or "Terminal session",
+            title_user_set=bool(
+                normalized_term_title
+                and normalized_term_title not in {"New session", "Terminal session"}
+            ),
             sandbox_type=sandbox_type,
             max_steps_override=stored.max_steps,
             workspace_root=session_root,
@@ -2527,7 +2645,10 @@ def create_app(
                 )
             sess.runner.agent.policy.auto_approve = req.auto_approve
         if req.title is not None:
-            sess.title = req.title.strip() or sess.title
+            cleaned_title = normalize_session_title(req.title)
+            if cleaned_title is not None:
+                sess.title = cleaned_title
+                sess.title_user_set = True
         if req.verify_enabled is not None:
             sess.runner.verify_enabled = req.verify_enabled
         if req.plan_mode is not None:
@@ -2644,7 +2765,14 @@ def create_app(
             new_agent.approved_plan = old_agent.approved_plan
             sess.runner.agent = new_agent
             old_agent.close()
-        _persist_session(sess)
+        _persist_session(
+            sess,
+            conversation_override=(
+                (sess.runner.live_messages or sess.runner.agent.message_history)
+                if sess.active_turn
+                else None
+            ),
+        )
         return sess.to_info(stripped_parts=stripped)
 
     @app.post("/api/sessions/{session_id}/release")
@@ -3454,22 +3582,6 @@ def create_app(
             "status": "answered",
         }
 
-    def _cancel_active_turn(
-        sess: _ManagedSession,
-        *,
-        reason: Literal["cancelled", "interrupted"],
-    ) -> bool:
-        sess.cancel_reason = reason
-        for fut in list(sess.pending_approvals.values()):
-            if not fut.done():
-                fut.cancel()
-        for in_fut in list(sess.pending_inputs.values()):
-            if not in_fut.done():
-                in_fut.cancel()
-        if sess.active_turn_task is not None and not sess.active_turn_task.done():
-            sess.active_turn_task.cancel()
-        return sess.runner.agent.sandbox.cancel_running()
-
     async def _emit_queue_updated(sess: _ManagedSession) -> None:
         record: dict[str, Any] = {
             "ts": _utc_now(),
@@ -3756,18 +3868,22 @@ def create_app(
         stripped_prompt = req.prompt.strip()
         if (
             sess.turns == 0
+            and not sess.title_user_set
             and sess.title == "New session"
             and stripped_prompt
             and not stripped_prompt.startswith(
                 ("/verify", "/todos", "/checks", "/budget", "/plan")
             )
         ):
-            sess.title = stripped_prompt.splitlines()[0][:80]
+            auto_title = normalize_session_title(stripped_prompt.splitlines()[0][:80])
+            if auto_title:
+                sess.title = auto_title
 
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         sess.active_turn = True
         sess.event_queue = queue
         sess.status = "running"
+        sess.updated_at = _utc_now()
 
         async def _run_single_turn(prompt_text: str) -> bool:
             turn_had_error = False
@@ -4048,7 +4164,7 @@ def create_app(
                 if sess.turns > turns_before:
                     await _record_checkpoint(sess, sess.turns)
                 _persist_session(sess)
-                if sess.tracer is not None:
+                if sess.tracer is not None and not shutting_down:
                     turn_issues = await asyncio.to_thread(
                         index_and_check_trace_safe,
                         sess.tracer.path,
@@ -4124,12 +4240,13 @@ def create_app(
                             sess.returned_messages_on_cancel = []
                             if returned_all:
                                 stop_rec["returned_messages"] = returned_all
+                        if reason == "cancelled":
+                            sess.queued_prompts.clear()
+                            await _emit_queue_updated(sess)
                         _record_and_persist_event(sess, stop_rec)
                         await queue.put(stop_rec)
                         _persist_session(sess)
                         if reason == "cancelled":
-                            sess.queued_prompts.clear()
-                            await _emit_queue_updated(sess)
                             break
                     finally:
                         sess.active_turn_task = None
@@ -4159,6 +4276,7 @@ def create_app(
 
         async def _event_stream() -> AsyncIterator[str]:
             task = asyncio.create_task(_producer())
+            sess.producer_task = task
             try:
                 while True:
                     item = await queue.get()
@@ -4169,6 +4287,8 @@ def create_app(
                 if not task.done():
                     sess.runner.agent.sandbox.cancel_running()
                     task.cancel()
+                if sess.producer_task is task:
+                    sess.producer_task = None
 
         return StreamingResponse(_event_stream(), media_type="text/event-stream")
 

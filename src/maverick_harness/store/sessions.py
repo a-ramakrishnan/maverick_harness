@@ -37,8 +37,26 @@ from maverick_harness.permissions.policy import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 DEFAULT_MAX_STORED_EVENTS = 500
+MAX_SESSION_TITLE_LEN = 120
+
+
+_TITLE_CONTROL_WS_RE = re.compile(r"[\r\n\t]+")
+
+
+def normalize_session_title(
+    raw: str | None, *, max_len: int = MAX_SESSION_TITLE_LEN
+) -> str | None:
+    """Normalize a user or auto-generated session title, or return None if blank."""
+    if raw is None:
+        return None
+    cleaned = _TITLE_CONTROL_WS_RE.sub(" ", raw).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip()
+    return cleaned or None
 
 
 class DatabaseLockedError(RuntimeError):
@@ -194,6 +212,7 @@ class StoredSession:
     model_spec: str
     sandbox_type: Literal["local", "docker"]
     workspace_root: str
+    title_user_set: bool = False
     worktree_path: str = ""
     worktree_repo_root: str = ""
     worktree_branch: str = ""
@@ -378,6 +397,17 @@ def _migrate_v6(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v7(conn: sqlite3.Connection) -> None:
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "title_user_set" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN title_user_set INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -385,6 +415,7 @@ _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (4, _migrate_v4),
     (5, _migrate_v5),
     (6, _migrate_v6),
+    (7, _migrate_v7),
 ]
 
 
@@ -600,6 +631,9 @@ class SessionStore:
         return StoredSession(
             session_id=str(row["session_id"]),
             title=str(row["title"]),
+            title_user_set=(
+                bool(row["title_user_set"]) if "title_user_set" in col_names else False
+            ),
             agent_name=str(row["agent_name"]),
             model_spec=str(row["model_spec"]),
             sandbox_type=sandbox,
@@ -645,12 +679,12 @@ class SessionStore:
     def save_session(self, record: StoredSession) -> None:
         now = _utc_now()
         created = record.created_at or now
-        updated = now
+        updated = record.updated_at or now
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO sessions (
-                    session_id, title, agent_name, model_spec, sandbox_type,
+                    session_id, title, title_user_set, agent_name, model_spec, sandbox_type,
                     workspace_root, worktree_path, worktree_repo_root, worktree_branch,
                     permission_mode, auto_approve, plan_mode, pre_plan_mode,
                     approved_plan, max_steps,
@@ -660,10 +694,11 @@ class SessionStore:
                     cache_read_tokens, requests, compactions, context_tokens,
                     status, conversation_json, created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     title = excluded.title,
+                    title_user_set = excluded.title_user_set,
                     agent_name = excluded.agent_name,
                     model_spec = excluded.model_spec,
                     sandbox_type = excluded.sandbox_type,
@@ -699,6 +734,7 @@ class SessionStore:
                 (
                     record.session_id,
                     record.title,
+                    int(record.title_user_set),
                     record.agent_name,
                     record.model_spec,
                     record.sandbox_type,
@@ -744,7 +780,7 @@ class SessionStore:
     def list_sessions(self) -> list[StoredSession]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM sessions ORDER BY created_at ASC, rowid ASC"
+                "SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, rowid DESC"
             ).fetchall()
             return [self._row_to_stored(r) for r in rows]
 

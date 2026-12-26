@@ -10,14 +10,16 @@ import {
   MessageSquare,
   Network,
   PanelLeft,
+  Pencil,
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   BASE_URL,
   getApiToken,
+  MAX_SESSION_TITLE_LEN,
   setApiToken,
   USE_MOCK_DATA,
   type PermissionMode,
@@ -116,6 +118,37 @@ export function AppSidebar() {
   const [collapsed, setCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const renameHandledRef = useRef(false);
+
+  useEffect(() => {
+    if (renamingId) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [renamingId]);
+
+  const startRename = (s: SessionInfo) => {
+    renameHandledRef.current = false;
+    setRenamingId(s.session_id);
+    setRenameDraft(s.title);
+  };
+
+  const cancelRename = () => {
+    renameHandledRef.current = true;
+    setRenamingId(null);
+    setRenameDraft("");
+  };
+
+  const commitRename = (sessionId: string) => {
+    if (renameHandledRef.current) return;
+    renameHandledRef.current = true;
+    const raw = renameDraft;
+    setRenamingId(null);
+    void store.renameSession(sessionId, raw);
+  };
 
   // Start collapsed on narrow screens so the chat keeps its room.
   useEffect(() => {
@@ -290,40 +323,89 @@ export function AppSidebar() {
                       </span>
                     </div>
                     <ul className="space-y-1">
-                      {group.sessions.map((s) => (
-                        <li key={s.session_id}>
-                          <Link
-                            to="/"
-                            search={{ session: s.session_id }}
-                            aria-current={s.session_id === activeSession ? "page" : undefined}
-                            className={cn(
-                              "block rounded-lg border border-transparent px-3 py-2.5 transition-all hover:bg-sidebar-accent/70",
-                              s.session_id === activeSession &&
-                                "border-border/80 bg-card shadow-xs",
+                      {group.sessions.map((s) => {
+                        const isRenaming = renamingId === s.session_id;
+                        return (
+                          <li key={s.session_id} className="group/row relative">
+                            {isRenaming ? (
+                              <div className="rounded-lg border border-primary/60 bg-card px-2.5 py-2 shadow-xs">
+                                <input
+                                  ref={renameInputRef}
+                                  type="text"
+                                  aria-label="Rename chat"
+                                  maxLength={MAX_SESSION_TITLE_LEN}
+                                  value={renameDraft}
+                                  onChange={(e) => setRenameDraft(e.target.value)}
+                                  onBlur={() => commitRename(s.session_id)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      commitRename(s.session_id);
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      cancelRename();
+                                    }
+                                  }}
+                                  className="w-full rounded border border-border bg-background px-1.5 py-0.5 text-xs font-medium text-foreground focus:border-primary focus:outline-none"
+                                />
+                              </div>
+                            ) : (
+                              <>
+                                <Link
+                                  to="/"
+                                  search={{ session: s.session_id }}
+                                  aria-current={s.session_id === activeSession ? "page" : undefined}
+                                  className={cn(
+                                    "block rounded-lg border border-transparent px-3 py-2.5 pr-8 transition-all hover:bg-sidebar-accent/70",
+                                    s.session_id === activeSession &&
+                                      "border-border/80 bg-card shadow-xs",
+                                  )}
+                                >
+                                  <span className="flex items-center gap-2">
+                                    <StatusDot status={s.status} />
+                                    <span
+                                      className="min-w-0 flex-1 truncate text-xs font-medium"
+                                      onDoubleClick={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        startRename(s);
+                                      }}
+                                    >
+                                      {s.title}
+                                    </span>
+                                    <span
+                                      className="font-mono text-[10px] text-muted-foreground"
+                                      title="Turns"
+                                    >
+                                      {s.turns}t
+                                    </span>
+                                  </span>
+                                  <span className="mt-2 flex flex-wrap items-center gap-1 pl-4">
+                                    <AgentTag agent={s.agent_name} />
+                                    <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
+                                      {shortModel(s.model_spec)}
+                                    </Tag>
+                                    {s.workspace_missing && <Tag tone="danger">folder deleted</Tag>}
+                                  </span>
+                                </Link>
+                                <button
+                                  type="button"
+                                  aria-label={`Rename ${s.title}`}
+                                  title="Rename chat"
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    startRename(s);
+                                  }}
+                                  className="absolute top-2 right-1.5 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover/row:opacity-100"
+                                >
+                                  <Pencil className="size-3" />
+                                </button>
+                              </>
                             )}
-                          >
-                            <span className="flex items-center gap-2">
-                              <StatusDot status={s.status} />
-                              <span className="min-w-0 flex-1 truncate text-xs font-medium">
-                                {s.title}
-                              </span>
-                              <span
-                                className="font-mono text-[10px] text-muted-foreground"
-                                title="Turns"
-                              >
-                                {s.turns}t
-                              </span>
-                            </span>
-                            <span className="mt-2 flex flex-wrap items-center gap-1 pl-4">
-                              <AgentTag agent={s.agent_name} />
-                              <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
-                                {shortModel(s.model_spec)}
-                              </Tag>
-                              {s.workspace_missing && <Tag tone="danger">folder deleted</Tag>}
-                            </span>
-                          </Link>
-                        </li>
-                      ))}
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 ))}
