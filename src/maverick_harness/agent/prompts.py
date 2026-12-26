@@ -52,7 +52,7 @@ def build_system_prompt(
     lsp_block = (
         "\nCode intelligence (`lsp` tool is ACTIVE for this workspace):\n"
         "- For finding callers/references of a function or method (especially same-name methods on different classes or aliased imports), jumping to definitions, checking inferred types, or finding static type errors in Python/TypeScript: call `lsp` FIRST.\n"
-        "- If you need a 1-based line number for `lsp(action='references'|'definition'|'hover')`, call `read_file` on the single definition file first, then call `lsp`. Trust the semantic results returned by `lsp` instead of re-verifying or scanning dozens of files with `grep_search`/`read_file`.\n"
+        "- Prefer `lsp`'s semantic results over scanning dozens of files with `grep_search`/`read_file` (only check unconfirmed text matches when you also need untyped or dynamic callers, such as during a rename).\n"
         if has_lsp
         else ""
     )

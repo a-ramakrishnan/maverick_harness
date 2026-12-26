@@ -112,22 +112,25 @@ def _find_text_only_reference_files(
     lsp_files: set[Path],
     *,
     language: LspLanguage,
-) -> list[tuple[str, list[int]]]:
+) -> tuple[list[tuple[str, list[int]]], int]:
     """Find workspace files matching ``symbol`` by text search that LSP did not return.
 
-    This catches callers outside a server's configured scope (for example, test files
-    when ``pyproject.toml`` configures Pyright with ``include = ["src"]``), while
-    skipping files already inside configured ``include`` roots so same-name methods
-    on other classes don't flood the references output.
+    Returns ``(out_of_scope_matches, in_scope_unconfirmed_count)``:
+    - ``out_of_scope_matches`` lists files outside a server's configured ``include``
+      roots (for example, ``tests/`` when ``pyproject.toml`` sets ``include = ["src"]``).
+    - ``in_scope_unconfirmed_count`` counts files inside configured ``include`` roots
+      that mention ``symbol`` but weren't returned by LSP (F122), so callers know
+      without flooding the output with same-name decoys.
     """
     clean = symbol.strip()
     if not clean:
-        return []
+        return [], 0
     pattern = re.compile(rf"(?<!\w){re.escape(clean)}(?!\w)")
     exts = extensions_for_language(language)
     root = workspace_root.resolve()
     include_roots = _python_server_include_roots(root) if language == "python" else []
     extra: list[tuple[str, list[int]]] = []
+    in_scope_unconfirmed = 0
     scanned = 0
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -143,13 +146,9 @@ def _find_text_only_reference_files(
             resolved = p.resolve()
             if resolved in lsp_files:
                 continue
-            if include_roots and any(
-                resolved.is_relative_to(inc) for inc in include_roots
-            ):
-                continue
             scanned += 1
             if scanned > _TEXT_FALLBACK_MAX_FILES:
-                return extra
+                return extra, in_scope_unconfirmed
             try:
                 if resolved.stat().st_size > _TEXT_FALLBACK_MAX_BYTES:
                     continue
@@ -157,6 +156,14 @@ def _find_text_only_reference_files(
             except OSError:
                 continue
             if clean not in text:
+                continue
+            if include_roots and any(
+                resolved.is_relative_to(inc) for inc in include_roots
+            ):
+                if pattern.search(text):
+                    in_scope_unconfirmed += 1
+                continue
+            if len(extra) >= _TEXT_FALLBACK_MAX_EXTRA_FILES:
                 continue
             matched_lines: list[int] = []
             for lineno, line_text in enumerate(text.splitlines(), start=1):
@@ -166,9 +173,7 @@ def _find_text_only_reference_files(
                         break
             if matched_lines:
                 extra.append((_display_path(resolved, root), matched_lines))
-                if len(extra) >= _TEXT_FALLBACK_MAX_EXTRA_FILES:
-                    return extra
-    return extra
+    return extra, in_scope_unconfirmed
 
 
 def _format_locations(
@@ -346,7 +351,7 @@ def make_lsp_tool(
                 formatted, lsp_files, truncated = _format_locations(
                     locs, bound_root, max_results=max_results
                 )
-                extra_text_files = await asyncio.to_thread(
+                extra_text_files, in_scope_unconfirmed = await asyncio.to_thread(
                     _find_text_only_reference_files,
                     bound_root,
                     symbol.strip(),
@@ -374,7 +379,13 @@ def make_lsp_tool(
                     for rel_p, matched_lines in extra_text_files:
                         lns = ", ".join(str(n) for n in matched_lines)
                         out.append(f"  {rel_p} (lines {lns})")
-                elif not formatted:
+                if in_scope_unconfirmed:
+                    out.append(
+                        f"Note: {in_scope_unconfirmed} more file(s) mention '{symbol.strip()}' "
+                        "but weren't confirmed by LSP (different symbol with the same name, "
+                        "or untyped/dynamic callers)."
+                    )
+                elif not extra_text_files and not formatted:
                     out.append("Try grep_search to verify text occurrences.")
                 return "\n".join(out)[:MAX_OUTPUT_CHARS]
 

@@ -1616,9 +1616,12 @@ def test_f118_lsp_references_optional_line_and_in_scope_decoy_filtering(
             assert "src/good_caller.py:2" in refs
             # Out-of-scope tests/ file IS still surfaced as text-only fallback
             assert "tests/test_billing.py" in refs
-            # In-scope decoy inside `src/` (AuditEngine.dispatch) is NOT dumped as noise!
+            # In-scope decoys inside `src/` are summarized as a count (F122), NOT dumped as file noise!
             assert "src/decoy_caller.py" not in refs
             assert "src/audit.py" not in refs
+            assert (
+                "2 more file(s) mention 'dispatch' but weren't confirmed by LSP" in refs
+            )
         finally:
             await mgr.shutdown()
 

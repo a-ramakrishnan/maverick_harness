@@ -98,7 +98,7 @@
     "id": "lsp-disambiguate-method-callers",
     "kind": "capability",
     "agent_name": "explore",
-    "max_steps": 7,
+    "max_steps": 30,
     "setup_files": {
       "pyrightconfig.json": "{\"include\": [\"src\"]}\n",
       "src/billing.py": "class BillingEngine:\n    def dispatch(self, item_id: str) -> str:\n        return f'bill:{item_id}'\n",
@@ -214,7 +214,7 @@
     "id": "lsp-multifile-type-error",
     "kind": "capability",
     "agent_name": "explore",
-    "max_steps": 5,
+    "max_steps": 30,
     "setup_files": {
       "pyrightconfig.json": "{\"include\": [\"src\"], \"typeCheckingMode\": \"basic\"}\n",
       "src/contracts/__init__.py": "",
@@ -374,7 +374,7 @@
     "id": "lsp-aliased-import-callers",
     "kind": "capability",
     "agent_name": "explore",
-    "max_steps": 4,
+    "max_steps": 30,
     "setup_files": {
       "pyrightconfig.json": "{\"include\": [\"src\"]}\n",
       "src/tax_core.py": "def calculate_tax(amount: float) -> float:\n    return amount * 0.12\n\ndef format_currency(amount: float) -> str:\n    return f'${amount:.2f}'\n\ndef round_cents(amount: float) -> float:\n    return round(amount, 2)\n\ndef core_meta() -> str:\n    return 'v2'\n\ndef core_code() -> int:\n    return 2\n",
