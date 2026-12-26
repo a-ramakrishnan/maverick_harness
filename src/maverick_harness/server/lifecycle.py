@@ -18,6 +18,7 @@ import socket
 import sys
 import threading
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 import uvicorn
@@ -173,13 +174,19 @@ class ReadyNotifyingServer(uvicorn.Server):
         config: uvicorn.Config,
         *,
         on_ready: Callable[[int], None] | None = None,
+        on_exit: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(config)
         self._on_ready = on_ready
+        self._on_exit = on_exit
 
     def handle_exit(self, sig: int, frame: Any) -> None:
-        # F136: close any open native folder picker immediately so uvicorn exits promptly.
+        # F136 / F139: close any open native folder picker and cancel active tasks
+        # immediately so uvicorn shuts down cleanly without tracebacks or a 5s hang.
         terminate_active_folder_pickers()
+        if self._on_exit is not None:
+            with suppress(Exception):
+                self._on_exit()
         super().handle_exit(sig, frame)
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:

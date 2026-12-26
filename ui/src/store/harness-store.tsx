@@ -437,12 +437,65 @@ export class HarnessStore {
     if (!info || !text || this.isBusy(id)) return;
     this.stopRequestedInWindow.delete(id);
     this.stopRestoredCount.delete(id);
-    if (info.turns === 0) {
-      const title = text.split("\n").find((l) => l.trim() && !l.trim().startsWith("!PIN")) ?? text;
-      this.updateInfo(id, (i) => ({ ...i, title: title.trim().slice(0, 60) }));
-    }
+    const ts = now();
+    const shouldAutoTitle =
+      info.turns === 0 &&
+      !info.title_user_set &&
+      info.title === "New session" &&
+      !["/verify", "/todos", "/checks", "/budget", "/plan"].some((cmd) => text.startsWith(cmd));
+    const autoTitle = shouldAutoTitle
+      ? api.normalizeSessionTitle(
+          (text.split("\n").find((l) => l.trim() && !l.trim().startsWith("!PIN")) ?? text).slice(
+            0,
+            80,
+          ),
+        )
+      : null;
+    this.set((s) => {
+      const target = s.sessions.find((i) => i.session_id === id);
+      if (!target) return s;
+      const updated: SessionInfo = {
+        ...target,
+        ...(autoTitle ? { title: autoTitle } : {}),
+        updated_at: ts,
+      };
+      return {
+        ...s,
+        sessions: [updated, ...s.sessions.filter((i) => i.session_id !== id)],
+      };
+    });
     const controller = new AbortController();
     void this.consume(id, api.streamTurn(id, text, controller.signal), controller);
+  }
+
+  async renameSession(id: string, rawTitle: string): Promise<boolean> {
+    const info = this.info(id);
+    const cleaned = api.normalizeSessionTitle(rawTitle);
+    if (!info || !cleaned) return false;
+    if (cleaned === info.title && info.title_user_set) return true;
+    try {
+      await api.patchSession(id, { title: cleaned });
+      const ts = now();
+      this.set((s) => {
+        const target = s.sessions.find((i) => i.session_id === id);
+        if (!target) return s;
+        const updated: SessionInfo = {
+          ...target,
+          title: cleaned,
+          title_user_set: true,
+          updated_at: ts,
+        };
+        return {
+          ...s,
+          sessions: [updated, ...s.sessions.filter((i) => i.session_id !== id)],
+        };
+      });
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Cannot rename session";
+      toast.error(msg);
+      return false;
+    }
   }
 
   private isSessionActive(id: string): boolean {

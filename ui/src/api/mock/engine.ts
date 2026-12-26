@@ -37,6 +37,8 @@ import {
 export { SEED_TERMINAL_SESSIONS, WORKSPACE_CONTEXT };
 
 interface MockSession {
+  title?: string;
+  title_user_set?: boolean;
   agent_name: string;
   model_spec: string;
   permission_mode: PermissionMode;
@@ -459,6 +461,17 @@ export async function pickWorkspaceFolder(_initialDir?: string) {
 
 export async function patchSession(id: string, req: PatchSessionRequest): Promise<void> {
   const s = session(id);
+  if (req.title !== undefined) {
+    const cleaned = req.title
+      .replace(/[\r\n\t]+/g, " ")
+      .trim()
+      .slice(0, 120)
+      .trim();
+    if (cleaned) {
+      s.title = cleaned;
+      s.title_user_set = true;
+    }
+  }
   if (req.agent_name !== undefined) s.agent_name = req.agent_name;
   if (req.model_spec !== undefined) s.model_spec = req.model_spec;
   if (req.permission_mode !== undefined) {

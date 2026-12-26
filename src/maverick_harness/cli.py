@@ -2682,14 +2682,24 @@ def main(
                     timeout_graceful_shutdown=5,
                 )
             )
+            begin_shutdown = getattr(app.state, "begin_graceful_shutdown", None)
+
+            def _on_exit() -> None:
+                if callable(begin_shutdown):
+                    begin_shutdown()
+
             uv_server = ReadyNotifyingServer(
                 uv_config,
                 on_ready=_on_ready if use_lifecycle_server else None,
+                on_exit=_on_exit if callable(begin_shutdown) else None,
             )
             if use_lifecycle_server and parent_pid is not None:
 
                 def _shutdown_on_parent_exit() -> None:
                     terminate_active_folder_pickers()
+                    if callable(begin_shutdown):
+                        with suppress(Exception):
+                            begin_shutdown()
                     uv_server.should_exit = True
 
                 watcher_stop, _ = watch_parent_pid(parent_pid, _shutdown_on_parent_exit)

@@ -301,9 +301,23 @@ export interface BudgetSnapshot {
   warnings?: string[];
 }
 
+export const MAX_SESSION_TITLE_LEN = 120;
+
+export function normalizeSessionTitle(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const cleaned = raw.replace(/[\r\n\t]+/g, " ").trim();
+  if (!cleaned) return null;
+  const bounded =
+    cleaned.length > MAX_SESSION_TITLE_LEN
+      ? cleaned.slice(0, MAX_SESSION_TITLE_LEN).trim()
+      : cleaned;
+  return bounded || null;
+}
+
 export interface SessionInfo {
   session_id: string;
   title: string;
+  title_user_set?: boolean;
   agent_name: AgentName;
   model_spec: string;
   sandbox: "local" | "docker";
@@ -339,6 +353,8 @@ export interface SessionInfo {
   verify_status?: string;
   todos?: TodoItem[];
   budget?: BudgetSnapshot | null;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface CheckpointRecord {
@@ -845,6 +861,7 @@ export interface CreateSessionRequest {
 }
 
 export interface PatchSessionRequest {
+  title?: string;
   agent_name?: AgentName;
   model_spec?: string;
   permission_mode?: PermissionMode;

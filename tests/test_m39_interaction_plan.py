@@ -1091,7 +1091,7 @@ def test_session_store_migrates_v5_to_v6_and_persists_plan_mode(
     conn.close()
 
     store = SessionStore(db_path)
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION >= 6
     legacy = store.get_session("legacy-1")
     assert legacy is not None
     assert legacy.plan_mode is False

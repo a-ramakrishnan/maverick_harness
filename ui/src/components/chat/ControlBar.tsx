@@ -6,10 +6,17 @@ import {
   GitBranch,
   Package,
   PanelRight,
+  Pencil,
   Undo2,
 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
-import type { AgentName, PermissionMode, SessionInfo } from "@/api/client";
+import {
+  MAX_SESSION_TITLE_LEN,
+  type AgentName,
+  type PermissionMode,
+  type SessionInfo,
+} from "@/api/client";
 import { ModelSelect, MonoSelect } from "@/components/common/MonoSelect";
 import { StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
@@ -44,6 +51,42 @@ export function ControlBar({
   const store = useHarnessStore();
   const { allowApiAutoApprove, serverCapabilities } = useHarnessState();
   const id = session.session_id;
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(session.title);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const titleHandledRef = useRef(false);
+
+  useEffect(() => {
+    setEditingTitle(false);
+    setTitleDraft(session.title);
+  }, [id, session.title]);
+
+  useEffect(() => {
+    if (editingTitle) {
+      titleInputRef.current?.focus();
+      titleInputRef.current?.select();
+    }
+  }, [editingTitle]);
+
+  const startEditingTitle = () => {
+    titleHandledRef.current = false;
+    setTitleDraft(session.title);
+    setEditingTitle(true);
+  };
+
+  const cancelEditingTitle = () => {
+    titleHandledRef.current = true;
+    setEditingTitle(false);
+    setTitleDraft(session.title);
+  };
+
+  const commitEditingTitle = () => {
+    if (titleHandledRef.current) return;
+    titleHandledRef.current = true;
+    const raw = titleDraft;
+    setEditingTitle(false);
+    void store.renameSession(id, raw);
+  };
   const currentPermMode = resolvePermissionMode(session);
   const busy =
     session.status === "running" ||
@@ -72,9 +115,48 @@ export function ControlBar({
           <p className="mb-2 text-[11px] font-medium text-muted-foreground">
             Workspace <span className="text-muted-foreground">/ Chat</span>
           </p>
-          <h1 className="truncate text-lg leading-snug font-semibold sm:text-xl">
-            {session.title}
-          </h1>
+          {editingTitle ? (
+            <input
+              ref={titleInputRef}
+              type="text"
+              aria-label="Chat title"
+              maxLength={MAX_SESSION_TITLE_LEN}
+              value={titleDraft}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={commitEditingTitle}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitEditingTitle();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelEditingTitle();
+                }
+              }}
+              className="w-full max-w-xl rounded-md border border-primary/60 bg-background px-2 py-0.5 text-lg leading-snug font-semibold text-foreground focus:outline-none sm:text-xl"
+            />
+          ) : (
+            <div className="group flex items-center gap-1.5">
+              <h1
+                className="truncate text-lg leading-snug font-semibold sm:text-xl"
+                onDoubleClick={startEditingTitle}
+                title="Double-click to rename chat"
+              >
+                {session.title}
+              </h1>
+              <Button
+                variant="ghost"
+                size="icon"
+                type="button"
+                aria-label="Rename chat"
+                title="Rename chat"
+                onClick={startEditingTitle}
+                className="size-7 shrink-0 text-muted-foreground opacity-70 transition-opacity hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
+              >
+                <Pencil className="size-3.5" />
+              </Button>
+            </div>
+          )}
           <div className="mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
             <StatusDot status={session.status} />
             <span className="capitalize">{statusLabel}</span>
