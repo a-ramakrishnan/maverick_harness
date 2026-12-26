@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -778,3 +782,73 @@ def test_m46_f137_default_workspace_refused_when_server_started_in_home_or_root(
         assert r_ok.status_code == 200
         assert r_ok.json()["workspace_root"] == str(valid_dir)
         app.state.session_store.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT test")
+def test_m46_serve_ctrl_c_exits_cleanly_without_aborted(tmp_path: Path) -> None:
+    """Ctrl-C (SIGINT) on plain `mel --serve` exits with code 0 and no Click 'Aborted!' message."""
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    env = dict(os.environ)
+    env["HOME"] = str(fake_home)
+    env["OPENAI_API_KEY"] = "sk-test-ctrlc"
+    env.pop("MEL_API_TOKEN", None)
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "maverick_harness.cli",
+            "--serve",
+            "--no-browser",
+            "--no-mcp",
+            "--no-trace",
+            "--model",
+            "openai:gpt-4o",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(free_port),
+        ],
+        cwd=ws,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    output_lines: list[str] = []
+    try:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + 20.0
+        ready = False
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+                continue
+            output_lines.append(line)
+            if "Application startup complete." in line:
+                ready = True
+                break
+        assert ready, f"Server did not start in time. Output:\n{''.join(output_lines)}"
+
+        proc.send_signal(signal.SIGINT)
+        rest, _ = proc.communicate(timeout=10)
+        output_lines.append(rest or "")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    combined = "".join(output_lines)
+    assert proc.returncode == 0, f"Expected exit 0, got {proc.returncode}:\n{combined}"
+    assert "Aborted!" not in combined, f"Unexpected 'Aborted!' in output:\n{combined}"

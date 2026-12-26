@@ -2693,7 +2693,10 @@ def main(
                     uv_server.should_exit = True
 
                 watcher_stop, _ = watch_parent_pid(parent_pid, _shutdown_on_parent_exit)
-            uv_server.run(sockets=[listen_sock] if listen_sock is not None else None)
+            with suppress(KeyboardInterrupt):
+                uv_server.run(
+                    sockets=[listen_sock] if listen_sock is not None else None
+                )
         finally:
             terminate_active_folder_pickers()
             if watcher_stop is not None:
