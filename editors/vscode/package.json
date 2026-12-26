@@ -2,7 +2,7 @@
   "name": "mel-vscode",
   "displayName": "Mel — Coding Agent Harness",
   "description": "Run Mel coding agent sessions in a VS Code side panel with native diff approvals and turn revert.",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "publisher": "maverick-harness",
   "license": "MIT",
   "repository": {

@@ -4,7 +4,14 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-26
+
 ### Added
+- **Code intelligence with the `lsp` tool (M40):**
+  - Added a read-only `lsp` tool (`definition`, `references`, `hover`, `diagnostics`) for Python (Pyright/basedpyright) and TypeScript (typescript-language-server). Sessions in the same workspace share one server.
+  - Edits now report new type errors right away, without repeating old ones.
+  - Global servers are preferred; a project's own server runs only after approval (Terminal, Web UI, VS Code, Zed, or `mel lsp approve/revoke/status`). `mel doctor` shows server status.
+  - `references` also points out text matches the server didn't confirm.
 - **Steer Mel without stopping it (M45 Phases 1–6):**
   - **Core steering & recovery (Phase 1):** Added non-cancelling mid-turn steering (`HarnessRunner.steer()`, `SteerQueued`, `SteerDelivered`, `SteerReturned`) using pydantic-ai's `enqueue(..., priority="asap")` plus runner-side tracking so pending steers survive model fallbacks, context upgrades, and verify retries, deliver exactly once, reset loop detection, and never appear both in history and as returned messages on Stop/Ctrl-C or errors (`drain_undelivered_steers()` strips unconfirmed steers by `steer_id`).
   - **Server & live terminal (Phases 2–3):** Updated `POST /api/sessions/{id}/steer` to steer without cancelling (falling back to `"queued"` during wrap-up and `"idle"` only when truly idle), added `POST /api/sessions/{id}/interrupt` for cancel-and-run-now, returned unused steers/queued messages from `POST /api/sessions/{id}/cancel` and `RunError`, advertised `capabilities.steer` and `capabilities.interrupt` on `GET /api/health`, and added live typing while Mel works in the Terminal UI (`Enter` steers, `/queue <text>` queues for the next turn, `/status` runs while busy, `Ctrl-C` returns unused messages to the input box).
@@ -23,6 +30,8 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
   - **Evals, audit, prompts & docs (Phase 5):** Recorded `PermissionDecision` audit entries (`source="exclusive_interaction_step"`) for tool calls blocked beside a question/plan prompt (F90); bumped `telemetry.db` to `SCHEMA_VERSION = 7` adding the `interactions` table (`QuestionAsked`/`QuestionAnswered`/`QuestionExpired` with `answered_by` and `plan_decision`) surfaced in `mel telemetry approvals`; added `EvalCase.scripted_answers`, `scripted_plan_decisions`, `max_questions`, and `expect_awaiting_input`; and updated system prompts and docs.
 
 ### Fixed
+- **Repeated `Ctrl-C` in the terminal (F124):** pressing it between two prompts now always cancels only the running turn instead of ending Mel.
+- **Language server cleanup (F123, F126, F127):** no extra servers are left behind when several event loops share a workspace or a session closes during startup.
 - **Partial-turn history recovery & provider rejection safety (F97–F99):** Preserved completed turn history on provider errors so follow-up `"continue"` prompts keep prior work (F97), withheld newest unanswered tool results when the provider rejects the request itself (content filter, context limit, HTTP 400/413/422) so sessions never get wedged (F98), and exempted billing/credit-balance 400s from tool-result withholding (F99).
 - **Terminal polish (F94–F96):** Prevented queued approval panels from flashing on `Ctrl-C` (F94), handled `Ctrl-D` cleanly during live terminal turns (F95), and removed duplicate field resets in `RepeatTracker.reset()` (F96).
 
