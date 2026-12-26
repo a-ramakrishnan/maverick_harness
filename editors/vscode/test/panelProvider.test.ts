@@ -646,4 +646,159 @@ describe("MelPanelProvider session switching during active turn", () => {
       }),
     );
   });
+
+  it("F142: keeps earlier unanswered approvals oldest-first across ask A, ask B, answer B, ask C, answer C, and reload", async () => {
+    const s1 = { ...makeSession("s1", "Chat"), status: "awaiting_approval" as const };
+    const posted: Array<{ type: string; snapshot?: { pendingApproval?: { call_id: string } | null; pendingApprovals?: Array<{ call_id: string }> } }> = [];
+
+    const askA: HarnessEvent = {
+      event_type: "ApprovalRequired",
+      ts: "2026-12-27T00:00:01Z",
+      call_id: "call_A",
+      tool_name: "write_file",
+      args: { path: "a.py" },
+      reason: "Write a.py",
+    };
+    const askB: HarnessEvent = {
+      event_type: "ApprovalRequired",
+      ts: "2026-12-27T00:00:02Z",
+      call_id: "call_B",
+      tool_name: "write_file",
+      args: { path: "b.py" },
+      reason: "Write b.py",
+    };
+    const askC: HarnessEvent = {
+      event_type: "ApprovalRequired",
+      ts: "2026-12-27T00:00:04Z",
+      call_id: "call_C",
+      tool_name: "run_bash",
+      args: { command: "ls" },
+      reason: "Run ls",
+    };
+
+    let emitEvent!: (e: HarnessEvent) => void;
+    let endStream!: () => void;
+    let persistedEvents: HarnessEvent[] = [];
+
+    const resolveApprovalMock = vi.fn().mockImplementation(async (_sid: string, callId: string, decision: string) => ({
+      call_id: callId,
+      approved: decision !== "deny",
+    }));
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.12.0",
+        api_version: 1,
+        capabilities: { interaction: true, plan_mode: true, sleep: true, steer: true, interrupt: true },
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: true,
+      }),
+      getModels: vi.fn().mockResolvedValue({ default_model: "openai:gpt-5.4", models: ["openai:gpt-5.4"] }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1]),
+      getSession: vi.fn().mockResolvedValue(s1),
+      getSessionEvents: vi.fn().mockImplementation(async () => persistedEvents),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      resolveApproval: resolveApprovalMock,
+      streamTurn: vi.fn().mockImplementation(
+        async (_sid: string, _prompt: string, onEv: (e: HarnessEvent) => void) => {
+          emitEvent = onEv;
+          await new Promise<void>((resolve) => {
+            endStream = resolve;
+          });
+        },
+      ),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.12.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 900,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const approvalCoordinator = new ApprovalCoordinator(diffProvider);
+    vi.spyOn(approvalCoordinator, "promptForApproval").mockResolvedValue(undefined);
+
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator,
+      showLogs: () => {},
+    });
+    (panel as unknown as { view: unknown }).view = {
+      visible: true,
+      webview: { postMessage: (m: unknown) => posted.push(m as (typeof posted)[number]) },
+    };
+
+    const getSnap = () =>
+      (panel as unknown as { getSnapshot: () => { pendingApproval: { call_id: string } | null; pendingApprovals?: Array<{ call_id: string }> } }).getSnapshot();
+
+    await panel.refreshAll();
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    const turnPromise = dispatch({ type: "sendPrompt", prompt: "do multiple tools" });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // ask A, ask B -> oldest (A) stays first
+    emitEvent(askA);
+    emitEvent(askB);
+    expect(getSnap().pendingApproval?.call_id).toBe("call_A");
+    expect(getSnap().pendingApprovals?.map((a) => a.call_id)).toEqual(["call_A", "call_B"]);
+
+    // answer B (allow) -> A MUST remain visible
+    await panel.resolveApproval("call_B", "allow");
+    expect(getSnap().pendingApproval?.call_id).toBe("call_A");
+    expect(getSnap().pendingApprovals?.map((a) => a.call_id)).toEqual(["call_A"]);
+
+    // ask C -> [A, C], answer C (deny) -> A still remains visible
+    emitEvent(askC);
+    expect(getSnap().pendingApprovals?.map((a) => a.call_id)).toEqual(["call_A", "call_C"]);
+    await panel.resolveApproval("call_C", "deny");
+    expect(getSnap().pendingApproval?.call_id).toBe("call_A");
+    expect(getSnap().pendingApprovals?.map((a) => a.call_id)).toEqual(["call_A"]);
+
+    // Simulate reload with persisted event log -> A still shown
+    persistedEvents = [
+      askA,
+      askB,
+      { event_type: "ApprovalResolved", ts: "2026-12-27T00:00:03Z", call_id: "call_B", decision: "allow" },
+      askC,
+      { event_type: "ApprovalResolved", ts: "2026-12-27T00:00:05Z", call_id: "call_C", decision: "deny" },
+    ];
+    await panel.refreshAll();
+    expect(getSnap().pendingApproval?.call_id).toBe("call_A");
+    expect(getSnap().pendingApprovals?.map((a) => a.call_id)).toEqual(["call_A"]);
+
+    // Answer A (deny) -> queue empties cleanly
+    await panel.resolveApproval("call_A", "deny");
+    expect(getSnap().pendingApproval).toBeNull();
+    expect(getSnap().pendingApprovals).toEqual([]);
+
+    endStream();
+    await turnPromise;
+  });
 });

@@ -622,26 +622,50 @@ export function activeTurnMetrics(events: readonly TimelineEntry[]): {
   };
 }
 
-/** The approval the session is waiting on, or null. */
-export function pendingApproval(
+/** All unanswered approval requests for the active turn, oldest first (matched by call_id). */
+export function pendingApprovals(
   events: readonly TimelineEntry[],
   status?: "idle" | "running" | "awaiting_approval" | "awaiting_input" | "error",
-): Extract<HarnessEvent, { event_type: "ApprovalRequired" }> | null {
-  if (status === "idle") return null;
+): Extract<HarnessEvent, { event_type: "ApprovalRequired" }>[] {
+  if (status === "idle") return [];
+  let turnStartIdx = 0;
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
     if (!ev) continue;
-    if (ev.event_type === "ApprovalRequired") return ev;
     if (
-      ev.event_type === "ApprovalResolved" ||
       ev.event_type === "RunError" ||
       ev.event_type === "TurnStopped" ||
       ev.event_type === "AssistantReply"
     ) {
-      return null;
+      turnStartIdx = i + 1;
+      break;
     }
   }
-  return null;
+  const resolved = new Set<string>();
+  for (let i = turnStartIdx; i < events.length; i++) {
+    const ev = events[i];
+    if (ev && ev.event_type === "ApprovalResolved") {
+      resolved.add(ev.call_id);
+    }
+  }
+  const pending: Extract<HarnessEvent, { event_type: "ApprovalRequired" }>[] = [];
+  const seen = new Set<string>();
+  for (let i = turnStartIdx; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev || ev.event_type !== "ApprovalRequired") continue;
+    if (resolved.has(ev.call_id) || seen.has(ev.call_id)) continue;
+    seen.add(ev.call_id);
+    pending.push(ev);
+  }
+  return pending;
+}
+
+/** The oldest unanswered approval request the session is waiting on, or null. */
+export function pendingApproval(
+  events: readonly TimelineEntry[],
+  status?: "idle" | "running" | "awaiting_approval" | "awaiting_input" | "error",
+): Extract<HarnessEvent, { event_type: "ApprovalRequired" }> | null {
+  return pendingApprovals(events, status)[0] ?? null;
 }
 
 /** The question or plan-approval request the session is waiting on, or null. */

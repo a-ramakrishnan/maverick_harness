@@ -66,6 +66,7 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
 
 export function ApprovalBanner({
   approval,
+  pendingCount,
   onDecide,
   onViewDiff,
   onOpenPreviewDiff,
@@ -73,6 +74,7 @@ export function ApprovalBanner({
   permissionMode,
 }: {
   approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
+  pendingCount?: number | undefined;
   onDecide: (decision: ApprovalDecision) => void;
   onViewDiff?: ((filePath: string) => void) | undefined;
   onOpenPreviewDiff?: (() => void) | undefined;
@@ -120,6 +122,9 @@ export function ApprovalBanner({
             {approval.tool_name}
           </span>
         </h2>
+        {pendingCount !== undefined && pendingCount > 1 && (
+          <Tag tone="warning">1 of {pendingCount}</Tag>
+        )}
         {approval.risk_class && (
           <Tag tone={riskTone(approval.risk_class)}>{approval.risk_class}</Tag>
         )}

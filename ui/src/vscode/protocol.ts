@@ -46,6 +46,7 @@ export interface PanelSnapshot {
   allowApiAutoApprove: boolean;
   serverCapabilities?: ServerCapabilities;
   pendingApproval: ApprovalEvent | null;
+  pendingApprovals?: ApprovalEvent[] | undefined;
   pendingQuestion?: QuestionEvent | null;
   notice: string | null;
 }

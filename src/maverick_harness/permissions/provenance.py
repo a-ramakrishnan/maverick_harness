@@ -17,6 +17,7 @@ import hashlib
 import logging
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -2638,6 +2639,9 @@ class _PendingWriteEntry:
     thread_event: threading.Event
     async_event: asyncio.Event | None
     loop: asyncio.AbstractEventLoop | None
+    state_event: asyncio.Event | None = None
+    awaiting_approval: bool = False
+    denied: bool = False
 
 
 class ProvenanceTracker:
@@ -2663,8 +2667,10 @@ class ProvenanceTracker:
         self.max_git_files: int = max_git_files
         self._snapshot_warned: bool = False
         self._last_git_snapshot: GitSnapshot | None = None
-        self._pending_lock = threading.Lock()
+        self._pending_lock = threading.RLock()
+        self._pending_cond = threading.Condition(self._pending_lock)
         self._pending_writes: list[_PendingWriteEntry] = []
+        self._denied_pending_writes: list[tuple[str, str]] = []
         self.warnings: list[str] = []
         self._records: dict[str, ProvenanceRecord] = {}
         self._approvals: dict[str, str] = {}
@@ -2726,13 +2732,36 @@ class ProvenanceTracker:
             return ""
 
     @staticmethod
-    def _signal_pending_entry(entry: _PendingWriteEntry) -> None:
+    def _rotate_state_event(entry: _PendingWriteEntry) -> None:
+        """Wake all async waiters on ``entry.state_event`` and install a fresh event."""
+        old_ev = entry.state_event
+        if old_ev is None or entry.loop is None:
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is entry.loop:
+            entry.state_event = asyncio.Event()
+            old_ev.set()
+            return
+        # Cross-thread: install a fresh event via the owning loop, then wake old waiters.
+        new_ev = asyncio.Event()
+        entry.state_event = new_ev
+        try:
+            entry.loop.call_soon_threadsafe(old_ev.set)
+        except RuntimeError:
+            pass
+
+    @classmethod
+    def _signal_pending_entry(cls, entry: _PendingWriteEntry) -> None:
         entry.thread_event.set()
         if entry.async_event is not None and entry.loop is not None:
             try:
                 entry.loop.call_soon_threadsafe(entry.async_event.set)
             except RuntimeError:
                 pass
+        cls._rotate_state_event(entry)
 
     def begin_pending_write(
         self,
@@ -2743,19 +2772,22 @@ class ProvenanceTracker:
     ) -> _PendingWriteEntry:
         """Register an in-flight write/edit so same-step ``run_bash`` calls wait for it."""
         resolved_str = self._resolve_pending_path(raw_path)
-        with self._pending_lock:
+        with self._pending_cond:
             if tool_call_id:
                 for existing in self._pending_writes:
                     if existing.tool_call_id == tool_call_id:
                         return existing
             loop: asyncio.AbstractEventLoop | None = None
             async_ev: asyncio.Event | None = None
+            state_ev: asyncio.Event | None = None
             try:
                 loop = asyncio.get_running_loop()
                 async_ev = asyncio.Event()
+                state_ev = asyncio.Event()
             except RuntimeError:
                 loop = None
                 async_ev = None
+                state_ev = None
             entry = _PendingWriteEntry(
                 path=resolved_str,
                 origin=origin,
@@ -2763,106 +2795,261 @@ class ProvenanceTracker:
                 thread_event=threading.Event(),
                 async_event=async_ev,
                 loop=loop,
+                state_event=state_ev,
             )
             self._pending_writes.append(entry)
             return entry
 
-    def end_pending_write(self, entry: _PendingWriteEntry) -> None:
+    def set_pending_write_awaiting_approval(
+        self, entry: _PendingWriteEntry, waiting: bool
+    ) -> None:
+        """Mark whether ``entry`` is currently waiting for user approval (F143).
+
+        Time spent waiting for user approval does not count toward the write timeout.
+        """
+        with self._pending_cond:
+            if entry.awaiting_approval == waiting:
+                return
+            entry.awaiting_approval = waiting
+            self._rotate_state_event(entry)
+            self._pending_cond.notify_all()
+
+    def end_pending_write(
+        self, entry: _PendingWriteEntry, *, denied: bool = False
+    ) -> None:
         """Mark an in-flight write/edit complete and wake any waiting ``run_bash`` calls."""
-        with self._pending_lock:
+        with self._pending_cond:
+            entry.awaiting_approval = False
+            if denied:
+                entry.denied = True
+                if entry.path:
+                    pair = (entry.path, entry.origin)
+                    if pair not in self._denied_pending_writes:
+                        self._denied_pending_writes.append(pair)
             if entry in self._pending_writes:
                 self._pending_writes.remove(entry)
-        self._signal_pending_entry(entry)
+            self._signal_pending_entry(entry)
+            self._pending_cond.notify_all()
 
-    def end_pending_write_by_id(self, tool_call_id: str) -> None:
+    def end_pending_write_by_id(
+        self, tool_call_id: str, *, denied: bool = False
+    ) -> None:
         """Release any pending write entry matching ``tool_call_id`` (e.g. on validation failure)."""
         if not tool_call_id:
             return
-        removed: list[_PendingWriteEntry] = []
-        with self._pending_lock:
+        with self._pending_cond:
+            removed: list[_PendingWriteEntry] = []
             remaining: list[_PendingWriteEntry] = []
             for entry in self._pending_writes:
                 if entry.tool_call_id == tool_call_id:
+                    entry.awaiting_approval = False
+                    if denied:
+                        entry.denied = True
+                        if entry.path:
+                            pair = (entry.path, entry.origin)
+                            if pair not in self._denied_pending_writes:
+                                self._denied_pending_writes.append(pair)
                     removed.append(entry)
                 else:
                     remaining.append(entry)
             if removed:
                 self._pending_writes = remaining
-        for entry in removed:
-            self._signal_pending_entry(entry)
+                for entry in removed:
+                    self._signal_pending_entry(entry)
+                self._pending_cond.notify_all()
 
     def clear_pending_writes(self) -> None:
         """Release all remaining pending write entries at the end of a tool-call step."""
-        with self._pending_lock:
+        with self._pending_cond:
             entries = list(self._pending_writes)
             self._pending_writes.clear()
-        for entry in entries:
-            self._signal_pending_entry(entry)
-
-    def wait_for_pending_writes_sync(
-        self, timeout: float = PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS
-    ) -> None:
-        """Block a worker-thread ``run_bash`` until same-step ``write_file``/``edit_file`` calls finish."""
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            with self._pending_lock:
-                events = [e.thread_event for e in self._pending_writes]
-            if not events:
-                return
-            for ev in events:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    logger.warning(
-                        "Timed out after %.1fs waiting for pending write(s) before provenance check.",
-                        timeout,
-                    )
-                    return
-                if not ev.wait(timeout=remaining):
-                    logger.warning(
-                        "Timed out after %.1fs waiting for pending write(s) before provenance check.",
-                        timeout,
-                    )
-                    return
-
-    async def wait_for_pending_writes(
-        self, timeout: float = PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS
-    ) -> None:
-        """Await any in-flight same-step ``write_file``/``edit_file`` calls before checking ``run_bash``."""
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            with self._pending_lock:
-                entries = list(self._pending_writes)
-            if not entries:
-                return
+            self._denied_pending_writes.clear()
             for entry in entries:
-                remaining = deadline - time.monotonic()
+                entry.awaiting_approval = False
+                self._signal_pending_entry(entry)
+            self._pending_cond.notify_all()
+
+    def denied_pending_writes_for_command(
+        self,
+        command: str,
+        *,
+        workdir: str = ".",
+    ) -> list[tuple[str, str]]:
+        """Return ``[(display_path, origin), ...]`` for same-step denied writes referenced by ``command`` (F143)."""
+        with self._pending_lock:
+            denied = list(self._denied_pending_writes)
+        if not denied or not command.strip():
+            return []
+
+        denied_by_path: dict[str, str] = {p: orig for p, orig in denied if p}
+        if not denied_by_path:
+            return []
+
+        matched_paths: list[str] = []
+        seen: set[str] = set()
+
+        def _add(canon: str) -> None:
+            if canon in denied_by_path and canon not in seen:
+                seen.add(canon)
+                matched_paths.append(canon)
+
+        # 1. Executed script / binary candidates (python foo.py, ./foo.sh, etc.).
+        exec_cands, _ = detect_executed_candidates(
+            command,
+            workspace_root=self.workspace_root,
+            workdir=workdir,
+            tracked_paths=set(denied_by_path.keys()),
+        )
+        for cand_path, _via in exec_cands:
+            _add(str(cand_path))
+
+        # 2. Shell token path matching (cat foo.txt, pytest test_foo.py, etc.).
+        base_dir = Path(workdir).expanduser()
+        if not base_dir.is_absolute():
+            base_dir = (self.workspace_root / base_dir).resolve()
+        else:
+            base_dir = base_dir.resolve()
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+        for raw_tok in tokens:
+            candidates_tok = [raw_tok]
+            if "=" in raw_tok:
+                candidates_tok.append(raw_tok.split("=", 1)[1])
+            for tok in candidates_tok:
+                cleaned = tok.strip().lstrip("<>").strip("\"'`,;()[]{}")
+                if not cleaned or cleaned.startswith("-"):
+                    continue
+                try:
+                    p = Path(cleaned).expanduser()
+                    resolved = (
+                        p.resolve() if p.is_absolute() else (base_dir / p).resolve()
+                    )
+                    _add(str(resolved))
+                except OSError:
+                    continue
+
+        # 3. Boundary match for workspace-relative / full path inside inline scripts (e.g. python -c "open('a.txt')").
+        for canon in denied_by_path:
+            if canon in seen:
+                continue
+            display, in_ws, rel_path = _display_path_for(
+                Path(canon), self.workspace_root
+            )
+            needles = [canon]
+            if in_ws and rel_path:
+                needles.append(rel_path)
+            elif display:
+                needles.append(display)
+            for needle in needles:
+                if not needle:
+                    continue
+                pat = rf"(?<![A-Za-z0-9_./-]){re.escape(needle)}(?![A-Za-z0-9_.-])"
+                if re.search(pat, command):
+                    _add(canon)
+                    break
+
+        out: list[tuple[str, str]] = []
+        for canon in matched_paths:
+            display, _, _ = _display_path_for(Path(canon), self.workspace_root)
+            out.append((display, denied_by_path[canon]))
+        return out
+
+    def wait_for_pending_writes_sync(self, timeout: float | None = None) -> None:
+        """Block a worker-thread ``run_bash`` until same-step ``write_file``/``edit_file`` calls finish.
+
+        Time spent waiting for user approval on a pending write does not count against ``timeout`` (F143).
+        """
+        effective_timeout = max(
+            0.0,
+            PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS if timeout is None else timeout,
+        )
+        non_approval_elapsed = 0.0
+        with self._pending_cond:
+            while self._pending_writes:
+                entry = self._pending_writes[0]
+                if entry.awaiting_approval:
+                    self._pending_cond.wait()
+                    continue
+                remaining = effective_timeout - non_approval_elapsed
                 if remaining <= 0:
                     logger.warning(
                         "Timed out after %.1fs waiting for pending write(s) before provenance check.",
-                        timeout,
+                        effective_timeout,
                     )
                     return
-                if entry.async_event is not None:
-                    try:
-                        await asyncio.wait_for(
-                            entry.async_event.wait(), timeout=remaining
-                        )
-                    except TimeoutError:
-                        logger.warning(
-                            "Timed out after %.1fs waiting for pending write(s) before provenance check.",
-                            timeout,
-                        )
-                        return
+                t0 = time.monotonic()
+                self._pending_cond.wait(timeout=remaining)
+                elapsed = time.monotonic() - t0
+                if entry in self._pending_writes and not entry.awaiting_approval:
+                    non_approval_elapsed += elapsed
+
+    async def wait_for_pending_writes(self, timeout: float | None = None) -> None:
+        """Await any in-flight same-step ``write_file``/``edit_file`` calls before checking ``run_bash``.
+
+        Time spent waiting for user approval on a pending write does not count against ``timeout`` (F143).
+        """
+        effective_timeout = max(
+            0.0,
+            PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS if timeout is None else timeout,
+        )
+        non_approval_elapsed = 0.0
+        running_loop = asyncio.get_running_loop()
+
+        def _wait_cond_slice(target: _PendingWriteEntry, slice_timeout: float) -> bool:
+            with self._pending_cond:
+                if target not in self._pending_writes:
+                    return True
+                self._pending_cond.wait(timeout=slice_timeout)
+                return target not in self._pending_writes
+
+        while True:
+            with self._pending_cond:
+                if not self._pending_writes:
+                    return
+                entry = self._pending_writes[0]
+                is_waiting_approval = entry.awaiting_approval
+                state_ev = entry.state_event
+                same_loop = state_ev is not None and entry.loop is running_loop
+
+            if is_waiting_approval:
+                if same_loop and state_ev is not None:
+                    await state_ev.wait()
                 else:
-                    finished = await asyncio.to_thread(
-                        entry.thread_event.wait, remaining
-                    )
-                    if not finished:
+                    await asyncio.to_thread(_wait_cond_slice, entry, 0.1)
+                continue
+
+            remaining = effective_timeout - non_approval_elapsed
+            if remaining <= 0:
+                logger.warning(
+                    "Timed out after %.1fs waiting for pending write(s) before provenance check.",
+                    effective_timeout,
+                )
+                return
+
+            t0 = time.monotonic()
+            if same_loop and state_ev is not None:
+                try:
+                    await asyncio.wait_for(state_ev.wait(), timeout=remaining)
+                except TimeoutError:
+                    with self._pending_cond:
+                        still_pending = entry in self._pending_writes
+                        entered_approval = entry.awaiting_approval
+                    if still_pending and not entered_approval:
                         logger.warning(
                             "Timed out after %.1fs waiting for pending write(s) before provenance check.",
-                            timeout,
+                            effective_timeout,
                         )
                         return
+                    continue
+            else:
+                await asyncio.to_thread(_wait_cond_slice, entry, min(remaining, 0.1))
+
+            elapsed = time.monotonic() - t0
+            with self._pending_cond:
+                if entry in self._pending_writes and not entry.awaiting_approval:
+                    non_approval_elapsed += elapsed
 
     def set_on_record(self, callback: ProvenanceRecordCallback | None) -> None:
         """Attach or update the trace callback invoked whenever a file is recorded."""
