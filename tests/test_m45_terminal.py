@@ -484,10 +484,16 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         assert full_turn_segment.count("Approval Required") == 1, (
             f"F94 regression: more than one approval panel rendered!\n{full_turn_segment}"
         )
-        assert "f2_second.txt" not in cancel_segment, (
+        assert "Approval Required" not in cancel_segment, (
+            f"F94 regression: another approval panel flashed on Ctrl-C!\n{cancel_segment}"
+        )
+        cancel_non_tool_lines = "\n".join(
+            line for line in cancel_segment.splitlines() if "⚡ write_file" not in line
+        )
+        assert "f2_second.txt" not in cancel_non_tool_lines, (
             f"F94 regression: second approval panel flashed on Ctrl-C!\n{cancel_segment}"
         )
-        assert "f3_third.txt" not in cancel_segment, (
+        assert "f3_third.txt" not in cancel_non_tool_lines, (
             f"F94 regression: third approval panel flashed on Ctrl-C!\n{cancel_segment}"
         )
         assert not (ws / "f1_first.txt").exists()
