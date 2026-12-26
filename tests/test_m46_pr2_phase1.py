@@ -613,3 +613,229 @@ with httpx.Client(base_url="http://127.0.0.1:{port}", headers=headers, timeout=3
         assert any(e.get("event_type") == "TurnStopped" for e in events)
     finally:
         store.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT test")
+def test_f139_ctrl_c_after_file_edit_preserves_turn_checkpoint_on_restart(
+    tmp_path: Path,
+) -> None:
+    """F139 checkpoint preservation: turn writes a file then runs a long command; Ctrl-C saves checkpoints 0 and 1."""
+    repo = (tmp_path / "repo_f139_cp").resolve()
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    (repo / "README.md").write_text("# test\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    db_path = tmp_path / "sessions.db"
+    cmd_marker = tmp_path / "cmd_running.marker"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    server_script = tmp_path / "run_f139_cp_server.py"
+    server_script.write_text(
+        f"""
+from __future__ import annotations
+import shlex
+from contextlib import suppress
+from pathlib import Path
+from unittest.mock import patch
+import uvicorn
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.server.app import create_app
+from maverick_harness.server.lifecycle import ReadyNotifyingServer
+
+marker_cmd = f"echo running > {{shlex.quote({str(cmd_marker)!r})}} && sleep 30"
+
+def _edit_then_sleep_builder(agent_name: str, **kwargs):
+    step = {{"n": 0}}
+
+    async def _model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_file",
+                        args={{"path": "edited.txt", "content": "from stopped turn\\n"}},
+                        tool_call_id="tc_write_1",
+                    )
+                ]
+            )
+        if step["n"] == 2:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={{"command": marker_cmd}},
+                        tool_call_id="tc_cmd_2",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Done.")])
+
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(_model_fn),
+    ):
+        return CodingAgent(
+            model_spec="openai:gpt-6.1-terra",
+            policy=kwargs["policy"],
+            approver=kwargs["approver"],
+            sandbox=kwargs["sandbox"],
+            workspace_root=kwargs["workspace_root"],
+            cache_ttl=kwargs.get("cache_ttl", "1h"),
+            agent_name=agent_name,
+        )
+
+app = create_app(
+    api_token={TOKEN!r},
+    default_workspace_root=Path({str(repo)!r}),
+    sessions_db_path=Path({str(db_path)!r}),
+    provenance_db_path=Path({str(tmp_path / "prov.db")!r}),
+    allow_api_auto_approve=True,
+    trace_sessions=False,
+    mcp_enabled=False,
+    agent_builder=_edit_then_sleep_builder,
+)
+uv_config = uvicorn.Config(app, host="127.0.0.1", port={port}, timeout_graceful_shutdown=5)
+uv_server = ReadyNotifyingServer(uv_config, on_exit=app.state.begin_graceful_shutdown)
+try:
+    with suppress(KeyboardInterrupt):
+        uv_server.run()
+finally:
+    app.state.session_store.close()
+""",
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.Popen(
+        [sys.executable, str(server_script)],
+        cwd=repo,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    output_lines: list[str] = []
+    client_proc: subprocess.Popen[str] | None = None
+    try:
+        assert proc.stdout is not None
+        deadline = time.monotonic() + 20.0
+        ready = False
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+                continue
+            output_lines.append(line)
+            if "Application startup complete." in line:
+                ready = True
+                break
+        assert ready, (
+            f"F139 checkpoint server failed to start:\n{''.join(output_lines)}"
+        )
+
+        client_script = tmp_path / "run_f139_cp_client.py"
+        client_script.write_text(
+            f"""
+import httpx
+headers = {{"Authorization": "Bearer {TOKEN}"}}
+with httpx.Client(base_url="http://127.0.0.1:{port}", headers=headers, timeout=30.0) as c:
+    sid = c.post(
+        "/api/sessions",
+        json={{
+            "agent_name": "build",
+            "sandbox": "local",
+            "workspace_root": {str(repo)!r},
+            "permission_mode": "full_access",
+            "auto_approve": True,
+        }},
+    ).json()["session_id"]
+    print(sid, flush=True)
+    try:
+        with c.stream("POST", f"/api/sessions/{{sid}}/turns", json={{"prompt": "Edit file then sleep"}}) as r:
+            for _chunk in r.iter_text():
+                pass
+    except Exception:
+        pass
+""",
+            encoding="utf-8",
+        )
+        client_proc = subprocess.Popen(
+            [sys.executable, str(client_script)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert client_proc.stdout is not None
+        sid = client_proc.stdout.readline().strip()
+        assert sid.startswith("sess-"), f"Failed to create session: {sid!r}"
+
+        # Wait until write_file succeeded AND the long shell command is running
+        edited_file = repo / "edited.txt"
+        wait_deadline = time.monotonic() + 15.0
+        while (
+            not (edited_file.exists() and cmd_marker.exists())
+            and time.monotonic() < wait_deadline
+        ):
+            time.sleep(0.05)
+        assert edited_file.exists(), "write_file did not run before Ctrl-C"
+        assert cmd_marker.exists(), "run_command did not start before Ctrl-C"
+
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        rest, _ = proc.communicate(timeout=10)
+        elapsed = time.monotonic() - t0
+        output_lines.append(rest or "")
+    finally:
+        if client_proc is not None and client_proc.poll() is None:
+            client_proc.kill()
+            client_proc.wait(timeout=5)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    combined = "".join(output_lines)
+    assert proc.returncode == 0, f"Expected exit 0, got {proc.returncode}:\n{combined}"
+    assert elapsed < 4.0, (
+        f"Expected prompt shutdown (<4s), took {elapsed:.2f}s:\n{combined}"
+    )
+    assert "Traceback" not in combined, f"Unexpected traceback:\n{combined}"
+    assert "Aborted!" not in combined, f"Unexpected Aborted!:\n{combined}"
+    assert "timeout graceful shutdown" not in combined.lower(), (
+        f"Hit uvicorn graceful shutdown timeout:\n{combined}"
+    )
+
+    # Restart server on the same DB and verify checkpoints 0 and 1 are both present
+    app_restarted = create_app(
+        api_token=TOKEN,
+        default_workspace_root=repo,
+        sessions_db_path=db_path,
+        provenance_db_path=tmp_path / "prov.db",
+        trace_sessions=False,
+        mcp_enabled=False,
+        agent_builder=_make_reply_builder("ok"),
+    )
+    try:
+        client_restarted = TestClient(app_restarted, base_url="http://127.0.0.1:8420")
+        listed = client_restarted.get("/api/sessions", headers=HEADERS).json()
+        assert listed[0]["session_id"] == sid
+        assert listed[0]["checkpoints"] == [0, 1]
+        assert listed[0]["status"] == "idle"
+        hydrated = client_restarted.get(f"/api/sessions/{sid}", headers=HEADERS).json()
+        assert hydrated["checkpoints"] == [0, 1]
+    finally:
+        app_restarted.state.session_store.close()

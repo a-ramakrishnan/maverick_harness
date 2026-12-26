@@ -4161,7 +4161,7 @@ def create_app(
             finally:
                 if sess.turns == turns_before and ran_tool:
                     sess.turns += 1
-                if sess.turns > turns_before and not shutting_down:
+                if sess.turns > turns_before:
                     await _record_checkpoint(sess, sess.turns)
                 _persist_session(sess)
                 if sess.tracer is not None and not shutting_down:
