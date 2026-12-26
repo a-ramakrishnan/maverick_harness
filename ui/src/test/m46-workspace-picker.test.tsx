@@ -324,4 +324,63 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
     expect(await screen.findByText("Folder deleted")).toBeInTheDocument();
     expect(screen.getByText(/no longer exists/i)).toBeInTheDocument();
   });
+
+  it("F137: does not offer Default workspace when started in home/root (currentWorkspace is null)", () => {
+    mockState = {
+      ...mockState,
+      currentWorkspace: null,
+      recentWorkspaces: [RECENT_GIT_WS],
+    };
+    render(<AppSidebar />);
+
+    fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
+    expect(screen.queryByRole("button", { name: /Default workspace/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/can't be used as a project workspace/i)).toBeInTheDocument();
+  });
+
+  it("F138: Current folder follows the open chat and non-Mac systems get a path input", async () => {
+    mockState = {
+      ...mockState,
+      workspacePickerSupported: false,
+      currentWorkspace: CURRENT_WS,
+      recentWorkspaces: [RECENT_GIT_WS],
+      sessions: [
+        makeSession({
+          session_id: "sess-open-beta",
+          title: "Open in beta",
+          workspace_root: RECENT_GIT_WS.path,
+          project_root: RECENT_GIT_WS.path,
+        }),
+      ],
+    };
+    mockCreateSession.mockRejectedValueOnce(new Error("Workspace directory not found: '/bad'"));
+    mockCreateSession.mockResolvedValueOnce(
+      makeSession({ session_id: "sess-manual", workspace_root: "/Users/dev/gamma" }),
+    );
+    render(<AppSidebar />);
+
+    fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
+    // Open chat is in beta, so beta is tagged "current" instead of alpha
+    const betaButton = screen.getByRole("button", { name: /beta.*current/i });
+    expect(betaButton).toBeInTheDocument();
+    // Non-Mac shows manual Folder path input instead of Choose folder…
+    expect(screen.queryByRole("button", { name: /Choose folder…/i })).not.toBeInTheDocument();
+    const pathInput = screen.getByLabelText("Folder path");
+
+    // Refused manual path keeps menu open and displays error
+    fireEvent.change(pathInput, { target: { value: "/bad" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Open$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/not found/i);
+    expect(screen.getByLabelText("Folder path")).toBeInTheDocument();
+
+    // Valid manual path creates session and navigates
+    fireEvent.change(pathInput, { target: { value: "/Users/dev/gamma" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Open$/i }));
+    await waitFor(() => {
+      expect(mockCreateSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({ workspace_root: "/Users/dev/gamma", throwOnError: true }),
+      );
+    });
+    expect(mockNavigate).toHaveBeenCalledWith({ to: "/", search: { session: "sess-manual" } });
+  });
 });

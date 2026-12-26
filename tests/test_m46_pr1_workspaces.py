@@ -6,11 +6,13 @@ import asyncio
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -614,3 +616,165 @@ def test_m46_loaded_context_follows_open_chat_and_handles_deleted_folder(
     )
     assert r_turn.status_code == 400
     assert "no longer exists" in r_turn.json()["detail"].lower()
+
+
+def test_m46_macos_jxa_folder_picker_script_runs_without_error(tmp_path: Path) -> None:
+    """Real Mac JXA script must not call zero-arg ObjC methods with () and must run cleanly on macOS."""
+    from maverick_harness.server.workspaces import _MACOS_PICK_FOLDER_JXA
+
+    for bad_call in (
+        "sharedApplication()",
+        "openPanel()",
+        "orderFrontRegardless()",
+        "runModal()",
+        "panel.URL()",
+    ):
+        assert bad_call not in _MACOS_PICK_FOLDER_JXA
+
+    if sys.platform != "darwin":
+        return
+
+    # 1. Cancel branch (replace only orderFrontRegardless + runModal so no window opens)
+    cancel_script = _MACOS_PICK_FOLDER_JXA.replace(
+        "panel.orderFrontRegardless;", ""
+    ).replace("panel.runModal", "$.NSModalResponseCancel")
+    r_cancel = subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e", cancel_script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if r_cancel.returncode != 0 and "com.apple.view-bridge" in r_cancel.stderr:
+        pytest.skip("macOS WindowServer/view-bridge unavailable in this environment")
+    assert r_cancel.returncode == 0, f"JXA cancel failed: {r_cancel.stderr}"
+    assert r_cancel.stdout.strip() == ""
+
+    # 2. OK branch (return tmp_path without showing a window)
+    ok_script = (
+        _MACOS_PICK_FOLDER_JXA.replace("panel.orderFrontRegardless;", "")
+        .replace("panel.runModal", "$.NSModalResponseOK")
+        .replace(
+            "panel.URL",
+            f"$.NSURL.fileURLWithPath($({json.dumps(str(tmp_path))}))",
+        )
+    )
+    r_ok = subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e", ok_script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert r_ok.returncode == 0, f"JXA ok failed: {r_ok.stderr}"
+    assert r_ok.stdout.strip() == str(tmp_path)
+
+
+def test_m46_f136_server_shutdown_cancels_open_folder_picker_promptly(
+    tmp_path: Path,
+) -> None:
+    """F136: terminate_active_folder_pickers() unblocks an open /api/workspaces/pick immediately."""
+    from maverick_harness.server.workspaces import (
+        _ACTIVE_PICKER_PROCS,
+        _PICKER_LOCK,
+        terminate_active_folder_pickers,
+    )
+
+    ws = tmp_path / "proj_f136"
+    ws.mkdir()
+
+    async def _run() -> None:
+        entered = asyncio.Event()
+        never_finishes = asyncio.Event()
+
+        async def stuck_picker(_initial: Path | None) -> str | None:
+            entered.set()
+            await never_finishes.wait()
+            return str(ws)
+
+        # Also spawn a real sleeping subprocess registered like osascript to prove it is killed
+        sleep_proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(30)"
+        )
+        with _PICKER_LOCK:
+            _ACTIVE_PICKER_PROCS.add(sleep_proc)
+
+        app = create_app(
+            api_token=TOKEN,
+            default_workspace_root=ws,
+            sessions_db_path=tmp_path / "sessions.db",
+            provenance_db_path=tmp_path / "prov.db",
+            trace_sessions=False,
+            mcp_enabled=False,
+            workspace_picker_fn=stuck_picker,
+        )
+        transport = httpx.ASGITransport(app=app)
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:8420", headers=HEADERS
+            ) as ac:
+                pick_task = asyncio.create_task(
+                    ac.post("/api/workspaces/pick", json={})
+                )
+                await asyncio.wait_for(entered.wait(), timeout=5.0)
+                terminate_active_folder_pickers()
+                resp = await asyncio.wait_for(pick_task, timeout=3.0)
+                assert resp.status_code == 200
+                assert resp.json()["cancelled"] is True
+                await asyncio.wait_for(sleep_proc.wait(), timeout=3.0)
+                assert sleep_proc.returncode is not None
+        finally:
+            with _PICKER_LOCK:
+                _ACTIVE_PICKER_PROCS.discard(sleep_proc)
+            if sleep_proc.returncode is None:
+                sleep_proc.kill()
+                await sleep_proc.wait()
+
+    asyncio.run(_run())
+
+
+def test_m46_f137_default_workspace_refused_when_server_started_in_home_or_root(
+    tmp_path: Path,
+) -> None:
+    """F137: starting Mel in $HOME or / refuses creating a default-workspace chat, while explicit folders still work."""
+    valid_dir = (tmp_path / "valid_project").resolve()
+    valid_dir.mkdir()
+
+    for broad_root in (Path.home(), Path("/")):
+        app = create_app(
+            api_token=TOKEN,
+            default_workspace_root=broad_root,
+            sessions_db_path=tmp_path / f"sessions_{broad_root.name or 'root'}.db",
+            provenance_db_path=tmp_path / f"prov_{broad_root.name or 'root'}.db",
+            trace_sessions=False,
+            mcp_enabled=False,
+            agent_builder=_make_writer_builder("ok.txt", "ok\n"),
+        )
+        client = TestClient(app, base_url="http://127.0.0.1:8420")
+
+        recent = client.get("/api/workspaces/recent", headers=HEADERS).json()
+        assert recent["current"] is None
+
+        # Default workspace (no workspace_root) MUST be refused with 400
+        r_default = client.post(
+            "/api/sessions",
+            json={"agent_name": "build", "sandbox": "local", "auto_approve": False},
+            headers=HEADERS,
+        )
+        assert r_default.status_code == 400
+        assert "refusing" in r_default.json()["detail"].lower()
+
+        # Explicit valid project folder still works
+        r_ok = client.post(
+            "/api/sessions",
+            json={
+                "agent_name": "build",
+                "sandbox": "local",
+                "workspace_root": str(valid_dir),
+                "auto_approve": False,
+            },
+            headers=HEADERS,
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["workspace_root"] == str(valid_dir)
+        app.state.session_store.close()

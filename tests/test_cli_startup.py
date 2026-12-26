@@ -487,15 +487,16 @@ def test_actionable_errors_for_ollama_docker_and_port_in_use(
 def test_serve_opens_signed_in_url_and_respects_no_browser(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    import uvicorn
-
     monkeypatch.setattr("maverick_harness.cli.load_harness_env", lambda: None)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     (tmp_path / "index.html").write_text("<html></html>", encoding="utf-8")
     monkeypatch.setattr(
         "maverick_harness.server.app.get_static_ui_dir", lambda *_a, **_kw: tmp_path
     )
-    monkeypatch.setattr(uvicorn, "run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "maverick_harness.server.lifecycle.ReadyNotifyingServer.run",
+        lambda *_a, **_kw: None,
+    )
 
     opened: list[str] = []
     monkeypatch.setattr("maverick_harness.cli.time.sleep", lambda _s: None)

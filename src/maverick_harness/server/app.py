@@ -154,6 +154,8 @@ from maverick_harness.server.workspaces import (
     collect_recent_workspaces,
     is_git_project,
     pick_macos_folder,
+    register_picker_cancel,
+    terminate_active_folder_pickers,
     workspace_entry_dict,
 )
 from maverick_harness.store.sessions import (
@@ -812,6 +814,7 @@ def create_app(
         try:
             yield
         finally:
+            terminate_active_folder_pickers()
             for managed in list(sessions.values()):
                 if managed.mcp_session is not None:
                     await managed.mcp_session.aclose()
@@ -1167,10 +1170,11 @@ def create_app(
         )
 
     def _resolve_workspace_root(raw: str | None) -> Path:
-        if not raw or not raw.strip():
-            return server_workspace_root
+        target: str | Path = (
+            raw.strip() if (raw and raw.strip()) else server_workspace_root
+        )
         try:
-            return validate_workspace_root(raw)
+            return validate_workspace_root(target)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -1834,13 +1838,24 @@ def create_app(
             initial_dir = server_workspace_root
 
         async with workspace_pick_lock:
-            try:
-                picked = await picker(initial_dir)
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Could not open folder picker: {exc}",
-                ) from exc
+            loop = asyncio.get_running_loop()
+            pick_task = asyncio.create_task(picker(initial_dir))
+
+            def _cancel_pick() -> None:
+                if not loop.is_closed():
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(pick_task.cancel)
+
+            with register_picker_cancel(_cancel_pick):
+                try:
+                    picked = await pick_task
+                except asyncio.CancelledError:
+                    return {"cancelled": True, "path": None, "workspace": None}
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Could not open folder picker: {exc}",
+                    ) from exc
 
         if picked is None or not str(picked).strip():
             return {"cancelled": True, "path": None, "workspace": None}

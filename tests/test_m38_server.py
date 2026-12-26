@@ -239,7 +239,10 @@ def test_cli_serve_forwards_session_locks_and_plain_default(
         "maverick_harness.cli._resolve_startup_model",
         lambda _m, **_kw: "openai:gpt-4o",
     )
-    monkeypatch.setattr("uvicorn.run", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "maverick_harness.server.lifecycle.ReadyNotifyingServer.run",
+        lambda *_a, **_kw: None,
+    )
 
     runner = CliRunner()
     r_plain = runner.invoke(cli_main, ["--serve", "--no-browser"])

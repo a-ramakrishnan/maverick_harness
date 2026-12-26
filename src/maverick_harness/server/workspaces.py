@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import sys
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +19,11 @@ ObjC.import("AppKit");
 ObjC.import("Foundation");
 
 function run(argv) {
-  const app = $.NSApplication.sharedApplication();
+  const app = $.NSApplication.sharedApplication;
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
   app.activateIgnoringOtherApps(true);
 
-  const panel = $.NSOpenPanel.openPanel();
+  const panel = $.NSOpenPanel.openPanel;
   panel.setCanChooseDirectories(true);
   panel.setCanChooseFiles(false);
   panel.setAllowsMultipleSelection(false);
@@ -34,11 +36,11 @@ function run(argv) {
     panel.setDirectoryURL($.NSURL.fileURLWithPath($(defaultDir)));
   }
 
-  panel.orderFrontRegardless();
-  const result = panel.runModal();
+  panel.orderFrontRegardless;
+  const result = panel.runModal;
   let out = "";
   if (Number(result) === Number($.NSModalResponseOK)) {
-    const url = panel.URL();
+    const url = panel.URL;
     if (url && !url.isNil()) {
       out = ObjC.unwrap(url.path);
     }
@@ -48,6 +50,43 @@ function run(argv) {
   );
 }
 """
+
+_PICKER_LOCK = threading.Lock()
+_ACTIVE_PICKER_PROCS: set[asyncio.subprocess.Process] = set()
+_ACTIVE_PICKER_CANCELS: set[Callable[[], None]] = set()
+
+
+@contextmanager
+def register_picker_cancel(cancel_cb: Callable[[], None]) -> Iterator[None]:
+    """Register a thread-safe cancel callback invoked when the server exits (F136)."""
+    with _PICKER_LOCK:
+        _ACTIVE_PICKER_CANCELS.add(cancel_cb)
+    try:
+        yield
+    finally:
+        with _PICKER_LOCK:
+            _ACTIVE_PICKER_CANCELS.discard(cancel_cb)
+
+
+def terminate_active_folder_pickers() -> None:
+    """Terminate any open macOS folder picker subprocesses and cancel pending waiters (F136).
+
+    Safe to call from signal handlers, background parent-watch threads, ASGI lifespan
+    shutdown, and ``atexit``.
+    """
+    with _PICKER_LOCK:
+        procs = list(_ACTIVE_PICKER_PROCS)
+        cancels = list(_ACTIVE_PICKER_CANCELS)
+    for proc in procs:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.terminate()
+    for cb in cancels:
+        with suppress(Exception):
+            cb()
+
+
+atexit.register(terminate_active_folder_pickers)
 
 
 def is_git_project(path: Path) -> bool:
@@ -165,7 +204,8 @@ def collect_recent_workspaces(
 async def pick_macos_folder(initial_dir: Path | None = None) -> str | None:
     """Open the native macOS folder chooser in front of the browser (with New Folder support).
 
-    Returns the chosen POSIX directory path, or ``None`` if the user clicked Cancel.
+    Returns the chosen POSIX directory path, or ``None`` if the user clicked Cancel
+    or the server shut down while the dialog was open.
     """
     if sys.platform != "darwin":
         raise RuntimeError("Native folder picker is only supported on macOS.")
@@ -180,14 +220,28 @@ async def pick_macos_folder(initial_dir: Path | None = None) -> str | None:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    with _PICKER_LOCK:
+        _ACTIVE_PICKER_PROCS.add(proc)
     try:
         stdout_b, stderr_b = await proc.communicate()
     except asyncio.CancelledError:
-        with suppress(ProcessLookupError, OSError):
-            proc.terminate()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=1.0)
-        raise
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except TimeoutError:
+                with suppress(ProcessLookupError, OSError):
+                    proc.kill()
+                with suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+        return None
+    finally:
+        with _PICKER_LOCK:
+            _ACTIVE_PICKER_PROCS.discard(proc)
+    if proc.returncode is not None and proc.returncode < 0:
+        # Terminated cleanly by server shutdown (F136).
+        return None
     if proc.returncode != 0:
         err = stderr_b.decode("utf-8", errors="replace").strip()
         raise RuntimeError(

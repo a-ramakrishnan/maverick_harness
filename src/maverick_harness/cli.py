@@ -2649,47 +2649,53 @@ def main(
 
                 threading.Thread(target=_open_later, daemon=True).start()
 
+        from maverick_harness.server.workspaces import (
+            terminate_active_folder_pickers,
+        )
+
         watcher_stop: threading.Event | None = None
         try:
-            if not use_lifecycle_server:
-                uvicorn.run(app, host=host, port=bound_port)
-            else:
 
-                def _on_ready(actual_port: int) -> None:
-                    if ready_json:
-                        emit_ready_json(
-                            host=host,
-                            port=actual_port,
-                            pid=os.getpid(),
-                            version=str(getattr(app.state, "app_version", app.version)),
-                            api_version=int(
-                                getattr(app.state, "api_version", API_VERSION)
-                            ),
-                        )
-
-                uv_config = (
-                    uvicorn.Config(
-                        app,
+            def _on_ready(actual_port: int) -> None:
+                if ready_json:
+                    emit_ready_json(
                         host=host,
-                        port=bound_port,
-                        log_config=stderr_uvicorn_log_config(),
+                        port=actual_port,
+                        pid=os.getpid(),
+                        version=str(getattr(app.state, "app_version", app.version)),
+                        api_version=int(getattr(app.state, "api_version", API_VERSION)),
                     )
-                    if ready_json
-                    else uvicorn.Config(app, host=host, port=bound_port)
-                )
-                uv_server = ReadyNotifyingServer(uv_config, on_ready=_on_ready)
-                if parent_pid is not None:
 
-                    def _shutdown_on_parent_exit() -> None:
-                        uv_server.should_exit = True
-
-                    watcher_stop, _ = watch_parent_pid(
-                        parent_pid, _shutdown_on_parent_exit
-                    )
-                uv_server.run(
-                    sockets=[listen_sock] if listen_sock is not None else None
+            uv_config = (
+                uvicorn.Config(
+                    app,
+                    host=host,
+                    port=bound_port,
+                    log_config=stderr_uvicorn_log_config(),
+                    timeout_graceful_shutdown=5,
                 )
+                if ready_json
+                else uvicorn.Config(
+                    app,
+                    host=host,
+                    port=bound_port,
+                    timeout_graceful_shutdown=5,
+                )
+            )
+            uv_server = ReadyNotifyingServer(
+                uv_config,
+                on_ready=_on_ready if use_lifecycle_server else None,
+            )
+            if use_lifecycle_server and parent_pid is not None:
+
+                def _shutdown_on_parent_exit() -> None:
+                    terminate_active_folder_pickers()
+                    uv_server.should_exit = True
+
+                watcher_stop, _ = watch_parent_pid(parent_pid, _shutdown_on_parent_exit)
+            uv_server.run(sockets=[listen_sock] if listen_sock is not None else None)
         finally:
+            terminate_active_folder_pickers()
             if watcher_stop is not None:
                 watcher_stop.set()
             with suppress(Exception):

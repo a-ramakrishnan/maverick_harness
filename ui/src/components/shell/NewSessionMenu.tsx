@@ -1,5 +1,5 @@
 import { AlertTriangle, Folder, FolderOpen, GitBranch, Loader2, Plus } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 
 import {
   extractApiErrorMessage,
@@ -18,7 +18,13 @@ function shortPathDisplay(fullPath: string): string {
   return `…/${parts.slice(-2).join("/")}`;
 }
 
-export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) => void }) {
+export function NewSessionMenu({
+  activeSession,
+  onCreated,
+}: {
+  activeSession?: SessionInfo | null | undefined;
+  onCreated: (info: SessionInfo) => void;
+}) {
   const store = useHarnessStore();
   const {
     sandbox,
@@ -31,11 +37,50 @@ export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) =
   const [open, setOpen] = useState(false);
   const [picking, setPicking] = useState(false);
   const [creatingPath, setCreatingPath] = useState<string | null>(null);
+  const [manualPath, setManualPath] = useState("");
   const [menuError, setMenuError] = useState<string | null>(null);
   const [worktreeConflict, setWorktreeConflict] = useState<WorkspaceEntry | null>(null);
 
   const worktreeActive = sandbox !== "docker" && useWorktree;
   const busy = picking || creatingPath !== null;
+
+  // F138: "Current folder" follows the open chat's project folder (when valid), falling back
+  // to the server's startup workspace. Deduplicate against recent folders.
+  const { effectiveCurrent, effectiveRecent } = useMemo(() => {
+    const known = new Map<string, WorkspaceEntry>();
+    if (currentWorkspace) known.set(currentWorkspace.path, currentWorkspace);
+    for (const w of recentWorkspaces) {
+      if (!known.has(w.path)) known.set(w.path, w);
+    }
+
+    const activePath =
+      activeSession && !activeSession.workspace_missing
+        ? (activeSession.project_root || activeSession.workspace_root || "").trim()
+        : "";
+
+    let current: WorkspaceEntry | null = null;
+    if (activePath) {
+      const existing = known.get(activePath);
+      current = existing
+        ? { ...existing, is_current: true }
+        : {
+            path: activePath,
+            name: activePath.split("/").filter(Boolean).pop() ?? activePath,
+            is_git_repo: true,
+            is_current: true,
+            session_count: 1,
+          };
+    } else if (currentWorkspace) {
+      current = currentWorkspace;
+    }
+
+    const recent: WorkspaceEntry[] = [];
+    for (const entry of known.values()) {
+      if (current && entry.path === current.path) continue;
+      recent.push({ ...entry, is_current: false });
+    }
+    return { effectiveCurrent: current, effectiveRecent: recent };
+  }, [activeSession, currentWorkspace, recentWorkspaces]);
 
   const handleOpenChange = (next: boolean) => {
     setOpen(next);
@@ -46,27 +91,23 @@ export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) =
     }
   };
 
-  const startInFolder = async (
-    entry: WorkspaceEntry | null,
-    opts?: { disableWorktree?: boolean },
-  ) => {
+  const startInFolder = async (entry: WorkspaceEntry, opts?: { disableWorktree?: boolean }) => {
     setMenuError(null);
     setWorktreeConflict(null);
 
     const disableWorktree = Boolean(opts?.disableWorktree);
-    if (entry && worktreeActive && !disableWorktree && !entry.is_git_repo) {
+    if (worktreeActive && !disableWorktree && !entry.is_git_repo) {
       setWorktreeConflict(entry);
       return;
     }
 
-    const pathKey = entry?.path ?? "__default__";
-    setCreatingPath(pathKey);
+    setCreatingPath(entry.path);
     try {
       if (disableWorktree) {
         store.setUseWorktree(false);
       }
       const info = await store.createSession({
-        ...(entry ? { workspace_root: entry.path } : {}),
+        workspace_root: entry.path,
         ...(disableWorktree ? { use_worktree: false } : {}),
         throwOnError: true,
       });
@@ -74,6 +115,7 @@ export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) =
         setOpen(false);
         setMenuError(null);
         setWorktreeConflict(null);
+        setManualPath("");
         onCreated(info);
       }
     } catch (error) {
@@ -90,7 +132,7 @@ export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) =
     setWorktreeConflict(null);
     setPicking(true);
     try {
-      const res = await pickWorkspaceFolder(currentWorkspace?.path);
+      const res = await pickWorkspaceFolder(effectiveCurrent?.path);
       if (res.cancelled || !res.path || !res.workspace) {
         // Cancel changes nothing and keeps the menu open.
         return;
@@ -105,6 +147,32 @@ export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) =
       setMenuError(msg);
     } finally {
       setPicking(false);
+    }
+  };
+
+  const handleManualSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = manualPath.trim();
+    if (!trimmed || busy) return;
+    setMenuError(null);
+    setWorktreeConflict(null);
+    setCreatingPath(trimmed);
+    try {
+      const info = await store.createSession({
+        workspace_root: trimmed,
+        throwOnError: true,
+      });
+      if (info) {
+        setOpen(false);
+        setMenuError(null);
+        setManualPath("");
+        onCreated(info);
+      }
+    } catch (error) {
+      const msg = extractApiErrorMessage(error, "Could not start session in that folder.");
+      setMenuError(msg);
+    } finally {
+      setCreatingPath(null);
     }
   };
 
@@ -163,7 +231,7 @@ export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) =
           type="button"
           aria-haspopup="dialog"
           aria-expanded={open}
-          className="mt-2 h-9 w-full justify-start gap-2 border-dashed bg-transparent px-3 text-xs text-muted-foreground hover:border-primary/50 hover:bg-primary/5 hover:text-primary"
+          className="mt-1.5 h-8 w-full justify-start gap-2 border-dashed bg-transparent px-3 text-xs text-muted-foreground hover:border-primary/50 hover:bg-primary/5 hover:text-primary"
         >
           <Plus className="size-3.5" /> New Session
         </Button>
@@ -179,33 +247,28 @@ export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) =
             <p className="px-2 pb-1 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
               Current folder
             </p>
-            {currentWorkspace ? (
-              renderFolderRow(currentWorkspace, "current")
+            {effectiveCurrent ? (
+              renderFolderRow(effectiveCurrent, "current")
             ) : (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void startInFolder(null)}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent disabled:opacity-60"
-              >
-                <Folder className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="font-medium text-foreground">Default workspace</span>
-              </button>
+              <p className="rounded-md bg-muted/60 px-2.5 py-2 text-[11px] leading-snug text-muted-foreground">
+                Mel started in a folder that can&apos;t be used as a project workspace. Choose a
+                project folder below.
+              </p>
             )}
           </div>
 
-          {recentWorkspaces.length > 0 && (
+          {effectiveRecent.length > 0 && (
             <div className="border-t border-border/70 pt-2">
               <p className="px-2 pb-1 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
                 Recent folders
               </p>
               <div className="max-h-48 space-y-0.5 overflow-y-auto">
-                {recentWorkspaces.map((entry) => renderFolderRow(entry))}
+                {effectiveRecent.map((entry) => renderFolderRow(entry))}
               </div>
             </div>
           )}
 
-          {workspacePickerSupported !== false && (
+          {workspacePickerSupported !== false ? (
             <div className="border-t border-border/70 pt-2">
               <button
                 type="button"
@@ -221,6 +284,35 @@ export function NewSessionMenu({ onCreated }: { onCreated: (info: SessionInfo) =
                 <span>{picking ? "Waiting for folder window…" : "Choose folder…"}</span>
               </button>
             </div>
+          ) : (
+            <form
+              onSubmit={(e) => void handleManualSubmit(e)}
+              className="space-y-1.5 border-t border-border/70 pt-2"
+            >
+              <p className="px-2 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+                Open folder path
+              </p>
+              <div className="flex items-center gap-1.5 px-1">
+                <input
+                  type="text"
+                  value={manualPath}
+                  onChange={(e) => setManualPath(e.target.value)}
+                  disabled={busy}
+                  placeholder="/path/to/project"
+                  aria-label="Folder path"
+                  className="h-7 min-w-0 flex-1 rounded-md border border-border bg-card px-2 font-mono text-[11px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy || !manualPath.trim()}
+                  className="h-7 px-2.5 text-[11px]"
+                >
+                  Open
+                </Button>
+              </div>
+            </form>
           )}
 
           {worktreeConflict && (
