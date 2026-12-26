@@ -987,14 +987,35 @@ class LspClient:
         self._proc = None
 
     def force_kill_sync(self) -> None:
-        """Best-effort synchronous process-group termination for atexit / Ctrl-C cleanup."""
+        """Best-effort synchronous process-group termination and zombie reap for cleanup."""
         self._closed = True
         self._initialized = False
         proc = self._proc
-        if proc is None or proc.returncode is not None:
+        if proc is None:
             return
-        self._terminate_process_group(proc)
-        self._kill_process_group(proc)
+        pid = proc.pid
+        if proc.returncode is None:
+            self._terminate_process_group(proc)
+            self._kill_process_group(proc)
+        transport = getattr(proc, "_transport", None)
+        popen_proc = (
+            getattr(transport, "_proc", None) if transport is not None else None
+        )
+        if popen_proc is not None:
+            with suppress(Exception):
+                popen_proc.wait(timeout=1.0)
+        elif sys.platform != "win32" and pid:
+            with suppress(ChildProcessError, OSError):
+                os.waitpid(pid, os.WNOHANG)
+        if transport is not None:
+            loop = getattr(transport, "_loop", None)
+            if loop is not None and loop.is_closed():
+                with suppress(Exception):
+                    transport._closed = True
+            else:
+                with suppress(Exception):
+                    transport.close()
+        self._proc = None
 
     @staticmethod
     def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:

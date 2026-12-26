@@ -123,14 +123,20 @@ class _PtyDriver:
         os.close(self._master_fd)
 
 
-def _write_pty_driver(tmp_path: Path, *, mode: str, model_code: str) -> Path:
+def _write_pty_driver(
+    tmp_path: Path, *, mode: str, model_code: str, extra_setup: str = ""
+) -> Path:
     driver = tmp_path / "driver.py"
     driver.write_text(
         f"""
 import asyncio
+import fcntl
 import sys
+import termios
 from pathlib import Path
 from unittest.mock import patch
+
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 from pydantic_ai.messages import (
     ModelMessage,
@@ -175,6 +181,7 @@ def _tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
     return out
 
 {model_code}
+{extra_setup}
 
 with patch("maverick_harness.agent.loop.create_model", return_value=FunctionModel(model_fn)):
     agent = CodingAgent(
@@ -477,10 +484,16 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         assert full_turn_segment.count("Approval Required") == 1, (
             f"F94 regression: more than one approval panel rendered!\n{full_turn_segment}"
         )
-        assert "f2_second.txt" not in cancel_segment, (
+        assert "Approval Required" not in cancel_segment, (
+            f"F94 regression: another approval panel flashed on Ctrl-C!\n{cancel_segment}"
+        )
+        cancel_non_tool_lines = "\n".join(
+            line for line in cancel_segment.splitlines() if "⚡ write_file" not in line
+        )
+        assert "f2_second.txt" not in cancel_non_tool_lines, (
             f"F94 regression: second approval panel flashed on Ctrl-C!\n{cancel_segment}"
         )
-        assert "f3_third.txt" not in cancel_segment, (
+        assert "f3_third.txt" not in cancel_non_tool_lines, (
             f"F94 regression: third approval panel flashed on Ctrl-C!\n{cancel_segment}"
         )
         assert not (ws / "f1_first.txt").exists()
@@ -718,6 +731,95 @@ async def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelRespo
             start_pos=ask_b,
         )
         pos = pty_drv.read_until("you >", start_pos=ask_b)
+
+        pty_drv.send(b"/exit\r")
+        pty_drv.proc.wait(timeout=10)
+        assert pty_drv.proc.returncode == 0
+    finally:
+        pty_drv.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="PTY test requires POSIX")
+def test_real_pty_f124_repeated_ctrl_c_in_cooked_gap_between_prompts_never_exits(
+    tmp_path: Path,
+) -> None:
+    """F124: pressing Ctrl-C in the cooked-mode gap after submitting a steer (before the next
+    live steer prompt enters raw mode) must cancel only the running turn every time, never
+    crashing or exiting Mel on the 2nd or 3rd occurrence in the same session."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    driver = _write_pty_driver(
+        tmp_path,
+        mode="full_access",
+        model_code="""
+import asyncio as _aio
+
+async def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+    prompts = _user_prompts(messages)
+    last = prompts[-1] if prompts else ""
+    if last.startswith("gap-turn-"):
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="sleep",
+                    args={"seconds": 15, "reason": "gap-wait"},
+                    tool_call_id=f"s-{last}",
+                )
+            ]
+        )
+    return ModelResponse(parts=[TextPart(content="ALIVE:" + last)])
+""",
+        extra_setup="""
+from maverick_harness.tui.app import _LiveTerminalController as _LiveCtrl
+
+_orig_live_init = _LiveCtrl.__init__
+
+def _wrapped_live_init(self, *args, **kwargs):
+    _orig_live_init(self, *args, **kwargs)
+    _orig_prompt_async = self._live_session.prompt_async
+    _calls = {"n": 0}
+
+    async def _delayed_prompt_async(*p_args, **p_kwargs):
+        _calls["n"] += 1
+        if _calls["n"] >= 2:
+            # Stretch the cooked-mode gap right after submitting a steer, before raw mode re-enters
+            print("IN_COOKED_GAP", flush=True)
+            await _aio.sleep(1.0)
+        return await _orig_prompt_async(*p_args, **p_kwargs)
+
+    self._live_session.prompt_async = _delayed_prompt_async
+
+_LiveCtrl.__init__ = _wrapped_live_init
+""",
+    )
+    pty_drv = _PtyDriver(driver, ws)
+    try:
+        pos = pty_drv.read_until("you >")
+
+        # Trigger Ctrl-C in the cooked-mode gap THREE times in the same session.
+        # Before F124, the 1st worked via asyncio.run's one-shot handler and the 2nd exited with a traceback.
+        for idx in (1, 2, 3):
+            pty_drv.send(f"gap-turn-{idx}\r".encode())
+            pos = pty_drv.read_until("steer >", start_pos=pos)
+            pty_drv.drain_for(0.08)
+            pty_drv.send(f"gap-steer-{idx}\r".encode())
+            pos = pty_drv.read_until("IN_COOKED_GAP", start_pos=pos)
+            cancel_start = pos
+            pty_drv.send(b"\x03")
+            pos = pty_drv.read_until("you >", start_pos=cancel_start)
+            seg = pty_drv.clean_slice(cancel_start)
+            assert "Interrupted." in seg
+            assert "Returned 1 waiting message(s)" in seg
+            assert "Traceback" not in seg
+            # Clear the pre-filled returned steer before starting the next turn
+            pty_drv.drain_for(0.08)
+            pty_drv.send(b"\x15")
+
+        # Confirm the session is still alive and answers normally after 3 cooked-gap Ctrl-Cs
+        final_start = len(pty_drv.captured)
+        pty_drv.send(b"still-healthy\r")
+        pty_drv.read_until("ALIVE:still-healthy", start_pos=final_start)
+        pos = pty_drv.read_until("you >", start_pos=final_start)
 
         pty_drv.send(b"/exit\r")
         pty_drv.proc.wait(timeout=10)

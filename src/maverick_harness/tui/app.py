@@ -1,6 +1,8 @@
 import asyncio
 import os
+import signal
 import sys
+import threading
 import time
 import weakref
 from collections.abc import Callable
@@ -163,11 +165,13 @@ _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 
 @dataclass
 class _TerminalPromptState:
-    """Per-event-loop prompt coordination state (F93 lock, F94 cancel guard, M45 takeover)."""
+    """Per-event-loop prompt coordination state (F93 lock, F94 cancel guard, M45 takeover, F124 SIGINT)."""
 
     lock: asyncio.Lock
     cancelled: bool = False
     controller: "_LiveTerminalController | None" = None
+    cancel_active_turn: Callable[[], None] | None = None
+    session_sigint_installed: bool = False
 
 
 _TERMINAL_PROMPT_STATES: weakref.WeakKeyDictionary[
@@ -214,6 +218,7 @@ class _LiveTerminalController:
         on_line: Callable[[str], None],
         on_ctrl_c: Callable[[], None],
         initial_draft: str = "",
+        handle_sigint: bool = True,
     ) -> None:
         self._console = console
         self._turn_t0 = turn_t0
@@ -222,6 +227,7 @@ class _LiveTerminalController:
         self._waiting_counts_fn = waiting_counts_fn
         self._on_line = on_line
         self._on_ctrl_c = on_ctrl_c
+        self._handle_sigint = handle_sigint
         kb = KeyBindings()
 
         @kb.add("c-d")
@@ -298,6 +304,7 @@ class _LiveTerminalController:
                     self._render_prompt,
                     default=self._draft,
                     refresh_interval=0.1,
+                    handle_sigint=self._handle_sigint,
                 )
             except KeyboardInterrupt:
                 with suppress(Exception):
@@ -317,11 +324,26 @@ class _LiveTerminalController:
 
             if res is _MODAL_TAKEOVER:
                 continue
-            if res is _TURN_DONE or self._stopped:
+            if res is _TURN_DONE:
+                break
+            if self._stopped:
+                if isinstance(res, str) and res and not self._draft:
+                    self._draft = res
                 break
             if isinstance(res, str):
                 self._draft = ""
                 self._on_line(res)
+
+    def request_ctrl_c(self) -> None:
+        """Stop the live prompt immediately on SIGINT while preserving any draft text (F124)."""
+        self.ctrl_c_requested = True
+        self._stopped = True
+        self._resume_event.set()
+        with suppress(Exception):
+            app = self._live_session.app
+            if app.is_running:
+                self._draft = self._live_session.default_buffer.text
+                app.exit(result=_TURN_DONE)
 
     async def suspend_for_modal(self) -> None:
         """Pause the live input line and preserve half-typed text for a question/approval."""
@@ -425,7 +447,16 @@ async def _async_read_line(
             output=create_output(stdout=orig_stdout)
         )
         rendered = _render_rich_prompt_ansi(console, prompt_text)
+        prompt_state = _get_terminal_prompt_state()
         try:
+            if prompt_session is None or (
+                isinstance(PromptSession, type)
+                and isinstance(prompt_session, PromptSession)
+            ):
+                return await inline_session.prompt_async(
+                    ANSI(rendered),
+                    handle_sigint=not prompt_state.session_sigint_installed,
+                )
             return await inline_session.prompt_async(ANSI(rendered))
         except (KeyboardInterrupt, EOFError) as exc:
             raise asyncio.CancelledError("Cancelled by user") from exc
@@ -1292,6 +1323,15 @@ async def _execute_tui_turn(
                 else:
                     console.print(f"[bold red]Error:[/bold red] {event.message}")
 
+    def _cancel_active_turn() -> None:
+        prompt_state.cancelled = True
+        runner.agent.sandbox.cancel_running()
+        if live_ctrl is not None:
+            live_ctrl.request_ctrl_c()
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+
+    prompt_state.cancel_active_turn = _cancel_active_turn
     try:
         if live_input_enabled:
 
@@ -1349,12 +1389,6 @@ async def _execute_tui_turn(
                 if live_ctrl is not None:
                     live_ctrl.invalidate()
 
-            def _cancel_from_live_ctrl() -> None:
-                prompt_state.cancelled = True
-                runner.agent.sandbox.cancel_running()
-                if turn_task is not None and not turn_task.done():
-                    turn_task.cancel()
-
             live_ctrl = _LiveTerminalController(
                 console=console,
                 turn_t0=turn_t0,
@@ -1365,8 +1399,9 @@ async def _execute_tui_turn(
                     len(queued_prompts),
                 ),
                 on_line=_handle_busy_line,
-                on_ctrl_c=_cancel_from_live_ctrl,
+                on_ctrl_c=_cancel_active_turn,
                 initial_draft=next_draft,
+                handle_sigint=not prompt_state.session_sigint_installed,
             )
             next_draft = ""
             prompt_state.controller = live_ctrl
@@ -1376,7 +1411,8 @@ async def _execute_tui_turn(
                 await turn_task
                 next_draft = await live_ctrl.stop_turn()
         else:
-            await _consume_turn_events()
+            turn_task = asyncio.create_task(_consume_turn_events())
+            await turn_task
         if turn_had_error:
             leftover_steers = runner.drain_undelivered_steers()
             if leftover_steers:
@@ -1417,6 +1453,7 @@ async def _execute_tui_turn(
                 f"[dim]Returned {len(waiting_all)} waiting message(s) to the input box.[/dim]"
             )
     finally:
+        prompt_state.cancel_active_turn = None
         prompt_state.controller = None
         if live_ctrl is not None:
             with suppress(Exception):
@@ -1695,6 +1732,35 @@ async def run_tui(
             f"waiting={n_st} steer, {n_q} queued"
         )
 
+    session_prompt_state = _get_terminal_prompt_state()
+    sigint_loop: asyncio.AbstractEventLoop | None = None
+    prev_sigint_handler: Any = None
+    if (
+        sys.platform != "win32"
+        and threading.current_thread() is threading.main_thread()
+    ):
+        try:
+            loop = asyncio.get_running_loop()
+            prev_sigint_handler = signal.getsignal(signal.SIGINT)
+
+            def _on_session_sigint() -> None:
+                cancel_cb = session_prompt_state.cancel_active_turn
+                if cancel_cb is not None:
+                    cancel_cb()
+                    return
+                if is_real_prompt_session:
+                    with suppress(Exception):
+                        app = session.app
+                        if app.is_running:
+                            app.key_processor.send_sigint()
+
+            loop.add_signal_handler(signal.SIGINT, _on_session_sigint)
+            sigint_loop = loop
+            session_prompt_state.session_sigint_installed = True
+        except (NotImplementedError, ValueError, RuntimeError):
+            sigint_loop = None
+            prev_sigint_handler = None
+
     try:
         while True:
             if queued_prompts:
@@ -1716,7 +1782,9 @@ async def run_tui(
                         next_idle_default = ""
                         user_input = (
                             await prompt_any.prompt_async(
-                                prompt_prefix, default=draft_val
+                                prompt_prefix,
+                                default=draft_val,
+                                handle_sigint=not session_prompt_state.session_sigint_installed,
                             )
                         ).strip()
                     else:
@@ -2424,7 +2492,8 @@ async def run_tui(
                         "[yellow]Verify-before-finishing disabled for this session.[/yellow]"
                     )
                 elif varg == "now":
-                    try:
+
+                    async def _run_verify_now_stream() -> None:
                         async for vev in runner.run_verify_now():
                             if tracer:
                                 tracer.log_event(vev)
@@ -2465,8 +2534,24 @@ async def run_tui(
                                     console.print(
                                         f"[dim]{rich_escape(vev.output_preview)}[/dim]"
                                     )
-                    except KeyboardInterrupt:
+
+                    verify_task = asyncio.create_task(_run_verify_now_stream())
+
+                    def _cancel_verify_now(
+                        task: asyncio.Task[None] = verify_task,
+                    ) -> None:
+                        runner.agent.sandbox.cancel_running()
+                        if not task.done():
+                            task.cancel()
+
+                    session_prompt_state.cancel_active_turn = _cancel_verify_now
+                    try:
+                        await verify_task
+                    except (KeyboardInterrupt, asyncio.CancelledError):
+                        _clear_task_cancellation()
                         console.print("\n[yellow]Verify cancelled.[/yellow]")
+                    finally:
+                        session_prompt_state.cancel_active_turn = None
                 elif varg == "status":
                     line = format_verify_status_line(
                         runner.agent.workspace_root,
@@ -2548,6 +2633,14 @@ async def run_tui(
                             style = "bold red" if has_err else "yellow"
                             console.print(f"  [{style}]⚑ {rich_escape(note)}[/{style}]")
     finally:
+        if sigint_loop is not None:
+            session_prompt_state.session_sigint_installed = False
+            session_prompt_state.cancel_active_turn = None
+            with suppress(Exception):
+                sigint_loop.remove_signal_handler(signal.SIGINT)
+            if prev_sigint_handler is not None:
+                with suppress(Exception):
+                    signal.signal(signal.SIGINT, prev_sigint_handler)
         with suppress(Exception):
             _save_current_session()
         if active_lock is not None:
