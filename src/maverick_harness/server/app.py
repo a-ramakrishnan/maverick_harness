@@ -4240,12 +4240,13 @@ def create_app(
                             sess.returned_messages_on_cancel = []
                             if returned_all:
                                 stop_rec["returned_messages"] = returned_all
+                        if reason == "cancelled":
+                            sess.queued_prompts.clear()
+                            await _emit_queue_updated(sess)
                         _record_and_persist_event(sess, stop_rec)
                         await queue.put(stop_rec)
                         _persist_session(sess)
                         if reason == "cancelled":
-                            sess.queued_prompts.clear()
-                            await _emit_queue_updated(sess)
                             break
                     finally:
                         sess.active_turn_task = None
@@ -4284,13 +4285,8 @@ def create_app(
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             finally:
                 if not task.done():
-                    _cancel_active_turn(sess, reason="cancelled")
-                    with suppress(asyncio.CancelledError, TimeoutError):
-                        await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
-                    if not task.done():
-                        task.cancel()
-                        with suppress(asyncio.CancelledError, Exception):
-                            await task
+                    sess.runner.agent.sandbox.cancel_running()
+                    task.cancel()
                 if sess.producer_task is task:
                     sess.producer_task = None
 
