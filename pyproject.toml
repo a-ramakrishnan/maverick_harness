@@ -21,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 bench = [
-    "harbor[modal]>=0.28.0",
+    "harbor[modal]>=0.29.0",
 ]
 
 [project.scripts]
