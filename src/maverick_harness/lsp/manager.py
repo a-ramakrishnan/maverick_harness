@@ -42,15 +42,13 @@ class LspUnavailableError(LspError):
 
 
 @dataclass
-class _ManagedServer:
-    language: LspLanguage
-    client: LspClient | None = None
-    crashes: int = 0
-    disabled_after_crash: bool = False
-    last_used: float = 0.0
-    loop: asyncio.AbstractEventLoop | None = None
+class _LoopSlot:
+    """Per-event-loop LSP client, lock, and background tasks (F111/F123/F127)."""
+
+    loop: asyncio.AbstractEventLoop
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    thread_lock: threading.Lock = field(default_factory=threading.Lock)
+    client: LspClient | None = None
+    last_used: float = 0.0
     idle_task: asyncio.Task[None] | None = None
     start_task: asyncio.Task[LspClient] | None = None
     warmup_tasks: dict[Path, asyncio.Task[None]] = field(default_factory=dict)
@@ -62,6 +60,15 @@ class _ManagedServer:
     active_python_path: Path | None = None
     active_tsdk_path: Path | None = None
     active_allow_project_paths: bool = False
+
+
+@dataclass
+class _ManagedServer:
+    language: LspLanguage
+    crashes: int = 0
+    disabled_after_crash: bool = False
+    thread_lock: threading.Lock = field(default_factory=threading.Lock)
+    slots: dict[asyncio.AbstractEventLoop, _LoopSlot] = field(default_factory=dict)
 
 
 class LspManager:
@@ -99,6 +106,7 @@ class LspManager:
         self._clients_lock: threading.Lock = threading.Lock()
         self._tracked_clients: dict[LspClient, asyncio.AbstractEventLoop] = {}
         self._shutdown_gen: int = 0
+        self._shutting_down: bool = False
         self._servers: dict[LspLanguage, _ManagedServer] = {
             lang: _ManagedServer(language=lang) for lang in SUPPORTED_LANGUAGES
         }
@@ -229,13 +237,45 @@ class LspManager:
 
     def is_running(self, language: LspLanguage) -> bool:
         state = self._servers[language]
-        return state.client is not None and state.client.is_alive
+        current_loop: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            current_loop = asyncio.get_running_loop()
+        with state.thread_lock:
+            if current_loop is not None:
+                slot = state.slots.get(current_loop)
+                if slot is not None:
+                    return slot.client is not None and slot.client.is_alive
+            return any(
+                s.client is not None and s.client.is_alive for s in state.slots.values()
+            )
 
     def running_pids(self) -> dict[LspLanguage, int]:
+        current_loop: asyncio.AbstractEventLoop | None = None
+        with suppress(RuntimeError):
+            current_loop = asyncio.get_running_loop()
         out: dict[LspLanguage, int] = {}
         for lang, state in self._servers.items():
-            if state.client is not None and state.client.is_alive and state.client.pid:
-                out[lang] = state.client.pid
+            with state.thread_lock:
+                slot = (
+                    state.slots.get(current_loop) if current_loop is not None else None
+                )
+                if (
+                    slot is not None
+                    and slot.client is not None
+                    and slot.client.is_alive
+                    and slot.client.pid
+                ):
+                    out[lang] = slot.client.pid
+                    continue
+                alive_slots = [
+                    s
+                    for s in state.slots.values()
+                    if s.client is not None and s.client.is_alive and s.client.pid
+                ]
+                if alive_slots:
+                    best = max(alive_slots, key=lambda s: s.last_used)
+                    assert best.client is not None and best.client.pid is not None
+                    out[lang] = best.client.pid
         return out
 
     def crash_count(self, language: LspLanguage) -> int:
@@ -244,31 +284,28 @@ class LspManager:
     def is_disabled_after_crash(self, language: LspLanguage) -> bool:
         return self._servers[language].disabled_after_crash
 
-    def _schedule_idle_shutdown(self, state: _ManagedServer) -> None:
-        if state.idle_task is not None and not state.idle_task.done():
-            state.idle_task.cancel()
+    def _schedule_idle_shutdown(self, state: _ManagedServer, slot: _LoopSlot) -> None:
+        if slot.idle_task is not None and not slot.idle_task.done():
+            slot.idle_task.cancel()
         idle_secs = self.config.idle_timeout_seconds
         if idle_secs <= 0:
             return
-        owner_loop = asyncio.get_running_loop()
-        owner_lock = state.lock
 
         async def _reap() -> None:
             try:
                 await asyncio.sleep(idle_secs)
                 if (
-                    state.loop is owner_loop
-                    and state.client is not None
-                    and state.client.is_alive
-                    and (time.monotonic() - state.last_used) >= idle_secs - 0.05
+                    slot.client is not None
+                    and slot.client.is_alive
+                    and (time.monotonic() - slot.last_used) >= idle_secs - 0.05
                 ):
-                    async with owner_lock:
+                    async with slot.lock:
                         client: LspClient | None = None
                         with state.thread_lock:
                             if (
-                                state.loop is owner_loop
-                                and state.client is not None
-                                and (time.monotonic() - state.last_used)
+                                state.slots.get(slot.loop) is slot
+                                and slot.client is not None
+                                and (time.monotonic() - slot.last_used)
                                 >= idle_secs - 0.05
                             ):
                                 logger.info(
@@ -276,85 +313,69 @@ class LspManager:
                                     state.language,
                                     self.workspace_root,
                                 )
-                                client = state.client
-                                state.client = None
+                                client = slot.client
+                                slot.client = None
                         if client is not None:
                             await self._close_client(client)
             except asyncio.CancelledError:
                 return
 
-        state.idle_task = asyncio.create_task(
-            _reap(), name=f"lsp-idle-{state.language}"
-        )
+        slot.idle_task = asyncio.create_task(_reap(), name=f"lsp-idle-{state.language}")
 
-    def _reset_for_loop(
+    def _get_loop_slot(
         self, state: _ManagedServer, current_loop: asyncio.AbstractEventLoop
-    ) -> asyncio.Lock:
-        """Drop a server/lock/tasks created on another event loop so the new loop starts cleanly (F111/F123)."""
+    ) -> _LoopSlot:
+        """Return (or create) the per-loop slot for ``current_loop`` and prune closed loops (F111/F123/F127)."""
         to_kill: list[LspClient] = []
         with state.thread_lock:
-            if state.loop is current_loop:
-                return state.lock
-            if state.loop is not None:
-                old_loop = state.loop
-                old_closed = old_loop.is_closed()
-                if old_closed:
-                    if state.idle_task is not None and not state.idle_task.done():
+            for slot_loop in list(state.slots.keys()):
+                if slot_loop is not current_loop and slot_loop.is_closed():
+                    dead_slot = state.slots.pop(slot_loop)
+                    if (
+                        dead_slot.idle_task is not None
+                        and not dead_slot.idle_task.done()
+                    ):
                         with suppress(Exception):
-                            state.idle_task.cancel()
-                    if state.start_task is not None and not state.start_task.done():
+                            dead_slot.idle_task.cancel()
+                    if (
+                        dead_slot.start_task is not None
+                        and not dead_slot.start_task.done()
+                    ):
                         with suppress(Exception):
-                            state.start_task.cancel()
-                    for wt in list(state.warmup_tasks.values()):
+                            dead_slot.start_task.cancel()
+                    for wt in list(dead_slot.warmup_tasks.values()):
                         if not wt.done():
                             with suppress(Exception):
                                 wt.cancel()
-                    if state.starting_client is not None:
-                        to_kill.append(state.starting_client)
-                    if state.client is not None:
-                        to_kill.append(state.client)
-                else:
-                    # Another thread's event loop is actively running; cancel background
-                    # tasks safely on that loop, but keep active clients tracked for
-                    # shutdown()/exit cleanup instead of aborting an in-flight RPC.
-                    if state.idle_task is not None and not state.idle_task.done():
-                        with suppress(Exception):
-                            old_loop.call_soon_threadsafe(state.idle_task.cancel)
-                    for wt in list(state.warmup_tasks.values()):
-                        if not wt.done():
-                            with suppress(Exception):
-                                old_loop.call_soon_threadsafe(wt.cancel)
-                state.idle_task = None
-                state.start_task = None
-                state.warmup_tasks.clear()
-                state.starting_client = None
-                state.client = None
-                state.starting_config = None
-                state.active_command = None
-                state.active_python_path = None
-                state.active_tsdk_path = None
-                state.active_allow_project_paths = False
-                state.lock = asyncio.Lock()
-            state.loop = current_loop
-            loop_lock = state.lock
+                    dead_slot.warmup_tasks.clear()
+                    if dead_slot.starting_client is not None:
+                        to_kill.append(dead_slot.starting_client)
+                        dead_slot.starting_client = None
+                    if dead_slot.client is not None:
+                        to_kill.append(dead_slot.client)
+                        dead_slot.client = None
+            slot = state.slots.get(current_loop)
+            if slot is None:
+                slot = _LoopSlot(loop=current_loop)
+                state.slots[current_loop] = slot
 
         for client in to_kill:
             self._force_kill_client(client)
         self._reap_closed_loop_clients()
-        return loop_lock
+        return slot
 
     def get_cached_diagnostics(
         self, language: LspLanguage, path: Path
     ) -> tuple[list[LspDiagnostic], bool] | None:
         """Return cached ``(diags, confirmed)`` if server is alive and file is unchanged."""
         state = self._servers[language]
-        if state.loop is not None:
-            try:
-                if asyncio.get_running_loop() is not state.loop:
-                    return None
-            except RuntimeError:
-                pass
-        client = state.client
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        with state.thread_lock:
+            slot = state.slots.get(current_loop)
+            client = slot.client if slot is not None else None
         if client is None or not client.is_alive:
             return None
         return client.get_cached_diagnostics(path)
@@ -367,14 +388,18 @@ class LspManager:
         confirmed diagnostics in the background so the next edit gets a 0ms
         baseline cache hit.
         """
+        with self._clients_lock:
+            if self._shutting_down:
+                return
         state = self._servers[language]
-        self._reset_for_loop(state, asyncio.get_running_loop())
         if state.disabled_after_crash or self.is_docker_sandbox:
             return
+        slot = self._get_loop_slot(state, asyncio.get_running_loop())
         resolved = path.resolve()
-        existing = state.warmup_tasks.get(resolved)
-        if existing is not None and not existing.done():
-            return
+        with state.thread_lock:
+            existing = slot.warmup_tasks.get(resolved)
+            if existing is not None and not existing.done():
+                return
 
         async def _warm() -> None:
             try:
@@ -388,18 +413,30 @@ class LspManager:
             except Exception:  # noqa: BLE001
                 return
             finally:
-                if state.warmup_tasks.get(resolved) is task:
-                    state.warmup_tasks.pop(resolved, None)
+                with state.thread_lock:
+                    if slot.warmup_tasks.get(resolved) is task:
+                        slot.warmup_tasks.pop(resolved, None)
 
         task = asyncio.create_task(_warm(), name=f"lsp-warm-{language}")
-        state.warmup_tasks[resolved] = task
+        with state.thread_lock:
+            slot.warmup_tasks[resolved] = task
 
     async def _ensure_client(self, language: LspLanguage) -> LspClient:
+        with self._clients_lock:
+            if self._shutting_down:
+                raise LspProcessExitedError(
+                    f"{language} language server manager is shutting down."
+                )
         state = self._servers[language]
         my_loop = asyncio.get_running_loop()
-        loop_lock = self._reset_for_loop(state, my_loop)
+        slot = self._get_loop_slot(state, my_loop)
         start_task: asyncio.Task[LspClient] | None = None
-        async with loop_lock:
+        async with slot.lock:
+            with self._clients_lock:
+                if self._shutting_down:
+                    raise LspProcessExitedError(
+                        f"{language} language server manager is shutting down."
+                    )
             resolved = self.resolve(language)
             if resolved.command is None:
                 raise LspUnavailableError(resolved.unavailable_reason)
@@ -419,33 +456,32 @@ class LspManager:
 
             # If an existing client on THIS loop matches the resolved command/runtimes and is alive, reuse it.
             with state.thread_lock:
-                same_loop = state.loop is my_loop
-                existing_client = state.client if same_loop else None
-                existing_start_task = state.start_task if same_loop else None
-                existing_starting_config = state.starting_config if same_loop else None
+                existing_client = slot.client
+                existing_start_task = slot.start_task
+                existing_starting_config = slot.starting_config
 
             if existing_client is not None and existing_client.is_alive:
                 if (
-                    state.active_command == resolved.command
-                    and state.active_python_path == resolved.python_path
-                    and state.active_tsdk_path == resolved.tsdk_path
-                    and state.active_allow_project_paths == allow_project_paths
+                    slot.active_command == resolved.command
+                    and slot.active_python_path == resolved.python_path
+                    and slot.active_tsdk_path == resolved.tsdk_path
+                    and slot.active_allow_project_paths == allow_project_paths
                 ):
                     with state.thread_lock:
-                        if state.loop is my_loop and state.client is existing_client:
-                            state.last_used = time.monotonic()
-                            self._schedule_idle_shutdown(state)
+                        if slot.client is existing_client:
+                            slot.last_used = time.monotonic()
+                            self._schedule_idle_shutdown(state, slot)
                     return existing_client
                 # Resolved command or approved runtime changed -> clean restart.
                 with state.thread_lock:
-                    if state.client is existing_client:
-                        state.client = None
+                    if slot.client is existing_client:
+                        slot.client = None
                 await self._close_client(existing_client)
             elif existing_client is not None and not existing_client.is_alive:
                 # Server died between calls: count as a crash.
                 with state.thread_lock:
-                    if state.client is existing_client:
-                        state.client = None
+                    if slot.client is existing_client:
+                        slot.client = None
                 with suppress(Exception):
                     await self._close_client(existing_client)
                 state.crashes += 1
@@ -469,9 +505,8 @@ class LspManager:
                     existing_start_task.cancel()
                     old_starting: LspClient | None = None
                     with state.thread_lock:
-                        if state.loop is my_loop:
-                            old_starting = state.starting_client
-                            state.starting_client = None
+                        old_starting = slot.starting_client
+                        slot.starting_client = None
                     if old_starting is not None:
                         with suppress(Exception):
                             await self._close_client(old_starting)
@@ -487,15 +522,13 @@ class LspManager:
                 )
                 start_gen = self._track_client(client, my_loop)
                 with state.thread_lock:
-                    if state.loop is my_loop:
-                        state.starting_client = client
-                        state.starting_config = desired_config
+                    slot.starting_client = client
+                    slot.starting_config = desired_config
 
                 async def _do_start(
                     c: LspClient = client,
                     gen: int = start_gen,
-                    owner_loop: asyncio.AbstractEventLoop = my_loop,
-                    owner_lock: asyncio.Lock = loop_lock,
+                    owner_slot: _LoopSlot = slot,
                 ) -> LspClient:
                     try:
                         await c.start()
@@ -505,26 +538,30 @@ class LspManager:
                         raise
                     finally:
                         with state.thread_lock:
-                            if state.starting_client is c:
-                                state.starting_client = None
+                            if owner_slot.starting_client is c:
+                                owner_slot.starting_client = None
                     with self._clients_lock:
-                        stale_shutdown = self._shutdown_gen != gen
+                        stale_shutdown = (
+                            self._shutting_down or self._shutdown_gen != gen
+                        )
                     if stale_shutdown:
                         with suppress(Exception):
                             await self._close_client(c)
                         raise LspProcessExitedError(
                             f"{language} language server closed during startup."
                         )
-                    async with owner_lock:
+                    async with owner_slot.lock:
                         with state.thread_lock:
-                            if state.loop is owner_loop:
-                                state.client = c
-                                state.active_command = resolved.command
-                                state.active_python_path = resolved.python_path
-                                state.active_tsdk_path = resolved.tsdk_path
-                                state.active_allow_project_paths = allow_project_paths
-                                state.last_used = time.monotonic()
-                                self._schedule_idle_shutdown(state)
+                            if state.slots.get(owner_slot.loop) is owner_slot:
+                                owner_slot.client = c
+                                owner_slot.active_command = resolved.command
+                                owner_slot.active_python_path = resolved.python_path
+                                owner_slot.active_tsdk_path = resolved.tsdk_path
+                                owner_slot.active_allow_project_paths = (
+                                    allow_project_paths
+                                )
+                                owner_slot.last_used = time.monotonic()
+                                self._schedule_idle_shutdown(state, owner_slot)
                     return c
 
                 start_task = asyncio.create_task(
@@ -536,8 +573,7 @@ class LspManager:
                     lambda t: t.exception() if not t.cancelled() else None
                 )
                 with state.thread_lock:
-                    if state.loop is my_loop:
-                        state.start_task = start_task
+                    slot.start_task = start_task
 
         return await asyncio.shield(start_task)
 
@@ -554,16 +590,26 @@ class LspManager:
                 client = await self._ensure_client(language)
                 result = await op(client)
                 with state.thread_lock:
-                    if state.loop is my_loop and state.client is client:
-                        state.last_used = time.monotonic()
-                        self._schedule_idle_shutdown(state)
+                    slot = state.slots.get(my_loop)
+                    if slot is not None and slot.client is client:
+                        slot.last_used = time.monotonic()
+                        self._schedule_idle_shutdown(state, slot)
                 return result
             except LspProcessExitedError as exc:
+                with self._clients_lock:
+                    if self._shutting_down:
+                        raise
                 should_close = False
                 with state.thread_lock:
-                    should_count = client is None or state.client is client
-                    if client is not None and state.client is client:
-                        state.client = None
+                    slot = state.slots.get(my_loop)
+                    slot_matches = slot is not None and slot.client is client
+                    should_count = client is None or slot_matches
+                    if (
+                        client is not None
+                        and slot is not None
+                        and slot.client is client
+                    ):
+                        slot.client = None
                         should_close = True
                     if should_count:
                         state.crashes += 1
@@ -687,99 +733,112 @@ class LspManager:
         )
 
     async def shutdown(self) -> None:
-        """Stop all running language servers owned by this manager (F123: includes all tracked clients)."""
+        """Stop all running language servers owned by this manager (F123/F126/F127)."""
         current_loop = asyncio.get_running_loop()
-        for state in self._servers.values():
+        with self._clients_lock:
+            self._shutting_down = True
+            self._shutdown_gen += 1
+
+        try:
             same_loop_tasks: list[asyncio.Task[Any]] = []
             same_loop_clients: list[LspClient] = []
             other_loop_clients: list[LspClient] = []
-            with state.thread_lock:
-                is_same_loop = state.loop is None or state.loop is current_loop
-                if is_same_loop:
-                    if state.idle_task is not None:
-                        same_loop_tasks.append(state.idle_task)
-                    if state.start_task is not None:
-                        same_loop_tasks.append(state.start_task)
-                    same_loop_tasks.extend(state.warmup_tasks.values())
-                    if state.starting_client is not None:
-                        same_loop_clients.append(state.starting_client)
-                    if state.client is not None:
-                        same_loop_clients.append(state.client)
-                else:
-                    if state.starting_client is not None:
-                        other_loop_clients.append(state.starting_client)
-                    if state.client is not None:
-                        other_loop_clients.append(state.client)
-                state.idle_task = None
-                state.start_task = None
-                state.warmup_tasks.clear()
-                state.starting_client = None
-                state.client = None
-                state.starting_config = None
-                state.active_command = None
-                state.active_python_path = None
-                state.active_tsdk_path = None
-                state.active_allow_project_paths = False
-                state.loop = None
-                state.lock = asyncio.Lock()
 
+            for state in self._servers.values():
+                with state.thread_lock:
+                    slots = list(state.slots.values())
+                    state.slots.clear()
+                for slot in slots:
+                    if slot.loop is current_loop:
+                        if slot.idle_task is not None:
+                            same_loop_tasks.append(slot.idle_task)
+                        if slot.start_task is not None:
+                            same_loop_tasks.append(slot.start_task)
+                        same_loop_tasks.extend(slot.warmup_tasks.values())
+                        if slot.starting_client is not None:
+                            same_loop_clients.append(slot.starting_client)
+                        if slot.client is not None:
+                            same_loop_clients.append(slot.client)
+                    else:
+                        if not slot.loop.is_closed():
+                            if slot.idle_task is not None and not slot.idle_task.done():
+                                with suppress(Exception):
+                                    slot.loop.call_soon_threadsafe(
+                                        slot.idle_task.cancel
+                                    )
+                            for wt in slot.warmup_tasks.values():
+                                if not wt.done():
+                                    with suppress(Exception):
+                                        slot.loop.call_soon_threadsafe(wt.cancel)
+                        if slot.starting_client is not None:
+                            other_loop_clients.append(slot.starting_client)
+                        if slot.client is not None:
+                            other_loop_clients.append(slot.client)
+                    slot.idle_task = None
+                    slot.start_task = None
+                    slot.warmup_tasks.clear()
+                    slot.starting_client = None
+                    slot.client = None
+
+            # F126: Cancel ALL pending tasks before awaiting any of them so a
+            # queued warmup task can never wake up during an await and spawn a 2nd server.
             for task in same_loop_tasks:
                 if not task.done():
                     task.cancel()
-                    with suppress(asyncio.CancelledError, Exception):
-                        await task
+            for task in same_loop_tasks:
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+
             for c in same_loop_clients:
                 with suppress(Exception):
                     await self._close_client(c)
             for c in other_loop_clients:
                 self._force_kill_client(c)
 
-        with self._clients_lock:
-            self._shutdown_gen += 1
-            remaining = list(self._tracked_clients.items())
-            self._tracked_clients.clear()
-        for c, c_loop in remaining:
-            if c_loop is current_loop and not c_loop.is_closed():
-                with suppress(Exception):
-                    await c.close()
-            else:
-                with suppress(Exception):
-                    c.force_kill_sync()
-
-        with _REGISTRY_LOCK:
-            _LIVE_MANAGERS.discard(self)
+            with self._clients_lock:
+                self._shutdown_gen += 1
+                remaining = list(self._tracked_clients.items())
+                self._tracked_clients.clear()
+            for c, c_loop in remaining:
+                if c_loop is current_loop and not c_loop.is_closed():
+                    with suppress(Exception):
+                        await c.close()
+                else:
+                    with suppress(Exception):
+                        c.force_kill_sync()
+        finally:
+            with self._clients_lock:
+                self._shutting_down = False
+            with _REGISTRY_LOCK:
+                _LIVE_MANAGERS.discard(self)
 
     def force_kill_sync(self) -> None:
         """Synchronous process cleanup for atexit / last-session close / abrupt exit."""
         to_kill: list[LspClient] = []
+        with self._clients_lock:
+            self._shutdown_gen += 1
         for state in self._servers.values():
             with state.thread_lock:
-                if state.idle_task is not None and not state.idle_task.done():
+                slots = list(state.slots.values())
+                state.slots.clear()
+            for slot in slots:
+                if slot.idle_task is not None and not slot.idle_task.done():
                     with suppress(Exception):
-                        state.idle_task.cancel()
-                state.idle_task = None
-                if state.start_task is not None and not state.start_task.done():
+                        slot.idle_task.cancel()
+                if slot.start_task is not None and not slot.start_task.done():
                     with suppress(Exception):
-                        state.start_task.cancel()
-                state.start_task = None
-                for wt in list(state.warmup_tasks.values()):
+                        slot.start_task.cancel()
+                for wt in list(slot.warmup_tasks.values()):
                     if not wt.done():
                         with suppress(Exception):
                             wt.cancel()
-                state.warmup_tasks.clear()
-                if state.starting_client is not None:
-                    to_kill.append(state.starting_client)
-                    state.starting_client = None
-                if state.client is not None:
-                    to_kill.append(state.client)
-                    state.client = None
-                state.starting_config = None
-                state.active_command = None
-                state.active_python_path = None
-                state.active_tsdk_path = None
-                state.active_allow_project_paths = False
-                state.loop = None
-                state.lock = asyncio.Lock()
+                slot.warmup_tasks.clear()
+                if slot.starting_client is not None:
+                    to_kill.append(slot.starting_client)
+                    slot.starting_client = None
+                if slot.client is not None:
+                    to_kill.append(slot.client)
+                    slot.client = None
 
         with self._clients_lock:
             self._shutdown_gen += 1

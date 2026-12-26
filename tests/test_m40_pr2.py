@@ -1893,3 +1893,162 @@ runpy.run_path({str(fake_script)!r}, run_name="__main__")
     assert mgr_par.running_pids() == {}
     assert mgr_par._tracked_clients == {}
     _assert_all_dead(pids_case3)
+
+
+def test_f126_edit_timeout_followed_by_immediate_shutdown_starts_only_one_server(
+    tmp_path: Path,
+) -> None:
+    """F126: with a slow server, an edit check that times out (scheduling warmup) followed
+    immediately by shutdown() must start only 1 server and leave 0 processes running."""
+    slow_script = tmp_path / "slow_f126.py"
+    slow_script.write_text(_SLOW_START_PULL_SERVER_SCRIPT, encoding="utf-8")
+    pid_log = tmp_path / "f126_pids.txt"
+    wrapper = tmp_path / "f126_wrapper.py"
+    wrapper.write_text(
+        f"""\
+import os, runpy, sys
+with open({str(pid_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(f"{{os.getpid()}}\\n")
+    fh.flush()
+sys.argv = [{str(slow_script)!r}, *sys.argv[1:]]
+runpy.run_path({str(slow_script)!r}, run_name="__main__")
+""",
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "f126_ws"
+    ws.mkdir()
+    target = ws / "a.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    async def _once(run_idx: int) -> None:
+        mgr = LspManager(
+            ws,
+            config=LspConfig(
+                edit_diagnostics_timeout_seconds=0.35,
+                startup_timeout_seconds=5.0,
+                custom_commands={"python": (sys.executable, str(wrapper))},
+            ),
+        )
+        _, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
+        # Edit times out while slow server is starting and queues warm_file_in_background(),
+        # then shutdown() runs IMMEDIATELY on the very next statement with zero gap.
+        out = await rw[1]("a.py", f"x = {run_idx}", f"x = {run_idx + 1}")
+        await mgr.shutdown()
+        assert "warming up" in out.lower() or "Successfully edited" in out
+        assert mgr.running_pids() == {}
+        assert mgr._tracked_clients == {}
+
+    for idx in range(1, 4):
+        pid_log.write_text("", encoding="utf-8")
+        asyncio.run(_once(idx))
+        pids = [
+            int(line.strip())
+            for line in pid_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(pids) == 1, (
+            f"Expected exactly 1 server start on run {idx}, got {pids}"
+        )
+        if sys.platform != "win32":
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pids[0], 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            with pytest.raises(ProcessLookupError):
+                os.kill(pids[0], 0)
+
+
+def test_f127_two_live_event_loops_alternating_calls_reuse_at_most_two_servers(
+    tmp_path: Path,
+) -> None:
+    """F127: 8 alternating calls across 2 live event loops reuse one server per loop
+    (at most 2 servers started total) and leave 0 servers after shutdown()."""
+    import threading
+
+    from tests.test_m40_lsp_client_and_tool import _write_fake_lsp
+
+    fake_script = _write_fake_lsp(tmp_path)
+    pid_log = tmp_path / "f127_pids.txt"
+    wrapper = tmp_path / "f127_wrapper.py"
+    wrapper.write_text(
+        f"""\
+import os, runpy, sys
+with open({str(pid_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(f"{{os.getpid()}}\\n")
+    fh.flush()
+sys.argv = [{str(fake_script)!r}, *sys.argv[1:]]
+runpy.run_path({str(fake_script)!r}, run_name="__main__")
+""",
+        encoding="utf-8",
+    )
+
+    ws = tmp_path / "f127_ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
+
+    loop_a = asyncio.new_event_loop()
+    loop_b = asyncio.new_event_loop()
+    t_a = threading.Thread(target=loop_a.run_forever, daemon=True)
+    t_b = threading.Thread(target=loop_b.run_forever, daemon=True)
+    t_a.start()
+    t_b.start()
+
+    cfg = LspConfig(custom_commands={"python": (sys.executable, str(wrapper))})
+    mgr = get_shared_lsp_manager(ws, config=cfg)
+
+    try:
+        for i in range(8):
+            target_loop = loop_a if i % 2 == 0 else loop_b
+
+            async def _lookup() -> str:
+                lsp = make_lsp_tool(mgr, workspace_root=ws)
+                return await lsp("definition", "a.py", line=1, symbol="foo")
+
+            out = asyncio.run_coroutine_threadsafe(_lookup(), target_loop).result(
+                timeout=15.0
+            )
+            assert "a.py:1" in out
+
+        pids = [
+            int(line.strip())
+            for line in pid_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(pids) <= 2, (
+            f"Expected at most 2 servers across 8 alternating calls, got {len(pids)}: {pids}"
+        )
+        assert len(pids) == 2
+
+        asyncio.run_coroutine_threadsafe(mgr.shutdown(), loop_a).result(timeout=15.0)
+        assert mgr.running_pids() == {}
+        assert mgr._tracked_clients == {}
+    finally:
+        mgr.force_kill_sync()
+        loop_a.call_soon_threadsafe(loop_a.stop)
+        loop_b.call_soon_threadsafe(loop_b.stop)
+        t_a.join(timeout=5.0)
+        t_b.join(timeout=5.0)
+        loop_a.close()
+        loop_b.close()
+        asyncio.run(shutdown_all_lsp_managers())
+
+    if sys.platform != "win32":
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            alive = False
+            for pid in pids:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except ProcessLookupError:
+                    pass
+            if not alive:
+                break
+            time.sleep(0.05)
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
