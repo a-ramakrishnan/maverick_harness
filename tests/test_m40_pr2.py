@@ -1626,3 +1626,120 @@ def test_f118_lsp_references_optional_line_and_in_scope_decoy_filtering(
             await mgr.shutdown()
 
     asyncio.run(_run())
+
+
+@pytest.mark.skipif(
+    not _VENV_PYRIGHT.is_file(),
+    reason="Dev .venv/bin/pyright-langserver not installed",
+)
+def test_f121_edit_to_a_breaking_b_is_not_labeled_new_on_harmless_edit_to_b(
+    tmp_path: Path,
+) -> None:
+    async def _run() -> None:
+        ws = tmp_path / "f121_ws"
+        ws.mkdir()
+        (ws / "a.py").write_text(
+            "def greet(x: int) -> str:\n    return str(x)\n",
+            encoding="utf-8",
+        )
+        (ws / "b.py").write_text(
+            "from a import greet\n\nval = greet(1)\n",
+            encoding="utf-8",
+        )
+        cfg = LspConfig(
+            edit_diagnostics_timeout_seconds=5.0,
+            custom_commands={"python": (str(_VENV_PYRIGHT), "--stdio")},
+        )
+        mgr = LspManager(ws, config=cfg)
+        _, rw = make_file_tools(workspace_root=ws, lsp_manager=mgr)
+        edit_tool = rw[1]
+        lsp = make_lsp_tool(mgr, workspace_root=ws)
+        try:
+            # 1. Cache clean diagnostics for b.py
+            diags_b0 = await mgr.diagnostics("python", ws / "b.py")
+            assert not any(d.severity == "error" for d in diags_b0)
+            assert mgr.get_cached_diagnostics("python", ws / "b.py") is not None
+
+            # 2. Edit a.py in a way that breaks b.py's call `greet(1)`
+            res_a = await edit_tool("a.py", "def greet(x: int)", "def greet(x: str)")
+            assert "Successfully edited a.py" in res_a
+
+            # Cached diagnostics for b.py MUST be invalidated by a.py's edit!
+            assert mgr.get_cached_diagnostics("python", ws / "b.py") is None
+
+            # 3. Harmless comment edit to b.py must NOT label a.py's breakage as a "new" error!
+            res_b = await edit_tool(
+                "b.py",
+                "from a import greet\n",
+                "# harmless comment\nfrom a import greet\n",
+            )
+            assert "Successfully edited b.py" in res_b
+            assert "New LSP errors" not in res_b
+
+            # 4. The real error in b.py is still visible via lsp(diagnostics)
+            diag_out = await lsp("diagnostics", "b.py")
+            assert "error" in diag_out.lower()
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_f111_shared_server_works_across_two_asyncio_run_event_loops_with_no_leaks(
+    tmp_path: Path,
+) -> None:
+    from tests.test_m40_lsp_client_and_tool import _write_fake_lsp
+
+    fake_script = _write_fake_lsp(tmp_path)
+    ws = tmp_path / "f111_ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
+
+    cfg = LspConfig(custom_commands={"python": (sys.executable, str(fake_script))})
+    mgr = get_shared_lsp_manager(ws, config=cfg)
+
+    pids: list[int] = []
+
+    async def _loop_one() -> str:
+        lsp = make_lsp_tool(mgr, workspace_root=ws)
+        out = await lsp("definition", "a.py", line=1, symbol="foo")
+        pids.append(mgr.running_pids()["python"])
+        return out
+
+    async def _loop_two() -> str:
+        try:
+            lsp = make_lsp_tool(mgr, workspace_root=ws)
+            out = await lsp("definition", "a.py", line=1, symbol="foo")
+            pids.append(mgr.running_pids()["python"])
+            return out
+        finally:
+            await shutdown_all_lsp_managers()
+
+    try:
+        out1 = asyncio.run(_loop_one())
+        out2 = asyncio.run(_loop_two())
+    finally:
+        mgr.force_kill_sync()
+
+    assert "a.py:1" in out1
+    assert "a.py:1" in out2
+    assert len(pids) == 2
+    assert pids[0] != pids[1]
+    assert mgr.running_pids() == {}
+
+    if sys.platform != "win32":
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            alive = False
+            for pid in pids:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                except ProcessLookupError:
+                    pass
+            if not alive:
+                break
+            time.sleep(0.05)
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)

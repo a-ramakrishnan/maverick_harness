@@ -48,6 +48,7 @@ class _ManagedServer:
     crashes: int = 0
     disabled_after_crash: bool = False
     last_used: float = 0.0
+    loop: asyncio.AbstractEventLoop | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     idle_task: asyncio.Task[None] | None = None
     start_task: asyncio.Task[LspClient] | None = None
@@ -241,11 +242,51 @@ class LspManager:
             _reap(), name=f"lsp-idle-{state.language}"
         )
 
+    def _reset_for_loop(
+        self, state: _ManagedServer, current_loop: asyncio.AbstractEventLoop
+    ) -> None:
+        """Drop a server/lock/tasks created on another event loop so the new loop starts cleanly (F111)."""
+        if state.loop is current_loop:
+            return
+        if state.loop is not None:
+            if state.idle_task is not None and not state.idle_task.done():
+                with suppress(Exception):
+                    state.idle_task.cancel()
+            state.idle_task = None
+            if state.start_task is not None and not state.start_task.done():
+                with suppress(Exception):
+                    state.start_task.cancel()
+            state.start_task = None
+            for wt in list(state.warmup_tasks.values()):
+                if not wt.done():
+                    with suppress(Exception):
+                        wt.cancel()
+            state.warmup_tasks.clear()
+            if state.starting_client is not None:
+                state.starting_client.force_kill_sync()
+                state.starting_client = None
+            if state.client is not None:
+                state.client.force_kill_sync()
+                state.client = None
+            state.starting_config = None
+            state.active_command = None
+            state.active_python_path = None
+            state.active_tsdk_path = None
+            state.active_allow_project_paths = False
+            state.lock = asyncio.Lock()
+        state.loop = current_loop
+
     def get_cached_diagnostics(
         self, language: LspLanguage, path: Path
     ) -> tuple[list[LspDiagnostic], bool] | None:
         """Return cached ``(diags, confirmed)`` if server is alive and file is unchanged."""
         state = self._servers[language]
+        if state.loop is not None:
+            try:
+                if asyncio.get_running_loop() is not state.loop:
+                    return None
+            except RuntimeError:
+                pass
         client = state.client
         if client is None or not client.is_alive:
             return None
@@ -260,6 +301,7 @@ class LspManager:
         baseline cache hit.
         """
         state = self._servers[language]
+        self._reset_for_loop(state, asyncio.get_running_loop())
         if state.disabled_after_crash or self.is_docker_sandbox:
             return
         resolved = path.resolve()
@@ -287,6 +329,7 @@ class LspManager:
 
     async def _ensure_client(self, language: LspLanguage) -> LspClient:
         state = self._servers[language]
+        self._reset_for_loop(state, asyncio.get_running_loop())
         start_task: asyncio.Task[LspClient] | None = None
         async with state.lock:
             resolved = self.resolve(language)
@@ -533,7 +576,12 @@ class LspManager:
 
     async def shutdown(self) -> None:
         """Stop all running language servers owned by this manager."""
+        current_loop = asyncio.get_running_loop()
         for state in self._servers.values():
+            if state.loop is not None and state.loop is not current_loop:
+                self._reset_for_loop(state, current_loop)
+                state.loop = None
+                continue
             if state.idle_task is not None and not state.idle_task.done():
                 state.idle_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
@@ -561,6 +609,7 @@ class LspManager:
                 state.client = None
                 if client is not None:
                     await client.close()
+            state.loop = None
         with _REGISTRY_LOCK:
             _LIVE_MANAGERS.discard(self)
 
@@ -586,6 +635,7 @@ class LspManager:
             if state.client is not None:
                 state.client.force_kill_sync()
                 state.client = None
+            state.loop = None
 
 
 # ---------------------------------------------------------------------------

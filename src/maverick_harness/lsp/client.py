@@ -123,8 +123,10 @@ class LspClient:
         self._has_initial_scan: bool = False
 
         # Push diagnostics tracking per resolved file path
+        self._workspace_rev: int = 0
         self._diagnostics: dict[Path, list[LspDiagnostic]] = {}
         self._diag_confirmed: dict[Path, bool] = {}
+        self._diag_workspace_rev: dict[Path, int] = {}
         self._diag_pushes_since_sync: dict[Path, int] = {}
         self._diag_seq: dict[Path, int] = {}
         self._diag_waiters: dict[Path, list[asyncio.Event]] = {}
@@ -422,6 +424,7 @@ class LspClient:
             if path is not None:
                 diags = parse_diagnostics(uri, params.get("diagnostics"))
                 self._diagnostics[path] = diags
+                self._diag_workspace_rev[path] = self._workspace_rev
                 pushes = self._diag_pushes_since_sync.get(path, 0) + 1
                 self._diag_pushes_since_sync[path] = pushes
                 if diags or pushes >= 2:
@@ -592,6 +595,11 @@ class LspClient:
                 "workspace/didChangeWatchedFiles",
                 {"changes": watched_changes},
             )
+        if changed_paths:
+            # F121: Any workspace file change can affect diagnostics in other files
+            # (for example, editing a.py can break b.py), so bump the revision to
+            # invalidate cached diagnostics on unchanged files.
+            self._workspace_rev += 1
         return changed_paths
 
     async def ensure_file_synced(self, path: Path) -> tuple[bool, bool, str]:
@@ -665,6 +673,7 @@ class LspClient:
                             self._diagnostics[resolved] = parse_diagnostics(
                                 uri, res["items"]
                             )
+                            self._diag_workspace_rev[resolved] = self._workspace_rev
                 except LspResponseError:
                     self._pull_diagnostics_supported = False
                 except LspTimeoutError:
@@ -745,10 +754,12 @@ class LspClient:
     def get_cached_diagnostics(
         self, path: Path
     ) -> tuple[list[LspDiagnostic], bool] | None:
-        """Return ``(diags, confirmed)`` immediately if ``path`` is open and unchanged on disk."""
+        """Return ``(diags, confirmed)`` immediately if ``path`` and workspace are unchanged (F121)."""
         resolved = path.resolve()
         state = self._open_docs.get(resolved)
         if state is None or resolved not in self._diagnostics:
+            return None
+        if self._diag_workspace_rev.get(resolved) != self._workspace_rev:
             return None
         try:
             st = resolved.stat()
@@ -756,6 +767,19 @@ class LspClient:
             return None
         if st.st_mtime_ns != state.mtime_ns or st.st_size != state.size:
             return None
+        # Also verify no other open workspace file changed on disk since last sync.
+        for other_path, other_state in self._open_docs.items():
+            if other_path == resolved:
+                continue
+            try:
+                ost = other_path.stat()
+            except OSError:
+                return None
+            if (
+                ost.st_mtime_ns != other_state.mtime_ns
+                or ost.st_size != other_state.size
+            ):
+                return None
         return (
             list(self._diagnostics[resolved]),
             self._diag_confirmed.get(resolved, False),
@@ -819,12 +843,14 @@ class LspClient:
                             parsed = parse_diagnostics(uri, res["items"])
                             self._diagnostics[resolved] = parsed
                             self._diag_confirmed[resolved] = True
+                            self._diag_workspace_rev[resolved] = self._workspace_rev
                             return parsed, True
                         if (
                             res.get("kind") == "unchanged"
                             and resolved in self._diagnostics
                         ):
                             self._diag_confirmed[resolved] = True
+                            self._diag_workspace_rev[resolved] = self._workspace_rev
                             return list(self._diagnostics[resolved]), True
                 except LspResponseError:
                     self._pull_diagnostics_supported = False
@@ -837,6 +863,7 @@ class LspClient:
                     not target_changed
                     and not other_changed
                     and resolved in self._diagnostics
+                    and self._diag_workspace_rev.get(resolved) == self._workspace_rev
                 ):
                     return (
                         list(self._diagnostics[resolved]),
