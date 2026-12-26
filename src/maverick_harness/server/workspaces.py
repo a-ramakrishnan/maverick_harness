@@ -14,41 +14,33 @@ from typing import Any
 from maverick_harness.store.sessions import StoredSession
 from maverick_harness.tools.files import validate_workspace_root
 
-_MACOS_PICK_FOLDER_JXA = r"""
-ObjC.import("AppKit");
-ObjC.import("Foundation");
+_MACOS_PICK_FOLDER_APPLESCRIPT = r"""
+on pickFolder(defaultLoc)
+  activate
+  if defaultLoc is not missing value then
+    return choose folder with prompt "Choose a project folder for Mel" default location defaultLoc
+  else
+    return choose folder with prompt "Choose a project folder for Mel"
+  end if
+end pickFolder
 
-function run(argv) {
-  const app = $.NSApplication.sharedApplication;
-  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
-  app.activateIgnoringOtherApps(true);
-
-  const panel = $.NSOpenPanel.openPanel;
-  panel.setCanChooseDirectories(true);
-  panel.setCanChooseFiles(false);
-  panel.setAllowsMultipleSelection(false);
-  panel.setCanCreateDirectories(true);
-  panel.setPrompt($("Choose"));
-  panel.setMessage($("Choose a project folder for Mel"));
-
-  const defaultDir = argv && argv.length > 0 ? String(argv[0]) : "";
-  if (defaultDir) {
-    panel.setDirectoryURL($.NSURL.fileURLWithPath($(defaultDir)));
-  }
-
-  panel.orderFrontRegardless;
-  const result = panel.runModal;
-  let out = "";
-  if (Number(result) === Number($.NSModalResponseOK)) {
-    const url = panel.URL;
-    if (url && !url.isNil()) {
-      out = ObjC.unwrap(url.path);
-    }
-  }
-  $.NSFileHandle.fileHandleWithStandardOutput.writeData(
-    $(out + "\n").dataUsingEncoding($.NSUTF8StringEncoding)
-  );
-}
+on run argv
+  set defaultLoc to missing value
+  if (count of argv) > 0 then
+    set rawDir to item 1 of argv
+    if rawDir is not "" then
+      try
+        set defaultLoc to (POSIX file rawDir) as alias
+      end try
+    end if
+  end if
+  try
+    set chosenFolder to my pickFolder(defaultLoc)
+    return POSIX path of chosenFolder
+  on error number -128
+    return ""
+  end try
+end run
 """
 
 _PICKER_LOCK = threading.Lock()
@@ -209,7 +201,7 @@ async def pick_macos_folder(initial_dir: Path | None = None) -> str | None:
     """
     if sys.platform != "darwin":
         raise RuntimeError("Native folder picker is only supported on macOS.")
-    args = ["osascript", "-l", "JavaScript", "-e", _MACOS_PICK_FOLDER_JXA]
+    args = ["osascript", "-e", _MACOS_PICK_FOLDER_APPLESCRIPT]
     if initial_dir is not None:
         with suppress(OSError):
             resolved = initial_dir.expanduser().resolve()
@@ -248,4 +240,8 @@ async def pick_macos_folder(initial_dir: Path | None = None) -> str | None:
             err or f"Folder picker exited with status {proc.returncode}."
         )
     chosen = stdout_b.decode("utf-8", errors="replace").strip()
+    if not chosen:
+        return None
+    if len(chosen) > 1:
+        chosen = chosen.rstrip("/")
     return chosen or None

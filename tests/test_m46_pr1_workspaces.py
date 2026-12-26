@@ -622,56 +622,63 @@ def test_m46_loaded_context_follows_open_chat_and_handles_deleted_folder(
     assert "no longer exists" in r_turn.json()["detail"].lower()
 
 
-def test_m46_macos_jxa_folder_picker_script_runs_without_error(tmp_path: Path) -> None:
-    """Real Mac JXA script must not call zero-arg ObjC methods with () and must run cleanly on macOS."""
-    from maverick_harness.server.workspaces import _MACOS_PICK_FOLDER_JXA
+def test_m46_macos_folder_picker_script_runs_without_error(tmp_path: Path) -> None:
+    """Real Mac AppleScript folder picker compiles cleanly and handles Cancel + OK (spaces/accents)."""
+    from maverick_harness.server.workspaces import _MACOS_PICK_FOLDER_APPLESCRIPT
 
-    for bad_call in (
-        "sharedApplication()",
-        "openPanel()",
-        "orderFrontRegardless()",
-        "runModal()",
-        "panel.URL()",
-    ):
-        assert bad_call not in _MACOS_PICK_FOLDER_JXA
+    assert "choose folder with prompt" in _MACOS_PICK_FOLDER_APPLESCRIPT
+    assert "on error number -128" in _MACOS_PICK_FOLDER_APPLESCRIPT
 
     if sys.platform != "darwin":
         return
 
-    # 1. Cancel branch (replace only orderFrontRegardless + runModal so no window opens)
-    cancel_script = _MACOS_PICK_FOLDER_JXA.replace(
-        "panel.orderFrontRegardless;", ""
-    ).replace("panel.runModal", "$.NSModalResponseCancel")
-    r_cancel = subprocess.run(
-        ["osascript", "-l", "JavaScript", "-e", cancel_script, str(tmp_path)],
+    # 1. Compile the unmodified script to verify syntax.
+    compiled = tmp_path / "picker.scpt"
+    r_compile = subprocess.run(
+        ["osacompile", "-o", str(compiled), "-e", _MACOS_PICK_FOLDER_APPLESCRIPT],
         capture_output=True,
         text=True,
         timeout=15,
         check=False,
     )
-    if r_cancel.returncode != 0 and "com.apple.view-bridge" in r_cancel.stderr:
-        pytest.skip("macOS WindowServer/view-bridge unavailable in this environment")
-    assert r_cancel.returncode == 0, f"JXA cancel failed: {r_cancel.stderr}"
+    assert r_compile.returncode == 0, f"osacompile failed: {r_compile.stderr}"
+
+    # Replace only the interactive _pick_folder handler body so no GUI window opens.
+    orig_handler = _MACOS_PICK_FOLDER_APPLESCRIPT.split("on run argv")[0]
+    run_part = "on run argv" + _MACOS_PICK_FOLDER_APPLESCRIPT.split("on run argv", 1)[1]
+    assert "choose folder" in orig_handler
+
+    target_dir = (tmp_path / "my project café").resolve()
+    target_dir.mkdir()
+
+    # 2. Cancel branch (-128 -> empty stdout, exit 0)
+    cancel_script = (
+        "on pickFolder(defaultLoc)\n  error number -128\nend pickFolder\n" + run_part
+    )
+    r_cancel = subprocess.run(
+        ["osascript", "-e", cancel_script, str(target_dir)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert r_cancel.returncode == 0, f"AppleScript cancel failed: {r_cancel.stderr}"
     assert r_cancel.stdout.strip() == ""
 
-    # 2. OK branch (return tmp_path without showing a window)
+    # 3. OK branch (returns POSIX path of defaultLoc, preserving spaces & accents)
     ok_script = (
-        _MACOS_PICK_FOLDER_JXA.replace("panel.orderFrontRegardless;", "")
-        .replace("panel.runModal", "$.NSModalResponseOK")
-        .replace(
-            "panel.URL",
-            f"$.NSURL.fileURLWithPath($({json.dumps(str(tmp_path))}))",
-        )
+        "on pickFolder(defaultLoc)\n  return defaultLoc\nend pickFolder\n" + run_part
     )
     r_ok = subprocess.run(
-        ["osascript", "-l", "JavaScript", "-e", ok_script, str(tmp_path)],
+        ["osascript", "-e", ok_script, str(target_dir)],
         capture_output=True,
         text=True,
         timeout=15,
         check=False,
     )
-    assert r_ok.returncode == 0, f"JXA ok failed: {r_ok.stderr}"
-    assert r_ok.stdout.strip() == str(tmp_path)
+    assert r_ok.returncode == 0, f"AppleScript ok failed: {r_ok.stderr}"
+    returned = r_ok.stdout.strip().rstrip("/")
+    assert Path(returned).resolve() == target_dir
 
 
 def test_m46_f136_server_shutdown_cancels_open_folder_picker_promptly(
