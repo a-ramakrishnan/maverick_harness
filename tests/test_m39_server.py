@@ -77,6 +77,7 @@ def test_server_health_exposes_interaction_capabilities(tmp_path: Path) -> None:
             "sleep": True,
             "steer": True,
             "interrupt": True,
+            "lsp_approval": True,
         }
 
 

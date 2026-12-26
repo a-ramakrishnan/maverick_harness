@@ -68,6 +68,7 @@ export type WebviewToExtensionMessage =
   | { type: "setPermissionMode"; permission_mode: PermissionMode }
   | { type: "setPlanMode"; plan_mode: boolean }
   | { type: "resolveApproval"; callId: string; decision: ApprovalDecision }
+  | { type: "resolveProjectLsp"; decision: "approve" | "decline"; fingerprint: string }
   | { type: "submitInput"; requestId: string; payload: HumanInputSubmitRequest }
   | { type: "openApprovalDiff"; callId: string }
   | { type: "verifyNow" }

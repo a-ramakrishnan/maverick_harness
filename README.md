@@ -711,6 +711,34 @@ Send Mel course corrections on every screen without stopping a running command o
 
 ---
 
+## Code Intelligence with Language Servers (M40)
+
+Mel can query local language servers for Python (`pyright-langserver` / `basedpyright-langserver`) and TypeScript/JavaScript (`typescript-language-server`) without ever installing anything automatically:
+
+- **Install a language server (optional):**
+  - Python: `uv tool install pyright`
+  - TypeScript / JavaScript: `npm install -g typescript@6 typescript-language-server`
+  - Run `mel doctor` or `mel lsp status` to see which servers were found and which project binaries need approval.
+- **Read-only `lsp` tool:** supports `definition`, `references` (plus extra text-search files outside the server's config, such as tests), `hover`, and `diagnostics` using a 1-based `line` and `symbol` name (no column numbers needed, UTF-16 safe for non-English and emoji lines). Works in plan mode and for read-only workers, enforces `read_file` secret/workspace limits, and is offered only when a server is found or awaiting approval (disabled in `--sandbox docker`).
+- **New type errors after edits:** `write_file` and `edit_file` compare LSP errors before and after each edit (capped at 3 seconds and 10 new errors) and append only newly introduced errors—old errors that shifted lines are ignored, missing-package errors are hidden until project Python is approved, and a slow or crashed server never blocks an edit.
+- **Lifecycle & resource limits:** sessions in the same folder share one lazily started server, which shuts down when the last session closes or after 15 idle minutes; a server that crashes or hangs at startup retries once and then stays off for the session.
+- **Project trust & approval:** Mel prefers global servers on `PATH` and scrubs API keys, tokens, and unapproved project paths from server environments. Before executing any project-local server (`.venv/bin/pyright-langserver`, `node_modules/.bin/typescript-language-server`), project Python (`.venv/bin/python`), or project TypeScript (`node_modules/typescript/lib`), Mel asks once—in the Terminal UI, Web UI Inspector, VS Code panel, or Zed—or via `mel lsp approve` (`mel lsp status` / `mel lsp revoke`). One approval in `~/.maverick/lsp_approvals.json` (`0600`) covers all project artifacts and invalidates automatically if any server, package file, or Python startup hook changes. Headless runs use a saved approval or skip with a note.
+- **Configuration (`~/.maverick/config.toml` and `.maverick/config.toml`):**
+  ```toml
+  [lsp]
+  enabled = true
+  diagnostics_on_edit = true
+  request_timeout_seconds = 10.0
+  edit_diagnostics_timeout_seconds = 3.0
+  startup_timeout_seconds = 10.0
+  idle_timeout_seconds = 900.0
+  max_results = 100
+  ```
+  Project `.maverick/config.toml` is strictly **tighten-only**: it can turn `enabled` or `diagnostics_on_edit` off or lower timeouts/caps, but can never re-enable what user config disabled or specify server commands.
+- **Evals:** `tasks/lsp_evals.json` tests finding all callers, fixing a type error, and falling back cleanly when no server is enabled.
+
+---
+
 ## Troubleshooting
 
 Run `maverick-harness doctor` first. Common fixes:

@@ -41,7 +41,7 @@ from maverick_harness.harness.cache import (
     normalize_cache_ttl,
 )
 from maverick_harness.harness.events import ProvenanceRecorded
-from maverick_harness.lsp.manager import LspManager
+from maverick_harness.lsp.manager import LspManager, get_shared_lsp_manager
 from maverick_harness.mcp.toolsets import (
     extract_toolset_schemas,
     filter_toolsets_by_names,
@@ -150,25 +150,17 @@ class CodingAgent:
             Callable[[list[ModelMessage]], list[ModelMessage]] | None
         ) = None
 
-        instructions = (
-            system_prompt
-            if system_prompt is not None
-            else build_system_prompt(
-                workspace=self.workspace_root,
-                read_only=read_only,
-                autonomous=autonomous,
+        self._closed: bool = False
+        self._lsp_manager: LspManager | None = None
+        if (
+            include_lsp
+            and self.workspace_root is not None
+            and getattr(self.sandbox, "name", "") != "docker"
+        ):
+            self._lsp_manager = lsp_manager or get_shared_lsp_manager(
+                self.workspace_root, is_docker_sandbox=False
             )
-        )
-        self._instructions = instructions
-        self._toolsets: list[AbstractToolset[Any]] = filter_toolsets_by_names(
-            toolsets, allowed_tools
-        )
-        self._agent = Agent(
-            model=self._create_model(self.model_spec),
-            instructions=instructions,
-            capabilities=[ProcessHistory(self._apply_history_processor)],
-            toolsets=self._toolsets or None,
-        )
+            self._lsp_manager.acquire_session()
 
         if tools is not None:
             tool_list = list(tools)
@@ -188,13 +180,35 @@ class CodingAgent:
                 include_ask_user=include_ask_user,
                 include_plan_mode=include_plan_mode,
                 include_lsp=include_lsp,
-                lsp_manager=lsp_manager,
+                lsp_manager=self._lsp_manager,
                 allowed_tools=allowed_tools,
             )
         if extra_tools:
             tool_list.extend(extra_tools)
         self._frozen_tool_names: tuple[str, ...] = tuple(
             getattr(fn, "__name__", "tool") for fn in tool_list
+        )
+        has_lsp_tool = "lsp" in self._frozen_tool_names
+
+        instructions = (
+            system_prompt
+            if system_prompt is not None
+            else build_system_prompt(
+                workspace=self.workspace_root,
+                read_only=read_only,
+                autonomous=autonomous,
+                has_lsp=has_lsp_tool,
+            )
+        )
+        self._instructions = instructions
+        self._toolsets: list[AbstractToolset[Any]] = filter_toolsets_by_names(
+            toolsets, allowed_tools
+        )
+        self._agent = Agent(
+            model=self._create_model(self.model_spec),
+            instructions=instructions,
+            capabilities=[ProcessHistory(self._apply_history_processor)],
+            toolsets=self._toolsets or None,
         )
         self._tool_fallback_schemas: list[dict[str, Any]] = [
             {
@@ -484,6 +498,23 @@ class CodingAgent:
         self.output_store.clear()
 
     def close(self) -> None:
-        """Release any sandbox and stored-output resources."""
+        """Release any sandbox, shared LSP session, and stored-output resources (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._lsp_manager is not None:
+            self._lsp_manager.release_session()
+            self._lsp_manager = None
+        self.output_store.clear()
+        self.sandbox.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously release sandbox, LSP session (graceful shutdown), and stored outputs."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._lsp_manager is not None:
+            await self._lsp_manager.release_session_async()
+            self._lsp_manager = None
         self.output_store.clear()
         self.sandbox.close()

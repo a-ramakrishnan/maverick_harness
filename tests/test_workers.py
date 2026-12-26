@@ -652,10 +652,12 @@ def test_f61_unknown_worker_tool_names_warn_in_show_and_doctor(
         "grep_serch",
     ]
 
+    monkeypatch.setenv("COLUMNS", "160")
     r_doc = runner.invoke(cli_main, ["doctor", "--no-mcp"])
-    assert "Workers" in r_doc.output
-    assert "unknown-tool warning" in r_doc.output
-    assert "read_fle" in r_doc.output
+    normalized_doc = " ".join(r_doc.output.replace("│", " ").split())
+    assert "Workers" in normalized_doc
+    assert "unknown-tool warning" in normalized_doc
+    assert "read_fle" in normalized_doc
 
 
 def test_f62_worker_tools_narrow_mcp_toolsets_on_parent_and_subagent(

@@ -28,6 +28,7 @@ from maverick_harness.lsp.protocol import LspDiagnostic, LspLocation
 from maverick_harness.lsp.trust import (
     ResolvedLspServer,
     has_any_available_lsp_server,
+    has_any_discoverable_lsp_server,
     resolve_lsp_server,
 )
 
@@ -47,8 +48,15 @@ class _ManagedServer:
     crashes: int = 0
     disabled_after_crash: bool = False
     last_used: float = 0.0
+    loop: asyncio.AbstractEventLoop | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     idle_task: asyncio.Task[None] | None = None
+    start_task: asyncio.Task[LspClient] | None = None
+    warmup_tasks: dict[Path, asyncio.Task[None]] = field(default_factory=dict)
+    starting_client: LspClient | None = None
+    starting_config: (
+        tuple[tuple[str, ...] | None, Path | None, Path | None, bool] | None
+    ) = None
     active_command: tuple[str, ...] | None = None
     active_python_path: Path | None = None
     active_tsdk_path: Path | None = None
@@ -85,6 +93,8 @@ class LspManager:
         self.is_docker_sandbox: bool = is_docker_sandbox
         self.max_restarts: int = max(0, max_restarts)
         self._env_override: dict[str, str] | None = env
+        self._session_count: int = 0
+        self._shared_key: tuple[Path, bool, Path | None] | None = None
         self._servers: dict[LspLanguage, _ManagedServer] = {
             lang: _ManagedServer(language=lang) for lang in SUPPORTED_LANGUAGES
         }
@@ -114,6 +124,71 @@ class LspManager:
             search_path=self.search_path,
             is_docker_sandbox=self.is_docker_sandbox,
         )
+
+    def has_any_discoverable_server(self) -> bool:
+        """Return True if a server is available now OR only waiting for project approval."""
+        return has_any_discoverable_lsp_server(
+            self.workspace_root,
+            config=self.config,
+            approvals_path=self.approvals_path,
+            search_path=self.search_path,
+            is_docker_sandbox=self.is_docker_sandbox,
+        )
+
+    @property
+    def session_count(self) -> int:
+        with _REGISTRY_LOCK:
+            return self._session_count
+
+    def acquire_session(self) -> int:
+        """Register an active session using this shared manager (F109)."""
+        with _REGISTRY_LOCK:
+            self._session_count += 1
+            return self._session_count
+
+    def _evict_if_shared(self) -> None:
+        with _REGISTRY_LOCK:
+            if (
+                self._shared_key is not None
+                and _SHARED_MANAGERS.get(self._shared_key) is self
+            ):
+                _SHARED_MANAGERS.pop(self._shared_key, None)
+            _LIVE_MANAGERS.discard(self)
+
+    def _reset_crash_state(self) -> None:
+        for state in self._servers.values():
+            state.crashes = 0
+            state.disabled_after_crash = False
+
+    def release_session(self) -> int:
+        """Release one session synchronously; stops servers when last session closes (F109)."""
+        should_stop = False
+        with _REGISTRY_LOCK:
+            if self._session_count > 0:
+                self._session_count -= 1
+            remaining = self._session_count
+            if remaining == 0:
+                should_stop = True
+                self._evict_if_shared()
+        if should_stop:
+            self.force_kill_sync()
+            self._reset_crash_state()
+        return remaining
+
+    async def release_session_async(self) -> int:
+        """Release one session asynchronously; gracefully shuts down when last closes (F109)."""
+        should_stop = False
+        with _REGISTRY_LOCK:
+            if self._session_count > 0:
+                self._session_count -= 1
+            remaining = self._session_count
+            if remaining == 0:
+                should_stop = True
+                self._evict_if_shared()
+        if should_stop:
+            await self.shutdown()
+            self._reset_crash_state()
+        return remaining
 
     def is_running(self, language: LspLanguage) -> bool:
         state = self._servers[language]
@@ -167,8 +242,95 @@ class LspManager:
             _reap(), name=f"lsp-idle-{state.language}"
         )
 
+    def _reset_for_loop(
+        self, state: _ManagedServer, current_loop: asyncio.AbstractEventLoop
+    ) -> None:
+        """Drop a server/lock/tasks created on another event loop so the new loop starts cleanly (F111)."""
+        if state.loop is current_loop:
+            return
+        if state.loop is not None:
+            if state.idle_task is not None and not state.idle_task.done():
+                with suppress(Exception):
+                    state.idle_task.cancel()
+            state.idle_task = None
+            if state.start_task is not None and not state.start_task.done():
+                with suppress(Exception):
+                    state.start_task.cancel()
+            state.start_task = None
+            for wt in list(state.warmup_tasks.values()):
+                if not wt.done():
+                    with suppress(Exception):
+                        wt.cancel()
+            state.warmup_tasks.clear()
+            if state.starting_client is not None:
+                state.starting_client.force_kill_sync()
+                state.starting_client = None
+            if state.client is not None:
+                state.client.force_kill_sync()
+                state.client = None
+            state.starting_config = None
+            state.active_command = None
+            state.active_python_path = None
+            state.active_tsdk_path = None
+            state.active_allow_project_paths = False
+            state.lock = asyncio.Lock()
+        state.loop = current_loop
+
+    def get_cached_diagnostics(
+        self, language: LspLanguage, path: Path
+    ) -> tuple[list[LspDiagnostic], bool] | None:
+        """Return cached ``(diags, confirmed)`` if server is alive and file is unchanged."""
+        state = self._servers[language]
+        if state.loop is not None:
+            try:
+                if asyncio.get_running_loop() is not state.loop:
+                    return None
+            except RuntimeError:
+                pass
+        client = state.client
+        if client is None or not client.is_alive:
+            return None
+        return client.get_cached_diagnostics(path)
+
+    def warm_file_in_background(self, language: LspLanguage, path: Path) -> None:
+        """Warm up ``path`` diagnostics in a shielded background task (F114).
+
+        When an edit check times out while the server is starting or analyzing
+        a large file for the first time, this task finishes syncing and caching
+        confirmed diagnostics in the background so the next edit gets a 0ms
+        baseline cache hit.
+        """
+        state = self._servers[language]
+        self._reset_for_loop(state, asyncio.get_running_loop())
+        if state.disabled_after_crash or self.is_docker_sandbox:
+            return
+        resolved = path.resolve()
+        existing = state.warmup_tasks.get(resolved)
+        if existing is not None and not existing.done():
+            return
+
+        async def _warm() -> None:
+            try:
+                await self.diagnostics_with_status(
+                    language,
+                    resolved,
+                    timeout=max(15.0, float(self.config.request_timeout_seconds)),
+                )
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001
+                return
+            finally:
+                if state.warmup_tasks.get(resolved) is task:
+                    state.warmup_tasks.pop(resolved, None)
+
+        task = asyncio.create_task(_warm(), name=f"lsp-warm-{language}")
+        state.warmup_tasks[resolved] = task
+
     async def _ensure_client(self, language: LspLanguage) -> LspClient:
         state = self._servers[language]
+        self._reset_for_loop(state, asyncio.get_running_loop())
+        start_task: asyncio.Task[LspClient] | None = None
         async with state.lock:
             resolved = self.resolve(language)
             if resolved.command is None:
@@ -180,6 +342,12 @@ class LspManager:
                 )
 
             allow_project_paths = resolved.approval_state == "approved"
+            desired_config = (
+                resolved.command,
+                resolved.python_path,
+                resolved.tsdk_path,
+                allow_project_paths,
+            )
 
             # If an existing client matches the resolved command/runtimes and is alive, reuse it.
             if state.client is not None and state.client.is_alive:
@@ -210,25 +378,64 @@ class LspManager:
                         "disabled for this session. Use grep_search instead."
                     )
 
-            client = LspClient(
-                language=language,
-                command=resolved.command,
-                workspace_root=self.workspace_root,
-                python_path=resolved.python_path,
-                tsdk_path=resolved.tsdk_path,
-                allow_project_paths=allow_project_paths,
-                env=self._env_override,
-            )
-            await client.start()
+            # F114: Reuse an in-flight background startup if config matches so a
+            # short edit-diagnostics timeout never cancels and kills a warming server.
+            if (
+                state.start_task is not None
+                and not state.start_task.done()
+                and state.starting_config == desired_config
+            ):
+                start_task = state.start_task
+            else:
+                if state.start_task is not None and not state.start_task.done():
+                    state.start_task.cancel()
+                    if state.starting_client is not None:
+                        with suppress(Exception):
+                            await state.starting_client.close()
+                client = LspClient(
+                    language=language,
+                    command=resolved.command,
+                    workspace_root=self.workspace_root,
+                    python_path=resolved.python_path,
+                    tsdk_path=resolved.tsdk_path,
+                    allow_project_paths=allow_project_paths,
+                    env=self._env_override,
+                    startup_timeout=self.config.startup_timeout_seconds,
+                )
+                state.starting_client = client
+                state.starting_config = desired_config
 
-            state.client = client
-            state.active_command = resolved.command
-            state.active_python_path = resolved.python_path
-            state.active_tsdk_path = resolved.tsdk_path
-            state.active_allow_project_paths = allow_project_paths
-            state.last_used = time.monotonic()
-            self._schedule_idle_shutdown(state)
-            return client
+                async def _do_start(c: LspClient = client) -> LspClient:
+                    try:
+                        await c.start()
+                    except BaseException:
+                        with suppress(Exception):
+                            await c.close()
+                        raise
+                    finally:
+                        if state.starting_client is c:
+                            state.starting_client = None
+                    async with state.lock:
+                        state.client = c
+                        state.active_command = resolved.command
+                        state.active_python_path = resolved.python_path
+                        state.active_tsdk_path = resolved.tsdk_path
+                        state.active_allow_project_paths = allow_project_paths
+                        state.last_used = time.monotonic()
+                        self._schedule_idle_shutdown(state)
+                    return c
+
+                start_task = asyncio.create_task(
+                    _do_start(), name=f"lsp-start-{language}"
+                )
+                # Prevent "Task exception was never retrieved" if a caller times out
+                # while awaiting asyncio.shield(start_task).
+                start_task.add_done_callback(
+                    lambda t: t.exception() if not t.cancelled() else None
+                )
+                state.start_task = start_task
+
+        return await asyncio.shield(start_task)
 
     async def _run_with_restart(
         self,
@@ -349,28 +556,86 @@ class LspManager:
             ),
         )
 
+    async def diagnostics_with_status(
+        self,
+        language: LspLanguage,
+        path: Path,
+        *,
+        timeout: float | None = None,
+        raise_on_timeout: bool = False,
+    ) -> tuple[list[LspDiagnostic], bool]:
+        eff_timeout = (
+            self.config.request_timeout_seconds if timeout is None else timeout
+        )
+        return await self._run_with_restart(
+            language,
+            lambda c: c.diagnostics_with_status(
+                path, timeout=eff_timeout, raise_on_timeout=raise_on_timeout
+            ),
+        )
+
     async def shutdown(self) -> None:
         """Stop all running language servers owned by this manager."""
+        current_loop = asyncio.get_running_loop()
         for state in self._servers.values():
+            if state.loop is not None and state.loop is not current_loop:
+                self._reset_for_loop(state, current_loop)
+                state.loop = None
+                continue
             if state.idle_task is not None and not state.idle_task.done():
                 state.idle_task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await state.idle_task
             state.idle_task = None
+            if state.start_task is not None and not state.start_task.done():
+                state.start_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await state.start_task
+            state.start_task = None
+            warm_tasks = list(state.warmup_tasks.values())
+            state.warmup_tasks.clear()
+            for wt in warm_tasks:
+                if not wt.done():
+                    wt.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await wt
             async with state.lock:
+                starting = state.starting_client
+                state.starting_client = None
+                if starting is not None:
+                    with suppress(Exception):
+                        await starting.close()
                 client = state.client
                 state.client = None
                 if client is not None:
                     await client.close()
+            state.loop = None
         with _REGISTRY_LOCK:
             _LIVE_MANAGERS.discard(self)
 
     def force_kill_sync(self) -> None:
-        """Synchronous process cleanup for atexit / abrupt exit."""
+        """Synchronous process cleanup for atexit / last-session close / abrupt exit."""
         for state in self._servers.values():
+            if state.idle_task is not None and not state.idle_task.done():
+                with suppress(Exception):
+                    state.idle_task.cancel()
+            state.idle_task = None
+            if state.start_task is not None and not state.start_task.done():
+                with suppress(Exception):
+                    state.start_task.cancel()
+            state.start_task = None
+            for wt in list(state.warmup_tasks.values()):
+                if not wt.done():
+                    with suppress(Exception):
+                        wt.cancel()
+            state.warmup_tasks.clear()
+            if state.starting_client is not None:
+                state.starting_client.force_kill_sync()
+                state.starting_client = None
             if state.client is not None:
                 state.client.force_kill_sync()
                 state.client = None
+            state.loop = None
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +680,7 @@ def get_shared_lsp_manager(
             search_path=search_path,
             is_docker_sandbox=is_docker_sandbox,
         )
+        mgr._shared_key = key
         _SHARED_MANAGERS[key] = mgr
         return mgr
 

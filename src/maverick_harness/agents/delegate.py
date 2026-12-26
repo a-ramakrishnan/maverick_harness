@@ -375,7 +375,7 @@ def make_delegate_tool(
                 on_usage(in_tok, out_tok, cache_tok, reqs)
             subagent.output_store.clear()
             if sandbox is None:
-                subagent.close()
+                await subagent.aclose()
 
         if error_kind == "doom_loop":
             header = f"[Subagent '{agent_name}' stopped by doom loop: {error_msg}]"
@@ -488,8 +488,22 @@ def build_agent_from_spec(
         worker_warnings.append(mode_warn)
     effective_policy = _clone_policy_with_mode(effective_policy, effective_mode)
 
+    from maverick_harness.lsp.trust import has_any_discoverable_lsp_server
+
+    lsp_allowed = not spec.tools or "lsp" in spec.tools
+    has_lsp_for_spec = (
+        lsp_allowed
+        and isinstance(effective_root, Path)
+        and has_any_discoverable_lsp_server(
+            effective_root,
+            is_docker_sandbox=getattr(sandbox, "name", "") == "docker",
+        )
+    )
     base_prompt = build_system_prompt(
-        workspace=effective_root, read_only=effective_read_only, autonomous=autonomous
+        workspace=effective_root,
+        read_only=effective_read_only,
+        autonomous=autonomous,
+        has_lsp=has_lsp_for_spec,
     )
     prompt_parts = [
         base_prompt,

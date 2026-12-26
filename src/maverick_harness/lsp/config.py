@@ -15,6 +15,7 @@ LspLanguage = Literal["python", "typescript"]
 SUPPORTED_LANGUAGES: tuple[LspLanguage, ...] = ("python", "typescript")
 
 DEFAULT_IDLE_TIMEOUT_SECONDS: float = 900.0  # 15 minutes
+DEFAULT_STARTUP_TIMEOUT_SECONDS: float = 10.0  # 10s to initialize
 DEFAULT_REQUEST_TIMEOUT_SECONDS: float = 10.0  # 10s per lookup
 DEFAULT_EDIT_DIAGNOSTICS_TIMEOUT_SECONDS: float = 3.0  # 3s after edit
 DEFAULT_MAX_RESULTS: int = 100
@@ -47,7 +48,7 @@ LANGUAGE_ID_FOR_EXTENSION: dict[str, str] = {
 
 INSTALL_HINTS: dict[LspLanguage, str] = {
     "python": "uv tool install pyright",
-    "typescript": "npm install -g typescript typescript-language-server",
+    "typescript": "npm install -g typescript@6 typescript-language-server",
 }
 
 # Candidate server executables in preference order (binary name, stdio args)
@@ -86,6 +87,7 @@ class LspConfig:
     enabled: bool = True
     diagnostics_on_edit: bool = True
     idle_timeout_seconds: float = DEFAULT_IDLE_TIMEOUT_SECONDS
+    startup_timeout_seconds: float = DEFAULT_STARTUP_TIMEOUT_SECONDS
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
     edit_diagnostics_timeout_seconds: float = DEFAULT_EDIT_DIAGNOSTICS_TIMEOUT_SECONDS
     max_results: int = DEFAULT_MAX_RESULTS
@@ -206,6 +208,7 @@ def load_lsp_config(
     enabled = True
     diagnostics_on_edit = True
     idle_timeout = DEFAULT_IDLE_TIMEOUT_SECONDS
+    startup_timeout = DEFAULT_STARTUP_TIMEOUT_SECONDS
     req_timeout = DEFAULT_REQUEST_TIMEOUT_SECONDS
     edit_timeout = DEFAULT_EDIT_DIAGNOSTICS_TIMEOUT_SECONDS
     max_results = DEFAULT_MAX_RESULTS
@@ -219,6 +222,9 @@ def load_lsp_config(
         v = _parse_positive_float(u_tbl, "idle_timeout_seconds", u_path, warnings)
         if v is not None:
             idle_timeout = v
+        v = _parse_positive_float(u_tbl, "startup_timeout_seconds", u_path, warnings)
+        if v is not None:
+            startup_timeout = v
         v = _parse_positive_float(u_tbl, "request_timeout_seconds", u_path, warnings)
         if v is not None:
             req_timeout = v
@@ -269,6 +275,11 @@ def load_lsp_config(
             if v is not None:
                 idle_timeout = min(idle_timeout, v)
             v = _parse_positive_float(
+                p_tbl, "startup_timeout_seconds", p_path, warnings
+            )
+            if v is not None:
+                startup_timeout = min(startup_timeout, v)
+            v = _parse_positive_float(
                 p_tbl, "request_timeout_seconds", p_path, warnings
             )
             if v is not None:
@@ -286,6 +297,7 @@ def load_lsp_config(
         enabled=enabled,
         diagnostics_on_edit=diagnostics_on_edit,
         idle_timeout_seconds=idle_timeout,
+        startup_timeout_seconds=startup_timeout,
         request_timeout_seconds=req_timeout,
         edit_diagnostics_timeout_seconds=edit_timeout,
         max_results=max_results,

@@ -775,6 +775,43 @@ export class HarnessStore {
     }
   }
 
+  async resolveProjectLspApproval(
+    id: string,
+    decision: "approve" | "decline",
+    fingerprint?: string,
+  ) {
+    if (this.isBusy(id)) {
+      toast.error("Cannot change project LSP approval while a turn is running.");
+      return;
+    }
+    try {
+      const updated = await api.resolveProjectLspApproval(id, decision, fingerprint);
+      this.set((s) => ({
+        ...s,
+        sessions: s.sessions.map((i) => (i.session_id === id ? updated : i)),
+      }));
+      toast.success(
+        decision === "approve"
+          ? "Approved project LSP server/runtimes."
+          : "Declined project LSP server/runtimes.",
+      );
+    } catch (error) {
+      if (error instanceof api.ProjectLspConflictError && error.projectLspApproval) {
+        const fresh = error.projectLspApproval;
+        this.set((s) => ({
+          ...s,
+          sessions: s.sessions.map((i) =>
+            i.session_id === id ? { ...i, project_lsp_approval: fresh } : i,
+          ),
+        }));
+        toast.warning(error.message);
+        return;
+      }
+      const msg = error instanceof Error ? error.message : "Failed to update LSP approval";
+      toast.error(msg);
+    }
+  }
+
   async revert(id: string, turn: number, opts?: { force?: boolean }): Promise<boolean> {
     if (this.isBusy(id)) {
       toast.error("Cannot revert while a turn is running.");

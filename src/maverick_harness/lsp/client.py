@@ -123,7 +123,11 @@ class LspClient:
         self._has_initial_scan: bool = False
 
         # Push diagnostics tracking per resolved file path
+        self._workspace_rev: int = 0
         self._diagnostics: dict[Path, list[LspDiagnostic]] = {}
+        self._diag_confirmed: dict[Path, bool] = {}
+        self._diag_workspace_rev: dict[Path, int] = {}
+        self._diag_pushes_since_sync: dict[Path, int] = {}
         self._diag_seq: dict[Path, int] = {}
         self._diag_waiters: dict[Path, list[asyncio.Event]] = {}
 
@@ -220,6 +224,12 @@ class LspClient:
             res = await self.request(
                 "initialize", init_params, timeout=self._startup_timeout
             )
+        except LspTimeoutError as exc:
+            await self.close()
+            raise LspProcessExitedError(
+                f"{self.language} language server timed out during startup "
+                f"({self._startup_timeout:.1f}s)."
+            ) from exc
         except BaseException:
             await self.close()
             raise
@@ -414,6 +424,11 @@ class LspClient:
             if path is not None:
                 diags = parse_diagnostics(uri, params.get("diagnostics"))
                 self._diagnostics[path] = diags
+                self._diag_workspace_rev[path] = self._workspace_rev
+                pushes = self._diag_pushes_since_sync.get(path, 0) + 1
+                self._diag_pushes_since_sync[path] = pushes
+                if diags or pushes >= 2:
+                    self._diag_confirmed[path] = True
                 self._diag_seq[path] = self._diag_seq.get(path, 0) + 1
                 for ev in list(self._diag_waiters.get(path, ())):
                     ev.set()
@@ -475,12 +490,14 @@ class LspClient:
         watched_changes: list[dict[str, Any]] = []
         changed_paths: list[Path] = []
 
+        created_paths: list[Path] = []
         if self._has_initial_scan:
             for p, sig in current.items():
                 old = self._known_files.get(p)
                 if old is None:
                     watched_changes.append({"uri": path_to_uri(p), "type": 1})
                     changed_paths.append(p)
+                    created_paths.append(p)
                 elif old != sig:
                     watched_changes.append({"uri": path_to_uri(p), "type": 2})
                     changed_paths.append(p)
@@ -492,11 +509,44 @@ class LspClient:
         self._known_files = current
         self._has_initial_scan = True
 
+        # Open newly created files directly (up to 10) so servers without dynamic
+        # file-watcher registration (such as Pyright) immediately index them.
+        for new_path in created_paths[:10]:
+            if new_path in self._open_docs or not new_path.is_file():
+                continue
+            try:
+                st = new_path.stat()
+                raw = new_path.read_bytes()
+            except OSError:
+                continue
+            sha = hashlib.sha256(raw).hexdigest()
+            text = raw.decode("utf-8", errors="replace")
+            self._open_docs[new_path] = _OpenDocState(
+                version=1,
+                mtime_ns=st.st_mtime_ns,
+                size=st.st_size,
+                sha256=sha,
+            )
+            self._diag_confirmed[new_path] = False
+            self._diag_pushes_since_sync[new_path] = 0
+            await self.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": path_to_uri(new_path),
+                        "languageId": language_id_for_path(new_path),
+                        "version": 1,
+                        "text": text,
+                    }
+                },
+            )
+
         # Sync any already-open documents whose disk contents changed (or vanished).
         for doc_path, state in list(self._open_docs.items()):
             if not doc_path.is_file():
                 del self._open_docs[doc_path]
                 self._diagnostics.pop(doc_path, None)
+                self._diag_confirmed.pop(doc_path, None)
                 await self.notify(
                     "textDocument/didClose",
                     {"textDocument": {"uri": path_to_uri(doc_path)}},
@@ -523,6 +573,8 @@ class LspClient:
                     size=st.st_size,
                     sha256=sha,
                 )
+                self._diag_confirmed[doc_path] = False
+                self._diag_pushes_since_sync[doc_path] = 0
                 uri = path_to_uri(doc_path)
                 await self.notify(
                     "textDocument/didChange",
@@ -543,6 +595,11 @@ class LspClient:
                 "workspace/didChangeWatchedFiles",
                 {"changes": watched_changes},
             )
+        if changed_paths:
+            # F121: Any workspace file change can affect diagnostics in other files
+            # (for example, editing a.py can break b.py), so bump the revision to
+            # invalidate cached diagnostics on unchanged files.
+            self._workspace_rev += 1
         return changed_paths
 
     async def ensure_file_synced(self, path: Path) -> tuple[bool, bool, str]:
@@ -564,6 +621,8 @@ class LspClient:
                     size=st.st_size,
                     sha256=sha,
                 )
+                self._diag_confirmed[resolved] = False
+                self._diag_pushes_since_sync[resolved] = 0
                 await self.notify(
                     "textDocument/didOpen",
                     {
@@ -614,6 +673,7 @@ class LspClient:
                             self._diagnostics[resolved] = parse_diagnostics(
                                 uri, res["items"]
                             )
+                            self._diag_workspace_rev[resolved] = self._workspace_rev
                 except LspResponseError:
                     self._pull_diagnostics_supported = False
                 except LspTimeoutError:
@@ -691,6 +751,40 @@ class LspClient:
             return ""
         return format_hover_contents(res.get("contents"))
 
+    def get_cached_diagnostics(
+        self, path: Path
+    ) -> tuple[list[LspDiagnostic], bool] | None:
+        """Return ``(diags, confirmed)`` immediately if ``path`` and workspace are unchanged (F121)."""
+        resolved = path.resolve()
+        state = self._open_docs.get(resolved)
+        if state is None or resolved not in self._diagnostics:
+            return None
+        if self._diag_workspace_rev.get(resolved) != self._workspace_rev:
+            return None
+        try:
+            st = resolved.stat()
+        except OSError:
+            return None
+        if st.st_mtime_ns != state.mtime_ns or st.st_size != state.size:
+            return None
+        # Also verify no other open workspace file changed on disk since last sync.
+        for other_path, other_state in self._open_docs.items():
+            if other_path == resolved:
+                continue
+            try:
+                ost = other_path.stat()
+            except OSError:
+                return None
+            if (
+                ost.st_mtime_ns != other_state.mtime_ns
+                or ost.st_size != other_state.size
+            ):
+                return None
+        return (
+            list(self._diagnostics[resolved]),
+            self._diag_confirmed.get(resolved, False),
+        )
+
     async def diagnostics(
         self,
         path: Path,
@@ -698,6 +792,28 @@ class LspClient:
         timeout: float = 10.0,
         raise_on_timeout: bool = False,
     ) -> list[LspDiagnostic]:
+        diags, _confirmed = await self.diagnostics_with_status(
+            path, timeout=timeout, raise_on_timeout=raise_on_timeout
+        )
+        return diags
+
+    async def diagnostics_with_status(
+        self,
+        path: Path,
+        *,
+        timeout: float = 10.0,
+        raise_on_timeout: bool = False,
+    ) -> tuple[list[LspDiagnostic], bool]:
+        """Return ``(diagnostics, confirmed)`` for ``path`` (F103, F115).
+
+        ``confirmed`` is True when diagnostics came from pull diagnostics
+        (``textDocument/diagnostic``), a non-empty push list, or a push-only
+        server that sent at least two notifications after opening/editing
+        (for example, ``tsserver``'s ``syntaxDiag`` followed by ``semanticDiag``).
+        When a push-only server sends only a single empty ``[]`` and the settle
+        window expires before a second notification arrives, ``confirmed`` is
+        False so post-edit diffing will never misreport old errors as new.
+        """
         resolved = path.resolve()
         deadline = time.monotonic() + timeout
         waiter = asyncio.Event()
@@ -726,12 +842,16 @@ class LspClient:
                         if isinstance(res.get("items"), list):
                             parsed = parse_diagnostics(uri, res["items"])
                             self._diagnostics[resolved] = parsed
-                            return parsed
+                            self._diag_confirmed[resolved] = True
+                            self._diag_workspace_rev[resolved] = self._workspace_rev
+                            return parsed, True
                         if (
                             res.get("kind") == "unchanged"
                             and resolved in self._diagnostics
                         ):
-                            return list(self._diagnostics[resolved])
+                            self._diag_confirmed[resolved] = True
+                            self._diag_workspace_rev[resolved] = self._workspace_rev
+                            return list(self._diagnostics[resolved]), True
                 except LspResponseError:
                     self._pull_diagnostics_supported = False
 
@@ -743,8 +863,12 @@ class LspClient:
                     not target_changed
                     and not other_changed
                     and resolved in self._diagnostics
+                    and self._diag_workspace_rev.get(resolved) == self._workspace_rev
                 ):
-                    return list(self._diagnostics[resolved])
+                    return (
+                        list(self._diagnostics[resolved]),
+                        self._diag_confirmed.get(resolved, False),
+                    )
 
                 rem = max(0.05, deadline - time.monotonic())
                 wait_timeout = (
@@ -763,26 +887,40 @@ class LspClient:
                         raise LspTimeoutError(
                             f"{self.language} language server timed out waiting for diagnostics ({timeout:.1f}s)."
                         ) from exc
+                    if resolved not in self._diagnostics:
+                        return [], False
 
-            # F103: Do not trust an empty first push list immediately after opening
-            # or editing a file; some servers send an initial clearing `[]` followed
-            # ~10-150ms later by the real diagnostics.
-            if (
-                target_changed
-                and self._diag_seq.get(resolved, 0) == prev_seq + 1
-                and not self._diagnostics.get(resolved)
-            ):
+            cur_diags = list(self._diagnostics.get(resolved, []))
+            if cur_diags:
+                self._diag_confirmed[resolved] = True
+                return cur_diags, True
+
+            # F103 + F115: Do not trust an empty first push list immediately after
+            # opening or editing a file; some servers (including tsserver's syntaxDiag
+            # -> semanticDiag flow) send an initial empty `[]` followed by the real
+            # diagnostics. Wait for a second notification; if none arrives, treat the
+            # empty first list as unconfirmed so edit diffing won't falsely report
+            # pre-existing errors as newly introduced.
+            if target_changed and self._diag_seq.get(resolved, 0) == prev_seq + 1:
                 rem = deadline - time.monotonic()
                 if rem > 0.05:
                     waiter.clear()
-                    # Re-check in case a second push arrived before clear()
                     if self._diag_seq.get(resolved, 0) == prev_seq + 1:
                         with suppress(TimeoutError):
                             await asyncio.wait_for(
-                                waiter.wait(), timeout=min(rem, 0.35)
+                                waiter.wait(), timeout=min(rem, 0.75)
                             )
+                cur_diags = list(self._diagnostics.get(resolved, []))
+                if cur_diags or self._diag_seq.get(resolved, 0) >= prev_seq + 2:
+                    self._diag_confirmed[resolved] = True
+                    return cur_diags, True
+                self._diag_confirmed[resolved] = False
+                return cur_diags, False
 
-            return list(self._diagnostics.get(resolved, []))
+            if self._diag_seq.get(resolved, 0) >= prev_seq + 2:
+                self._diag_confirmed[resolved] = True
+                return cur_diags, True
+            return cur_diags, self._diag_confirmed.get(resolved, False)
         finally:
             with suppress(ValueError):
                 waiters.remove(waiter)
@@ -797,25 +935,36 @@ class LspClient:
         """Gracefully shut down the server, then kill its process group if needed."""
         if self._closed:
             return
+        was_initialized = self._initialized
         self._closed = True
         self._initialized = False
 
         proc = self._proc
         if proc is not None and proc.returncode is None:
-            with suppress(Exception):
-                await self.request("shutdown", None, timeout=1.0)
-            with suppress(Exception):
-                await self.notify("exit", None)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=1.5)
-            except TimeoutError:
+            if was_initialized:
+                with suppress(Exception):
+                    await self.request("shutdown", None, timeout=1.0)
+                with suppress(Exception):
+                    await self.notify("exit", None)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                except TimeoutError:
+                    self._terminate_process_group(proc)
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    if proc.returncode is None:
+                        self._kill_process_group(proc)
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(proc.wait(), timeout=1.0)
+            else:
+                # F108: Never finished initialize (e.g. hung at startup) — terminate immediately.
                 self._terminate_process_group(proc)
                 with suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=1.5)
+                    await asyncio.wait_for(proc.wait(), timeout=0.3)
                 if proc.returncode is None:
                     self._kill_process_group(proc)
                     with suppress(TimeoutError):
-                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                        await asyncio.wait_for(proc.wait(), timeout=0.5)
 
         self._fail_all_pending(
             LspProcessExitedError(f"{self.language} language server closed.")
@@ -825,6 +974,14 @@ class LspClient:
                 task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await task
+        if proc is not None:
+            if proc.stdin is not None:
+                with suppress(Exception):
+                    proc.stdin.close()
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                with suppress(Exception):
+                    transport.close()
         self._reader_task = None
         self._stderr_task = None
         self._proc = None

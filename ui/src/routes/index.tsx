@@ -351,9 +351,13 @@ function ChatView() {
             usage={usage}
             mcpServers={session.mcp_servers ?? []}
             projectMcpApproval={session.project_mcp_approval ?? null}
+            projectLspApproval={session.project_lsp_approval ?? null}
             busy={busy}
             onResolveProjectMcp={(decision, fingerprint) =>
               void store.resolveProjectMcpApproval(id, decision, fingerprint)
+            }
+            onResolveProjectLsp={(decision, fingerprint) =>
+              void store.resolveProjectLspApproval(id, decision, fingerprint)
             }
             sandbox={session.sandbox}
             permissionMode={session.permission_mode}

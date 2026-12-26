@@ -776,6 +776,56 @@ export function VscodePanelApp({
         </div>
       )}
 
+      {/* Project LSP approval card */}
+      {session?.project_lsp_approval?.needs_approval && !snapshot.readOnly && (
+        <div className="shrink-0 border-t border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-foreground">
+              {session.project_lsp_approval.status === "changed"
+                ? "Project LSP changed since approval"
+                : "Project LSP awaiting approval"}
+            </span>
+            <Tag tone="warning">{session.project_lsp_approval.status}</Tag>
+          </div>
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            {session.project_lsp_approval.artifacts.map((a) => `${a.label}: ${a.path}`).join(" · ")}
+          </p>
+          <div className="mt-2 flex items-center gap-1.5">
+            <Button
+              size="sm"
+              type="button"
+              disabled={busy}
+              className="h-7 flex-1 text-xs"
+              onClick={() =>
+                api.postMessage({
+                  type: "resolveProjectLsp",
+                  decision: "approve",
+                  fingerprint: session.project_lsp_approval!.fingerprint,
+                })
+              }
+            >
+              Approve LSP
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              type="button"
+              disabled={busy}
+              className="h-7 flex-1 text-xs"
+              onClick={() =>
+                api.postMessage({
+                  type: "resolveProjectLsp",
+                  decision: "decline",
+                  fingerprint: session.project_lsp_approval!.fingerprint,
+                })
+              }
+            >
+              Decline
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Pending approval banner (complements native VS Code diff / modal dialog) */}
       {approval && !snapshot.readOnly && (
         <div className="shrink-0 border-t border-border bg-card px-3 py-2">

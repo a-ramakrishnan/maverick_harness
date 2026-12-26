@@ -254,6 +254,20 @@ export class MelApiClient {
     );
   }
 
+  resolveProjectLspApproval(
+    sessionId: string,
+    decision: "approve" | "decline",
+    fingerprint?: string,
+  ): Promise<SessionInfo> {
+    return this.requestJson<SessionInfo>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/lsp/project-approval`,
+      {
+        method: "POST",
+        body: JSON.stringify(fingerprint === undefined ? { decision } : { decision, fingerprint }),
+      },
+    );
+  }
+
   submitHumanInput(
     sessionId: string,
     requestId: string,

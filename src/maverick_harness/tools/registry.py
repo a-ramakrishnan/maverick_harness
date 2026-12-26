@@ -49,9 +49,17 @@ def get_tools(
         if workspace_root is not None
         else getattr(sandbox, "workspace_root", None)
     )
+    active_lsp_mgr: LspManager | None = None
+    if include_lsp and effective_root is not None:
+        is_docker = getattr(sandbox, "name", "") == "docker"
+        if not is_docker:
+            active_lsp_mgr = lsp_manager or get_shared_lsp_manager(
+                effective_root, is_docker_sandbox=False
+            )
     ro_file_tools, rw_file_tools = make_file_tools(
         allow_outside_workspace=container_mode,
         workspace_root=effective_root,
+        lsp_manager=active_lsp_mgr,
     )
     read_only_tools: list[Callable] = [
         *ro_file_tools,
@@ -69,20 +77,18 @@ def get_tools(
         read_only_tools.append(make_ask_user_tool())
     if include_sleep:
         read_only_tools.append(make_sleep_tool(workspace_root=effective_root))
-    if include_lsp and effective_root is not None:
-        is_docker = getattr(sandbox, "name", "") == "docker"
-        if not is_docker:
-            mgr = lsp_manager or get_shared_lsp_manager(
-                effective_root, is_docker_sandbox=False
+    if (
+        active_lsp_mgr is not None
+        and effective_root is not None
+        and active_lsp_mgr.has_any_discoverable_server()
+    ):
+        read_only_tools.append(
+            make_lsp_tool(
+                active_lsp_mgr,
+                workspace_root=effective_root,
+                allow_outside_workspace=container_mode,
             )
-            if mgr.has_any_available_server():
-                read_only_tools.append(
-                    make_lsp_tool(
-                        mgr,
-                        workspace_root=effective_root,
-                        allow_outside_workspace=container_mode,
-                    )
-                )
+        )
 
     if read_only:
         offered: list[Callable] = read_only_tools

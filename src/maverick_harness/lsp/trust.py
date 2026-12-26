@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -168,12 +169,34 @@ def build_lsp_env(
     return cleaned
 
 
+_SHA256_CACHE_LOCK = threading.Lock()
+_SHA256_CACHE: dict[Path, tuple[int, int, int, int, int, str]] = {}
+_SHA256_CACHE_MAX_ENTRIES = 8192
+
+
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
+    """Return SHA-256 hex digest for ``path``, cached by file stat metadata (F112)."""
+    try:
+        st = path.stat()
+        stat_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        stat_key = None
+
+    if stat_key is not None:
+        with _SHA256_CACHE_LOCK:
+            cached = _SHA256_CACHE.get(path)
+            if cached is not None and cached[:5] == stat_key:
+                return cached[5]
+
     with path.open("rb") as fh:
-        while chunk := fh.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+        digest = hashlib.file_digest(fh, "sha256").hexdigest()
+
+    if stat_key is not None:
+        with _SHA256_CACHE_LOCK:
+            if len(_SHA256_CACHE) >= _SHA256_CACHE_MAX_ENTRIES:
+                _SHA256_CACHE.clear()
+            _SHA256_CACHE[path] = (*stat_key, digest)
+    return digest
 
 
 def _hash_artifact(path: Path) -> str:
@@ -430,7 +453,21 @@ class ProjectLspFingerprint:
 
 
 _PACKAGE_CODE_SUFFIXES: frozenset[str] = frozenset(
-    {".py", ".js", ".cjs", ".mjs", ".json", ".sh", ".cmd", ".bat", ".node"}
+    {
+        ".py",
+        ".js",
+        ".cjs",
+        ".mjs",
+        ".json",
+        ".sh",
+        ".cmd",
+        ".bat",
+        ".node",
+        ".exe",
+        ".dll",
+        ".so",
+        ".dylib",
+    }
 )
 _PRUNED_PACKAGE_DIRS: frozenset[str] = frozenset(
     {"__pycache__", ".git", "typeshed-fallback", "node_modules"}
@@ -487,10 +524,17 @@ def _hash_package_code_dir(
     for dirpath, dirnames, filenames in os.walk(pkg_resolved):
         dirnames[:] = sorted(d for d in dirnames if d not in _PRUNED_PACKAGE_DIRS)
         for fname in sorted(filenames):
-            if Path(fname).suffix.lower() not in _PACKAGE_CODE_SUFFIXES:
-                continue
             fpath = Path(dirpath) / fname
             if not fpath.is_file():
+                continue
+            suffix = Path(fname).suffix.lower()
+            # F112: Include known code/binary suffixes, extensionless files (such as
+            # nodejs_wheel/bin/node), and any executable file.
+            if (
+                suffix != ""
+                and suffix not in _PACKAGE_CODE_SUFFIXES
+                and not _is_executable_file(fpath)
+            ):
                 continue
             try:
                 rel = fpath.relative_to(root).as_posix()
@@ -531,6 +575,9 @@ def compute_project_lsp_fingerprint(
                     _hash_package_code_dir(
                         sp / pkg_name, root, hashes, f"server_pkg:{lang}"
                     )
+                    mod_file = sp / f"{pkg_name}.py"
+                    if mod_file.is_file():
+                        _add(f"server_pkg:{lang}", mod_file)
             # Also handle node_modules-installed pyright/basedpyright
             for pkg_name in ("pyright", "basedpyright"):
                 _hash_package_code_dir(
@@ -1008,3 +1055,156 @@ def has_any_available_lsp_server(
         if res.command is not None:
             return True
     return False
+
+
+def has_any_discoverable_lsp_server(
+    workspace_root: Path,
+    *,
+    config: LspConfig | None = None,
+    approvals_path: Path | None = None,
+    search_path: str | None = None,
+    is_docker_sandbox: bool = False,
+) -> bool:
+    """Return True if a language server is ready OR waiting for project approval (M40 PR 2).
+
+    Used to decide whether to expose the ``lsp`` tool at session start so that a
+    project-local server awaiting user approval is not hidden from the agent.
+    """
+    if is_docker_sandbox:
+        return False
+    cfg = config if config is not None else load_lsp_config(workspace_root)
+    if not cfg.enabled:
+        return False
+    root = workspace_root.resolve()
+    artifacts = discover_project_lsp_artifacts(root)
+    for lang in SUPPORTED_LANGUAGES:
+        res = resolve_lsp_server(
+            lang,
+            root,
+            config=cfg,
+            approvals_path=approvals_path,
+            search_path=search_path,
+            is_docker_sandbox=is_docker_sandbox,
+        )
+        if res.command is not None:
+            return True
+        if res.approval_state in {"unknown", "changed"}:
+            if lang in artifacts.project_servers:
+                return True
+            if (
+                lang == "typescript"
+                and artifacts.project_tsdk is not None
+                and _find_global_executable(
+                    "typescript-language-server", root, search_path=search_path
+                )
+                is not None
+            ):
+                return True
+    return False
+
+
+def _has_any_server_for_language(
+    language: LspLanguage,
+    workspace_root: Path,
+    *,
+    config: LspConfig,
+    artifacts: ProjectLspArtifacts,
+    search_path: str | None = None,
+) -> bool:
+    """Return True if a server exists for ``language`` (user config, global, or project-local)."""
+    if language in config.custom_commands:
+        return True
+    if language in artifacts.project_servers:
+        return True
+    for exe_name, _args in SERVER_CANDIDATES[language]:
+        if _find_global_executable(exe_name, workspace_root, search_path=search_path):
+            return True
+    return False
+
+
+def build_project_lsp_approval_info(
+    workspace_root: Path,
+    *,
+    approvals_path: Path | None = None,
+    config: LspConfig | None = None,
+    search_path: str | None = None,
+    is_docker_sandbox: bool = False,
+) -> dict[str, Any] | None:
+    """Build structured project-LSP approval metadata for UI/server/Zed/CLI screens.
+
+    Returns ``None`` when LSP is disabled, running in Docker, the workspace
+    contains no project-local LSP servers or runtimes, OR no language server
+    exists for the discovered runtimes (F116: don't prompt on a plain ``.venv``
+    when no Python language server is installed anywhere).
+    """
+    if is_docker_sandbox:
+        return None
+    root = workspace_root.resolve()
+    cfg = config if config is not None else load_lsp_config(root)
+    if not cfg.enabled:
+        return None
+    artifacts = discover_project_lsp_artifacts(root)
+    if not artifacts.has_any:
+        return None
+
+    has_py_server = _has_any_server_for_language(
+        "python", root, config=cfg, artifacts=artifacts, search_path=search_path
+    )
+    has_ts_server = _has_any_server_for_language(
+        "typescript", root, config=cfg, artifacts=artifacts, search_path=search_path
+    )
+
+    items: list[dict[str, str]] = []
+    if has_py_server:
+        if "python" in artifacts.project_servers:
+            srv_path, _args = artifacts.project_servers["python"]
+            try:
+                rel = srv_path.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(srv_path)
+            items.append(
+                {"kind": "python_server", "label": "python server", "path": rel}
+            )
+        if artifacts.project_python is not None:
+            try:
+                rel = artifacts.project_python.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(artifacts.project_python)
+            items.append({"kind": "python", "label": "project Python", "path": rel})
+    if has_ts_server:
+        if "typescript" in artifacts.project_servers:
+            srv_path, _args = artifacts.project_servers["typescript"]
+            try:
+                rel = srv_path.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(srv_path)
+            items.append(
+                {"kind": "typescript_server", "label": "typescript server", "path": rel}
+            )
+        if artifacts.project_tsdk is not None:
+            try:
+                rel = artifacts.project_tsdk.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(artifacts.project_tsdk)
+            items.append(
+                {"kind": "typescript", "label": "project TypeScript", "path": rel}
+            )
+
+    # F116: No server exists for any discovered project runtime -> nothing to approve.
+    if not items:
+        return None
+
+    state = approval_state_for_workspace(
+        root, approvals_path=approvals_path, artifacts=artifacts
+    )
+    summary_text, fp_digest = build_project_lsp_approval_summary(
+        root, artifacts=artifacts
+    )
+    return {
+        "status": state,
+        "needs_approval": state in {"unknown", "changed"},
+        "fingerprint": fp_digest,
+        "artifacts": items,
+        "summary": summary_text,
+        "workspace_root": str(root),
+    }
