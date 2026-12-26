@@ -23,6 +23,8 @@ from typing import Any
 import uvicorn
 from uvicorn.config import LOGGING_CONFIG as UVICORN_LOGGING_CONFIG
 
+from maverick_harness.server.workspaces import terminate_active_folder_pickers
+
 
 def bind_listen_socket(host: str, port: int) -> tuple[socket.socket, int]:
     """Bind a TCP socket on ``(host, port)`` and return ``(sock, actual_port)``.
@@ -174,6 +176,11 @@ class ReadyNotifyingServer(uvicorn.Server):
     ) -> None:
         super().__init__(config)
         self._on_ready = on_ready
+
+    def handle_exit(self, sig: int, frame: Any) -> None:
+        # F136: close any open native folder picker immediately so uvicorn exits promptly.
+        terminate_active_folder_pickers()
+        super().handle_exit(sig, frame)
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         await super().startup(sockets=sockets)

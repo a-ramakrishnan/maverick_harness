@@ -158,12 +158,16 @@ export interface ServerCapabilities {
   sleep?: boolean;
   steer?: boolean;
   interrupt?: boolean;
+  workspaces?: boolean;
+  workspace_picker?: boolean;
 }
 
 export interface HealthInfo {
   status: string;
   version?: string;
   api_version?: number;
+  workspace_root?: string;
+  workspace_is_git?: boolean;
   capabilities?: ServerCapabilities;
   session_locks?: boolean;
   agents: AgentName[];
@@ -304,6 +308,8 @@ export interface SessionInfo {
   model_spec: string;
   sandbox: "local" | "docker";
   workspace_root?: string;
+  project_root?: string;
+  workspace_missing?: boolean;
   use_worktree?: boolean;
   worktree_branch?: string;
   permission_mode?: PermissionMode;
@@ -831,6 +837,7 @@ export interface CreateSessionRequest {
   agent_name: AgentName;
   model_spec?: string;
   sandbox: Sandbox;
+  workspace_root?: string;
   use_worktree?: boolean;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
@@ -1097,10 +1104,35 @@ export interface TraceAnalysisResponse {
   issues?: TraceIssue[];
 }
 
+export interface WorkspaceEntry {
+  path: string;
+  name: string;
+  is_git_repo: boolean;
+  is_current: boolean;
+  session_count: number;
+  last_used?: string;
+}
+
+export interface RecentWorkspacesResponse {
+  current: WorkspaceEntry | null;
+  recent: WorkspaceEntry[];
+  picker_supported: boolean;
+}
+
+export interface PickWorkspaceResponse {
+  cancelled: boolean;
+  path: string | null;
+  workspace: WorkspaceEntry | null;
+}
+
 export interface WorkspaceContext {
   workspace: string;
+  project_root?: string;
+  exists?: boolean;
+  is_git_repo?: boolean;
   instruction_files: { name: string; detected: boolean }[];
   skills: string[];
+  missing_reason?: string;
 }
 
 export interface TerminalSessionInfo {
@@ -1623,6 +1655,29 @@ export const submitHumanInput = (
 export const getSessionPolicy = (id: string): Promise<SessionPolicySummary> =>
   USE_MOCK_DATA ? mock.getSessionPolicy(id) : http(`/api/sessions/${id}/policy`);
 
+export const getWorkspaceContext = (sessionId?: string): Promise<WorkspaceContext> =>
+  USE_MOCK_DATA
+    ? mock.getWorkspaceContext(sessionId)
+    : http(
+        sessionId ? `/api/workspace?session_id=${encodeURIComponent(sessionId)}` : "/api/workspace",
+      );
+
+export const getRecentWorkspaces = (): Promise<RecentWorkspacesResponse> =>
+  USE_MOCK_DATA ? mock.getRecentWorkspaces() : http("/api/workspaces/recent");
+
+export const pickWorkspaceFolder = (initialDir?: string): Promise<PickWorkspaceResponse> =>
+  USE_MOCK_DATA
+    ? mock.pickWorkspaceFolder(initialDir)
+    : post("/api/workspaces/pick", initialDir ? { initial_dir: initialDir } : {});
+
+/** Extract the human-readable FastAPI detail from an error thrown by `http()`. */
+export function extractApiErrorMessage(error: unknown, fallback: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const match = /\(\d{3}:\s*([\s\S]+)\)$/.exec(raw);
+  if (match?.[1]) return match[1].trim();
+  return raw.trim() || fallback;
+}
+
 export const compactSession = (id: string): Promise<HarnessEvent> =>
   USE_MOCK_DATA ? mock.compactSession(id) : post(`/api/sessions/${id}/compact`);
 
@@ -1889,9 +1944,6 @@ export async function resolveProjectLspApproval(
   }
   return (await res.json()) as SessionInfo;
 }
-
-export const getWorkspaceContext = (): Promise<WorkspaceContext> =>
-  USE_MOCK_DATA ? Promise.resolve(mock.WORKSPACE_CONTEXT) : http("/api/workspace");
 
 export const getProviderSettings = (): Promise<ProviderSettings> =>
   USE_MOCK_DATA

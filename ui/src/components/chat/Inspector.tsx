@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Check,
   Circle,
   FileDiff,
@@ -15,7 +16,8 @@ import { useEffect, useState, type ReactNode } from "react";
 
 import {
   getSessionPolicy,
-  workspaceContext,
+  getWorkspaceContext,
+  workspaceContext as fallbackWorkspaceContext,
   type McpServerStatus,
   type PermissionMode,
   type ProjectLspApprovalSummary,
@@ -24,6 +26,7 @@ import {
   type Sandbox,
   type SessionPolicySummary,
   type TodoItem,
+  type WorkspaceContext,
 } from "@/api/client";
 import { ChangesPanel } from "@/components/chat/ChangesPanel";
 import { BarList } from "@/components/common/BarList";
@@ -75,6 +78,7 @@ export function Inspector({
   onResolveProjectLsp,
   sandbox = "local",
   permissionMode,
+  workspaceMissing = false,
   activeTab,
   onTabChange,
   focusDiffFile = null,
@@ -96,6 +100,7 @@ export function Inspector({
     ((decision: "approve" | "decline", fingerprint: string) => void) | undefined;
   sandbox?: Sandbox | undefined;
   permissionMode?: PermissionMode | undefined;
+  workspaceMissing?: boolean | undefined;
   activeTab?: "details" | "changes" | undefined;
   onTabChange?: ((next: "details" | "changes") => void) | undefined;
   focusDiffFile?: string | null | undefined;
@@ -108,9 +113,30 @@ export function Inspector({
     onTabChange?.(next);
   };
   const [policy, setPolicy] = useState<SessionPolicySummary | null>(null);
+  const [wsCtx, setWsCtx] = useState<WorkspaceContext | null>(fallbackWorkspaceContext);
   const pct = cachedPct(usage.input_tokens, usage.cache_read_tokens);
 
   useEffect(() => {
+    let active = true;
+    void getWorkspaceContext(sessionId)
+      .then((res) => {
+        if (active) setWsCtx(res);
+      })
+      .catch(() => {
+        if (active) setWsCtx(fallbackWorkspaceContext);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sessionId, refreshKey]);
+
+  const folderMissing = workspaceMissing || wsCtx?.exists === false;
+
+  useEffect(() => {
+    if (folderMissing) {
+      setPolicy(null);
+      return;
+    }
     let active = true;
     void getSessionPolicy(sessionId)
       .then((res) => {
@@ -122,7 +148,7 @@ export function Inspector({
     return () => {
       active = false;
     };
-  }, [sessionId, refreshKey, permissionMode]);
+  }, [sessionId, refreshKey, permissionMode, folderMissing]);
   return (
     <aside
       aria-label="Inspector"
@@ -254,43 +280,69 @@ export function Inspector({
           </Panel>
 
           <Panel title="Loaded Context">
-            {workspaceContext ? (
-              <div className="space-y-3">
-                <p className="flex items-center gap-2 border-b border-border/50 py-1.5 font-mono text-[11px] last:border-0">
-                  <FolderGit2 className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span className="truncate">{workspaceContext.workspace}</span>
-                </p>
-                <ul className="space-y-1">
-                  {workspaceContext.instruction_files.map((f) => (
-                    <li
-                      key={f.name}
-                      className="flex items-center gap-2 border-b border-border/50 py-1.5 font-mono text-[11px] last:border-0"
-                    >
-                      {f.detected ? (
-                        <Check className="size-3.5 text-success" />
-                      ) : (
-                        <Minus className="size-3.5 text-muted-foreground" />
-                      )}
-                      {f.name}
-                      <span className="ml-auto font-sans text-[10px] text-muted-foreground">
-                        {f.detected ? "detected" : "not found"}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-                <div>
-                  <p className="mb-1.5 font-mono text-[11px] text-muted-foreground">
-                    .maverick/skills/
+            {wsCtx ? (
+              wsCtx.exists === false ? (
+                <div
+                  role="alert"
+                  className="space-y-1.5 rounded-md border border-destructive/35 bg-destructive/10 p-2.5 text-xs"
+                >
+                  <p className="flex items-center gap-1.5 font-medium text-destructive">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    Folder deleted
                   </p>
-                  <div className="flex flex-wrap gap-1">
-                    {workspaceContext.skills.map((skill) => (
-                      <Tag key={skill} tone="info">
-                        {skill}
-                      </Tag>
+                  <p className="break-all font-mono text-[10px] text-foreground/80">
+                    {wsCtx.workspace}
+                  </p>
+                  <p className="text-[11px] leading-snug text-muted-foreground">
+                    {wsCtx.missing_reason ||
+                      "This chat's folder no longer exists on disk. Start a new session in an existing folder."}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <p
+                    className="flex items-center gap-2 border-b border-border/50 py-1.5 font-mono text-[11px] last:border-0"
+                    title={wsCtx.workspace}
+                  >
+                    <FolderGit2 className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate">{wsCtx.workspace}</span>
+                  </p>
+                  <ul className="space-y-1">
+                    {wsCtx.instruction_files.map((f) => (
+                      <li
+                        key={f.name}
+                        className="flex items-center gap-2 border-b border-border/50 py-1.5 font-mono text-[11px] last:border-0"
+                      >
+                        {f.detected ? (
+                          <Check className="size-3.5 text-success" />
+                        ) : (
+                          <Minus className="size-3.5 text-muted-foreground" />
+                        )}
+                        {f.name}
+                        <span className="ml-auto font-sans text-[10px] text-muted-foreground">
+                          {f.detected ? "detected" : "not found"}
+                        </span>
+                      </li>
                     ))}
+                  </ul>
+                  <div>
+                    <p className="mb-1.5 font-mono text-[11px] text-muted-foreground">
+                      .maverick/skills/
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {wsCtx.skills.length > 0 ? (
+                        wsCtx.skills.map((skill) => (
+                          <Tag key={skill} tone="info">
+                            {skill}
+                          </Tag>
+                        ))
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">None detected</span>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
+              )
             ) : (
               <p className="text-xs text-muted-foreground">
                 The engine did not report a workspace.
@@ -630,6 +682,10 @@ export function Inspector({
                   </div>
                 )}
               </div>
+            ) : folderMissing ? (
+              <p className="text-xs text-muted-foreground">
+                Unavailable — this chat&apos;s folder was deleted.
+              </p>
             ) : (
               <p className="text-xs text-muted-foreground">Loading policy…</p>
             )}

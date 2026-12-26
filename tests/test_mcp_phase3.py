@@ -252,7 +252,10 @@ def test_flags_serve_and_acp_forward_mcp_settings(
     )
     monkeypatch.setattr("maverick_harness.server.app.create_app", _fake_create_app)
     monkeypatch.setattr("maverick_harness.server.app.get_static_ui_dir", lambda: None)
-    monkeypatch.setattr("uvicorn.run", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "maverick_harness.server.lifecycle.ReadyNotifyingServer.run",
+        lambda *_a, **_kw: None,
+    )
 
     r1 = runner.invoke(
         main,

@@ -39,9 +39,15 @@ def validate_workspace_root(raw: str | Path) -> Path:
     candidate = Path(text).expanduser().resolve()
     if not candidate.is_dir():
         raise ValueError(f"Workspace directory not found: '{raw}'.")
-    if candidate == candidate.parent or candidate == Path.home().resolve():
+    if candidate == candidate.parent:
         raise ValueError(
-            f"Refusing to use overly broad directory as workspace_root: '{candidate}'."
+            f"Refusing to use overly broad root directory '{candidate}' as workspace_root. "
+            "Choose a project folder instead."
+        )
+    if candidate == Path.home().resolve():
+        raise ValueError(
+            f"Refusing to use overly broad home directory '{candidate}' as workspace_root. "
+            "Choose a project folder inside it."
         )
     return candidate
 

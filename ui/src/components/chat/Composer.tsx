@@ -20,6 +20,8 @@ export function Composer({
   supportsSteer = true,
   supportsInterrupt = true,
   busy,
+  disabled = false,
+  disabledReason,
   model,
   focusTick,
 }: {
@@ -36,6 +38,8 @@ export function Composer({
   supportsSteer?: boolean | undefined;
   supportsInterrupt?: boolean | undefined;
   busy: boolean;
+  disabled?: boolean | undefined;
+  disabledReason?: string | undefined;
   model: string;
   focusTick?: number | undefined;
 }) {
@@ -122,8 +126,10 @@ export function Composer({
         ref={ref}
         rows={2}
         value={value}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
+          if (disabled) return;
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
             if (!busy) {
@@ -139,19 +145,22 @@ export function Composer({
         }}
         aria-label="Prompt"
         placeholder={
-          busy
-            ? supportsSteer
-              ? "Type to steer at the next step, queue for later, or interrupt..."
-              : "Type to queue next or steer the running turn..."
-            : "Ask Mel to inspect, edit, or test..."
+          disabled && disabledReason
+            ? disabledReason
+            : busy
+              ? supportsSteer
+                ? "Type to steer at the next step, queue for later, or interrupt..."
+                : "Type to queue next or steer the running turn..."
+              : "Ask Mel to inspect, edit, or test..."
         }
-        className="block min-h-16 w-full resize-none bg-transparent px-5 pt-4 pb-2 text-sm leading-relaxed outline-hidden placeholder:text-muted-foreground/80"
+        className="block min-h-16 w-full resize-none bg-transparent px-5 pt-4 pb-2 text-sm leading-relaxed outline-hidden placeholder:text-muted-foreground/80 disabled:cursor-not-allowed disabled:opacity-60"
       />
       <div className="flex flex-wrap items-center gap-2 border-t border-border/50 px-3 py-2.5">
         <Button
           variant="ghost"
           size="icon"
           type="button"
+          disabled={disabled}
           onClick={insertPin}
           aria-label="Pin Rule (!PIN ->)"
           title="Pin rule"
@@ -220,7 +229,7 @@ export function Composer({
           <Button
             size="sm"
             className="ml-auto h-9 gap-2 rounded-lg px-4 text-xs"
-            disabled={!value.trim()}
+            disabled={disabled || !value.trim()}
             onClick={onSend}
             aria-label="Send prompt"
           >

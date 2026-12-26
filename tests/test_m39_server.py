@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from pathlib import Path
@@ -78,6 +79,8 @@ def test_server_health_exposes_interaction_capabilities(tmp_path: Path) -> None:
             "steer": True,
             "interrupt": True,
             "lsp_approval": True,
+            "workspaces": True,
+            "workspace_picker": sys.platform == "darwin",
         }
 
 

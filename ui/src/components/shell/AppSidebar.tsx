@@ -4,16 +4,16 @@ import {
   BarChart3,
   ExternalLink,
   FlaskConical,
+  Folder,
   GitBranch,
   KeyRound,
   MessageSquare,
   Network,
   PanelLeft,
-  Plus,
   Terminal,
   Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import {
   BASE_URL,
@@ -22,6 +22,7 @@ import {
   USE_MOCK_DATA,
   type PermissionMode,
   type Sandbox,
+  type SessionInfo,
 } from "@/api/client";
 import { AgentTag, StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
@@ -32,6 +33,7 @@ import { shortModel } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 import { Logo } from "./Logo";
+import { NewSessionMenu } from "./NewSessionMenu";
 import { SettingsModal } from "./SettingsModal";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -60,6 +62,43 @@ function enginePortLabel(): string {
 
 const SANDBOXES: Sandbox[] = ["local", "docker"];
 
+function sessionProjectKey(s: SessionInfo): string {
+  return (s.project_root || s.workspace_root || "").trim();
+}
+
+function projectDisplayName(projectPath: string): string {
+  if (!projectPath) return "Workspace";
+  return projectPath.split("/").filter(Boolean).pop() ?? projectPath;
+}
+
+interface SessionProjectGroup {
+  key: string;
+  name: string;
+  path: string;
+  sessions: SessionInfo[];
+}
+
+function groupSessionsByProject(sessions: SessionInfo[]): SessionProjectGroup[] {
+  const byKey = new Map<string, SessionProjectGroup>();
+  const ordered: SessionProjectGroup[] = [];
+  for (const s of sessions) {
+    const key = sessionProjectKey(s);
+    let group = byKey.get(key);
+    if (!group) {
+      group = {
+        key: key || "__default__",
+        name: projectDisplayName(key),
+        path: key,
+        sessions: [],
+      };
+      byKey.set(key, group);
+      ordered.push(group);
+    }
+    group.sessions.push(s);
+  }
+  return ordered;
+}
+
 export function AppSidebar() {
   const store = useHarnessStore();
   const {
@@ -87,6 +126,11 @@ export function AppSidebar() {
   const activeSession = onChat
     ? ((location.search as { session?: string }).session ?? sessions[0]?.session_id)
     : undefined;
+  const activeSessionInfo = useMemo(
+    () => sessions.find((s) => s.session_id === activeSession) ?? sessions[0] ?? null,
+    [sessions, activeSession],
+  );
+  const sessionGroups = useMemo(() => groupSessionsByProject(sessions), [sessions]);
 
   const applyToken = (value: string) => {
     const trimmed = value.trim();
@@ -103,7 +147,12 @@ export function AppSidebar() {
         collapsed ? "w-14" : "w-56",
       )}
     >
-      <div className={cn("flex items-center gap-2.5 px-4 py-4", collapsed && "flex-col px-3 py-4")}>
+      <div
+        className={cn(
+          "flex shrink-0 items-center gap-2.5 px-4 py-3",
+          collapsed && "flex-col px-3 py-3",
+        )}
+      >
         <Logo className="size-7 shrink-0" />
         {!collapsed && (
           <div className="min-w-0">
@@ -128,402 +177,431 @@ export function AppSidebar() {
         </Button>
       </div>
 
-      {!collapsed && (
-        <div className="mx-3 flex items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-2 font-mono text-[10px] shadow-xs">
-          <span
-            className={cn(
-              "size-1.5 rounded-full shadow-[0_0_0_3px]",
-              connectionError
-                ? "bg-destructive shadow-destructive/15"
-                : "bg-success shadow-success/10",
-            )}
-          />
-          <span className="truncate text-muted-foreground">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        {!collapsed && (
+          <div className="mx-3 flex shrink-0 items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-1.5 font-mono text-[10px] shadow-xs">
             <span
-              className={cn("font-medium", connectionError ? "text-destructive" : "text-success")}
-            >
-              {connectionError ? "Disconnected" : "Engine ready"}
-            </span>{" "}
-            · {enginePortLabel()}
-          </span>
-          {USE_MOCK_DATA && <Tag className="ml-auto">mock</Tag>}
-        </div>
-      )}
+              className={cn(
+                "size-1.5 rounded-full shadow-[0_0_0_3px]",
+                connectionError
+                  ? "bg-destructive shadow-destructive/15"
+                  : "bg-success shadow-success/10",
+              )}
+            />
+            <span className="truncate text-muted-foreground">
+              <span
+                className={cn("font-medium", connectionError ? "text-destructive" : "text-success")}
+              >
+                {connectionError ? "Disconnected" : "Engine ready"}
+              </span>{" "}
+              · {enginePortLabel()}
+            </span>
+            {USE_MOCK_DATA && <Tag className="ml-auto">mock</Tag>}
+          </div>
+        )}
 
-      {!collapsed && !USE_MOCK_DATA && (
-        <div className="mx-3 mt-2 space-y-1.5">
-          <input
-            type="password"
-            defaultValue={getApiToken()}
-            placeholder="Paste Bearer token…"
-            aria-label="API Bearer Token"
-            onBlur={(e) => applyToken(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") applyToken(e.currentTarget.value);
-            }}
-            className="w-full rounded-md border border-border/70 bg-card px-2.5 py-1.5 font-mono text-[10px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
-          />
-          {connectionError && (
-            <p
-              role="alert"
-              className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 font-mono text-[10px] leading-snug text-destructive"
+        {!collapsed && !USE_MOCK_DATA && (
+          <div className="mx-3 mt-1.5 shrink-0 space-y-1.5">
+            <input
+              type="password"
+              defaultValue={getApiToken()}
+              placeholder="Paste Bearer token…"
+              aria-label="API Bearer Token"
+              onBlur={(e) => applyToken(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") applyToken(e.currentTarget.value);
+              }}
+              className="w-full rounded-md border border-border/70 bg-card px-2.5 py-1 font-mono text-[10px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+            />
+            {connectionError && (
+              <p
+                role="alert"
+                className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 font-mono text-[10px] leading-snug text-destructive"
+              >
+                {connectionError}
+              </p>
+            )}
+          </div>
+        )}
+
+        {!collapsed && (
+          <p className="mt-3.5 shrink-0 px-4 text-[10px] font-medium text-muted-foreground uppercase">
+            Workspace
+          </p>
+        )}
+        <nav
+          className={cn("mt-1.5 shrink-0 space-y-0.5 px-3", collapsed && "mt-4")}
+          aria-label="Views"
+        >
+          {VIEWS.map(({ to, label, icon: Icon }) => (
+            <Link
+              key={to}
+              to={to}
+              activeOptions={{ exact: true, includeSearch: false }}
+              title={label}
+              className={cn(
+                "flex items-center gap-2.5 rounded-md px-3 py-1.5 text-xs font-medium text-muted-foreground transition-all hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
+                collapsed && "justify-center px-0",
+              )}
+              activeProps={{
+                className:
+                  "border border-border bg-card text-foreground shadow-xs hover:bg-card hover:text-foreground",
+              }}
             >
-              {connectionError}
-            </p>
+              <Icon className="size-4 shrink-0" />
+              {!collapsed && label}
+            </Link>
+          ))}
+        </nav>
+
+        <div className="mt-4 flex min-h-48 flex-1 flex-col">
+          {onChat && !collapsed && (
+            <>
+              <div className="flex shrink-0 items-center justify-between px-4 pb-1.5">
+                <span className="font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+                  Sessions
+                </span>
+                <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  {sessions.length}
+                </span>
+              </div>
+              <div className="shrink-0 px-3">
+                <NewSessionMenu
+                  activeSession={activeSessionInfo}
+                  onCreated={(info) => {
+                    void navigate({ to: "/", search: { session: info.session_id } });
+                  }}
+                />
+              </div>
+              <div
+                aria-label="Sessions grouped by project"
+                className="mt-2.5 min-h-32 flex-1 space-y-2.5 overflow-y-auto px-3 pb-2"
+              >
+                {sessionGroups.map((group) => (
+                  <div key={group.key} className="space-y-1">
+                    <div
+                      className="flex items-center gap-1.5 px-1.5 pt-0.5 text-[10px] font-medium text-muted-foreground"
+                      title={group.path || group.name}
+                    >
+                      <Folder className="size-3 shrink-0" />
+                      <span className="min-w-0 flex-1 truncate font-mono">{group.name}</span>
+                      <span className="font-mono text-[9px] opacity-75">
+                        {group.sessions.length}
+                      </span>
+                    </div>
+                    <ul className="space-y-1">
+                      {group.sessions.map((s) => (
+                        <li key={s.session_id}>
+                          <Link
+                            to="/"
+                            search={{ session: s.session_id }}
+                            aria-current={s.session_id === activeSession ? "page" : undefined}
+                            className={cn(
+                              "block rounded-lg border border-transparent px-3 py-2.5 transition-all hover:bg-sidebar-accent/70",
+                              s.session_id === activeSession &&
+                                "border-border/80 bg-card shadow-xs",
+                            )}
+                          >
+                            <span className="flex items-center gap-2">
+                              <StatusDot status={s.status} />
+                              <span className="min-w-0 flex-1 truncate text-xs font-medium">
+                                {s.title}
+                              </span>
+                              <span
+                                className="font-mono text-[10px] text-muted-foreground"
+                                title="Turns"
+                              >
+                                {s.turns}t
+                              </span>
+                            </span>
+                            <span className="mt-2 flex flex-wrap items-center gap-1 pl-4">
+                              <AgentTag agent={s.agent_name} />
+                              <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
+                                {shortModel(s.model_spec)}
+                              </Tag>
+                              {s.workspace_missing && <Tag tone="danger">folder deleted</Tag>}
+                            </span>
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+              {terminalSessions.length > 0 && (
+                <div
+                  aria-label="Terminal sessions"
+                  className="border-t border-sidebar-border/80 pt-3 pb-2"
+                >
+                  <div className="flex items-center justify-between px-4 pb-2">
+                    <span className="flex items-center gap-1.5 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+                      <Terminal className="size-3" />
+                      Terminal sessions
+                    </span>
+                    <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      {terminalSessions.length}
+                    </span>
+                  </div>
+                  <ul className="max-h-48 space-y-1.5 overflow-y-auto px-3">
+                    {terminalSessions.map((ts) => {
+                      const confirming = confirmDeleteId === ts.session_id;
+                      return (
+                        <li
+                          key={ts.session_id}
+                          className="rounded-lg border border-border/60 bg-card/60 px-2.5 py-2"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <span className="min-w-0 flex-1 truncate text-xs font-medium">
+                              {ts.title}
+                            </span>
+                            <span
+                              className="font-mono text-[10px] text-muted-foreground"
+                              title="Turns"
+                            >
+                              {ts.turns}t
+                            </span>
+                          </div>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                            <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
+                              {shortModel(ts.model_spec)}
+                            </Tag>
+                            {ts.in_use && <Tag tone="warning">in use</Tag>}
+                          </div>
+                          {confirming ? (
+                            <div className="mt-2 flex items-center gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="destructive"
+                                className="h-6 flex-1 px-2 text-[10px]"
+                                onClick={async () => {
+                                  setConfirmDeleteId(null);
+                                  await store.deleteTerminalSession(ts.session_id);
+                                }}
+                              >
+                                Confirm delete
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-6 px-2 text-[10px]"
+                                onClick={() => setConfirmDeleteId(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          ) : (
+                            <div className="mt-2 flex items-center gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-6 flex-1 justify-center gap-1 px-2 text-[10px]"
+                                onClick={async () => {
+                                  const info = await store.openTerminalSession(ts.session_id);
+                                  if (info) {
+                                    void navigate({
+                                      to: "/",
+                                      search: { session: info.session_id },
+                                    });
+                                  }
+                                }}
+                              >
+                                <ExternalLink className="size-2.5" />
+                                Open in Web UI
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={ts.in_use}
+                                aria-label={`Delete ${ts.title}`}
+                                title={
+                                  ts.in_use
+                                    ? "Cannot delete while open in a terminal"
+                                    : "Delete terminal session"
+                                }
+                                className="h-6 px-1.5 text-[10px] text-muted-foreground hover:text-destructive"
+                                onClick={() => setConfirmDeleteId(ts.session_id)}
+                              >
+                                <Trash2 className="size-3" />
+                              </Button>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </>
           )}
         </div>
-      )}
 
-      {!collapsed && (
-        <p className="mt-6 px-4 text-[10px] font-medium text-muted-foreground uppercase">
-          Workspace
-        </p>
-      )}
-      <nav className={cn("mt-2 space-y-1 px-3", collapsed && "mt-5")} aria-label="Views">
-        {VIEWS.map(({ to, label, icon: Icon }) => (
-          <Link
-            key={to}
-            to={to}
-            activeOptions={{ exact: true, includeSearch: false }}
-            title={label}
-            className={cn(
-              "flex items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium text-muted-foreground transition-all hover:bg-sidebar-accent hover:text-sidebar-accent-foreground",
-              collapsed && "justify-center px-0",
-            )}
-            activeProps={{
-              className:
-                "border border-border bg-card text-foreground shadow-xs hover:bg-card hover:text-foreground",
-            }}
-          >
-            <Icon className="size-4 shrink-0" />
-            {!collapsed && label}
-          </Link>
-        ))}
-      </nav>
-
-      <div className="mt-6 flex min-h-0 flex-1 flex-col">
-        {onChat && !collapsed && (
-          <>
-            <div className="flex items-center justify-between px-4 pb-2">
-              <span className="font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
-                Sessions
+        {collapsed ? (
+          <div className="flex shrink-0 justify-center border-t border-sidebar-border py-3">
+            <ThemeToggle collapsed />
+          </div>
+        ) : (
+          <div className="shrink-0 space-y-2.5 border-t border-sidebar-border px-3.5 py-3">
+            {(() => {
+              const current = sessions.find((s) => s.session_id === activeSession) ?? sessions[0];
+              if (!current) return null;
+              const ctxUsed = current.context_tokens ?? 0;
+              const ctxWin = current.context_window ?? 0;
+              const pct = ctxWin > 0 ? Math.min(100, Math.round((ctxUsed / ctxWin) * 100)) : 0;
+              const compactions = current.compactions ?? 0;
+              return (
+                <div
+                  aria-label="Session status"
+                  className="space-y-1.5 rounded-lg border border-border/70 bg-card/70 px-2.5 py-2 font-mono text-[10px]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-muted-foreground">
+                    <span className="truncate font-medium text-foreground">
+                      {shortModel(current.model_spec)}
+                    </span>
+                    <span className="shrink-0">
+                      {current.sandbox} ·{" "}
+                      {PERMISSION_MODE_META[resolvePermissionMode(current)].shortLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-muted-foreground">
+                    <span>
+                      Context {formatTokens(ctxUsed)}
+                      {ctxWin > 0 ? ` / ${formatTokens(ctxWin)} (${pct}%)` : ""}
+                    </span>
+                    <span>
+                      {compactions} {compactions === 1 ? "compact" : "compacts"}
+                    </span>
+                  </div>
+                  {ctxWin > 0 && (
+                    <div
+                      role="progressbar"
+                      aria-label="Context gauge"
+                      aria-valuenow={pct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+                    >
+                      <div
+                        className={cn(
+                          "h-full rounded-full transition-all",
+                          pct >= 80 ? "bg-destructive" : pct >= 60 ? "bg-amber-500" : "bg-primary",
+                        )}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                <Terminal className="size-3" /> Sandbox
               </span>
-              <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                {sessions.length}
-              </span>
-            </div>
-            <div className="px-3">
-              <Button
-                variant="outline"
-                type="button"
-                onClick={async () => {
-                  const info = await store.createSession();
-                  if (info) void navigate({ to: "/", search: { session: info.session_id } });
-                }}
-                className="mt-2 h-9 w-full justify-start gap-2 border-dashed bg-transparent px-3 text-xs text-muted-foreground hover:border-primary/50 hover:bg-primary/5 hover:text-primary"
-              >
-                <Plus className="size-3.5" /> New Session
-              </Button>
-            </div>
-            <ul className="mt-4 min-h-0 flex-1 space-y-1.5 overflow-y-auto px-3 pb-3">
-              {sessions.map((s) => (
-                <li key={s.session_id}>
-                  <Link
-                    to="/"
-                    search={{ session: s.session_id }}
-                    aria-current={s.session_id === activeSession ? "page" : undefined}
+              <div role="group" aria-label="Sandbox" className="flex rounded-lg bg-muted p-0.5">
+                {SANDBOXES.map((value) => (
+                  <Button
+                    variant="ghost"
+                    key={value}
+                    type="button"
+                    aria-pressed={sandbox === value}
+                    onClick={() => store.setSandbox(value)}
                     className={cn(
-                      "block rounded-lg border border-transparent px-3 py-2.5 transition-all hover:bg-sidebar-accent/70",
-                      s.session_id === activeSession && "border-border/80 bg-card shadow-xs",
+                      "h-6 rounded-md px-2.5 py-0.5 font-mono text-[10px] capitalize",
+                      sandbox === value
+                        ? "bg-card text-foreground shadow-xs hover:bg-card"
+                        : "text-muted-foreground hover:bg-transparent hover:text-foreground",
                     )}
                   >
-                    <span className="flex items-center gap-2">
-                      <StatusDot status={s.status} />
-                      <span className="min-w-0 flex-1 truncate text-xs font-medium">{s.title}</span>
-                      <span className="font-mono text-[10px] text-muted-foreground" title="Turns">
-                        {s.turns}t
-                      </span>
-                    </span>
-                    <span className="mt-2 flex items-center gap-1 pl-4">
-                      <AgentTag agent={s.agent_name} />
-                      <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
-                        {shortModel(s.model_spec)}
-                      </Tag>
-                    </span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-            {terminalSessions.length > 0 && (
-              <div
-                aria-label="Terminal sessions"
-                className="border-t border-sidebar-border/80 pt-3 pb-2"
-              >
-                <div className="flex items-center justify-between px-4 pb-2">
-                  <span className="flex items-center gap-1.5 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
-                    <Terminal className="size-3" />
-                    Terminal sessions
-                  </span>
-                  <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                    {terminalSessions.length}
-                  </span>
-                </div>
-                <ul className="max-h-48 space-y-1.5 overflow-y-auto px-3">
-                  {terminalSessions.map((ts) => {
-                    const confirming = confirmDeleteId === ts.session_id;
-                    return (
-                      <li
-                        key={ts.session_id}
-                        className="rounded-lg border border-border/60 bg-card/60 px-2.5 py-2"
-                      >
-                        <div className="flex items-center gap-1.5">
-                          <span className="min-w-0 flex-1 truncate text-xs font-medium">
-                            {ts.title}
-                          </span>
-                          <span
-                            className="font-mono text-[10px] text-muted-foreground"
-                            title="Turns"
-                          >
-                            {ts.turns}t
-                          </span>
-                        </div>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                          <Tag className="min-w-0 shrink overflow-hidden text-ellipsis">
-                            {shortModel(ts.model_spec)}
-                          </Tag>
-                          {ts.in_use && <Tag tone="warning">in use</Tag>}
-                        </div>
-                        {confirming ? (
-                          <div className="mt-2 flex items-center gap-1.5">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="destructive"
-                              className="h-6 flex-1 px-2 text-[10px]"
-                              onClick={async () => {
-                                setConfirmDeleteId(null);
-                                await store.deleteTerminalSession(ts.session_id);
-                              }}
-                            >
-                              Confirm delete
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="h-6 px-2 text-[10px]"
-                              onClick={() => setConfirmDeleteId(null)}
-                            >
-                              Cancel
-                            </Button>
-                          </div>
-                        ) : (
-                          <div className="mt-2 flex items-center gap-1.5">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="h-6 flex-1 justify-center gap-1 px-2 text-[10px]"
-                              onClick={async () => {
-                                const info = await store.openTerminalSession(ts.session_id);
-                                if (info) {
-                                  void navigate({ to: "/", search: { session: info.session_id } });
-                                }
-                              }}
-                            >
-                              <ExternalLink className="size-2.5" />
-                              Open in Web UI
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              disabled={ts.in_use}
-                              aria-label={`Delete ${ts.title}`}
-                              title={
-                                ts.in_use
-                                  ? "Cannot delete while open in a terminal"
-                                  : "Delete terminal session"
-                              }
-                              className="h-6 px-1.5 text-[10px] text-muted-foreground hover:text-destructive"
-                              onClick={() => setConfirmDeleteId(ts.session_id)}
-                            >
-                              <Trash2 className="size-3" />
-                            </Button>
-                          </div>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
+                    {value}
+                  </Button>
+                ))}
               </div>
-            )}
-          </>
+            </div>
+            <div className="space-y-1.5">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                Default Permissions <span className="text-[10px] opacity-70">(new)</span>
+              </span>
+              <div
+                role="group"
+                aria-label="Default permission mode"
+                className="flex rounded-lg bg-muted p-0.5"
+              >
+                {(allowApiAutoApprove
+                  ? (["supervised", "auto_edits", "full_access"] as const)
+                  : (["supervised", "auto_edits"] as const)
+                ).map((value: PermissionMode) => (
+                  <Button
+                    variant="ghost"
+                    key={value}
+                    type="button"
+                    aria-pressed={permissionMode === value}
+                    onClick={() => store.setDefaultPermissionMode(value)}
+                    className={cn(
+                      "h-6 flex-1 rounded-md px-1.5 py-0.5 font-mono text-[10px]",
+                      permissionMode === value
+                        ? "bg-card text-foreground shadow-xs hover:bg-card"
+                        : "text-muted-foreground hover:bg-transparent hover:text-foreground",
+                    )}
+                  >
+                    {value === "supervised" ? "Ask" : value === "auto_edits" ? "Edits" : "Full"}
+                  </Button>
+                ))}
+              </div>
+            </div>
+            <label
+              className={cn(
+                "flex items-center justify-between gap-2",
+                sandbox === "docker" && "opacity-60",
+              )}
+              title={
+                sandbox === "docker"
+                  ? "Worktrees aren't supported with Docker yet; switch sandbox to local."
+                  : "Starts from HEAD (no uncommitted changes or gitignored files like .env, node_modules, or .venv)."
+              }
+            >
+              <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <GitBranch className="size-3" /> Worktree{" "}
+                <span className="text-[10px] opacity-70">(new)</span>
+              </span>
+              <Switch
+                checked={sandbox === "docker" ? false : useWorktree}
+                disabled={sandbox === "docker"}
+                onCheckedChange={(v) => store.setUseWorktree(v)}
+                aria-label="Isolated Worktree (new sessions)"
+              />
+            </label>
+            <label
+              className="flex items-center justify-between gap-2"
+              title="Applies to new sessions"
+            >
+              <span className="text-xs font-medium text-muted-foreground">
+                Trace Summaries <span className="text-[10px] opacity-70">(new)</span>
+              </span>
+              <Switch
+                checked={traceSummaries}
+                onCheckedChange={(v) => store.setTraceSummaries(v)}
+                aria-label="Trace Summaries (new sessions)"
+              />
+            </label>
+            <div>
+              <Button
+                variant="outline"
+                size="sm"
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="mb-3 h-8 w-full justify-start gap-2 text-xs"
+              >
+                <KeyRound className="size-3.5 text-muted-foreground" /> Provider Keys
+              </Button>
+              <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
+              <ThemeToggle />
+            </div>
+          </div>
         )}
       </div>
-
-      {collapsed ? (
-        <div className="flex justify-center border-t border-sidebar-border py-4">
-          <ThemeToggle collapsed />
-        </div>
-      ) : (
-        <div className="space-y-3 border-t border-sidebar-border px-4 py-4">
-          {(() => {
-            const current = sessions.find((s) => s.session_id === activeSession) ?? sessions[0];
-            if (!current) return null;
-            const ctxUsed = current.context_tokens ?? 0;
-            const ctxWin = current.context_window ?? 0;
-            const pct = ctxWin > 0 ? Math.min(100, Math.round((ctxUsed / ctxWin) * 100)) : 0;
-            const compactions = current.compactions ?? 0;
-            return (
-              <div
-                aria-label="Session status"
-                className="space-y-1.5 rounded-lg border border-border/70 bg-card/70 px-2.5 py-2 font-mono text-[10px]"
-              >
-                <div className="flex items-center justify-between gap-2 text-muted-foreground">
-                  <span className="truncate font-medium text-foreground">
-                    {shortModel(current.model_spec)}
-                  </span>
-                  <span className="shrink-0">
-                    {current.sandbox} ·{" "}
-                    {PERMISSION_MODE_META[resolvePermissionMode(current)].shortLabel}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-muted-foreground">
-                  <span>
-                    Context {formatTokens(ctxUsed)}
-                    {ctxWin > 0 ? ` / ${formatTokens(ctxWin)} (${pct}%)` : ""}
-                  </span>
-                  <span>
-                    {compactions} {compactions === 1 ? "compact" : "compacts"}
-                  </span>
-                </div>
-                {ctxWin > 0 && (
-                  <div
-                    role="progressbar"
-                    aria-label="Context gauge"
-                    aria-valuenow={pct}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
-                  >
-                    <div
-                      className={cn(
-                        "h-full rounded-full transition-all",
-                        pct >= 80 ? "bg-destructive" : pct >= 60 ? "bg-amber-500" : "bg-primary",
-                      )}
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-              <Terminal className="size-3" /> Sandbox
-            </span>
-            <div role="group" aria-label="Sandbox" className="flex rounded-lg bg-muted p-0.5">
-              {SANDBOXES.map((value) => (
-                <Button
-                  variant="ghost"
-                  key={value}
-                  type="button"
-                  aria-pressed={sandbox === value}
-                  onClick={() => store.setSandbox(value)}
-                  className={cn(
-                    "h-6 rounded-md px-2.5 py-0.5 font-mono text-[10px] capitalize",
-                    sandbox === value
-                      ? "bg-card text-foreground shadow-xs hover:bg-card"
-                      : "text-muted-foreground hover:bg-transparent hover:text-foreground",
-                  )}
-                >
-                  {value}
-                </Button>
-              ))}
-            </div>
-          </div>
-          <div className="space-y-1.5">
-            <span className="text-[11px] font-medium text-muted-foreground">
-              Default Permissions <span className="text-[10px] opacity-70">(new)</span>
-            </span>
-            <div
-              role="group"
-              aria-label="Default permission mode"
-              className="flex rounded-lg bg-muted p-0.5"
-            >
-              {(allowApiAutoApprove
-                ? (["supervised", "auto_edits", "full_access"] as const)
-                : (["supervised", "auto_edits"] as const)
-              ).map((value: PermissionMode) => (
-                <Button
-                  variant="ghost"
-                  key={value}
-                  type="button"
-                  aria-pressed={permissionMode === value}
-                  onClick={() => store.setDefaultPermissionMode(value)}
-                  className={cn(
-                    "h-6 flex-1 rounded-md px-1.5 py-0.5 font-mono text-[10px]",
-                    permissionMode === value
-                      ? "bg-card text-foreground shadow-xs hover:bg-card"
-                      : "text-muted-foreground hover:bg-transparent hover:text-foreground",
-                  )}
-                >
-                  {value === "supervised" ? "Ask" : value === "auto_edits" ? "Edits" : "Full"}
-                </Button>
-              ))}
-            </div>
-          </div>
-          <label
-            className={cn(
-              "flex items-center justify-between gap-2",
-              sandbox === "docker" && "opacity-60",
-            )}
-            title={
-              sandbox === "docker"
-                ? "Worktrees aren't supported with Docker yet; switch sandbox to local."
-                : "Starts from HEAD (no uncommitted changes or gitignored files like .env, node_modules, or .venv)."
-            }
-          >
-            <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <GitBranch className="size-3" /> Worktree{" "}
-              <span className="text-[10px] opacity-70">(new)</span>
-            </span>
-            <Switch
-              checked={sandbox === "docker" ? false : useWorktree}
-              disabled={sandbox === "docker"}
-              onCheckedChange={(v) => store.setUseWorktree(v)}
-              aria-label="Isolated Worktree (new sessions)"
-            />
-          </label>
-          <label
-            className="flex items-center justify-between gap-2"
-            title="Applies to new sessions"
-          >
-            <span className="text-xs font-medium text-muted-foreground">
-              Trace Summaries <span className="text-[10px] opacity-70">(new)</span>
-            </span>
-            <Switch
-              checked={traceSummaries}
-              onCheckedChange={(v) => store.setTraceSummaries(v)}
-              aria-label="Trace Summaries (new sessions)"
-            />
-          </label>
-          <div>
-            <Button
-              variant="outline"
-              size="sm"
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className="mb-3 h-8 w-full justify-start gap-2 text-xs"
-            >
-              <KeyRound className="size-3.5 text-muted-foreground" /> Provider Keys
-            </Button>
-            <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
-            <ThemeToggle />
-          </div>
-        </div>
-      )}
       <SettingsModal open={settingsOpen} onOpenChange={setSettingsOpen} />
     </aside>
   );

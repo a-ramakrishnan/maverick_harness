@@ -31,6 +31,9 @@ export interface HarnessState {
   fallbackModels?: string[];
   allowApiAutoApprove: boolean;
   serverCapabilities?: api.ServerCapabilities;
+  currentWorkspace?: api.WorkspaceEntry | null;
+  recentWorkspaces?: api.WorkspaceEntry[];
+  workspacePickerSupported?: boolean;
   pendingRestore?: Record<string, { token: string; messages: string[] }>;
   connectionError: string | null;
 }
@@ -62,7 +65,22 @@ function initialState(): HarnessState {
       sleep: true,
       steer: true,
       interrupt: true,
+      workspaces: true,
+      workspace_picker: false,
     },
+    currentWorkspace: api.USE_MOCK_DATA
+      ? {
+          path: mock.WORKSPACE_CONTEXT.workspace,
+          name:
+            mock.WORKSPACE_CONTEXT.workspace.split("/").filter(Boolean).pop() ??
+            mock.WORKSPACE_CONTEXT.workspace,
+          is_git_repo: true,
+          is_current: true,
+          session_count: mock.SEED_SESSION_INFOS.length,
+        }
+      : null,
+    recentWorkspaces: [],
+    workspacePickerSupported: false,
     pendingRestore: {},
     connectionError: null,
   };
@@ -154,10 +172,11 @@ export class HarnessStore {
   async refresh() {
     if (api.USE_MOCK_DATA) return;
     try {
-      const [health, sessions, terminalSessions] = await Promise.all([
+      const [health, sessions, terminalSessions, recentWs] = await Promise.all([
         api.getHealth(),
         api.listSessions(),
         api.listTerminalSessions().catch(() => [] as TerminalSessionInfo[]),
+        api.getRecentWorkspaces().catch(() => null),
       ]);
       const historyEntries = await Promise.all(
         sessions.map(
@@ -166,6 +185,15 @@ export class HarnessStore {
       );
       const eventsMap: Record<string, TimelineEntry[]> = {};
       for (const [sid, evs] of historyEntries) eventsMap[sid] = evs;
+      const fallbackCurrent: api.WorkspaceEntry | null = health.workspace_root
+        ? {
+            path: health.workspace_root,
+            name: health.workspace_root.split("/").filter(Boolean).pop() ?? health.workspace_root,
+            is_git_repo: Boolean(health.workspace_is_git),
+            is_current: true,
+            session_count: 0,
+          }
+        : null;
       this.set((s) => ({
         ...s,
         sessions,
@@ -187,7 +215,14 @@ export class HarnessStore {
           sleep: false,
           steer: false,
           interrupt: false,
+          workspaces: false,
+          workspace_picker: false,
         },
+        currentWorkspace: recentWs ? recentWs.current : fallbackCurrent,
+        recentWorkspaces: recentWs ? recentWs.recent : (s.recentWorkspaces ?? []),
+        workspacePickerSupported: recentWs
+          ? recentWs.picker_supported
+          : Boolean(health.capabilities?.workspace_picker),
         permissionMode:
           !health.allow_api_auto_approve && s.permissionMode === "full_access"
             ? "supervised"
@@ -302,18 +337,41 @@ export class HarnessStore {
     return this.controllers.has(id);
   }
 
-  async createSession(opts?: { permission_mode?: PermissionMode }): Promise<SessionInfo | null> {
+  async refreshWorkspaces(): Promise<void> {
+    if (api.USE_MOCK_DATA) return;
+    try {
+      const recentWs = await api.getRecentWorkspaces();
+      this.set((s) => ({
+        ...s,
+        currentWorkspace: recentWs.current,
+        recentWorkspaces: recentWs.recent,
+        workspacePickerSupported: recentWs.picker_supported,
+      }));
+    } catch {
+      // Ignore on older servers that don't expose /api/workspaces/recent
+    }
+  }
+
+  async createSession(opts?: {
+    permission_mode?: PermissionMode;
+    workspace_root?: string;
+    use_worktree?: boolean;
+    throwOnError?: boolean;
+  }): Promise<SessionInfo | null> {
     try {
       const requestedMode = opts?.permission_mode ?? this.state.permissionMode;
       const effectiveMode: PermissionMode =
         requestedMode === "full_access" && !this.state.allowApiAutoApprove
           ? "supervised"
           : requestedMode;
+      const requestedWorktree =
+        opts?.use_worktree !== undefined ? opts.use_worktree : this.state.useWorktree;
       const info = await api.createSession({
         agent_name: "build",
         ...(this.state.defaultModel ? { model_spec: this.state.defaultModel } : {}),
+        ...(opts?.workspace_root ? { workspace_root: opts.workspace_root } : {}),
         sandbox: this.state.sandbox,
-        use_worktree: this.state.sandbox === "docker" ? false : this.state.useWorktree,
+        use_worktree: this.state.sandbox === "docker" ? false : requestedWorktree,
         permission_mode: effectiveMode,
         auto_approve: effectiveMode === "full_access",
         trace_summaries: this.state.traceSummaries,
@@ -324,9 +382,13 @@ export class HarnessStore {
         sessions: [info, ...s.sessions],
         events: { ...s.events, [info.session_id]: [] },
       }));
+      void this.refreshWorkspaces();
       return info;
     } catch (error) {
-      const msg = error instanceof Error ? error.message : "Failed to create session";
+      const msg = api.extractApiErrorMessage(error, "Failed to create session");
+      if (opts?.throwOnError) {
+        throw new Error(msg);
+      }
       toast.error(msg);
       return null;
     }
