@@ -1,6 +1,7 @@
 import { isAllowedLocalOrigin } from "../../shared/mel-launcher";
 
 export const STARTING_PAGE_DATA_PREFIX = "data:text/html;charset=utf-8,";
+export const MEL_ACTION_PREFIX = "mel-action://";
 
 /**
  * Locked-down Electron BrowserWindow webPreferences (M46 Phase 3):
@@ -48,6 +49,21 @@ export function classifyNavigation(
     return "block";
   }
   return "block";
+}
+
+/**
+ * Allow ONLY `clipboard-sanitized-write` (e.g. "Copy JSON"), and ONLY from Mel's own
+ * loopback origin. Keep clipboard reading (`clipboard-read`) and every other permission denied.
+ */
+export function isAllowedPermissionRequest(
+  permission: string,
+  requestingUrl: string,
+  allowedOrigin: string | null,
+): boolean {
+  if (permission !== "clipboard-sanitized-write") {
+    return false;
+  }
+  return isAllowedLocalOrigin(requestingUrl, allowedOrigin);
 }
 
 /**

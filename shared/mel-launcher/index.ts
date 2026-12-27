@@ -2,7 +2,11 @@ export {
   computeBackoffMs,
   createSimpleHealthClient,
   detectDatabaseLockedStderr,
+  detectNewerDatabaseSchemaStderr,
   detectOutdatedMelStderr,
+  detectPortInUseStderr,
+  fetchActiveSessionsCount,
+  fetchActiveSessionsSummary,
   fetchMelHealth,
   findMelExecutable,
   MelServerLauncher,
@@ -10,6 +14,7 @@ export {
   parseReadyLine,
 } from "./serverLauncher";
 export type {
+  ActiveSessionsProbe,
   MelServerLauncherOptions,
   SimpleHealthClient,
   SpawnFn,

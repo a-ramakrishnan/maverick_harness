@@ -1771,6 +1771,7 @@ def create_app(
                 "detached_turns": True,
             },
             "session_locks": session_locks,
+            "active_turns": sum(1 for s in sessions.values() if s.active_turn),
             "agents": sorted(loaded_workers.workers),
             "providers": list(SUPPORTED_PROVIDERS),
             "default_model": default_model,

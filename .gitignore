@@ -92,6 +92,7 @@ editors/vscode/node_modules/
 editors/vscode/dist/
 editors/vscode/media/webview.js
 editors/vscode/media/webview.css
+editors/vscode/media/assets/
 editors/vscode/*.vsix
 
 # Desktop app (desktop/)

@@ -13,24 +13,35 @@ export interface StartingPageOptions {
   heading?: string;
   subtitle?: string;
   error?: string | null;
+  actionLabel?: string | null;
+  actionHref?: "mel-action://retry" | "mel-action://choose-folder" | null;
 }
 
 /**
- * Render the inline Light-mode "Starting Mel…" screen (or error view).
+ * Render the inline Light-mode "Starting Mel…" screen (or error/folder-picker view with Retry).
  * Uses zero external assets or scripts so it loads instantaneously with sandbox ON.
  */
 export function buildStartingPageHtml(options: StartingPageOptions = {}): string {
-  const isError = Boolean(options.error && options.error.trim());
-  const heading = escapeHtml(options.heading ?? (isError ? "Could not start Mel" : "Starting Mel…"));
+  const isError = Boolean(options.error && options.error.trim()) || Boolean(options.actionLabel);
+  const heading = escapeHtml(
+    options.heading ?? (isError ? "Could not start Mel" : "Starting Mel…"),
+  );
   const subtitle = escapeHtml(
     options.subtitle ??
       (isError
         ? "Check that Mel is installed and up to date."
         : "Launching the local Mel engine on 127.0.0.1"),
   );
-  const errorBlock = isError
-    ? `<pre class="err">${escapeHtml(options.error ?? "")}</pre>`
-    : `<div class="spinner" aria-hidden="true"></div>`;
+  const errorBlock =
+    options.error && options.error.trim()
+      ? `<pre class="err">${escapeHtml(options.error)}</pre>`
+      : isError
+        ? ""
+        : `<div class="spinner" aria-hidden="true"></div>`;
+  const actionBlock =
+    options.actionLabel && options.actionHref
+      ? `<div class="actions"><a class="btn" href="${escapeHtml(options.actionHref)}">${escapeHtml(options.actionLabel)}</a></div>`
+      : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -115,6 +126,25 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
       white-space: pre-wrap;
       word-break: break-word;
     }
+    .actions {
+      margin-top: 18px;
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px 18px;
+      border-radius: 8px;
+      background: #18181b;
+      color: #ffffff;
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 500;
+    }
+    .btn:hover { background: #27272a; }
   </style>
 </head>
 <body>
@@ -124,6 +154,7 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
       <h1>${heading}</h1>
       <p>${subtitle}</p>
       ${errorBlock}
+      ${actionBlock}
     </section>
   </main>
 </body>

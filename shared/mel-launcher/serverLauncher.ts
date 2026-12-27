@@ -28,6 +28,13 @@ export class NonRetryableServerError extends Error {
   }
 }
 
+class PortInUseRetryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PortInUseRetryError";
+  }
+}
+
 const READY_TIMEOUT_MS = 30_000;
 const HEALTH_POLL_INTERVAL_MS = 15_000;
 const HEALTH_FAILURE_THRESHOLD = 3;
@@ -150,6 +157,86 @@ export function detectDatabaseLockedStderr(stderrTail: string): string | null {
   return match ? match[0].trim() : null;
 }
 
+export function detectNewerDatabaseSchemaStderr(stderrTail: string): string | null {
+  const match =
+    /(?:Update Mel:\s*)?[^\r\n]*was created by a newer(?:\s+version of)? Mel[^\r\n]*/i.exec(
+      stderrTail,
+    );
+  return match ? match[0].trim() : null;
+}
+
+export function detectPortInUseStderr(stderrTail: string): boolean {
+  return /port\s+\d+\s+is\s+already\s+in\s+use|address already in use|EADDRINUSE/i.test(stderrTail);
+}
+
+export interface ActiveSessionsProbe {
+  activeCount: number;
+  latestWorkspaceRoot: string | null;
+}
+
+/**
+ * Query `GET /api/sessions` with a short timeout to count active sessions and
+ * inspect the most recently used session's workspace folder.
+ * Returns `null` if the server could not be reached.
+ */
+export async function fetchActiveSessionsSummary(
+  baseUrl: string,
+  token: string,
+  fetchImpl: FetchLike = globalThis.fetch.bind(globalThis),
+  timeoutMs = 3_000,
+): Promise<ActiveSessionsProbe | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    const resp = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/api/sessions`, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as unknown;
+    if (!Array.isArray(data)) return null;
+    let activeCount = 0;
+    let latestWorkspaceRoot: string | null = null;
+    for (const item of data) {
+      const obj = item as { status?: unknown; workspace_root?: unknown };
+      if (
+        latestWorkspaceRoot === null &&
+        typeof obj?.workspace_root === "string" &&
+        obj.workspace_root.trim()
+      ) {
+        latestWorkspaceRoot = obj.workspace_root.trim();
+      }
+      const status = obj?.status;
+      if (status === "running" || status === "awaiting_approval" || status === "awaiting_input") {
+        activeCount += 1;
+      }
+    }
+    return { activeCount, latestWorkspaceRoot };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Query `GET /api/sessions` and count sessions currently running or waiting on user input/approval.
+ * Returns `null` if the server could not be reached.
+ */
+export async function fetchActiveSessionsCount(
+  baseUrl: string,
+  token: string,
+  fetchImpl: FetchLike = globalThis.fetch.bind(globalThis),
+): Promise<number | null> {
+  const summary = await fetchActiveSessionsSummary(baseUrl, token, fetchImpl);
+  return summary ? summary.activeCount : null;
+}
+
 /**
  * Lightweight `/api/health` probe used by hosts (such as the Electron desktop app)
  * that do not need the full VS Code REST client.
@@ -210,7 +297,7 @@ export interface MelServerLauncherOptions<
   healthPollMs?: number;
   healthFailureThreshold?: number;
   maxRestartAttempts?: number;
-  isTurnActive?: () => boolean;
+  isTurnActive?: () => boolean | Promise<boolean>;
 }
 
 /**
@@ -247,7 +334,7 @@ export class MelServerLauncher<
   private readonly maxRestartAttempts: number;
   private readonly onStateChangeListeners = new Set<(snap: ServerStateSnapshot) => void>();
 
-  private isTurnActive: () => boolean;
+  private isTurnActive: () => boolean | Promise<boolean>;
   private child: childProcess.ChildProcess | null = null;
   private client: TClient | null = null;
   private activeToken: string | null = null;
@@ -295,7 +382,7 @@ export class MelServerLauncher<
     this.rawLogger.error(redactToken(message, this.activeToken));
   }
 
-  setTurnActiveChecker(checker: () => boolean): void {
+  setTurnActiveChecker(checker: () => boolean | Promise<boolean>): void {
     this.isTurnActive = checker;
   }
 
@@ -467,41 +554,75 @@ export class MelServerLauncher<
     const token = crypto.randomBytes(32).toString("hex");
     this.activeToken = token;
 
-    const args: string[] = [
-      "--serve",
-      "--port",
-      "0",
-      "--ready-json",
-      "--session-locks",
-      "--parent-pid",
-      String(process.pid),
-    ];
-    if (cfg.allowApiAutoApprove) {
-      args.push("--allow-api-auto-approve");
-    }
-    for (const extra of cfg.extraArgs) {
-      if (extra.trim()) args.push(extra.trim());
-    }
+    const preferredPort =
+      typeof cfg.preferredPort === "number" &&
+      Number.isInteger(cfg.preferredPort) &&
+      cfg.preferredPort >= 1024 &&
+      cfg.preferredPort <= 65535
+        ? cfg.preferredPort
+        : null;
 
-    // Never log the bearer token; only log the binary and non-secret CLI args.
-    this.logInfo(
-      `Starting Mel server: ${melPath} ${args.join(" ")}` +
-        (cfg.workspaceRoot ? ` (cwd=${cfg.workspaceRoot})` : ""),
-    );
+    const spawnAndAwaitReady = async (
+      portToUse: number,
+    ): Promise<{ proc: childProcess.ChildProcess; ready: ReadyPayload }> => {
+      const args: string[] = [
+        "--serve",
+        "--port",
+        String(portToUse),
+        "--ready-json",
+        "--session-locks",
+        "--parent-pid",
+        String(process.pid),
+      ];
+      if (cfg.allowApiAutoApprove) {
+        args.push("--allow-api-auto-approve");
+      }
+      for (const extra of cfg.extraArgs) {
+        if (extra.trim()) args.push(extra.trim());
+      }
 
-    const env: NodeJS.ProcessEnv = {
-      ...spawnEnvBase,
-      MAVERICK_API_TOKEN: token,
+      // Never log the bearer token; only log the binary and non-secret CLI args.
+      this.logInfo(
+        `Starting Mel server: ${melPath} ${args.join(" ")}` +
+          (cfg.workspaceRoot ? ` (cwd=${cfg.workspaceRoot})` : ""),
+      );
+
+      const env: NodeJS.ProcessEnv = {
+        ...spawnEnvBase,
+        MAVERICK_API_TOKEN: token,
+      };
+
+      const proc = this.spawnFn(melPath, args, {
+        cwd: cfg.workspaceRoot ?? undefined,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      this.child = proc;
+
+      const ready = await this.waitForReadyJson(proc, {
+        allowPortBusyRetry: portToUse !== 0,
+      });
+      return { proc, ready };
     };
 
-    const proc = this.spawnFn(melPath, args, {
-      cwd: cfg.workspaceRoot ?? undefined,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    this.child = proc;
-
-    const ready = await this.waitForReadyJson(proc);
+    let proc: childProcess.ChildProcess;
+    let ready: ReadyPayload;
+    if (preferredPort !== null) {
+      try {
+        ({ proc, ready } = await spawnAndAwaitReady(preferredPort));
+      } catch (err) {
+        if (err instanceof PortInUseRetryError && !this.stopping) {
+          this.logInfo(
+            `Preferred port ${preferredPort} is in use; falling back to an ephemeral port.`,
+          );
+          ({ proc, ready } = await spawnAndAwaitReady(0));
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      ({ proc, ready } = await spawnAndAwaitReady(0));
+    }
     if (this.stopping) {
       await this.terminateChild(proc);
       if (this.child === proc) this.child = null;
@@ -589,7 +710,10 @@ export class MelServerLauncher<
     return client;
   }
 
-  private waitForReadyJson(proc: childProcess.ChildProcess): Promise<ReadyPayload> {
+  private waitForReadyJson(
+    proc: childProcess.ChildProcess,
+    options?: { allowPortBusyRetry?: boolean },
+  ): Promise<ReadyPayload> {
     return new Promise<ReadyPayload>((resolve, reject) => {
       let settled = false;
       let stdoutBuf = "";
@@ -653,6 +777,17 @@ export class MelServerLauncher<
             return;
           }
           const tail = redactToken(stderrTail.trim(), this.activeToken);
+          if (options?.allowPortBusyRetry && detectPortInUseStderr(tail)) {
+            reject(new PortInUseRetryError(tail));
+            return;
+          }
+          const newerSchemaMsg = detectNewerDatabaseSchemaStderr(tail);
+          if (newerSchemaMsg) {
+            this.logError(newerSchemaMsg);
+            this.setState({ state: "error", error: newerSchemaMsg, errorKind: "newer_db_schema" });
+            reject(new NonRetryableServerError(newerSchemaMsg, "newer_db_schema"));
+            return;
+          }
           if (detectOutdatedMelStderr(tail)) {
             const msg = `Your installed \`mel\` is too old for the ${this.clientLabel} (missing --ready-json / --session-locks). Update Mel and retry.`;
             this.logError(msg);
@@ -727,8 +862,9 @@ export class MelServerLauncher<
    */
   async checkHealthOnce(): Promise<void> {
     if (this.stopping || !this.client || this.snapshot.state !== "ready") return;
-    if (this.isTurnActive()) {
+    if (await this.isTurnActive()) {
       // Never kill a working server while a turn is actively running.
+      this.consecutiveHealthFailures = 0;
       return;
     }
     try {
@@ -736,8 +872,9 @@ export class MelServerLauncher<
       this.consecutiveHealthFailures = 0;
     } catch (err) {
       if (this.stopping) return;
-      if (this.isTurnActive()) {
+      if (await this.isTurnActive()) {
         // A turn started while this probe was in flight; do not interrupt it.
+        this.consecutiveHealthFailures = 0;
         return;
       }
       const msg = redactToken(err instanceof Error ? err.message : String(err), this.activeToken);
