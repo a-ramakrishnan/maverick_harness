@@ -115,7 +115,16 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private streaming = false;
   private streamingSessionId: string | null = null;
   private reconnectingSessionId: string | null = null;
+  private reconnectingHasActiveTask = false;
   private reconnectAbort: AbortController | null = null;
+  private pendingSend: {
+    sessionId: string;
+    prompt: string;
+    beforeSeq: number;
+    beforeEventCount: number;
+    beforeTurns: number;
+    acknowledged: boolean;
+  } | null = null;
   private readonly reconnectDelaysMs: readonly number[];
   private streamAbort: AbortController | null = null;
   private streamPromise: Promise<void> | null = null;
@@ -227,6 +236,39 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.reconnectAbort = null;
     }
     this.reconnectingSessionId = null;
+    this.reconnectingHasActiveTask = false;
+  }
+
+  private didServerReceivePendingSend(
+    pending: {
+      prompt: string;
+      beforeSeq: number;
+      beforeEventCount: number;
+      beforeTurns: number;
+      acknowledged: boolean;
+    },
+    loadedEvents: readonly HarnessEvent[],
+    latestInfo?: SessionInfo | null,
+  ): boolean {
+    if (pending.acknowledged) return true;
+    const newEvents = loadedEvents.filter((ev, idx) => {
+      const seq = (ev as { seq?: unknown }).seq;
+      if (typeof seq === "number" && seq > 0 && pending.beforeSeq > 0) {
+        return seq > pending.beforeSeq;
+      }
+      return idx >= pending.beforeEventCount;
+    });
+    if (
+      newEvents.some(
+        (ev) => ev.event_type === "TurnStarted" && ev["prompt"] === pending.prompt,
+      )
+    ) {
+      return true;
+    }
+    if (newEvents.length > 0) return true;
+    if (latestInfo && latestInfo.turns > pending.beforeTurns) return true;
+    if (latestInfo && MelPanelProvider.isActiveStatus(latestInfo.status)) return true;
+    return false;
   }
 
   private static isActiveStatus(status: SessionInfo["status"] | undefined): boolean {
@@ -344,6 +386,10 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       reconnecting:
         this.reconnectingSessionId !== null &&
         this.reconnectingSessionId === this.activeSessionId,
+      reconnectingHasActiveTask:
+        this.reconnectingSessionId !== null &&
+        this.reconnectingSessionId === this.activeSessionId &&
+        this.reconnectingHasActiveTask,
       models: this.models,
       unavailableProviders: this.unavailableProviders,
       roles: this.roles,
@@ -1110,11 +1156,13 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private async reconnectSessionStream(
     client: MelApiClient,
     sid: string,
+    hasActiveTask = false,
   ): Promise<void> {
     this.cancelReconnect();
     const abort = new AbortController();
     this.reconnectAbort = abort;
     this.reconnectingSessionId = sid;
+    this.reconnectingHasActiveTask = hasActiveTask;
     this.pushState();
 
     const maxAttempts = 60;
@@ -1134,6 +1182,12 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           if (abort.signal.aborted || this.activeSessionId !== sid) {
             return;
           }
+          const pending =
+            this.pendingSend && this.pendingSend.sessionId === sid
+              ? this.pendingSend
+              : null;
+          if (pending) this.pendingSend = null;
+
           this.activeSession = info;
           this.events = events;
           this.readOnly = false;
@@ -1144,7 +1198,16 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
             info.status === "idle" ? null : findLastPendingQuestion(events);
           this.upsertSessionList(info);
           this.reconnectingSessionId = null;
+          this.reconnectingHasActiveTask = false;
           this.syncChangesView();
+
+          if (pending && !this.didServerReceivePendingSend(pending, events, info)) {
+            this.notice = "Message wasn't sent — connection was lost.";
+            this.pushState();
+            this.pushRestoreInput(sid, [pending.prompt]);
+            return;
+          }
+
           this.pushState();
           if (
             MelPanelProvider.isActiveStatus(info.status) &&
@@ -1155,15 +1218,26 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           return;
         } catch (err) {
           if (err instanceof MelApiError && err.status === 404) {
+            if (this.pendingSend?.sessionId === sid) this.pendingSend = null;
             this.reconnectingSessionId = null;
+            this.reconnectingHasActiveTask = false;
             this.pushState();
             return;
           }
           this.reconnectingSessionId = sid;
+          this.reconnectingHasActiveTask = hasActiveTask;
         }
+      }
+      const unsent =
+        this.pendingSend && this.pendingSend.sessionId === sid ? this.pendingSend : null;
+      if (unsent && !unsent.acknowledged) {
+        this.pendingSend = null;
+        this.notice = "Message wasn't sent — connection was lost.";
+        this.pushRestoreInput(sid, [unsent.prompt]);
       }
       if (this.reconnectingSessionId === sid) {
         this.reconnectingSessionId = null;
+        this.reconnectingHasActiveTask = false;
         this.pushState();
       }
     } finally {
@@ -1201,6 +1275,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           if (MelPanelProvider.isRetryableStreamError(err)) {
             shouldReconnect = true;
             this.reconnectingSessionId = sid;
+            this.reconnectingHasActiveTask = true;
             this.pushState();
           } else {
             const msg = err instanceof Error ? err.message : String(err);
@@ -1214,7 +1289,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           this.streamingSessionId = null;
         }
         if (shouldReconnect && !abort.signal.aborted && this.activeSessionId === sid) {
-          void this.reconnectSessionStream(client, sid);
+          void this.reconnectSessionStream(client, sid, true);
         } else if (!abort.signal.aborted && this.activeSessionId === sid) {
           if (
             this.activeSession &&
@@ -1255,6 +1330,14 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     if (!sid) return;
 
     this.cancelReconnect();
+    this.pendingSend = {
+      sessionId: sid,
+      prompt,
+      beforeSeq: MelPanelProvider.lastEventSeq(this.events),
+      beforeEventCount: this.events.length,
+      beforeTurns: this.activeSession?.turns ?? 0,
+      acknowledged: false,
+    };
     this.streaming = true;
     this.streamingSessionId = sid;
     this.stopRequestedForSession.delete(sid);
@@ -1270,11 +1353,17 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
 
     const runStream = async (): Promise<void> => {
       let shouldReconnect = false;
+      let hasActiveTask = false;
       try {
         await client.streamTurn(
           sid,
           prompt,
-          (ev) => this.handleStreamEvent(sid, ev),
+          (ev) => {
+            if (this.pendingSend && this.pendingSend.sessionId === sid) {
+              this.pendingSend.acknowledged = true;
+            }
+            this.handleStreamEvent(sid, ev);
+          },
           abort.signal,
         );
       } catch (err) {
@@ -1284,9 +1373,16 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
             typeof client.streamSessionEvents === "function"
           ) {
             shouldReconnect = true;
+            hasActiveTask = !(
+              this.pendingSend &&
+              this.pendingSend.sessionId === sid &&
+              !this.pendingSend.acknowledged
+            );
             this.reconnectingSessionId = sid;
+            this.reconnectingHasActiveTask = hasActiveTask;
             this.pushState();
           } else {
+            if (this.pendingSend?.sessionId === sid) this.pendingSend = null;
             const msg = err instanceof Error ? err.message : String(err);
             this.pushError(msg);
           }
@@ -1298,19 +1394,22 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           this.streamingSessionId = null;
         }
         if (shouldReconnect && !abort.signal.aborted && this.activeSessionId === sid) {
-          void this.reconnectSessionStream(client, sid);
-        } else if (!abort.signal.aborted && this.activeSessionId === sid) {
-          if (this.activeSession && this.activeSession.status === "running") {
-            this.activeSession = {
-              ...this.activeSession,
-              status: "idle",
-              queued_prompts: [],
-              pending_steers: [],
-            };
+          void this.reconnectSessionStream(client, sid, hasActiveTask);
+        } else {
+          if (this.pendingSend?.sessionId === sid) this.pendingSend = null;
+          if (!abort.signal.aborted && this.activeSessionId === sid) {
+            if (this.activeSession && this.activeSession.status === "running") {
+              this.activeSession = {
+                ...this.activeSession,
+                status: "idle",
+                queued_prompts: [],
+                pending_steers: [],
+              };
+            }
+            await this.refreshActiveSession(client, sid).catch(() => {});
+            this.syncChangesView();
+            this.pushState();
           }
-          await this.refreshActiveSession(client, sid).catch(() => {});
-          this.syncChangesView();
-          this.pushState();
         }
       }
     };

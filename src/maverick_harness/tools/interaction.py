@@ -328,12 +328,39 @@ def make_plan_mode_tools() -> tuple[
 
 _CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _PLAN_STEP_RE = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s+\S")
+_NUMBERED_STEP_RE = re.compile(r"^\s*\d+[.)]\s+(.+)$")
+_BULLET_STEP_RE = re.compile(r"^\s*[-*+]\s+(.+)$")
 _HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _QUESTION_LEADIN_RE = re.compile(
     r"^(?:before\b|quick question|one question|a (?:few|couple of) questions|"
     r"to clarify|could you clarify|can you clarify|(?:please )?(?:clarify|confirm|let me know)|"
     r"i need to know|questions?:)",
+    re.IGNORECASE,
+)
+_PLAN_HEADING_OR_LEADIN_RE = re.compile(
+    r"(?:^\s*(?:#{1,6}\s+|\*{2})?(?:(?:implementation|proposed|revised|updated|action|execution|migration|refactoring)\s+)?plan\b(?:\s*\*{2})?\s*:?"
+    r"|^\s*(?:#{1,6}\s+|\*{2})?(?:implementation\s+steps|steps\s+to\s+(?:implement|fix|update|change|migrate)|proposed\s+changes|planned\s+changes|changes\s+to\s+make|files\s+to\s+(?:modify|edit|change|update)|approach|roadmap)\b(?:\s*\*{2})?\s*:?"
+    r"|\b(?:here(?:'s| is)\s+(?:the|my|a|an)\s+(?:updated\s+|revised\s+|proposed\s+|implementation\s+)?plan|my\s+(?:updated\s+|revised\s+)?plan\s+is)\b)",
+    re.IGNORECASE,
+)
+_PLAN_IMPERATIVE_VERB_RE = re.compile(
+    r"^(?:\*{1,2}|`)?(?:add|create|update|edit|modify|change|replace|remove|delete|fix|"
+    r"implement|refactor|extract|rename|move|write|configure|wire|register|integrate|"
+    r"migrate|run|verify|test|check|expose|return|handle|pass|use|switch|keep|ensure|"
+    r"install|build|split|clean|drop|convert|introduce|adjust|simplify|guard|validate|"
+    r"refactor|rewrite|wrap|publish|persist|restore)\b",
+    re.IGNORECASE,
+)
+_PLAN_FUTURE_INTENT_RE = re.compile(
+    r"\b(?:i\s+will|i'll|we\s+will|we'll|i\s+plan\s+to|i'm\s+going\s+to|"
+    r"will\s+(?:add|create|update|edit|modify|change|replace|remove|delete|fix|implement|refactor|write|rename|move|migrate|switch|configure|run|verify|test))\b",
+    re.IGNORECASE,
+)
+_PLAN_APPROVAL_CUE_RE = re.compile(
+    r"\b(?:once\s+approved|if\s+you\s+approve|after\s+approval|approve\s+(?:this|the)\s+plan|"
+    r"ready\s+to\s+(?:proceed|implement|execute|apply|start)|shall\s+i\s+proceed|"
+    r"would\s+you\s+like\s+me\s+to\s+proceed|let\s+me\s+know\s+if\s+you(?:'d| would)\s+like\s+me\s+to\s+(?:proceed|start|implement|apply))\b",
     re.IGNORECASE,
 )
 
@@ -387,6 +414,66 @@ def is_question_only_reply(text: str) -> bool:
         and stripped.endswith("?")
         and not has_non_question_step
     )
+
+
+def looks_like_written_plan(text: str) -> bool:
+    """Return True only when ``text`` is a written implementation plan (F152).
+
+    Distinguishes real written plans (explicit plan headings/lead-ins, numbered
+    imperative steps, or future-intent edit proposals) from ordinary explanatory
+    answers (e.g. "what does todo.py do") and clarifying questions.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned or is_question_only_reply(cleaned):
+        return False
+    stripped = _CODE_FENCE_RE.sub("", cleaned).strip()
+    if not stripped:
+        return False
+
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return False
+
+    has_plan_heading = any(_PLAN_HEADING_OR_LEADIN_RE.search(ln) for ln in lines[:8])
+    has_future_intent = bool(_PLAN_FUTURE_INTENT_RE.search(stripped))
+    has_approval_cue = bool(_PLAN_APPROVAL_CUE_RE.search(stripped))
+
+    numbered_items = 0
+    numbered_imperatives = 0
+    bullet_imperatives = 0
+    for ln in lines:
+        m_num = _NUMBERED_STEP_RE.match(ln)
+        if m_num:
+            numbered_items += 1
+            if _PLAN_IMPERATIVE_VERB_RE.match(m_num.group(1).strip()):
+                numbered_imperatives += 1
+            continue
+        m_bul = _BULLET_STEP_RE.match(ln)
+        if m_bul and _PLAN_IMPERATIVE_VERB_RE.match(m_bul.group(1).strip()):
+            bullet_imperatives += 1
+
+    # 1. Explicit plan heading/lead-in with steps, future intent, or non-trivial body
+    if has_plan_heading and (
+        numbered_items >= 1
+        or bullet_imperatives >= 1
+        or has_future_intent
+        or has_approval_cue
+        or len(lines) >= 2
+    ):
+        return True
+
+    # 2. Numbered imperative steps (e.g. "1. Update app.py\n2. Run pytest")
+    if numbered_items >= 2 and numbered_imperatives >= 1:
+        return True
+    if numbered_imperatives >= 1 and (has_future_intent or has_approval_cue):
+        return True
+
+    # 3. Bulleted imperative steps paired with future-intent or approval cue
+    if bullet_imperatives >= 2 and (has_future_intent or has_approval_cue):
+        return True
+
+    # 4. Prose plan with explicit approval/proceed cue or concrete future implementation intent
+    return has_approval_cue or has_future_intent
 
 
 def resolve_plan_decision(resp: Any) -> PlanApprovalDecision:

@@ -591,7 +591,7 @@ class _ManagedSession:
     expired_input_ids: set[str] = field(default_factory=set)
     subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
-    active_turn_task: asyncio.Task[bool] | None = None
+    active_turn_task: asyncio.Task[Any] | None = None
     producer_task: asyncio.Task[None] | None = None
     cancel_reason: Literal["", "cancelled", "interrupted"] = ""
     returned_messages_on_cancel: list[str] = field(default_factory=list)
@@ -1388,13 +1388,13 @@ def create_app(
                 if preview is not None:
                     record["preview"] = preview
             redacted_record = _record_and_persist_event(sess, record)
+            sess.publish_event(redacted_record)
             _persist_session(
                 sess,
                 conversation_override=(
                     sess.runner.live_messages or sess.runner.agent.message_history
                 ),
             )
-            sess.publish_event(redacted_record)
             try:
                 reply = await fut
                 return reply if return_decision else bool(reply)
@@ -3949,24 +3949,58 @@ def create_app(
                 status_code=409,
                 detail=f"A turn is already running for session '{session_id}'.",
             )
+        sess.cancel_reason = ""
         sess.active_turn = True
         sess.status = "running"
         emitted: list[dict[str, Any]] = []
+
+        async def _run_verify_task() -> None:
+            try:
+                async for event in sess.runner.run_verify_now():
+                    if sess.tracer is not None:
+                        sess.tracer.log_event(event)
+                    record = {
+                        "ts": _utc_now(),
+                        "event_type": type(event).__name__,
+                        **event.model_dump(),
+                    }
+                    redacted = _record_and_persist_event(sess, record)
+                    sess.publish_event(redacted)
+                    emitted.append(redacted)
+            except asyncio.CancelledError:
+                if sess.cancel_reason:
+                    stop_rec = _record_and_persist_event(
+                        sess,
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "TurnStopped",
+                            "reason": sess.cancel_reason,
+                        },
+                    )
+                    sess.publish_event(stop_rec)
+                    emitted.append(stop_rec)
+                raise
+            finally:
+                sess.active_turn = False
+                sess.active_turn_task = None
+                sess.producer_task = None
+                sess.status = "idle"
+                sess.updated_at = _utc_now()
+                _persist_session(sess)
+                sess.close_subscribers()
+
+        verify_task = asyncio.create_task(_run_verify_task())
+        sess.active_turn_task = verify_task
+        sess.producer_task = verify_task
         try:
-            async for event in sess.runner.run_verify_now():
-                if sess.tracer is not None:
-                    sess.tracer.log_event(event)
-                record = {
-                    "ts": _utc_now(),
-                    "event_type": type(event).__name__,
-                    **event.model_dump(),
+            await asyncio.shield(verify_task)
+        except asyncio.CancelledError:
+            if verify_task.cancelled():
+                return {
+                    "events": emitted,
+                    "session": sess.to_info().model_dump(),
                 }
-                redacted = _record_and_persist_event(sess, record)
-                emitted.append(redacted)
-        finally:
-            sess.active_turn = False
-            sess.status = "idle"
-            _persist_session(sess)
+            raise
         return {
             "events": emitted,
             "session": sess.to_info().model_dump(),
@@ -4270,6 +4304,7 @@ def create_app(
                                         SteerReturned(text=s_txt, reason="error")
                                     )
                     redacted_record = _record_and_persist_event(sess, record)
+                    sess.publish_event(redacted_record)
                     if isinstance(event, ToolCallFinished):
                         snapshot = list(
                             sess.runner.live_messages
@@ -4280,7 +4315,6 @@ def create_app(
                             await asyncio.to_thread(
                                 _persist_session, sess, conversation_override=snapshot
                             )
-                    sess.publish_event(redacted_record)
             finally:
                 if sess.turns == turns_before and ran_tool:
                     sess.turns += 1

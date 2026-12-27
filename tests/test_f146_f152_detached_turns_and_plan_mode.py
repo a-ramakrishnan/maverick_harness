@@ -47,6 +47,7 @@ from maverick_harness.server.app import create_app
 from maverick_harness.store.sessions import SessionStore
 from maverick_harness.tools.interaction import (
     is_question_only_reply,
+    looks_like_written_plan,
     make_plan_mode_tools,
 )
 
@@ -1964,6 +1965,470 @@ def test_f146_sse_keepalive_sent_during_long_quiet_wait(
             assert keepalives_on_follow >= 1
             assert any("Finished after quiet wait." in c for c in turn_chunks)
             assert any("Finished after quiet wait." in c for c in follow_chunks)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        app.state.release_all_session_locks()
+        app.state.session_store.close()
+
+
+def test_f146_reconnected_stream_delivers_every_seq_in_order_when_three_approvals_answered_rapidly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #130 fix 1: publish ToolCallFinished before awaiting persist so /stream never drops it."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-f146-order")
+    step = {"n": 0}
+
+    def model_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("run_bash", {"command": "echo a > a.txt"}, "tc_o1"),
+                    ToolCallPart("run_bash", {"command": "echo b > b.txt"}, "tc_o2"),
+                    ToolCallPart("run_bash", {"command": "echo c > c.txt"}, "tc_o3"),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="All three ordered.")])
+
+    def builder(agent_name: str = "build", **kwargs: Any) -> CodingAgent:
+        agent = CodingAgent(
+            model_spec="openai:gpt-4o",
+            policy=PermissionPolicy(
+                mode="supervised", workspace_root=kwargs["workspace_root"]
+            ),
+            approver=kwargs.get("approver"),
+            sandbox=kwargs.get("sandbox"),
+            workspace_root=kwargs["workspace_root"],
+            agent_name=agent_name,
+            include_lsp=False,
+        )
+        agent._agent.model = FunctionModel(model_fn)
+        return agent
+
+    # Artificially slow down asyncio.to_thread(_persist_session, ...) to reproduce the exact
+    # race where ApprovalResolved used to overtake ToolCallFinished on /stream.
+    orig_to_thread = asyncio.to_thread
+
+    async def _slow_persist_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(func, "__name__", "") == "_persist_session":
+            await asyncio.sleep(0.08)
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _slow_persist_to_thread)
+
+    app = create_app(
+        agent_builder=builder,
+        api_token=TEST_TOKEN,
+        allow_api_auto_approve=True,
+        default_workspace_root=tmp_path,
+        sessions_db_path=tmp_path / "sessions.db",
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8420", headers=AUTH_HEADERS
+        ) as client:
+            sid = (
+                await client.post(
+                    "/api/sessions",
+                    json={
+                        "permission_mode": "supervised",
+                        "workspace_root": str(tmp_path),
+                    },
+                )
+            ).json()["session_id"]
+
+            seen_approvals: list[str] = []
+            s1 = _stream_asgi(
+                app,
+                "POST",
+                f"/api/sessions/{sid}/turns",
+                payload={"prompt": "Run 3 rapid commands"},
+            )
+            async for ev in s1:
+                if ev["event_type"] == "ApprovalRequired":
+                    seen_approvals.append(str(ev["call_id"]))
+                    if len(seen_approvals) == 3:
+                        break
+            await s1.aclose()  # type: ignore[attr-defined]
+
+            saved = (await client.get(f"/api/sessions/{sid}/events")).json()
+            last_seq = max(int(e["seq"]) for e in saved if "seq" in e)
+
+            live: list[dict[str, Any]] = []
+
+            async def _follow() -> None:
+                async for ev in _stream_asgi(
+                    app,
+                    "GET",
+                    f"/api/sessions/{sid}/stream",
+                    query_string=f"after_seq={last_seq}".encode(),
+                ):
+                    live.append(ev)
+
+            follow_task = asyncio.create_task(_follow())
+            await asyncio.sleep(0.03)
+
+            # Answer all three approvals rapidly back-to-back
+            for cid in seen_approvals:
+                r = await client.post(
+                    f"/api/sessions/{sid}/approvals/{cid}",
+                    json={"decision": "allow"},
+                )
+                assert r.status_code == 200
+                await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(follow_task, timeout=10.0)
+
+            combined = saved + live
+            _assert_no_missing_or_duplicate_seqs(combined)
+            finished_events = [e for e in live if e["event_type"] == "ToolCallFinished"]
+            assert len(finished_events) == 3
+
+    try:
+        asyncio.run(_run())
+    finally:
+        app.state.release_all_session_locks()
+        app.state.session_store.close()
+
+
+def test_f152_reject_with_feedback_twice_shows_revised_plan_cards_then_approves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #130 fix 2a: each revised plan after 'Reject with feedback' gets a new approval card."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-f152-revise")
+    (tmp_path / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    step = {"n": 0}
+
+    def model_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(
+                parts=[ToolCallPart("enter_plan_mode", {"reason": "Plan edit"}, "ep1")]
+            )
+        if step["n"] == 2:
+            return ModelResponse(
+                parts=[TextPart(content="Plan v1:\n1. Change VALUE to 2 in app.py.")]
+            )
+        if step["n"] == 3:
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        content="Revised plan v2:\n1. Add a comment.\n2. Change VALUE to 2 in app.py."
+                    )
+                ]
+            )
+        if step["n"] == 4:
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        content="Updated plan v3:\n1. Change VALUE to 3 in app.py.\n2. Verify the edit."
+                    )
+                ]
+            )
+        if step["n"] == 5:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "edit_file",
+                        {
+                            "path": "app.py",
+                            "old_text": "VALUE = 1",
+                            "new_text": "VALUE = 3",
+                        },
+                        "ed3",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Applied plan v3.")])
+
+    seen_plans: list[str] = []
+    decisions = iter(
+        [
+            HumanInputResponse(
+                plan_decision="reject",
+                answer="Add a comment first",
+                answered_by="user_web",
+            ),
+            HumanInputResponse(
+                plan_decision="reject",
+                answer="Actually set VALUE to 3",
+                answered_by="user_web",
+            ),
+            HumanInputResponse(plan_decision="approve", answered_by="user_web"),
+        ]
+    )
+
+    def handler(req: HumanInputRequest) -> HumanInputResponse:
+        seen_plans.append(req.plan)
+        return next(decisions)
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model", lambda _s: FunctionModel(model_fn)
+    )
+    agent = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="auto_edits", workspace_root=tmp_path),
+        include_lsp=False,
+    )
+    runner = HarnessRunner(agent, verify_enabled=False, human_input_handler=handler)
+    try:
+        events = asyncio.run(_collect(runner, "Update app.py"))
+        assert len(seen_plans) == 3
+        assert "Plan v1" in seen_plans[0]
+        assert "Revised plan v2" in seen_plans[1]
+        assert "Updated plan v3" in seen_plans[2]
+        assert agent.policy.plan_mode is False
+        assert (tmp_path / "app.py").read_text(encoding="utf-8") == "VALUE = 3\n"
+        assert any(
+            isinstance(e, AssistantReply) and "Applied plan v3." in e.text
+            for e in events
+        )
+    finally:
+        agent.close()
+
+
+def test_f152_ordinary_question_while_in_plan_mode_does_not_show_plan_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #130 fix 2b: normal answers (e.g. 'what does todo.py do') in plan mode get no plan card."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-f152-ordinary")
+
+    # Unit checks for looks_like_written_plan
+    assert not looks_like_written_plan(
+        "todo.py implements a small CLI task list stored in JSON. "
+        "It defines add_task(), list_tasks(), and complete_task()."
+    )
+    assert not looks_like_written_plan(
+        "todo.py does the following:\n"
+        "- Loads tasks from tasks.json\n"
+        "- Filters completed items\n"
+        "- Prints a formatted table"
+    )
+    assert not looks_like_written_plan(
+        "todo.py handles three things:\n"
+        "1. Reads tasks from disk.\n"
+        "2. Filters out done items.\n"
+        "3. Formats the output table."
+    )
+    assert not looks_like_written_plan("Which storage format do you want?")
+    assert looks_like_written_plan("Plan:\n1. Update todo.py.\n2. Run pytest.")
+    assert looks_like_written_plan(
+        "1. Add SQLite backend in storage.py.\n2. Update CLI commands in todo.py."
+    )
+    assert looks_like_written_plan(
+        "I will update todo.py to validate empty titles and add unit tests."
+    )
+
+    step = {"n": 0}
+
+    def model_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(
+                parts=[ToolCallPart("enter_plan_mode", {"reason": "Plan"}, "ep_ord")]
+            )
+        if step["n"] == 2:
+            # First turn writes a real plan, which the user rejects without feedback
+            return ModelResponse(
+                parts=[TextPart(content="Plan:\n1. Refactor todo.py.\n2. Add tests.")]
+            )
+        # Second turn: user asks an ordinary question while still in plan mode
+        return ModelResponse(
+            parts=[
+                TextPart(
+                    content=(
+                        "`todo.py` is a CLI todo manager backed by JSON:\n"
+                        "- `load_tasks()` reads tasks from disk\n"
+                        "- `add_task()` appends a new item\n"
+                        "- `list_tasks()` prints pending items"
+                    )
+                )
+            ]
+        )
+
+    prompted: list[HumanInputRequest] = []
+
+    def handler(req: HumanInputRequest) -> HumanInputResponse:
+        prompted.append(req)
+        # Reject without feedback -> stops and stays in plan mode
+        return HumanInputResponse(
+            plan_decision="reject", answer="", answered_by="user_web"
+        )
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model", lambda _s: FunctionModel(model_fn)
+    )
+    agent = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="auto_edits", workspace_root=tmp_path),
+        include_lsp=False,
+    )
+    runner = HarnessRunner(agent, verify_enabled=False, human_input_handler=handler)
+    try:
+        # Turn 1: real plan triggers 1 card, rejected without feedback -> stops in plan mode
+        asyncio.run(_collect(runner, "Refactor todo.py"))
+        assert len(prompted) == 1
+        assert agent.policy.plan_mode is True
+
+        # Turn 2: ordinary question in plan mode -> MUST NOT trigger a plan card
+        events2 = asyncio.run(_collect(runner, "what does todo.py do"))
+        assert len(prompted) == 1
+        assert agent.policy.plan_mode is True
+        assert any(
+            isinstance(e, AssistantReply) and "CLI todo manager" in e.text
+            for e in events2
+        )
+    finally:
+        agent.close()
+
+
+def test_f146_reload_during_verify_shows_result_and_goes_idle_and_delete_reset_stop_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #130 fix 4: reloading during Verify receives VerifyFinished and goes idle; delete/reset stop Verify."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-f146-verify")
+    verify_gate = asyncio.Event()
+    verify_started = asyncio.Event()
+    verify_cancelled_flag = {"cancelled": False}
+
+    def builder(agent_name: str = "build", **kwargs: Any) -> CodingAgent:
+        agent = CodingAgent(
+            model_spec="openai:gpt-4o",
+            policy=PermissionPolicy(
+                mode="full_access", workspace_root=kwargs["workspace_root"]
+            ),
+            approver=kwargs.get("approver"),
+            sandbox=kwargs.get("sandbox"),
+            workspace_root=kwargs["workspace_root"],
+            agent_name=agent_name,
+            include_lsp=False,
+        )
+        agent._agent.model = FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+        )
+        return agent
+
+    from maverick_harness.harness.events import VerifyFinished, VerifyStarted
+
+    async def _fake_run_verify_now(self: HarnessRunner) -> Any:
+        yield VerifyStarted(command="pytest -q", attempt=1)
+        verify_started.set()
+        try:
+            await verify_gate.wait()
+        except asyncio.CancelledError:
+            verify_cancelled_flag["cancelled"] = True
+            raise
+        yield VerifyFinished(
+            command="pytest -q",
+            status="passed",
+            exit_code=0,
+            duration_ms=50,
+            output_preview="10 passed",
+            attempt=1,
+        )
+
+    monkeypatch.setattr(HarnessRunner, "run_verify_now", _fake_run_verify_now)
+
+    app = create_app(
+        agent_builder=builder,
+        api_token=TEST_TOKEN,
+        allow_api_auto_approve=True,
+        default_workspace_root=tmp_path,
+        sessions_db_path=tmp_path / "sessions.db",
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8420", headers=AUTH_HEADERS
+        ) as client:
+            # Part A: Reload during Verify -> stream receives VerifyFinished, closes, session goes idle
+            sid = (
+                await client.post(
+                    "/api/sessions",
+                    json={
+                        "permission_mode": "full_access",
+                        "workspace_root": str(tmp_path),
+                    },
+                )
+            ).json()["session_id"]
+
+            verify_http = asyncio.create_task(
+                client.post(f"/api/sessions/{sid}/verify")
+            )
+            await asyncio.wait_for(verify_started.wait(), timeout=5.0)
+
+            info_mid = (await client.get(f"/api/sessions/{sid}")).json()
+            assert info_mid["status"] == "running"
+            saved_mid = (await client.get(f"/api/sessions/{sid}/events")).json()
+            assert any(e["event_type"] == "VerifyStarted" for e in saved_mid)
+            last_seq = max(int(e["seq"]) for e in saved_mid if "seq" in e)
+
+            live_evs: list[dict[str, Any]] = []
+
+            async def _follow() -> None:
+                async for ev in _stream_asgi(
+                    app,
+                    "GET",
+                    f"/api/sessions/{sid}/stream",
+                    query_string=f"after_seq={last_seq}".encode(),
+                ):
+                    live_evs.append(ev)
+
+            follow_task = asyncio.create_task(_follow())
+            await asyncio.sleep(0.05)
+
+            # Release Verify to finish
+            verify_gate.set()
+            await asyncio.wait_for(follow_task, timeout=5.0)
+            resp_verify = await asyncio.wait_for(verify_http, timeout=5.0)
+            assert resp_verify.status_code == 200
+
+            assert any(
+                e["event_type"] == "VerifyFinished" and e.get("status") == "passed"
+                for e in live_evs
+            )
+            info_after = (await client.get(f"/api/sessions/{sid}")).json()
+            assert info_after["status"] == "idle"
+
+            # Part B: Reset during Verify stops it cleanly
+            verify_started.clear()
+            verify_gate.clear()
+            verify_cancelled_flag["cancelled"] = False
+
+            verify_http_2 = asyncio.create_task(
+                client.post(f"/api/sessions/{sid}/verify")
+            )
+            await asyncio.wait_for(verify_started.wait(), timeout=5.0)
+            reset_resp = await client.post(f"/api/sessions/{sid}/reset")
+            assert reset_resp.status_code == 200
+            assert reset_resp.json()["status"] == "idle"
+            assert verify_cancelled_flag["cancelled"] is True
+            with suppress(Exception):
+                await asyncio.wait_for(verify_http_2, timeout=5.0)
+
+            # Part C: Delete during Verify stops it cleanly
+            verify_started.clear()
+            verify_gate.clear()
+            verify_cancelled_flag["cancelled"] = False
+
+            verify_http_3 = asyncio.create_task(
+                client.post(f"/api/sessions/{sid}/verify")
+            )
+            await asyncio.wait_for(verify_started.wait(), timeout=5.0)
+            del_resp = await client.delete(f"/api/sessions/{sid}")
+            assert del_resp.status_code == 200
+            assert verify_cancelled_flag["cancelled"] is True
+            with suppress(Exception):
+                await asyncio.wait_for(verify_http_3, timeout=5.0)
 
     try:
         asyncio.run(_run())

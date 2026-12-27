@@ -36,7 +36,16 @@ export interface HarnessState {
   workspacePickerSupported?: boolean;
   pendingRestore?: Record<string, { token: string; messages: string[] }>;
   reconnectingSessions?: Record<string, boolean>;
+  reconnectingHasActiveTask?: Record<string, boolean>;
   connectionError: string | null;
+}
+
+interface PendingSendRecord {
+  prompt: string;
+  beforeSeq: number;
+  beforeEventCount: number;
+  beforeTurns: number;
+  acknowledged: boolean;
 }
 
 const DEFAULT_RECONNECT_DELAYS_MS: readonly number[] = [500, 1000, 2000, 3000];
@@ -110,6 +119,7 @@ function initialState(): HarnessState {
     workspacePickerSupported: false,
     pendingRestore: {},
     reconnectingSessions: {},
+    reconnectingHasActiveTask: {},
     connectionError: null,
   };
 }
@@ -120,6 +130,7 @@ export class HarnessStore {
   private controllers = new Map<string, AbortController>();
   private activeStreams = new Map<string, Promise<void>>();
   private reconnectControllers = new Map<string, AbortController>();
+  private pendingSends = new Map<string, PendingSendRecord>();
   private readonly reconnectDelaysMs: readonly number[];
   private stopRequestedInWindow = new Set<string>();
   private stopRestoredCount = new Map<string, number>();
@@ -195,17 +206,29 @@ export class HarnessStore {
     return maxSeq;
   }
 
-  private setReconnecting(id: string, active: boolean) {
+  private setReconnecting(id: string, active: boolean, hasActiveTask = false) {
     this.set((s) => {
       const cur = Boolean(s.reconnectingSessions?.[id]);
-      if (cur === active) return s;
+      const curTask = Boolean(s.reconnectingHasActiveTask?.[id]);
+      if (cur === active && (!active || curTask === hasActiveTask)) return s;
       const next = { ...(s.reconnectingSessions ?? {}) };
+      const nextTask = { ...(s.reconnectingHasActiveTask ?? {}) };
       if (active) {
         next[id] = true;
+        if (hasActiveTask) {
+          nextTask[id] = true;
+        } else {
+          delete nextTask[id];
+        }
       } else {
         delete next[id];
+        delete nextTask[id];
       }
-      return { ...s, reconnectingSessions: next };
+      return {
+        ...s,
+        reconnectingSessions: next,
+        reconnectingHasActiveTask: nextTask,
+      };
     });
   }
 
@@ -216,6 +239,35 @@ export class HarnessStore {
       this.reconnectControllers.delete(id);
     }
     this.setReconnecting(id, false);
+  }
+
+  private didServerReceivePendingSend(
+    pending: PendingSendRecord,
+    loadedEvents: readonly TimelineEntry[],
+    latestInfo?: SessionInfo,
+  ): boolean {
+    if (pending.acknowledged) return true;
+    const newEvents = loadedEvents.filter((ev, idx) => {
+      const seq = (ev as { seq?: unknown }).seq;
+      if (typeof seq === "number" && seq > 0 && pending.beforeSeq > 0) {
+        return seq > pending.beforeSeq;
+      }
+      return idx >= pending.beforeEventCount;
+    });
+    if (newEvents.some((ev) => ev.event_type === "TurnStarted" && ev.prompt === pending.prompt)) {
+      return true;
+    }
+    if (newEvents.length > 0) return true;
+    if (latestInfo && latestInfo.turns > pending.beforeTurns) return true;
+    if (
+      latestInfo &&
+      (latestInfo.status === "running" ||
+        latestInfo.status === "awaiting_approval" ||
+        latestInfo.status === "awaiting_input")
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private mergeLoadedEvents(
@@ -254,10 +306,13 @@ export class HarnessStore {
       mergedResult = merged;
       const nextReconnecting = { ...(s.reconnectingSessions ?? {}) };
       delete nextReconnecting[id];
+      const nextReconnectingTask = { ...(s.reconnectingHasActiveTask ?? {}) };
+      delete nextReconnectingTask[id];
       return {
         ...s,
         connectionError: null,
         reconnectingSessions: nextReconnecting,
+        reconnectingHasActiveTask: nextReconnectingTask,
         events: { ...s.events, [id]: merged },
         sessions: latestInfo
           ? s.sessions.map((info) => (info.session_id === id ? latestInfo : info))
@@ -267,11 +322,11 @@ export class HarnessStore {
     return mergedResult;
   }
 
-  private async reconnectSession(id: string) {
+  private async reconnectSession(id: string, hasActiveTask = false) {
     this.cancelReconnect(id);
     const reconnectCtrl = new AbortController();
     this.reconnectControllers.set(id, reconnectCtrl);
-    this.setReconnecting(id, true);
+    this.setReconnecting(id, true, hasActiveTask);
 
     try {
       for (let attempt = 0; attempt < MAX_RECONNECT_ATTEMPTS; attempt += 1) {
@@ -292,7 +347,14 @@ export class HarnessStore {
           ]);
           if (reconnectCtrl.signal.aborted) return;
           const latestInfo = sessionsList?.find((s) => s.session_id === id);
+          const pending = this.pendingSends.get(id);
+          this.pendingSends.delete(id);
           const merged = this.mergeLoadedEvents(id, loadedEvents, latestInfo);
+          if (pending && !this.didServerReceivePendingSend(pending, loadedEvents, latestInfo)) {
+            this.emitRestore(id, [pending.prompt]);
+            toast.error("Message wasn't sent — connection was lost.");
+            return;
+          }
           const status = latestInfo?.status ?? this.info(id)?.status;
           if (
             status === "running" ||
@@ -311,11 +373,18 @@ export class HarnessStore {
           return;
         } catch (err) {
           if (err instanceof api.HttpError && err.status === 404) {
+            this.pendingSends.delete(id);
             this.setReconnecting(id, false);
             return;
           }
-          this.setReconnecting(id, true);
+          this.setReconnecting(id, true, hasActiveTask);
         }
+      }
+      const unsent = this.pendingSends.get(id);
+      if (unsent && !unsent.acknowledged) {
+        this.pendingSends.delete(id);
+        this.emitRestore(id, [unsent.prompt]);
+        toast.error("Message wasn't sent — connection was lost.");
       }
       this.setReconnecting(id, false);
     } finally {
@@ -476,9 +545,15 @@ export class HarnessStore {
   ) {
     this.controllers.set(id, controller);
     let shouldReconnect = false;
+    let reconnectHasActiveTask = false;
     const run = (async () => {
       try {
         for await (const ev of stream) {
+          const pending = this.pendingSends.get(id);
+          if (pending) {
+            pending.acknowledged = true;
+            this.pendingSends.delete(id);
+          }
           if (this.state.reconnectingSessions?.[id]) {
             this.setReconnecting(id, false);
           }
@@ -542,8 +617,11 @@ export class HarnessStore {
           // and any pending approvals stay alive; show "Reconnecting…" and re-attach
           // instead of appending a fake "Run failed" error (F146).
           shouldReconnect = true;
-          this.setReconnecting(id, true);
+          const pending = this.pendingSends.get(id);
+          reconnectHasActiveTask = !(pending && !pending.acknowledged);
+          this.setReconnecting(id, true, reconnectHasActiveTask);
         } else {
+          this.pendingSends.delete(id);
           this.append(id, {
             event_type: "RunError",
             ts: now(),
@@ -557,8 +635,9 @@ export class HarnessStore {
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
         if (shouldReconnect) {
-          void this.reconnectSession(id);
+          void this.reconnectSession(id, reconnectHasActiveTask);
         } else {
+          this.pendingSends.delete(id);
           if (!controller.signal.aborted || api.USE_MOCK_DATA) {
             this.updateInfo(id, (i) => ({
               ...i,
@@ -721,6 +800,14 @@ export class HarnessStore {
         ...s,
         sessions: [updated, ...s.sessions.filter((i) => i.session_id !== id)],
       };
+    });
+    const beforeEvents = this.state.events[id] ?? [];
+    this.pendingSends.set(id, {
+      prompt: text,
+      beforeSeq: this.lastEventSeq(beforeEvents),
+      beforeEventCount: beforeEvents.length,
+      beforeTurns: info.turns,
+      acknowledged: false,
     });
     const controller = new AbortController();
     void this.consume(id, api.streamTurn(id, text, controller.signal), controller);
@@ -1216,6 +1303,7 @@ export class HarnessStore {
   }
 
   async clear(id: string) {
+    this.pendingSends.delete(id);
     this.cancelReconnect(id);
     this.stop(id);
     const inflight = this.activeStreams.get(id);

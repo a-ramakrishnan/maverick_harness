@@ -40,6 +40,7 @@ export interface PanelSnapshot {
   events: TimelineEntry[];
   streaming: boolean;
   reconnecting?: boolean;
+  reconnectingHasActiveTask?: boolean;
   models: string[];
   unavailableProviders: Record<string, string>;
   roles: RoleResolutionInfo[];

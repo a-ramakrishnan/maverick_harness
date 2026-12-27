@@ -148,6 +148,7 @@ from maverick_harness.permissions.gate import (
 )
 from maverick_harness.tools.interaction import (
     is_question_only_reply,
+    looks_like_written_plan,
     resolve_plan_decision,
 )
 from maverick_harness.tools.sleep import SleepBudget, load_sleep_config
@@ -2874,7 +2875,7 @@ class HarnessRunner:
         final_reply_text: str,
         turn_messages: list[ModelMessage],
         pre_turn_len: int,
-        implicit_plan_prompted_ref: list[bool],
+        implicit_plan_prompt_count_ref: list[int],
         interaction_bridge: HumanInputBridge,
         outcome_ref: dict[str, Any],
     ) -> AsyncIterator[HarnessEvent]:
@@ -2900,13 +2901,14 @@ class HarnessRunner:
             or self.agent.policy.plan_mode_source != "model"
             or self.human_input_handler is None
             or called_exit_plan_mode
-            or implicit_plan_prompted_ref[0]
+            or implicit_plan_prompt_count_ref[0] >= 10
             or not final_reply_text.strip()
             or is_question_only_reply(final_reply_text)
+            or not looks_like_written_plan(final_reply_text)
         ):
             return
 
-        implicit_plan_prompted_ref[0] = True
+        implicit_plan_prompt_count_ref[0] += 1
         plan_text = final_reply_text.strip()[:MAX_PLAN_CHARS]
         plan_req = HumanInputRequest.new(
             kind="plan_approval",
@@ -2990,7 +2992,7 @@ class HarnessRunner:
         final_reply_text: str,
         turn_messages: list[ModelMessage],
         pre_turn_len: int,
-        implicit_plan_prompted_ref: list[bool],
+        implicit_plan_prompt_count_ref: list[int],
         interaction_bridge: HumanInputBridge,
         verify_attempt_ref: list[int],
         turn_start_snapshot: Any,
@@ -3007,7 +3009,7 @@ class HarnessRunner:
             final_reply_text=final_reply_text,
             turn_messages=turn_messages,
             pre_turn_len=pre_turn_len,
-            implicit_plan_prompted_ref=implicit_plan_prompted_ref,
+            implicit_plan_prompt_count_ref=implicit_plan_prompt_count_ref,
             interaction_bridge=interaction_bridge,
             outcome_ref=plan_outcome,
         ):
@@ -3381,7 +3383,7 @@ class HarnessRunner:
                 turn_tool_calls_ref = [0]
                 mutated_in_turn_ref = [mutated_in_turn]
                 fallback_retried_for_request = False
-                implicit_plan_prompted_ref = [False]
+                implicit_plan_prompt_count_ref = [0]
 
                 while True:
                     self.agent._history_processor = _mid_turn_processor
@@ -3639,7 +3641,7 @@ class HarnessRunner:
                         final_reply_text=final_reply_text,
                         turn_messages=turn_messages,
                         pre_turn_len=pre_turn_len,
-                        implicit_plan_prompted_ref=implicit_plan_prompted_ref,
+                        implicit_plan_prompt_count_ref=implicit_plan_prompt_count_ref,
                         interaction_bridge=interaction_bridge,
                         verify_attempt_ref=verify_attempt_ref,
                         turn_start_snapshot=turn_start_snapshot,

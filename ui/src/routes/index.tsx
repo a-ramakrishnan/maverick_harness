@@ -146,6 +146,7 @@ function ChatView() {
   const draft = drafts[id] ?? "";
   const setDraft = (value: string) => setDrafts((d) => ({ ...d, [id]: value }));
   const reconnecting = Boolean(state.reconnectingSessions?.[id]);
+  const reconnectingHasActiveTask = Boolean(state.reconnectingHasActiveTask?.[id]);
   const busy =
     reconnecting ||
     session.status === "running" ||
@@ -310,9 +311,11 @@ function ChatView() {
                 >
                   <Loader2 className="size-3.5 shrink-0 animate-spin text-warning" />
                   <span className="font-medium">Reconnecting…</span>
-                  <span className="text-muted-foreground">
-                    Your running task and pending approvals are still active.
-                  </span>
+                  {reconnectingHasActiveTask && (
+                    <span className="text-muted-foreground">
+                      Your running task and pending approvals are still active.
+                    </span>
+                  )}
                 </div>
               )}
               {openQuestion && (

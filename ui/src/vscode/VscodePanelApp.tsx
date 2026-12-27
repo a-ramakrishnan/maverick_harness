@@ -54,6 +54,7 @@ const INITIAL_SNAPSHOT: PanelSnapshot = {
   events: [],
   streaming: false,
   reconnecting: false,
+  reconnectingHasActiveTask: false,
   models: [],
   unavailableProviders: {},
   roles: [],
@@ -687,6 +688,11 @@ export function VscodePanelApp({
         >
           <Loader2 className="size-3.5 shrink-0 animate-spin text-warning" />
           <span className="font-medium">Reconnecting…</span>
+          {snapshot.reconnectingHasActiveTask && (
+            <span className="text-muted-foreground">
+              Your running task and pending approvals are still active.
+            </span>
+          )}
         </div>
       )}
 

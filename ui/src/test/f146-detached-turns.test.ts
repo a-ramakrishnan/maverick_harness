@@ -17,6 +17,16 @@ const mocks = vi.hoisted(() => ({
   steerSession: vi.fn(),
   queueSessionPrompt: vi.fn(),
   interruptSession: vi.fn(),
+  toastError: vi.fn(),
+}));
+
+vi.mock("sonner", () => ({
+  toast: {
+    error: mocks.toastError,
+    success: vi.fn(),
+    warning: vi.fn(),
+    info: vi.fn(),
+  },
 }));
 
 vi.mock("@/api/client", async () => {
@@ -64,7 +74,7 @@ function makeSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
 
 describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     mocks.getHealth.mockResolvedValue({
       status: "ok",
       agents: ["build"],
@@ -238,7 +248,7 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
 
     mocks.listSessions
       .mockResolvedValueOnce([makeSession({ status: "idle" })])
-      .mockResolvedValueOnce([makeSession({ status: "awaiting_approval" })]);
+      .mockResolvedValue([makeSession({ status: "awaiting_approval" })]);
     mocks.getSessionEvents
       .mockResolvedValueOnce([])
       // First reconnect attempt fails (network still changing)
@@ -307,5 +317,100 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
     expect((store.getState().events["sess-1"] ?? []).some((e) => e.event_type === "RunError")).toBe(
       false,
     );
+  });
+
+  it("PR #130 fix 3a: restores unsent prompt and warns when connection was down before sending", async () => {
+    mocks.listSessions.mockResolvedValue([makeSession({ status: "idle" })]);
+    mocks.getSessionEvents
+      .mockResolvedValueOnce([])
+      // First reconnect fails while offline, second succeeds showing server never received the message
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce([]);
+
+    mocks.streamTurn.mockImplementation(() => ({
+      [Symbol.asyncIterator]() {
+        return {
+          next: () => Promise.reject(new TypeError("Failed to fetch")),
+        };
+      },
+    }));
+
+    const store = new HarnessStore({ reconnectDelaysMs: [15, 15] });
+    await store.refresh();
+
+    store.sendPrompt("sess-1", "unsent message");
+    await new Promise((r) => setTimeout(r, 8));
+
+    // Reconnecting without claiming an active running task
+    expect(store.getState().reconnectingSessions?.["sess-1"]).toBe(true);
+    expect(store.getState().reconnectingHasActiveTask?.["sess-1"]).toBeFalsy();
+
+    // Wait for reconnect to complete
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(store.getState().reconnectingSessions?.["sess-1"]).toBeUndefined();
+    expect(store.getState().pendingRestore?.["sess-1"]?.messages).toEqual(["unsent message"]);
+    expect(mocks.toastError).toHaveBeenCalledWith(expect.stringMatching(/wasn't sent/i));
+    // Never sent twice!
+    expect(mocks.streamTurn).toHaveBeenCalledTimes(1);
+    expect(mocks.streamSessionEvents).not.toHaveBeenCalled();
+  });
+
+  it("PR #130 fix 3b: follows live turn without restoring or re-sending when cut just after server received the message", async () => {
+    const startedEvent: HarnessEvent & { seq: number } = {
+      event_type: "TurnStarted",
+      ts: "2026-12-27T00:00:01Z",
+      prompt: "already received",
+      agent_name: "build",
+      seq: 1,
+    };
+
+    mocks.listSessions
+      .mockResolvedValueOnce([makeSession({ status: "idle" })])
+      .mockResolvedValueOnce([makeSession({ status: "running" })]);
+    mocks.getSessionEvents.mockResolvedValueOnce([]).mockResolvedValueOnce([startedEvent]);
+
+    // Connection dropped before client received the first SSE chunk, even though server got the POST
+    mocks.streamTurn.mockImplementation(() => ({
+      [Symbol.asyncIterator]() {
+        return {
+          next: () => Promise.reject(new TypeError("Error in input stream")),
+        };
+      },
+    }));
+
+    mocks.streamSessionEvents.mockImplementation(async function* () {
+      yield {
+        event_type: "AssistantReply",
+        ts: "2026-12-27T00:00:03Z",
+        text: "Done!",
+        model_spec: "openai:gpt-4o",
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 0,
+        requests: 1,
+        duration_ms: 40,
+        seq: 2,
+      };
+    });
+
+    const store = new HarnessStore({ reconnectDelaysMs: [15] });
+    await store.refresh();
+
+    store.sendPrompt("sess-1", "already received");
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(store.getState().reconnectingSessions?.["sess-1"]).toBeUndefined();
+    // Must NOT restore to input box, warn unsent, or send twice
+    expect(store.getState().pendingRestore?.["sess-1"]).toBeUndefined();
+    expect(mocks.toastError).not.toHaveBeenCalled();
+    expect(mocks.streamTurn).toHaveBeenCalledTimes(1);
+    expect(mocks.streamSessionEvents).toHaveBeenCalledWith(
+      "sess-1",
+      1,
+      expect.any(AbortSignal),
+      expect.objectContaining({ prevIn: 0 }),
+    );
+    expect(store.getState().sessions[0]?.status).toBe("idle");
   });
 });
