@@ -179,6 +179,51 @@ jobs:
           npx vsce package --no-dependencies
           ls -lh *.vsix
 
+  desktop:
+    name: Desktop App (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync Python dependencies for real mel startup test
+        run: uv sync --frozen
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: TypeScript typecheck
+        working-directory: desktop
+        run: npm run typecheck
+
+      - name: Build desktop main bundle
+        working-directory: desktop
+        run: npm run build
+
+      - name: Vitest unit + real mel startup tests
+        working-directory: desktop
+        env:
+          MEL_TEST_BIN: ${{ github.workspace }}/.venv/bin/mel
+        run: npm test
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
