@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -130,6 +131,327 @@ def _line_ending_for_match(raw_text: str, start: int, end: int) -> str:
     return _detect_line_ending(raw_text)
 
 
+_MISMATCH_MIN_SIMILARITY = 0.45
+_MISMATCH_MAX_DIFF_LINES = 8
+_MISMATCH_MAX_LINE_CHARS = 180
+_MISMATCH_MAX_HINT_CHARS = 1_600
+_MISMATCH_LONG_OLD_LINES = 15
+_MISMATCH_LONG_OLD_CHARS = 1_000
+_MISMATCH_MAX_ANCHORS = 12
+_MISMATCH_MAX_HITS_PER_ANCHOR = 200
+_MISMATCH_MAX_CANDIDATE_STARTS = 200
+_MISMATCH_SMALL_FILE_SCAN_LIMIT = 400
+_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+
+
+def _truncate_display_line(line: str, max_chars: int = _MISMATCH_MAX_LINE_CHARS) -> str:
+    if len(line) <= max_chars:
+        return line
+    return line[: max_chars - 3] + "..."
+
+
+def _describe_indent(line: str) -> str:
+    prefix_len = len(line) - len(line.lstrip(" \t"))
+    if prefix_len == 0:
+        return "0 indent"
+    prefix = line[:prefix_len]
+    spaces = prefix.count(" ")
+    tabs = prefix.count("\t")
+    parts: list[str] = []
+    if tabs:
+        parts.append(f"{tabs} tab" + ("s" if tabs != 1 else ""))
+    if spaces:
+        parts.append(f"{spaces} space" + ("s" if spaces != 1 else ""))
+    return ", ".join(parts)
+
+
+def _select_anchor_lines(old_lines: list[str]) -> list[tuple[int, str]]:
+    """Pick up to _MISMATCH_MAX_ANCHORS distinctive non-empty stripped lines from old_lines."""
+    non_empty = [
+        (idx, line.strip()) for idx, line in enumerate(old_lines) if line.strip()
+    ]
+    if not non_empty:
+        return []
+    if len(non_empty) <= _MISMATCH_MAX_ANCHORS:
+        return non_empty
+
+    chosen: dict[int, str] = {}
+    # Always include first, middle, and last non-empty lines for boundary alignment.
+    for edge in (non_empty[0], non_empty[len(non_empty) // 2], non_empty[-1]):
+        chosen[edge[0]] = edge[1]
+
+    # Fill remaining slots with the longest (most distinctive) lines.
+    by_len = sorted(non_empty, key=lambda item: (-len(item[1]), item[0]))
+    for idx, text in by_len:
+        if len(chosen) >= _MISMATCH_MAX_ANCHORS:
+            break
+        if idx not in chosen:
+            chosen[idx] = text
+    return sorted(chosen.items())
+
+
+def _score_candidate_block(
+    old_lines: list[str],
+    old_stripped: list[str],
+    actual_block: list[str],
+) -> tuple[float, float, float]:
+    """Return (overall_score, aligned_score, seq_score) for comparing old_lines to actual_block."""
+    m = len(old_lines)
+    if m == 0 or not actual_block:
+        return 0.0, 0.0, 0.0
+
+    act_stripped = [line.strip() for line in actual_block]
+    if old_stripped == act_stripped and any(old_stripped):
+        raw_matches = sum(
+            1 for w, a in zip(old_lines, actual_block, strict=True) if w == a
+        )
+        # Keep slightly under 1.0 when whitespace differs so exact line matches win ties.
+        return 0.99 + 0.009 * (raw_matches / m), 0.99, 0.99
+
+    # Sample evenly if old_lines is huge so scoring stays O(1).
+    sample_cap = 40
+    pair_len = min(m, len(actual_block))
+    if pair_len <= sample_cap:
+        indices = range(pair_len)
+    else:
+        step = pair_len / sample_cap
+        indices = [int(i * step) for i in range(sample_cap)]
+
+    total_sim = 0.0
+    sampled_count = 0
+    for idx in indices:
+        sampled_count += 1
+        so = old_stripped[idx]
+        sa = act_stripped[idx]
+        if so == sa:
+            total_sim += 1.0
+        elif so and sa:
+            total_sim += SequenceMatcher(
+                None, so[:200], sa[:200], autojunk=False
+            ).ratio()
+    aligned_score = (total_sim / max(1, sampled_count)) * (pair_len / m)
+
+    seq_score = 0.0
+    if m >= 3 and m <= 80:
+        seq_score = SequenceMatcher(
+            None, old_stripped, act_stripped, autojunk=False
+        ).ratio()
+
+    return max(aligned_score, seq_score), aligned_score, seq_score
+
+
+def _find_closest_block(
+    content_lines: list[str],
+    old_lines: list[str],
+) -> tuple[int, list[str], float, float, float] | None:
+    """Locate the closest matching block in ``content_lines`` for ``old_lines`` (F148)."""
+    n = len(content_lines)
+    m = len(old_lines)
+    if n == 0 or m == 0:
+        return None
+
+    old_stripped = [line.strip() for line in old_lines]
+    anchors = _select_anchor_lines(old_lines)
+    candidate_hits: dict[int, int] = {}
+
+    if anchors:
+        anchor_offsets: dict[str, list[int]] = {}
+        for off, text in anchors:
+            anchor_offsets.setdefault(text, []).append(off)
+        per_anchor_hits: dict[str, int] = {}
+        for line_idx, line in enumerate(content_lines):
+            stripped = line.strip()
+            offsets = anchor_offsets.get(stripped)
+            if offsets is None:
+                continue
+            seen = per_anchor_hits.get(stripped, 0) + 1
+            per_anchor_hits[stripped] = seen
+            if seen > _MISMATCH_MAX_HITS_PER_ANCHOR:
+                continue
+            for off in offsets:
+                start = max(0, min(n - 1, line_idx - off))
+                candidate_hits[start] = candidate_hits.get(start, 0) + 1
+
+    # Fallback: distinctive identifier/token anchors when no full line matched stripped text.
+    if not candidate_hits and anchors:
+        token_offsets: dict[str, list[int]] = {}
+        for off, text in anchors[:6]:
+            for tok in sorted(set(_TOKEN_RE.findall(text)), key=len, reverse=True)[:4]:
+                token_offsets.setdefault(tok, []).append(off)
+        top_tokens = sorted(token_offsets.keys(), key=len, reverse=True)[:12]
+        if top_tokens:
+            per_tok_hits: dict[str, int] = {}
+            for line_idx, line in enumerate(content_lines):
+                for tok in top_tokens:
+                    if tok in line:
+                        seen = per_tok_hits.get(tok, 0) + 1
+                        per_tok_hits[tok] = seen
+                        if seen > _MISMATCH_MAX_HITS_PER_ANCHOR:
+                            continue
+                        for off in token_offsets[tok]:
+                            start = max(0, min(n - 1, line_idx - off))
+                            candidate_hits[start] = candidate_hits.get(start, 0) + 1
+
+    if candidate_hits:
+        cap = 60 if m > 30 else _MISMATCH_MAX_CANDIDATE_STARTS
+        starts = [
+            start
+            for start, _hits in sorted(
+                candidate_hits.items(), key=lambda kv: (-kv[1], kv[0])
+            )[:cap]
+        ]
+    elif n <= _MISMATCH_SMALL_FILE_SCAN_LIMIT:
+        max_start = max(0, n - m)
+        starts = list(range(min(max_start + 1, _MISMATCH_MAX_CANDIDATE_STARTS)))
+    else:
+        return None
+
+    best: tuple[int, list[str], float, float, float] | None = None
+    for start in starts:
+        block = content_lines[start : min(n, start + m)]
+        score, aligned_score, seq_score = _score_candidate_block(
+            old_lines, old_stripped, block
+        )
+        if best is None or score > best[2]:
+            best = (start, block, score, aligned_score, seq_score)
+    return best
+
+
+def _collect_block_diffs(
+    start_idx: int,
+    old_lines: list[str],
+    actual_block: list[str],
+    *,
+    use_sequence_opcodes: bool,
+) -> list[tuple[int, str | None, str | None]]:
+    """Return list of (1-based line_no, wanted_or_none, actual_or_none) for differing lines."""
+    diffs: list[tuple[int, str | None, str | None]] = []
+    if use_sequence_opcodes:
+        matcher = SequenceMatcher(None, old_lines, actual_block, autojunk=False)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            if tag == "replace":
+                span = max(i2 - i1, j2 - j1)
+                for k in range(span):
+                    w = old_lines[i1 + k] if i1 + k < i2 else None
+                    a = actual_block[j1 + k] if j1 + k < j2 else None
+                    line_no = start_idx + min(j1 + k, max(0, len(actual_block) - 1)) + 1
+                    diffs.append((line_no, w, a))
+            elif tag == "delete":
+                for k in range(i1, i2):
+                    diffs.append((start_idx + j1 + 1, old_lines[k], None))
+            elif tag == "insert":
+                for k in range(j1, j2):
+                    diffs.append((start_idx + k + 1, None, actual_block[k]))
+        return diffs
+
+    span = max(len(old_lines), len(actual_block))
+    for idx in range(span):
+        w = old_lines[idx] if idx < len(old_lines) else None
+        a = actual_block[idx] if idx < len(actual_block) else None
+        if w != a:
+            diffs.append((start_idx + idx + 1, w, a))
+    return diffs
+
+
+def _format_edit_mismatch_hint(content: str, old_text: str) -> str:
+    """Build a bounded diagnostic diff for a failed ``edit_file`` match (F148)."""
+    content_lines = content.replace("\r\n", "\n").splitlines()
+    old_lines = old_text.replace("\r\n", "\n").splitlines()
+
+    is_long_old = (
+        len(old_lines) >= _MISMATCH_LONG_OLD_LINES
+        or len(old_text) >= _MISMATCH_LONG_OLD_CHARS
+    )
+    long_tip = (
+        f" Tip: old_text is long ({len(old_lines)} lines) — try a smaller, "
+        "targeted edit with just the lines being changed plus a few lines of context."
+        if is_long_old
+        else ""
+    )
+
+    if not any(line.strip() for line in old_lines):
+        return f" No similar block found in the file.{long_tip}"
+
+    closest = _find_closest_block(content_lines, old_lines)
+    if closest is None or closest[2] < _MISMATCH_MIN_SIMILARITY:
+        return f" No similar block found in the file.{long_tip}"
+
+    start_idx, actual_block, _score, aligned_score, seq_score = closest
+    start_line = start_idx + 1
+    end_line = start_idx + len(actual_block)
+    line_span = (
+        f"line {start_line}"
+        if start_line == end_line
+        else f"lines {start_line}..{end_line}"
+    )
+
+    indent_only = (
+        len(actual_block) == len(old_lines)
+        and any(a != w for a, w in zip(actual_block, old_lines, strict=True))
+        and all(
+            a.lstrip(" \t") == w.lstrip(" \t")
+            for a, w in zip(actual_block, old_lines, strict=True)
+        )
+    )
+    use_opcodes = (not indent_only) and (seq_score > aligned_score + 0.15)
+    diffs = _collect_block_diffs(
+        start_idx, old_lines, actual_block, use_sequence_opcodes=use_opcodes
+    )
+
+    if not diffs:
+        return (
+            f" Closest match at {line_span} matches line-for-line, "
+            f"but trailing newline or line-ending boundaries differ.{long_tip}"
+        )
+
+    header = (
+        f"\nClosest match at {line_span} (only indentation differs):"
+        if indent_only
+        else f"\nClosest match at {line_span} (differing lines):"
+    )
+    parts: list[str] = [header]
+    used_chars = len(header)
+    shown = 0
+    total_diffs = len(diffs)
+
+    for line_no, wanted, actual in diffs:
+        if shown >= _MISMATCH_MAX_DIFF_LINES:
+            break
+        if indent_only and wanted is not None and actual is not None:
+            entry = (
+                f"\n  line {line_no}:"
+                f"\n    wanted ({_describe_indent(wanted)}): {_truncate_display_line(repr(wanted))}"
+                f"\n    actual ({_describe_indent(actual)}): {_truncate_display_line(repr(actual))}"
+            )
+        else:
+            w_disp = (
+                "<missing from old_text>"
+                if wanted is None
+                else _truncate_display_line(wanted)
+            )
+            a_disp = (
+                "<missing in file>"
+                if actual is None
+                else _truncate_display_line(actual)
+            )
+            entry = f"\n  line {line_no}:\n    wanted: {w_disp}\n    actual: {a_disp}"
+
+        if shown > 0 and used_chars + len(entry) > _MISMATCH_MAX_HINT_CHARS:
+            break
+        parts.append(entry)
+        used_chars += len(entry)
+        shown += 1
+
+    omitted = total_diffs - shown
+    if omitted > 0:
+        parts.append(f"\n  ... ({omitted} more differing line(s) omitted)")
+    if long_tip:
+        parts.append(f"\n{long_tip.strip()}")
+    return "".join(parts)
+
+
 def _apply_edit_text(
     content: str, old_text: str, new_text: str, path: str
 ) -> tuple[str | None, str | None]:
@@ -139,22 +461,11 @@ def _apply_edit_text(
     matches = list(pattern.finditer(content))
     count = len(matches)
     if count == 0:
-        first_line = next(
-            (ln.strip() for ln in old_text.splitlines() if ln.strip()), ""
-        )
-        hint = ""
-        if first_line:
-            near_lines = [
-                str(i)
-                for i, ln in enumerate(content.splitlines(), start=1)
-                if first_line in ln
-            ][:5]
-            if near_lines:
-                hint = f" Similar text found near line(s): {', '.join(near_lines)}."
+        hint = _format_edit_mismatch_hint(content, old_text)
         return (
             None,
             (
-                f"Error: old_text not found in {path}.{hint} "
+                f"Error: old_text not found in {path}.{hint}\n"
                 "Use read_file to inspect exact lines before retrying."
             ),
         )
@@ -189,11 +500,46 @@ def _read_and_apply_edit(
     """
     if not target.exists():
         return None, None, f"Error: file not found: {path}"
-    raw_text = target.read_bytes().decode("utf-8")
+    if target.is_dir():
+        return None, None, f"Error: '{path}' is a directory."
+    try:
+        raw_text = target.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return None, None, f"Error reading {path}: {e}"
     updated, err = _apply_edit_text(raw_text, old_text, new_text, path)
     if err is not None or updated is None:
         return raw_text, None, err
     return raw_text, updated, None
+
+
+def preflight_edit_file(
+    args: Mapping[str, Any],
+    *,
+    workspace_root: Path,
+    allow_outside_workspace: bool = False,
+) -> str | None:
+    """Validate an ``edit_file`` call before requesting user approval (F149).
+
+    Returns an ``Error: ...`` string if the edit cannot apply, or ``None`` if
+    the edit is valid and ready for approval. Has no preview byte-size limit so
+    large valid edits still ask for approval.
+    """
+    raw_path = args.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return "Error: missing or invalid file path."
+    old_text = args.get("old_text")
+    new_text = args.get("new_text")
+    if not isinstance(old_text, str) or not isinstance(new_text, str):
+        return "Error: missing or invalid 'old_text'/'new_text' arguments."
+    target = _resolve_path(
+        raw_path,
+        allow_outside_workspace=allow_outside_workspace,
+        workspace_root=workspace_root.resolve(),
+    )
+    if isinstance(target, str):
+        return target
+    _orig, _updated, err = _read_and_apply_edit(target, raw_path, old_text, new_text)
+    return err
 
 
 def build_file_edit_preview(
@@ -529,6 +875,9 @@ def make_file_tools(
             """
             return _edit_file_sync(path, old_text, new_text)
 
+        edit_file._mel_builtin_edit_file = True  # type: ignore[attr-defined]
+        edit_file._mel_workspace_root = bound_root  # type: ignore[attr-defined]
+        edit_file._mel_allow_outside_workspace = allow_outside_workspace  # type: ignore[attr-defined]
         rw_tools: list[Callable[..., Any]] = [write_file, edit_file]
     else:
         from maverick_harness.lsp.edit_diagnostics import (
@@ -581,6 +930,9 @@ def make_file_tools(
 
         write_file_async.__name__ = "write_file"
         edit_file_async.__name__ = "edit_file"
+        edit_file_async._mel_builtin_edit_file = True  # type: ignore[attr-defined]
+        edit_file_async._mel_workspace_root = bound_root  # type: ignore[attr-defined]
+        edit_file_async._mel_allow_outside_workspace = allow_outside_workspace  # type: ignore[attr-defined]
         rw_tools = [write_file_async, edit_file_async]
 
     def glob_files(pattern: str = "**/*") -> str:

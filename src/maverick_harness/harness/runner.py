@@ -121,6 +121,7 @@ from maverick_harness.harness.loop_tracker import (
     MUTATING_FILE_TOOLS,
     RepeatDecision,
     RepeatTracker,
+    is_permission_denial_result,
     is_tool_error_result,
     workspace_snapshot,
 )
@@ -172,6 +173,12 @@ _DOOM_LOOP_SUMMARY_PROMPT = (
     "arguments too many times. Tools are now disabled. In about 5 short lines, "
     "summarize: (1) what you tried, (2) what is already done, (3) what is "
     "blocking you, and (4) what you need from the user to proceed."
+)
+_FAILED_EDIT_DOOM_LOOP_SUMMARY_PROMPT = (
+    "You were stopped because edit_file failed too many times in a row on the "
+    "same file. Tools are now disabled. In about 5 short lines, summarize: "
+    "(1) what you tried, (2) what is already done, (3) what is blocking you, "
+    "and (4) what you need from the user to proceed."
 )
 _ARGS_PREVIEW_MAX_CHARS = 160
 
@@ -415,6 +422,7 @@ def _check_repeats_in_turn_messages(
 
             content_str = str(part.content)
             succeeded = not is_tool_error_result(content_str)
+            permission_denied = is_permission_denial_result(content_str)
             ws_changed = (
                 bash_workspace_changed.pop(part.tool_call_id, None)
                 if tool_name == "run_bash"
@@ -443,7 +451,58 @@ def _check_repeats_in_turn_messages(
                 workspace_changed=ws_changed,
                 command=str(cmd) if cmd is not None else None,
                 args=args_json,
+                permission_denied=permission_denied,
             )
+            result_decision = repeat_tracker.last_result_decision
+            if result_decision is not None and result_decision.action == "note":
+                if decision.action == "none":
+                    pending_repeated_calls.append(
+                        RepeatedCall(
+                            tool_name=tool_name,
+                            args_preview=_format_args_preview(args_json, args_dict),
+                            count=result_decision.count,
+                            action="noted",
+                            agent_name=agent_name,
+                        )
+                    )
+                    cur_part = new_parts[part_idx]
+                    assert isinstance(cur_part, ToolReturnPart)
+                    new_content = (
+                        cur_part.content + result_decision.note
+                        if isinstance(cur_part.content, str)
+                        else f"{cur_part.content}{result_decision.note}"
+                    )
+                    new_parts[part_idx] = ToolReturnPart(
+                        tool_name=cur_part.tool_name,
+                        content=new_content,
+                        tool_call_id=cur_part.tool_call_id,
+                        timestamp=cur_part.timestamp,
+                        metadata=cur_part.metadata,
+                        outcome=cur_part.outcome,
+                    )
+                    extra_system_parts.append(
+                        SystemPromptPart(content=result_decision.note.strip())
+                    )
+                    msg_modified = True
+            elif result_decision is not None and result_decision.action == "stop":
+                if msg_modified:
+                    updated_messages[msg_idx] = ModelRequest(
+                        parts=[*new_parts, *extra_system_parts],
+                        instructions=msg.instructions,
+                        timestamp=msg.timestamp,
+                        run_id=msg.run_id,
+                        metadata=msg.metadata,
+                    )
+                pending_repeated_calls.append(
+                    RepeatedCall(
+                        tool_name=tool_name,
+                        args_preview=_format_args_preview(args_json, args_dict),
+                        count=result_decision.count,
+                        action="stopped",
+                        agent_name=agent_name,
+                    )
+                )
+                raise _DoomLoopDetected(result_decision, updated_messages)
         if msg_modified:
             updated_messages[msg_idx] = ModelRequest(
                 parts=[*new_parts, *extra_system_parts],
@@ -592,10 +651,19 @@ class _DoomLoopDetected(Exception):
     ) -> None:
         self.decision = decision
         self.messages = list(messages)
-        super().__init__(
-            f"Doom-loop detected: '{decision.tool_name}' was called "
-            f"{decision.count} times with identical arguments."
-        )
+        if decision.reason == "failed_edits":
+            target = f" on '{decision.target_path}'" if decision.target_path else ""
+            msg = (
+                f"Doom-loop detected: '{decision.tool_name}' failed "
+                f"{decision.count} times in a row{target}. "
+                "Stopping to ask the user how to proceed."
+            )
+        else:
+            msg = (
+                f"Doom-loop detected: '{decision.tool_name}' was called "
+                f"{decision.count} times with identical arguments."
+            )
+        super().__init__(msg)
 
 
 class _BudgetExceeded(Exception):
@@ -2208,13 +2276,20 @@ class HarnessRunner:
     async def _generate_doom_loop_summary(
         self,
         clean_messages: list[ModelMessage],
+        *,
+        decision: RepeatDecision | None = None,
     ) -> tuple[str, RunUsage]:
         summary_text = ""
         summary_usage = RunUsage()
         self.agent._history_processor = None
+        prompt = (
+            _FAILED_EDIT_DOOM_LOOP_SUMMARY_PROMPT
+            if decision is not None and decision.reason == "failed_edits"
+            else _DOOM_LOOP_SUMMARY_PROMPT
+        )
         try:
             async with self.agent._agent.iter(
-                _DOOM_LOOP_SUMMARY_PROMPT,
+                prompt,
                 message_history=clean_messages,
                 model_settings={"tool_choice": "none"},
                 usage_limits=UsageLimits(request_limit=1),
@@ -3435,7 +3510,8 @@ class HarnessRunner:
                     completed_returns=completed_returns,
                 )
                 summary_text, summary_usage = await self._generate_doom_loop_summary(
-                    clean_messages
+                    clean_messages,
+                    decision=dl.decision,
                 )
                 run_usage.incr(summary_usage)
                 _sync_budget_usage()

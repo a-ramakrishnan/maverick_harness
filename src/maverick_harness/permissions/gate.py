@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic_ai import RunContext
@@ -21,6 +22,7 @@ from maverick_harness.harness.events import (
 from maverick_harness.harness.interaction import ACTIVE_STEP_BLOCKED_CALLS
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.policy import Decision, PermissionPolicy
+from maverick_harness.tools.files import preflight_edit_file
 
 ApprovalString = Literal["allow_once", "allow_session", "deny"]
 
@@ -190,7 +192,33 @@ def _emit_decision(
     )
 
 
-def _check_permission_sync(
+def _preflight_edit_before_ask(
+    tool_name: str,
+    kwargs: dict[str, Any],
+    policy: PermissionPolicy,
+    *,
+    workspace_root: Path | None = None,
+    allow_outside_workspace: bool | None = None,
+) -> str | None:
+    """Validate ``edit_file`` before prompting so impossible edits fail without asking (F149)."""
+    if tool_name != "edit_file":
+        return None
+    root = workspace_root if workspace_root is not None else policy.workspace_root
+    if root is None:
+        return None
+    allow_outside = (
+        policy.container_mode
+        if allow_outside_workspace is None
+        else allow_outside_workspace
+    )
+    return preflight_edit_file(
+        kwargs,
+        workspace_root=root,
+        allow_outside_workspace=allow_outside,
+    )
+
+
+def _check_permission_sync_result(
     tool_name: str,
     kwargs: dict[str, Any],
     policy: PermissionPolicy,
@@ -200,8 +228,10 @@ def _check_permission_sync(
     on_decision: DecisionCallback | None = None,
     agent_name: str = "",
     pending_write: Any = None,
-) -> str | None:
-    """Return a denial message string if blocked, or None if execution is allowed."""
+    workspace_root: Path | None = None,
+    allow_outside_workspace: bool | None = None,
+) -> PermissionCheckResult:
+    """Evaluate a tool call synchronously and return a structured PermissionCheckResult."""
     blocked_map = ACTIVE_STEP_BLOCKED_CALLS.get()
     if blocked_map is not None and tool_call_id and tool_call_id in blocked_map:
         reason = blocked_map[tool_call_id]
@@ -221,7 +251,14 @@ def _check_permission_sync(
             on_decision=on_decision,
             agent_name=agent_name,
         )
-        return reason
+        return PermissionCheckResult(
+            allowed=False,
+            outcome="denied_rule",
+            denial_message=reason,
+            once_only=False,
+            source="exclusive_interaction_step",
+            reason=reason,
+        )
     result = policy.evaluate_detailed(tool_name, kwargs)
 
     if result.decision is Decision.DENY:
@@ -235,7 +272,14 @@ def _check_permission_sync(
             on_decision=on_decision,
             agent_name=agent_name,
         )
-        return f"Permission denied for '{tool_name}': {result.reason}"
+        return PermissionCheckResult(
+            allowed=False,
+            outcome="denied_rule",
+            denial_message=f"Permission denied for '{tool_name}': {result.reason}",
+            once_only=result.once_only,
+            source=result.source,
+            reason=result.reason,
+        )
 
     if result.decision is Decision.ASK:
         if approver is None:
@@ -250,15 +294,85 @@ def _check_permission_sync(
                 agent_name=agent_name,
             )
             if result.once_only:
-                return (
+                msg = (
                     f"Permission denied for '{tool_name}': {result.reason} "
                     "(unattended runs cannot approve once-only policy prompts)."
                 )
-            return (
-                f"Permission denied for '{tool_name}': approval required "
-                "but running non-interactively without --auto-approve."
+            else:
+                msg = (
+                    f"Permission denied for '{tool_name}': approval required "
+                    "but running non-interactively without --auto-approve."
+                )
+            return PermissionCheckResult(
+                allowed=False,
+                outcome="denied_unattended",
+                denial_message=msg,
+                once_only=result.once_only,
+                source=result.source,
+                reason=result.reason,
             )
         tracker = policy.provenance_tracker
+        if tool_name == "edit_file" and tracker is not None:
+            waited = tracker.wait_for_earlier_pending_writes_for_path_sync(
+                kwargs.get("path"),
+                before_entry=pending_write,
+            )
+            if waited:
+                result = policy.evaluate_detailed(tool_name, kwargs)
+                if result.decision is Decision.DENY:
+                    _emit_decision(
+                        tool_name=tool_name,
+                        tool_call_id=tool_call_id,
+                        kwargs=kwargs,
+                        result=result,
+                        outcome="denied_rule",
+                        decided_by="policy",
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    return PermissionCheckResult(
+                        allowed=False,
+                        outcome="denied_rule",
+                        denial_message=f"Permission denied for '{tool_name}': {result.reason}",
+                        once_only=result.once_only,
+                        source=result.source,
+                        reason=result.reason,
+                    )
+                if result.decision is Decision.ALLOW:
+                    _emit_decision(
+                        tool_name=tool_name,
+                        tool_call_id=tool_call_id,
+                        kwargs=kwargs,
+                        result=result,
+                        outcome="allowed_auto",
+                        decided_by="policy",
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    return PermissionCheckResult(
+                        allowed=True,
+                        outcome="allowed_auto",
+                        denial_message=None,
+                        once_only=result.once_only,
+                        source=result.source,
+                        reason=result.reason,
+                    )
+        preflight_err = _preflight_edit_before_ask(
+            tool_name,
+            kwargs,
+            policy,
+            workspace_root=workspace_root,
+            allow_outside_workspace=allow_outside_workspace,
+        )
+        if preflight_err is not None:
+            return PermissionCheckResult(
+                allowed=False,
+                outcome="denied_rule",
+                denial_message=preflight_err,
+                once_only=False,
+                source="edit_preflight",
+                reason=preflight_err,
+            )
         if pending_write is not None and tracker is not None:
             tracker.set_pending_write_awaiting_approval(pending_write, True)
         try:
@@ -288,20 +402,42 @@ def _check_permission_sync(
         if not allowed:
             if outcome == "denied_unattended":
                 if result.once_only:
-                    return (
+                    msg = (
                         f"Permission denied for '{tool_name}': {result.reason} "
                         "(unattended runs cannot approve once-only policy prompts)."
                     )
-                return (
-                    f"Permission denied for '{tool_name}': approval required "
-                    "but running non-interactively without --auto-approve."
+                else:
+                    msg = (
+                        f"Permission denied for '{tool_name}': approval required "
+                        "but running non-interactively without --auto-approve."
+                    )
+            else:
+                msg = (
+                    f"Permission denied: user rejected '{tool_name}'. "
+                    "Ask the user how they would like to proceed or choose a safer approach."
                 )
-            return (
-                f"Permission denied: user rejected '{tool_name}'. "
-                "Ask the user how they would like to proceed or choose a safer approach."
+            return PermissionCheckResult(
+                allowed=False,
+                outcome=outcome,
+                denial_message=msg,
+                once_only=result.once_only,
+                source=src_ov or result.source,
+                reason=reason_ov or result.reason,
             )
-        return None
+        return PermissionCheckResult(
+            allowed=True,
+            outcome=outcome,
+            denial_message=None,
+            once_only=result.once_only,
+            source=src_ov or result.source,
+            reason=reason_ov or result.reason,
+        )
 
+    if tool_name == "edit_file" and policy.provenance_tracker is not None:
+        policy.provenance_tracker.wait_for_earlier_pending_writes_for_path_sync(
+            kwargs.get("path"),
+            before_entry=pending_write,
+        )
     _emit_decision(
         tool_name=tool_name,
         tool_call_id=tool_call_id,
@@ -312,7 +448,43 @@ def _check_permission_sync(
         on_decision=on_decision,
         agent_name=agent_name,
     )
-    return None
+    return PermissionCheckResult(
+        allowed=True,
+        outcome="allowed_auto",
+        denial_message=None,
+        once_only=result.once_only,
+        source=result.source,
+        reason=result.reason,
+    )
+
+
+def _check_permission_sync(
+    tool_name: str,
+    kwargs: dict[str, Any],
+    policy: PermissionPolicy,
+    approver: Approver | None,
+    *,
+    tool_call_id: str = "",
+    on_decision: DecisionCallback | None = None,
+    agent_name: str = "",
+    pending_write: Any = None,
+    workspace_root: Path | None = None,
+    allow_outside_workspace: bool | None = None,
+) -> str | None:
+    """Return a denial message string if blocked, or None if execution is allowed."""
+    res = _check_permission_sync_result(
+        tool_name=tool_name,
+        kwargs=kwargs,
+        policy=policy,
+        approver=approver,
+        tool_call_id=tool_call_id,
+        on_decision=on_decision,
+        agent_name=agent_name,
+        pending_write=pending_write,
+        workspace_root=workspace_root,
+        allow_outside_workspace=allow_outside_workspace,
+    )
+    return res.denial_message
 
 
 async def check_permission_async(
@@ -326,6 +498,8 @@ async def check_permission_async(
     on_decision: DecisionCallback | None = None,
     agent_name: str = "",
     pending_write: Any = None,
+    workspace_root: Path | None = None,
+    allow_outside_workspace: bool | None = None,
 ) -> PermissionCheckResult:
     """Evaluate a tool call against ``policy`` (prompting ``approver`` if needed).
 
@@ -416,6 +590,67 @@ async def check_permission_async(
                 reason=result.reason,
             )
         tracker = policy.provenance_tracker
+        if tool_name == "edit_file" and tracker is not None:
+            waited = await tracker.wait_for_earlier_pending_writes_for_path(
+                kwargs.get("path"),
+                before_entry=pending_write,
+            )
+            if waited and precomputed is None:
+                result = policy.evaluate_detailed(tool_name, kwargs)
+                if result.decision is Decision.DENY:
+                    _emit_decision(
+                        tool_name=tool_name,
+                        tool_call_id=tool_call_id,
+                        kwargs=kwargs,
+                        result=result,
+                        outcome="denied_rule",
+                        decided_by="policy",
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    return PermissionCheckResult(
+                        allowed=False,
+                        outcome="denied_rule",
+                        denial_message=f"Permission denied for '{tool_name}': {result.reason}",
+                        once_only=result.once_only,
+                        source=result.source,
+                        reason=result.reason,
+                    )
+                if result.decision is Decision.ALLOW:
+                    _emit_decision(
+                        tool_name=tool_name,
+                        tool_call_id=tool_call_id,
+                        kwargs=kwargs,
+                        result=result,
+                        outcome="allowed_auto",
+                        decided_by="policy",
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    return PermissionCheckResult(
+                        allowed=True,
+                        outcome="allowed_auto",
+                        denial_message=None,
+                        once_only=result.once_only,
+                        source=result.source,
+                        reason=result.reason,
+                    )
+        preflight_err = _preflight_edit_before_ask(
+            tool_name,
+            kwargs,
+            policy,
+            workspace_root=workspace_root,
+            allow_outside_workspace=allow_outside_workspace,
+        )
+        if preflight_err is not None:
+            return PermissionCheckResult(
+                allowed=False,
+                outcome="denied_rule",
+                denial_message=preflight_err,
+                once_only=False,
+                source="edit_preflight",
+                reason=preflight_err,
+            )
         if pending_write is not None and tracker is not None:
             tracker.set_pending_write_awaiting_approval(pending_write, True)
         try:
@@ -474,6 +709,11 @@ async def check_permission_async(
             reason=reason_ov or result.reason,
         )
 
+    if tool_name == "edit_file" and policy.provenance_tracker is not None:
+        await policy.provenance_tracker.wait_for_earlier_pending_writes_for_path(
+            kwargs.get("path"),
+            before_entry=pending_write,
+        )
     _emit_decision(
         tool_name=tool_name,
         tool_call_id=tool_call_id,
@@ -647,10 +887,27 @@ def wrap_tool_with_permission(
     on_decision: DecisionCallback | None = None,
     agent_name: str = "",
     takes_ctx: bool = False,
+    workspace_root: Path | None = None,
 ) -> Callable[..., Any]:
     """Wrap a sync or async tool function so every call passes through PermissionPolicy first."""
     is_async_tool = inspect.iscoroutinefunction(tool_fn)
     is_async_approver = approver is not None and inspect.iscoroutinefunction(approver)
+    tool_ws_root: Path | None = getattr(tool_fn, "_mel_workspace_root", None)
+    is_builtin_edit = bool(getattr(tool_fn, "_mel_builtin_edit_file", False))
+    tool_allow_outside: bool | None = getattr(
+        tool_fn, "_mel_allow_outside_workspace", None
+    )
+
+    def _effective_edit_root() -> Path | None:
+        if workspace_root is not None:
+            return workspace_root
+        if tool_ws_root is not None:
+            return tool_ws_root
+        if policy.workspace_root is not None:
+            return policy.workspace_root
+        if is_builtin_edit:
+            return Path.cwd().resolve()
+        return None
 
     if is_async_tool or is_async_approver:
         if takes_ctx:
@@ -686,7 +943,7 @@ def wrap_tool_with_permission(
                         )
                         if blocked_by_write is not None:
                             return blocked_by_write
-                    denied = await _check_permission_async(
+                    perm = await check_permission_async(
                         tool_fn.__name__,
                         kwargs,
                         policy,
@@ -695,10 +952,13 @@ def wrap_tool_with_permission(
                         on_decision=on_decision,
                         agent_name=agent_name,
                         pending_write=pending_write,
+                        workspace_root=_effective_edit_root(),
+                        allow_outside_workspace=tool_allow_outside,
                     )
-                    if denied is not None:
-                        write_denied = True
-                        return denied
+                    if not perm.allowed:
+                        if perm.source != "edit_preflight":
+                            write_denied = True
+                        return perm.denial_message
                     pre_snap = (
                         tracker.snapshot_for_bash()
                         if (tool_fn.__name__ == "run_bash" and tracker is not None)
@@ -787,7 +1047,7 @@ def wrap_tool_with_permission(
                     )
                     if blocked_by_write is not None:
                         return blocked_by_write
-                denied = await _check_permission_async(
+                perm = await check_permission_async(
                     tool_fn.__name__,
                     kwargs,
                     policy,
@@ -795,10 +1055,13 @@ def wrap_tool_with_permission(
                     on_decision=on_decision,
                     agent_name=agent_name,
                     pending_write=pending_write,
+                    workspace_root=_effective_edit_root(),
+                    allow_outside_workspace=tool_allow_outside,
                 )
-                if denied is not None:
-                    write_denied = True
-                    return denied
+                if not perm.allowed:
+                    if perm.source != "edit_preflight":
+                        write_denied = True
+                    return perm.denial_message
                 pre_snap = (
                     tracker.snapshot_for_bash()
                     if (tool_fn.__name__ == "run_bash" and tracker is not None)
@@ -883,7 +1146,7 @@ def wrap_tool_with_permission(
                     )
                     if blocked_by_write is not None:
                         return blocked_by_write
-                denied = _check_permission_sync(
+                perm = _check_permission_sync_result(
                     tool_name=tool_fn.__name__,
                     kwargs=kwargs,
                     policy=policy,
@@ -892,10 +1155,13 @@ def wrap_tool_with_permission(
                     on_decision=on_decision,
                     agent_name=agent_name,
                     pending_write=pending_write,
+                    workspace_root=_effective_edit_root(),
+                    allow_outside_workspace=tool_allow_outside,
                 )
-                if denied is not None:
-                    write_denied = True
-                    return denied
+                if not perm.allowed:
+                    if perm.source != "edit_preflight":
+                        write_denied = True
+                    return perm.denial_message
                 pre_snap = (
                     tracker.snapshot_for_bash()
                     if (tool_fn.__name__ == "run_bash" and tracker is not None)
@@ -944,7 +1210,7 @@ def wrap_tool_with_permission(
                 )
                 if blocked_by_write is not None:
                     return blocked_by_write
-            denied = _check_permission_sync(
+            perm = _check_permission_sync_result(
                 tool_name=tool_fn.__name__,
                 kwargs=kwargs,
                 policy=policy,
@@ -952,10 +1218,13 @@ def wrap_tool_with_permission(
                 on_decision=on_decision,
                 agent_name=agent_name,
                 pending_write=pending_write,
+                workspace_root=_effective_edit_root(),
+                allow_outside_workspace=tool_allow_outside,
             )
-            if denied is not None:
-                write_denied = True
-                return denied
+            if not perm.allowed:
+                if perm.source != "edit_preflight":
+                    write_denied = True
+                return perm.denial_message
             pre_snap = (
                 tracker.snapshot_for_bash()
                 if (tool_fn.__name__ == "run_bash" and tracker is not None)

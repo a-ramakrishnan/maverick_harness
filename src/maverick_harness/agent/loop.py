@@ -231,6 +231,7 @@ class CodingAgent:
                 on_decision=self.record_decision,
                 agent_name=self.agent_name,
                 takes_ctx=True,
+                workspace_root=self.workspace_root,
             )
             self._agent.tool(gated)
         self._frozen_tool_schemas: tuple[dict[str, Any], ...] = tuple(
