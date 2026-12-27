@@ -724,6 +724,13 @@ class _ManagedSession:
 AgentBuilder = Callable[..., CodingAgent]
 
 
+DEFAULT_SSE_KEEPALIVE_SECONDS: float = 5.0
+SSE_RESPONSE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+}
+
+
 def create_app(
     *,
     traces_dir: Path | None = None,
@@ -760,8 +767,10 @@ def create_app(
     max_session_tokens: int | None = None,
     cache_ttl: str | None = None,
     workspace_picker_fn: Callable[[Path | None], Any] | None = None,
+    sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
+    keepalive_interval = max(0.01, float(sse_keepalive_seconds))
     sessions: dict[str, _ManagedSession] = {}
     hydrating_locks: dict[str, asyncio.Lock] = {}
     workspace_pick_lock = asyncio.Lock()
@@ -2108,7 +2117,9 @@ def create_app(
                     yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
 
             return StreamingResponse(
-                _replay_idle_stream(), media_type="text/event-stream"
+                _replay_idle_stream(),
+                media_type="text/event-stream",
+                headers=SSE_RESPONSE_HEADERS,
             )
 
         sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -2132,7 +2143,13 @@ def create_app(
                 if not is_live:
                     return
                 while True:
-                    item = await sub_q.get()
+                    try:
+                        item = await asyncio.wait_for(
+                            sub_q.get(), timeout=keepalive_interval
+                        )
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                        continue
                     if item is None:
                         break
                     ev_seq = int(item.get("seq", 0))
@@ -2143,7 +2160,11 @@ def create_app(
             finally:
                 sess.subscribers.discard(sub_q)
 
-        return StreamingResponse(_follow_stream(), media_type="text/event-stream")
+        return StreamingResponse(
+            _follow_stream(),
+            media_type="text/event-stream",
+            headers=SSE_RESPONSE_HEADERS,
+        )
 
     @app.post("/api/sessions", response_model=SessionInfo)
     async def create_session(req: CreateSessionRequest) -> SessionInfo:
@@ -4384,14 +4405,24 @@ def create_app(
         async def _event_stream() -> AsyncIterator[str]:
             try:
                 while True:
-                    item = await sub_q.get()
+                    try:
+                        item = await asyncio.wait_for(
+                            sub_q.get(), timeout=keepalive_interval
+                        )
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                        continue
                     if item is None:
                         break
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             finally:
                 sess.subscribers.discard(sub_q)
 
-        return StreamingResponse(_event_stream(), media_type="text/event-stream")
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers=SSE_RESPONSE_HEADERS,
+        )
 
     @app.post("/api/swarm/run")
     async def run_swarm(req: SwarmRunRequest) -> dict[str, Any]:

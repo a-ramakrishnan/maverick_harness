@@ -838,4 +838,201 @@ describe("MelPanelProvider session switching during active turn", () => {
     endStream();
     await turnPromise;
   });
+
+  it("F146 addition: auto-reconnects with reconnecting state instead of error banner when stream drops during three approvals", async () => {
+    const s1Idle = makeSession("s1", "Chat");
+    const s1Waiting = { ...s1Idle, status: "awaiting_approval" as const };
+    const posted: Array<{
+      type: string;
+      message?: string;
+      snapshot?: {
+        reconnecting?: boolean;
+        pendingApprovals?: Array<{ call_id: string }>;
+        activeSession?: { status: string } | null;
+      };
+    }> = [];
+
+    const approvalEvents: HarnessEvent[] = [
+      {
+        event_type: "TurnStarted",
+        ts: "2026-12-27T00:00:01Z",
+        prompt: "run 3",
+        agent_name: "build",
+        seq: 1,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:02Z",
+        call_id: "c1",
+        tool_name: "run_bash",
+        args: { command: "echo 1" },
+        reason: "Run 1",
+        seq: 2,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:03Z",
+        call_id: "c2",
+        tool_name: "run_bash",
+        args: { command: "echo 2" },
+        reason: "Run 2",
+        seq: 3,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:04Z",
+        call_id: "c3",
+        tool_name: "run_bash",
+        args: { command: "echo 3" },
+        reason: "Run 3",
+        seq: 4,
+      },
+    ];
+
+    let finishFollow!: () => void;
+    const streamSessionEventsMock = vi.fn().mockImplementation(
+      async (
+        _sid: string,
+        _afterSeq: number,
+        onEv: (e: HarnessEvent) => void,
+      ) => {
+        await new Promise<void>((resolve) => {
+          finishFollow = resolve;
+        });
+        onEv({
+          event_type: "AssistantReply",
+          ts: "2026-12-27T00:00:10Z",
+          text: "All 3 done",
+          seq: 5,
+        });
+      },
+    );
+
+    const getSessionMock = vi
+      .fn()
+      .mockResolvedValueOnce(s1Idle)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(s1Waiting);
+    const getSessionEventsMock = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValue(approvalEvents);
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.12.0",
+        api_version: 1,
+        capabilities: {
+          interaction: true,
+          plan_mode: true,
+          sleep: true,
+          steer: true,
+          interrupt: true,
+          detached_turns: true,
+        },
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: true,
+      }),
+      getModels: vi.fn().mockResolvedValue({ default_model: "openai:gpt-5.4", models: ["openai:gpt-5.4"] }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1Idle]),
+      getSession: getSessionMock,
+      getSessionEvents: getSessionEventsMock,
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      resolveApproval: vi.fn().mockResolvedValue({ approved: true }),
+      streamTurn: vi.fn().mockImplementation(
+        async (_sid: string, _prompt: string, onEv: (e: HarnessEvent) => void) => {
+          for (const ev of approvalEvents) {
+            onEv(ev);
+          }
+          throw new TypeError("Error in input stream");
+        },
+      ),
+      streamSessionEvents: streamSessionEventsMock,
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.12.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 901,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const approvalCoordinator = new ApprovalCoordinator(diffProvider);
+    vi.spyOn(approvalCoordinator, "promptForApproval").mockResolvedValue(undefined);
+
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator,
+      showLogs: () => {},
+      reconnectDelaysMs: [15, 15],
+    });
+    (panel as unknown as { view: unknown }).view = {
+      visible: true,
+      webview: { postMessage: (m: unknown) => posted.push(m as (typeof posted)[number]) },
+    };
+
+    await panel.refreshAll();
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    await dispatch({ type: "sendPrompt", prompt: "run 3" });
+
+    // Never pushed an error banner ("Error in input stream"), and entered reconnecting state
+    expect(posted.some((m) => m.type === "error")).toBe(false);
+    expect(posted.some((m) => m.type === "state" && m.snapshot?.reconnecting === true)).toBe(true);
+
+    // Wait for automatic reconnect retry to complete
+    await new Promise((r) => setTimeout(r, 70));
+
+    const snap = (
+      panel as unknown as {
+        getSnapshot: () => {
+          reconnecting?: boolean;
+          pendingApprovals?: Array<{ call_id: string }>;
+        };
+      }
+    ).getSnapshot();
+    expect(snap.reconnecting).toBe(false);
+    expect(snap.pendingApprovals?.map((a) => a.call_id)).toEqual(["c1", "c2", "c3"]);
+    expect(streamSessionEventsMock).toHaveBeenCalledWith(
+      "s1",
+      4,
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+
+    // Answer all three approvals after reconnect
+    await panel.resolveApproval("c1", "allow");
+    await panel.resolveApproval("c2", "allow");
+    await panel.resolveApproval("c3", "allow");
+
+    finishFollow();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(posted.some((m) => m.type === "error")).toBe(false);
+    await panel.dispose();
+  });
 });

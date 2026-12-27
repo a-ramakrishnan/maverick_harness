@@ -35,7 +35,34 @@ export interface HarnessState {
   recentWorkspaces?: api.WorkspaceEntry[];
   workspacePickerSupported?: boolean;
   pendingRestore?: Record<string, { token: string; messages: string[] }>;
+  reconnectingSessions?: Record<string, boolean>;
   connectionError: string | null;
+}
+
+const DEFAULT_RECONNECT_DELAYS_MS: readonly number[] = [500, 1000, 2000, 3000];
+const MAX_RECONNECT_ATTEMPTS = 60;
+
+function isNonRetryableStreamError(error: unknown): boolean {
+  if (error instanceof api.HttpError) {
+    return error.status >= 400 && error.status < 500;
+  }
+  return false;
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 const now = () => new Date().toISOString();
@@ -82,6 +109,7 @@ function initialState(): HarnessState {
     recentWorkspaces: [],
     workspacePickerSupported: false,
     pendingRestore: {},
+    reconnectingSessions: {},
     connectionError: null,
   };
 }
@@ -91,10 +119,19 @@ export class HarnessStore {
   private listeners = new Set<() => void>();
   private controllers = new Map<string, AbortController>();
   private activeStreams = new Map<string, Promise<void>>();
+  private reconnectControllers = new Map<string, AbortController>();
+  private readonly reconnectDelaysMs: readonly number[];
   private stopRequestedInWindow = new Set<string>();
   private stopRestoredCount = new Map<string, number>();
   private restoreSeq = 0;
   private started = false;
+
+  constructor(options?: { reconnectDelaysMs?: readonly number[] }) {
+    this.reconnectDelaysMs =
+      options?.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
+        ? options.reconnectDelaysMs
+        : DEFAULT_RECONNECT_DELAYS_MS;
+  }
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -158,9 +195,140 @@ export class HarnessStore {
     return maxSeq;
   }
 
+  private setReconnecting(id: string, active: boolean) {
+    this.set((s) => {
+      const cur = Boolean(s.reconnectingSessions?.[id]);
+      if (cur === active) return s;
+      const next = { ...(s.reconnectingSessions ?? {}) };
+      if (active) {
+        next[id] = true;
+      } else {
+        delete next[id];
+      }
+      return { ...s, reconnectingSessions: next };
+    });
+  }
+
+  private cancelReconnect(id: string) {
+    const ctrl = this.reconnectControllers.get(id);
+    if (ctrl) {
+      ctrl.abort();
+      this.reconnectControllers.delete(id);
+    }
+    this.setReconnecting(id, false);
+  }
+
+  private mergeLoadedEvents(
+    id: string,
+    loadedEvents: readonly TimelineEntry[],
+    latestInfo?: SessionInfo,
+  ): TimelineEntry[] {
+    let mergedResult: TimelineEntry[] = [...loadedEvents];
+    this.set((s) => {
+      const existing = s.events[id] ?? [];
+      const seenSeqs = new Set<number>();
+      const seenResolved = new Set<string>();
+      const merged: TimelineEntry[] = [];
+      const pushUnique = (item: TimelineEntry) => {
+        const seq = (item as { seq?: unknown }).seq;
+        if (typeof seq === "number" && seq > 0) {
+          if (seenSeqs.has(seq)) return;
+          seenSeqs.add(seq);
+        }
+        if (item.event_type === "ApprovalResolved") {
+          if (seenResolved.has(item.call_id)) return;
+          seenResolved.add(item.call_id);
+        }
+        merged.push(item);
+      };
+      for (const item of loadedEvents) pushUnique(item);
+      for (const item of existing) {
+        const seq = (item as { seq?: unknown }).seq;
+        // Preserve any local-only or newer sequenced events not yet in loadedEvents.
+        if (typeof seq === "number" && seq > 0) {
+          pushUnique(item);
+        } else if (item.event_type === "ApprovalResolved") {
+          pushUnique(item);
+        }
+      }
+      mergedResult = merged;
+      const nextReconnecting = { ...(s.reconnectingSessions ?? {}) };
+      delete nextReconnecting[id];
+      return {
+        ...s,
+        connectionError: null,
+        reconnectingSessions: nextReconnecting,
+        events: { ...s.events, [id]: merged },
+        sessions: latestInfo
+          ? s.sessions.map((info) => (info.session_id === id ? latestInfo : info))
+          : s.sessions,
+      };
+    });
+    return mergedResult;
+  }
+
+  private async reconnectSession(id: string) {
+    this.cancelReconnect(id);
+    const reconnectCtrl = new AbortController();
+    this.reconnectControllers.set(id, reconnectCtrl);
+    this.setReconnecting(id, true);
+
+    try {
+      for (let attempt = 0; attempt < MAX_RECONNECT_ATTEMPTS; attempt += 1) {
+        const delayMs =
+          this.reconnectDelaysMs[Math.min(attempt, this.reconnectDelaysMs.length - 1)] ?? 1000;
+        const waited = await waitAbortable(delayMs, reconnectCtrl.signal);
+        if (!waited || reconnectCtrl.signal.aborted) return;
+        if (this.controllers.has(id)) {
+          this.setReconnecting(id, false);
+          return;
+        }
+        try {
+          const [loadedEvents, sessionsList] = await Promise.all([
+            api.getSessionEvents(id),
+            typeof api.listSessions === "function"
+              ? api.listSessions().catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          if (reconnectCtrl.signal.aborted) return;
+          const latestInfo = sessionsList?.find((s) => s.session_id === id);
+          const merged = this.mergeLoadedEvents(id, loadedEvents, latestInfo);
+          const status = latestInfo?.status ?? this.info(id)?.status;
+          if (
+            status === "running" ||
+            status === "awaiting_approval" ||
+            status === "awaiting_input"
+          ) {
+            this.attachLiveStream(id, merged);
+          } else if (typeof api.listSessionCheckpoints === "function") {
+            void api
+              .listSessionCheckpoints(id)
+              .then((cps) => {
+                this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
+              })
+              .catch(() => undefined);
+          }
+          return;
+        } catch (err) {
+          if (err instanceof api.HttpError && err.status === 404) {
+            this.setReconnecting(id, false);
+            return;
+          }
+          this.setReconnecting(id, true);
+        }
+      }
+      this.setReconnecting(id, false);
+    } finally {
+      if (this.reconnectControllers.get(id) === reconnectCtrl) {
+        this.reconnectControllers.delete(id);
+      }
+    }
+  }
+
   private attachLiveStream(id: string, loadedEvents?: readonly TimelineEntry[]) {
     if (api.USE_MOCK_DATA || this.controllers.has(id)) return;
     if (typeof api.streamSessionEvents !== "function") return;
+    this.cancelReconnect(id);
     const baseEvents = loadedEvents ?? this.state.events[id] ?? [];
     const afterSeq = this.lastEventSeq(baseEvents);
     const seed =
@@ -307,9 +475,13 @@ export class HarnessStore {
     controller: AbortController,
   ) {
     this.controllers.set(id, controller);
+    let shouldReconnect = false;
     const run = (async () => {
       try {
         for await (const ev of stream) {
+          if (this.state.reconnectingSessions?.[id]) {
+            this.setReconnecting(id, false);
+          }
           if (ev.event_type === "QueueUpdated") {
             this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
             continue;
@@ -365,6 +537,12 @@ export class HarnessStore {
           if (api.USE_MOCK_DATA) {
             this.append(id, { event_type: "TurnStopped", ts: now() });
           }
+        } else if (!api.USE_MOCK_DATA && !isNonRetryableStreamError(error)) {
+          // Network drop (e.g. Firefox "Error in input stream"): the server-owned turn
+          // and any pending approvals stay alive; show "Reconnecting…" and re-attach
+          // instead of appending a fake "Run failed" error (F146).
+          shouldReconnect = true;
+          this.setReconnecting(id, true);
         } else {
           this.append(id, {
             event_type: "RunError",
@@ -378,26 +556,30 @@ export class HarnessStore {
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
-        if (!controller.signal.aborted || api.USE_MOCK_DATA) {
-          this.updateInfo(id, (i) => ({
-            ...i,
-            status:
-              i.status === "running" ||
-              i.status === "awaiting_approval" ||
-              i.status === "awaiting_input"
-                ? "idle"
-                : i.status,
-            queued_prompts: [],
-            pending_steers: [],
-          }));
-        }
-        if (!api.USE_MOCK_DATA && !controller.signal.aborted) {
-          void api
-            .listSessionCheckpoints(id)
-            .then((cps) => {
-              this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
-            })
-            .catch(() => undefined);
+        if (shouldReconnect) {
+          void this.reconnectSession(id);
+        } else {
+          if (!controller.signal.aborted || api.USE_MOCK_DATA) {
+            this.updateInfo(id, (i) => ({
+              ...i,
+              status:
+                i.status === "running" ||
+                i.status === "awaiting_approval" ||
+                i.status === "awaiting_input"
+                  ? "idle"
+                  : i.status,
+              queued_prompts: [],
+              pending_steers: [],
+            }));
+          }
+          if (!api.USE_MOCK_DATA && !controller.signal.aborted) {
+            void api
+              .listSessionCheckpoints(id)
+              .then((cps) => {
+                this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
+              })
+              .catch(() => undefined);
+          }
         }
       }
     })();
@@ -410,7 +592,7 @@ export class HarnessStore {
   }
 
   isBusy(id: string) {
-    return this.controllers.has(id);
+    return this.controllers.has(id) || Boolean(this.state.reconnectingSessions?.[id]);
   }
 
   async refreshWorkspaces(): Promise<void> {
@@ -1034,6 +1216,7 @@ export class HarnessStore {
   }
 
   async clear(id: string) {
+    this.cancelReconnect(id);
     this.stop(id);
     const inflight = this.activeStreams.get(id);
     if (inflight) {

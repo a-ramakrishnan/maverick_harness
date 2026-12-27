@@ -1486,6 +1486,16 @@ export type TelemetryReportResponse =
   | TelemetryCacheReport;
 
 // ---- HTTP helpers ----
+export class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+  }
+}
+
 function authHeaders(extra?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   const token = getApiToken();
@@ -1511,7 +1521,7 @@ async function http<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore non-JSON error body
     }
-    throw new Error(`${init?.method ?? "GET"} ${path} failed (${detail})`);
+    throw new HttpError(res.status, `${init?.method ?? "GET"} ${path} failed (${detail})`);
   }
   return (await res.json()) as T;
 }
@@ -1654,7 +1664,7 @@ async function* sse(
     signal,
   });
   if (!res.ok || !res.body) {
-    throw new Error(`POST ${path} failed with ${res.status}`);
+    throw new HttpError(res.status, `POST ${path} failed with ${res.status}`);
   }
   yield* readSseResponse(res);
 }
@@ -1670,7 +1680,7 @@ async function* sseGet(
     signal,
   });
   if (!res.ok || !res.body) {
-    throw new Error(`GET ${path} failed with ${res.status}`);
+    throw new HttpError(res.status, `GET ${path} failed with ${res.status}`);
   }
   yield* readSseResponse(res, initialSeed);
 }

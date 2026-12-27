@@ -1652,5 +1652,325 @@ def test_f152_implicit_plan_approval_works_in_server_and_zed(
         term_agent.close()
 
 
+def test_f146_dropped_connection_with_three_pending_approvals_keeps_all_three_answerable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F146 addition: cutting the SSE connection while 3 approvals wait must never deny any of them."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-f146-3appr")
+    step = {"n": 0}
+
+    def model_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "run_bash", {"command": "echo cmd1 > f1.txt"}, "tc_c1"
+                    ),
+                    ToolCallPart(
+                        "run_bash", {"command": "echo cmd2 > f2.txt"}, "tc_c2"
+                    ),
+                    ToolCallPart(
+                        "run_bash", {"command": "echo cmd3 > f3.txt"}, "tc_c3"
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="All three commands succeeded.")])
+
+    def builder(agent_name: str = "build", **kwargs: Any) -> CodingAgent:
+        agent = CodingAgent(
+            model_spec="openai:gpt-4o",
+            policy=PermissionPolicy(
+                mode="supervised", workspace_root=kwargs["workspace_root"]
+            ),
+            approver=kwargs.get("approver"),
+            sandbox=kwargs.get("sandbox"),
+            workspace_root=kwargs["workspace_root"],
+            agent_name=agent_name,
+            include_lsp=False,
+        )
+        agent._agent.model = FunctionModel(model_fn)
+        return agent
+
+    app = create_app(
+        agent_builder=builder,
+        api_token=TEST_TOKEN,
+        allow_api_auto_approve=True,
+        default_workspace_root=tmp_path,
+        sessions_db_path=tmp_path / "sessions.db",
+        mcp_enabled=False,
+        trace_sessions=False,
+    )
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8420", headers=AUTH_HEADERS
+        ) as client:
+            sid = (
+                await client.post(
+                    "/api/sessions",
+                    json={
+                        "permission_mode": "supervised",
+                        "workspace_root": str(tmp_path),
+                    },
+                )
+            ).json()["session_id"]
+
+            # 1. Start turn and collect all three ApprovalRequired events, then DROP connection.
+            seen_approvals: list[str] = []
+            stream1 = _stream_asgi(
+                app,
+                "POST",
+                f"/api/sessions/{sid}/turns",
+                payload={"prompt": "Run three commands"},
+            )
+            async for ev in stream1:
+                if ev["event_type"] == "ApprovalRequired":
+                    seen_approvals.append(str(ev["call_id"]))
+                    if len(seen_approvals) == 3:
+                        break
+            await stream1.aclose()  # type: ignore[attr-defined]
+            assert len(seen_approvals) == 3
+
+            # Wait briefly after disconnect to ensure nothing denies or cancels them
+            await asyncio.sleep(0.1)
+
+            info_after_drop = (await client.get(f"/api/sessions/{sid}")).json()
+            assert info_after_drop["status"] == "awaiting_approval"
+
+            saved_after_drop = (await client.get(f"/api/sessions/{sid}/events")).json()
+            resolved_after_drop = [
+                e for e in saved_after_drop if e["event_type"] == "ApprovalResolved"
+            ]
+            assert resolved_after_drop == []
+            assert not any(e["event_type"] == "TurnStopped" for e in saved_after_drop)
+            assert not any(e["event_type"] == "RunError" for e in saved_after_drop)
+
+            saved_approval_ids = [
+                e["call_id"]
+                for e in saved_after_drop
+                if e["event_type"] == "ApprovalRequired"
+            ]
+            assert saved_approval_ids == seen_approvals
+            last_seq = max(int(e.get("seq", 0)) for e in saved_after_drop)
+
+            # 2. Reconnect live stream and answer all three approvals
+            live_events: list[dict[str, Any]] = []
+
+            async def _follow() -> None:
+                async for ev in _stream_asgi(
+                    app,
+                    "GET",
+                    f"/api/sessions/{sid}/stream",
+                    query_string=f"after_seq={last_seq}".encode(),
+                ):
+                    live_events.append(ev)
+
+            follow_task = asyncio.create_task(_follow())
+            await asyncio.sleep(0.05)
+
+            for cid in saved_approval_ids:
+                r = await client.post(
+                    f"/api/sessions/{sid}/approvals/{cid}",
+                    json={"decision": "allow"},
+                )
+                assert r.status_code == 200
+                assert r.json()["approved"] is True
+
+            await asyncio.wait_for(follow_task, timeout=10.0)
+
+            all_events = saved_after_drop + live_events
+            seqs = [int(e["seq"]) for e in all_events if "seq" in e]
+            assert seqs == sorted(set(seqs))
+            assert any(
+                e["event_type"] == "AssistantReply"
+                and "All three commands succeeded." in e.get("text", "")
+                for e in live_events
+            )
+            assert (tmp_path / "f1.txt").read_text(encoding="utf-8").strip() == "cmd1"
+            assert (tmp_path / "f2.txt").read_text(encoding="utf-8").strip() == "cmd2"
+            assert (tmp_path / "f3.txt").read_text(encoding="utf-8").strip() == "cmd3"
+
+    try:
+        asyncio.run(_run())
+    finally:
+        app.state.release_all_session_locks()
+        app.state.session_store.close()
+
+
+def test_f146_sse_keepalive_sent_during_long_quiet_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F146 addition: server emits SSE keep-alive comments during a quiet wait without corrupting events."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-f146-keepalive")
+    step = {"n": 0}
+
+    def model_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("run_bash", {"command": "echo quiet-ok"}, "tc_quiet")
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Finished after quiet wait.")])
+
+    def builder(agent_name: str = "build", **kwargs: Any) -> CodingAgent:
+        agent = CodingAgent(
+            model_spec="openai:gpt-4o",
+            policy=PermissionPolicy(
+                mode="supervised", workspace_root=kwargs["workspace_root"]
+            ),
+            approver=kwargs.get("approver"),
+            sandbox=kwargs.get("sandbox"),
+            workspace_root=kwargs["workspace_root"],
+            agent_name=agent_name,
+            include_lsp=False,
+        )
+        agent._agent.model = FunctionModel(model_fn)
+        return agent
+
+    app = create_app(
+        agent_builder=builder,
+        api_token=TEST_TOKEN,
+        allow_api_auto_approve=True,
+        default_workspace_root=tmp_path,
+        sessions_db_path=tmp_path / "sessions.db",
+        mcp_enabled=False,
+        trace_sessions=False,
+        sse_keepalive_seconds=0.04,
+    )
+
+    async def _collect_raw_chunks(
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        query_string: bytes = b"",
+        on_chunk: Any = None,
+    ) -> list[str]:
+        chunks: list[str] = []
+        body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        sent_body = False
+        done_ev = asyncio.Event()
+
+        async def receive() -> dict[str, Any]:
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": body_bytes, "more_body": False}
+            await done_ev.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(msg: dict[str, Any]) -> None:
+            if msg["type"] == "http.response.body":
+                if msg.get("body"):
+                    txt = msg["body"].decode("utf-8")
+                    chunks.append(txt)
+                    if on_chunk is not None:
+                        await on_chunk(txt)
+                if not msg.get("more_body", False):
+                    done_ev.set()
+
+        headers = [
+            (b"host", b"127.0.0.1:8420"),
+            (b"authorization", f"Bearer {TEST_TOKEN}".encode()),
+        ]
+        if payload is not None:
+            headers.append((b"content-type", b"application/json"))
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("utf-8"),
+            "query_string": query_string,
+            "headers": headers,
+            "client": ("127.0.0.1", 55555),
+            "server": ("127.0.0.1", 8420),
+        }
+        await app(scope, receive, send)
+        return chunks
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8420", headers=AUTH_HEADERS
+        ) as client:
+            sid = (
+                await client.post(
+                    "/api/sessions",
+                    json={
+                        "permission_mode": "supervised",
+                        "workspace_root": str(tmp_path),
+                    },
+                )
+            ).json()["session_id"]
+
+            approval_id_box: list[str] = []
+            keepalives_on_turn = 0
+            keepalives_on_follow = 0
+            answered = False
+
+            async def _on_turn_chunk(txt: str) -> None:
+                nonlocal keepalives_on_turn, answered
+                if txt.startswith(": keep-alive"):
+                    keepalives_on_turn += 1
+                    if keepalives_on_turn >= 3 and approval_id_box and not answered:
+                        answered = True
+                        await client.post(
+                            f"/api/sessions/{sid}/approvals/{approval_id_box[0]}",
+                            json={"decision": "allow"},
+                        )
+                elif txt.startswith("data: "):
+                    ev = json.loads(txt[len("data: ") :])
+                    if ev.get("event_type") == "ApprovalRequired":
+                        approval_id_box.append(str(ev["call_id"]))
+
+            async def _on_follow_chunk(txt: str) -> None:
+                nonlocal keepalives_on_follow
+                if txt.startswith(": keep-alive"):
+                    keepalives_on_follow += 1
+
+            turn_task = asyncio.create_task(
+                _collect_raw_chunks(
+                    "POST",
+                    f"/api/sessions/{sid}/turns",
+                    payload={"prompt": "Wait quietly"},
+                    on_chunk=_on_turn_chunk,
+                )
+            )
+            # Wait until approval is open, then attach a second follower stream to test its keep-alives too
+            deadline = time.monotonic() + 5.0
+            while not approval_id_box and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert approval_id_box
+
+            follow_task = asyncio.create_task(
+                _collect_raw_chunks(
+                    "GET",
+                    f"/api/sessions/{sid}/stream",
+                    query_string=b"after_seq=0",
+                    on_chunk=_on_follow_chunk,
+                )
+            )
+            turn_chunks, follow_chunks = await asyncio.wait_for(
+                asyncio.gather(turn_task, follow_task), timeout=10.0
+            )
+            assert keepalives_on_turn >= 3
+            assert keepalives_on_follow >= 1
+            assert any("Finished after quiet wait." in c for c in turn_chunks)
+            assert any("Finished after quiet wait." in c for c in follow_chunks)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        app.state.release_all_session_locks()
+        app.state.session_store.close()
+
+
 async def _collect(runner: HarnessRunner, prompt: str) -> list[Any]:
     return [ev async for ev in runner.run_turn(prompt)]

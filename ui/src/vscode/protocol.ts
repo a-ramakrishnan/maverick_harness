@@ -39,6 +39,7 @@ export interface PanelSnapshot {
   readOnlyReason: string | null;
   events: TimelineEntry[];
   streaming: boolean;
+  reconnecting?: boolean;
   models: string[];
   unavailableProviders: Record<string, string>;
   roles: RoleResolutionInfo[];

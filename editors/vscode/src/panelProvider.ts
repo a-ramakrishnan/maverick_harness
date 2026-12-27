@@ -114,6 +114,9 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private events: HarnessEvent[] = [];
   private streaming = false;
   private streamingSessionId: string | null = null;
+  private reconnectingSessionId: string | null = null;
+  private reconnectAbort: AbortController | null = null;
+  private readonly reconnectDelaysMs: readonly number[];
   private streamAbort: AbortController | null = null;
   private streamPromise: Promise<void> | null = null;
   private models: string[] = [];
@@ -147,12 +150,17 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     changesProvider: MelChangesTreeProvider;
     approvalCoordinator: ApprovalCoordinator;
     showLogs: () => void;
+    reconnectDelaysMs?: readonly number[];
   }) {
     this.extensionUri = options.extensionUri;
     this.serverManager = options.serverManager;
     this.changesProvider = options.changesProvider;
     this.approvalCoordinator = options.approvalCoordinator;
     this.showLogs = options.showLogs;
+    this.reconnectDelaysMs =
+      options.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
+        ? options.reconnectDelaysMs
+        : [500, 1000, 2000, 3000];
     this.workspaceRoot = this.computeWorkspaceRoot();
 
     this.unsubscribeServerState = this.serverManager.onStateChange((snap) => {
@@ -181,13 +189,44 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   }
 
   hasAnyActiveTurn(): boolean {
-    if (this.streaming) return true;
+    if (this.streaming || this.reconnectingSessionId !== null) return true;
     return this.sessions.some(
       (s) =>
         s.status === "running" ||
         s.status === "awaiting_approval" ||
         s.status === "awaiting_input",
     );
+  }
+
+  private static isRetryableStreamError(err: unknown): boolean {
+    if (err instanceof MelApiError) {
+      return err.status < 400 || err.status >= 500;
+    }
+    return true;
+  }
+
+  private static waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(true);
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private cancelReconnect(): void {
+    if (this.reconnectAbort) {
+      this.reconnectAbort.abort();
+      this.reconnectAbort = null;
+    }
+    this.reconnectingSessionId = null;
   }
 
   private static isActiveStatus(status: SessionInfo["status"] | undefined): boolean {
@@ -211,6 +250,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
 
   private detachStream(): void {
     // Detach only the client-side SSE reader; the server-owned turn keeps running (F146).
+    this.cancelReconnect();
     if (this.streamAbort) {
       this.streamAbort.abort();
       this.streamAbort = null;
@@ -301,6 +341,9 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       readOnlyReason: this.readOnlyReason,
       events: this.events,
       streaming: this.streaming,
+      reconnecting:
+        this.reconnectingSessionId !== null &&
+        this.reconnectingSessionId === this.activeSessionId,
       models: this.models,
       unavailableProviders: this.unavailableProviders,
       roles: this.roles,
@@ -1064,6 +1107,72 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.post({ type: "event", sessionId: sid, event: ev });
   }
 
+  private async reconnectSessionStream(
+    client: MelApiClient,
+    sid: string,
+  ): Promise<void> {
+    this.cancelReconnect();
+    const abort = new AbortController();
+    this.reconnectAbort = abort;
+    this.reconnectingSessionId = sid;
+    this.pushState();
+
+    const maxAttempts = 60;
+    try {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const delayMs =
+          this.reconnectDelaysMs[
+            Math.min(attempt, this.reconnectDelaysMs.length - 1)
+          ] ?? 1000;
+        const ok = await MelPanelProvider.waitAbortable(delayMs, abort.signal);
+        if (!ok || abort.signal.aborted || this.activeSessionId !== sid) {
+          return;
+        }
+        try {
+          const info = await client.getSession(sid);
+          const events = await client.getSessionEvents(sid);
+          if (abort.signal.aborted || this.activeSessionId !== sid) {
+            return;
+          }
+          this.activeSession = info;
+          this.events = events;
+          this.readOnly = false;
+          this.readOnlyReason = null;
+          this.pendingApprovals =
+            info.status === "idle" ? [] : findPendingApprovals(events);
+          this.pendingQuestion =
+            info.status === "idle" ? null : findLastPendingQuestion(events);
+          this.upsertSessionList(info);
+          this.reconnectingSessionId = null;
+          this.syncChangesView();
+          this.pushState();
+          if (
+            MelPanelProvider.isActiveStatus(info.status) &&
+            !(this.streaming && this.streamingSessionId === sid)
+          ) {
+            void this.attachToSessionStream(client, sid);
+          }
+          return;
+        } catch (err) {
+          if (err instanceof MelApiError && err.status === 404) {
+            this.reconnectingSessionId = null;
+            this.pushState();
+            return;
+          }
+          this.reconnectingSessionId = sid;
+        }
+      }
+      if (this.reconnectingSessionId === sid) {
+        this.reconnectingSessionId = null;
+        this.pushState();
+      }
+    } finally {
+      if (this.reconnectAbort === abort) {
+        this.reconnectAbort = null;
+      }
+    }
+  }
+
   private async attachToSessionStream(
     client: MelApiClient,
     sid: string,
@@ -1079,6 +1188,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.streamAbort = abort;
 
     const runFollow = async (): Promise<void> => {
+      let shouldReconnect = false;
       try {
         await client.streamSessionEvents(
           sid,
@@ -1088,8 +1198,14 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         );
       } catch (err) {
         if (!abort.signal.aborted) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.pushError(msg);
+          if (MelPanelProvider.isRetryableStreamError(err)) {
+            shouldReconnect = true;
+            this.reconnectingSessionId = sid;
+            this.pushState();
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.pushError(msg);
+          }
         }
       } finally {
         if (this.streamAbort === abort) {
@@ -1097,8 +1213,13 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           this.streaming = false;
           this.streamingSessionId = null;
         }
-        if (!abort.signal.aborted && this.activeSessionId === sid) {
-          if (this.activeSession && MelPanelProvider.isActiveStatus(this.activeSession.status)) {
+        if (shouldReconnect && !abort.signal.aborted && this.activeSessionId === sid) {
+          void this.reconnectSessionStream(client, sid);
+        } else if (!abort.signal.aborted && this.activeSessionId === sid) {
+          if (
+            this.activeSession &&
+            MelPanelProvider.isActiveStatus(this.activeSession.status)
+          ) {
             this.activeSession = {
               ...this.activeSession,
               status: "idle",
@@ -1133,6 +1254,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const sid = this.activeSessionId;
     if (!sid) return;
 
+    this.cancelReconnect();
     this.streaming = true;
     this.streamingSessionId = sid;
     this.stopRequestedForSession.delete(sid);
@@ -1147,6 +1269,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.streamAbort = abort;
 
     const runStream = async (): Promise<void> => {
+      let shouldReconnect = false;
       try {
         await client.streamTurn(
           sid,
@@ -1156,8 +1279,17 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         );
       } catch (err) {
         if (!abort.signal.aborted) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.pushError(msg);
+          if (
+            MelPanelProvider.isRetryableStreamError(err) &&
+            typeof client.streamSessionEvents === "function"
+          ) {
+            shouldReconnect = true;
+            this.reconnectingSessionId = sid;
+            this.pushState();
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.pushError(msg);
+          }
         }
       } finally {
         if (this.streamAbort === abort) {
@@ -1165,7 +1297,9 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
           this.streaming = false;
           this.streamingSessionId = null;
         }
-        if (!abort.signal.aborted && this.activeSessionId === sid) {
+        if (shouldReconnect && !abort.signal.aborted && this.activeSessionId === sid) {
+          void this.reconnectSessionStream(client, sid);
+        } else if (!abort.signal.aborted && this.activeSessionId === sid) {
           if (this.activeSession && this.activeSession.status === "running") {
             this.activeSession = {
               ...this.activeSession,

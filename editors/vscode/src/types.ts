@@ -326,6 +326,7 @@ export interface PanelSnapshot {
   readOnlyReason: string | null;
   events: HarnessEvent[];
   streaming: boolean;
+  reconnecting?: boolean;
   models: string[];
   unavailableProviders: Record<string, string>;
   roles: RoleResolutionInfo[];

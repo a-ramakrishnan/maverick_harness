@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { AlertTriangle, Terminal } from "lucide-react";
+import { AlertTriangle, Loader2, Terminal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -145,7 +145,9 @@ function ChatView() {
   const id = session.session_id;
   const draft = drafts[id] ?? "";
   const setDraft = (value: string) => setDrafts((d) => ({ ...d, [id]: value }));
+  const reconnecting = Boolean(state.reconnectingSessions?.[id]);
   const busy =
+    reconnecting ||
     session.status === "running" ||
     session.status === "awaiting_approval" ||
     session.status === "awaiting_input";
@@ -300,6 +302,19 @@ function ChatView() {
           </div>
           <div className="bg-card">
             <div className="mx-auto max-w-4xl space-y-3 px-4 pt-3 pb-4 sm:px-7 sm:pb-5">
+              {reconnecting && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex items-center gap-2 rounded-lg border border-warning/35 bg-warning/10 px-3.5 py-2 text-xs text-foreground"
+                >
+                  <Loader2 className="size-3.5 shrink-0 animate-spin text-warning" />
+                  <span className="font-medium">Reconnecting…</span>
+                  <span className="text-muted-foreground">
+                    Your running task and pending approvals are still active.
+                  </span>
+                </div>
+              )}
               {openQuestion && (
                 <InteractionCard
                   key={openQuestion.request_id}

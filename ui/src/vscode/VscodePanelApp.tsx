@@ -53,6 +53,7 @@ const INITIAL_SNAPSHOT: PanelSnapshot = {
   readOnlyReason: null,
   events: [],
   streaming: false,
+  reconnecting: false,
   models: [],
   unavailableProviders: {},
   roles: [],
@@ -254,14 +255,24 @@ export function VscodePanelApp({
   const liveTurn = useMemo(() => activeTurnMetrics(events), [events]);
   const approvals = useMemo(() => {
     const fromEvents = session
-      ? findPendingApprovals(events, snapshot.streaming ? "running" : session.status)
+      ? findPendingApprovals(
+          events,
+          snapshot.streaming || snapshot.reconnecting ? "running" : session.status,
+        )
       : [];
     if (snapshot.pendingApprovals !== undefined) {
       return snapshot.pendingApprovals.length > 0 ? snapshot.pendingApprovals : fromEvents;
     }
     if (fromEvents.length > 0) return fromEvents;
     return snapshot.pendingApproval ? [snapshot.pendingApproval] : [];
-  }, [snapshot.pendingApprovals, snapshot.pendingApproval, events, session, snapshot.streaming]);
+  }, [
+    snapshot.pendingApprovals,
+    snapshot.pendingApproval,
+    events,
+    session,
+    snapshot.streaming,
+    snapshot.reconnecting,
+  ]);
   const approval = approvals[0] ?? null;
   const openQuestion = useMemo(
     () =>
@@ -349,6 +360,7 @@ export function VscodePanelApp({
 
   const busy =
     snapshot.streaming ||
+    Boolean(snapshot.reconnecting) ||
     session?.status === "running" ||
     session?.status === "awaiting_approval" ||
     session?.status === "awaiting_input";
@@ -664,6 +676,17 @@ export function VscodePanelApp({
             {snapshot.readOnlyReason ??
               "This session is open in another window and is read-only here."}
           </span>
+        </div>
+      )}
+
+      {snapshot.reconnecting && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex shrink-0 items-center gap-2 border-b border-warning/30 bg-warning/10 px-3 py-1.5 text-xs text-foreground"
+        >
+          <Loader2 className="size-3.5 shrink-0 animate-spin text-warning" />
+          <span className="font-medium">Reconnecting…</span>
         </div>
       )}
 

@@ -197,4 +197,115 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
     releaseStream();
     await new Promise((r) => setTimeout(r, 10));
   });
+
+  it("auto-reconnects with Reconnecting state instead of RunError when stream drops during three pending approvals", async () => {
+    const approvalEvents: Array<HarnessEvent & { seq?: number }> = [
+      {
+        event_type: "TurnStarted",
+        ts: "2026-12-27T00:00:01Z",
+        prompt: "run 3 commands",
+        agent_name: "build",
+        seq: 1,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:02Z",
+        call_id: "c1",
+        tool_name: "run_bash",
+        args: { command: "echo 1" },
+        reason: "Run echo 1",
+        seq: 2,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:03Z",
+        call_id: "c2",
+        tool_name: "run_bash",
+        args: { command: "echo 2" },
+        reason: "Run echo 2",
+        seq: 3,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:04Z",
+        call_id: "c3",
+        tool_name: "run_bash",
+        args: { command: "echo 3" },
+        reason: "Run echo 3",
+        seq: 4,
+      },
+    ];
+
+    mocks.listSessions
+      .mockResolvedValueOnce([makeSession({ status: "idle" })])
+      .mockResolvedValueOnce([makeSession({ status: "awaiting_approval" })]);
+    mocks.getSessionEvents
+      .mockResolvedValueOnce([])
+      // First reconnect attempt fails (network still changing)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      // Second reconnect attempt succeeds with all 3 approvals intact
+      .mockResolvedValueOnce(approvalEvents);
+
+    mocks.streamTurn.mockImplementation(async function* () {
+      for (const ev of approvalEvents) {
+        yield ev;
+      }
+      throw new TypeError("Error in input stream");
+    });
+
+    let finishReconnectedStream!: () => void;
+    mocks.streamSessionEvents.mockImplementation(async function* () {
+      await new Promise<void>((resolve) => {
+        finishReconnectedStream = resolve;
+      });
+      yield {
+        event_type: "AssistantReply",
+        ts: "2026-12-27T00:00:10Z",
+        text: "All 3 done",
+        model_spec: "openai:gpt-4o",
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 0,
+        requests: 1,
+        duration_ms: 50,
+        seq: 5,
+      };
+    });
+
+    const store = new HarnessStore({ reconnectDelaysMs: [15, 15] });
+    await store.refresh();
+
+    store.sendPrompt("sess-1", "run 3 commands");
+    // Wait right after stream drops (before second reconnect succeeds)
+    await new Promise((r) => setTimeout(r, 8));
+
+    // Must show Reconnecting (NOT RunError / "Run failed") and keep awaiting_approval
+    expect(store.getState().reconnectingSessions?.["sess-1"]).toBe(true);
+    expect(store.getState().sessions[0]?.status).toBe("awaiting_approval");
+    expect((store.getState().events["sess-1"] ?? []).some((e) => e.event_type === "RunError")).toBe(
+      false,
+    );
+
+    // Wait for automatic reconnect retry to succeed and attach streamSessionEvents
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(store.getState().reconnectingSessions?.["sess-1"]).toBeUndefined();
+    expect(mocks.streamSessionEvents).toHaveBeenCalledWith(
+      "sess-1",
+      4,
+      expect.any(AbortSignal),
+      expect.objectContaining({ prevIn: 0 }),
+    );
+    const pendingIds = (store.getState().events["sess-1"] ?? [])
+      .filter((e) => e.event_type === "ApprovalRequired")
+      .map((e) => (e as { call_id: string }).call_id);
+    expect(pendingIds).toEqual(["c1", "c2", "c3"]);
+
+    finishReconnectedStream();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(store.getState().sessions[0]?.status).toBe("idle");
+    expect((store.getState().events["sess-1"] ?? []).some((e) => e.event_type === "RunError")).toBe(
+      false,
+    );
+  });
 });
