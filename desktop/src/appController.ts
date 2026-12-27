@@ -113,6 +113,7 @@ export class DesktopAppController {
   private loadedUiOrigin: string | null = null;
   private restoredOrigins = new Set<string>();
   private currentScreenError: { kind: DesktopErrorKind | null; message: string } | null = null;
+  private ollamaWarningDismissed = false;
 
   constructor(options: DesktopAppControllerOptions) {
     this.launcher = options.launcher;
@@ -247,13 +248,14 @@ export class DesktopAppController {
       this.launcher.getState().state !== "ready" &&
       (!win.getURL().startsWith(STARTING_PAGE_DATA_PREFIX) || this.currentScreenError !== null)
     ) {
+      this.loadedUiOrigin = null;
       void win.loadURL(buildStartingPageDataUrl());
     }
 
     try {
       await this.launcher.start();
       const health = this.launcher.getLastHealth();
-      const ollamaErr = detectOllamaNotRunning(health);
+      const ollamaErr = this.ollamaWarningDismissed ? null : detectOllamaNotRunning(health);
       if (ollamaErr) {
         this.logger.error(ollamaErr);
         this.showErrorInWindow("ollama_not_running", ollamaErr);
@@ -272,6 +274,7 @@ export class DesktopAppController {
   async retryStart(): Promise<void> {
     this.logger.info("Retrying Mel startup.");
     this.currentScreenError = null;
+    this.loadedUiOrigin = null;
     const win = this.getWindow();
     if (win) {
       void win.loadURL(buildStartingPageDataUrl());
@@ -283,7 +286,7 @@ export class DesktopAppController {
     try {
       await this.launcher.restart();
       const health = this.launcher.getLastHealth();
-      const ollamaErr = detectOllamaNotRunning(health);
+      const ollamaErr = this.ollamaWarningDismissed ? null : detectOllamaNotRunning(health);
       if (ollamaErr) {
         this.logger.error(ollamaErr);
         this.showErrorInWindow("ollama_not_running", ollamaErr);
@@ -476,7 +479,32 @@ export class DesktopAppController {
       void this.ensureWorkspaceAndStart({ forcePickFolder: true });
       return true;
     }
+    if (url === "mel-action://open-anyway") {
+      this.openMelAnyway();
+      return true;
+    }
     return true;
+  }
+
+  /**
+   * Dismiss the Ollama-not-running screen for the remainder of this app session
+   * and open the Web UI so the user can configure Provider Keys or view saved chats.
+   */
+  openMelAnyway(): void {
+    this.ollamaWarningDismissed = true;
+    this.currentScreenError = null;
+    const snap = this.launcher.getState();
+    const token = this.launcher.getToken() ?? "";
+    const win = this.getWindow();
+    if (snap.state === "ready" && snap.baseUrl) {
+      const origin = new URL(snap.baseUrl).origin;
+      this.setAllowedOrigin(origin);
+      if (win) {
+        this.loadedUiOrigin = origin;
+        this.logger.info(`Opening Mel Web UI anyway at ${origin}`);
+        void win.loadURL(buildWebUiUrl(snap.baseUrl, token));
+      }
+    }
   }
 
   private setAllowedOrigin(origin: string | null): void {
@@ -528,7 +556,7 @@ export class DesktopAppController {
       if (typeof health?.active_turns === "number") {
         this.lastKnownActiveTurns = health.active_turns;
       }
-      const ollamaErr = detectOllamaNotRunning(health);
+      const ollamaErr = this.ollamaWarningDismissed ? null : detectOllamaNotRunning(health);
       if (ollamaErr) {
         this.showErrorInWindow("ollama_not_running", ollamaErr);
         return;
@@ -569,6 +597,7 @@ export class DesktopAppController {
     kind: DesktopErrorKind | null,
     message: string,
   ): void {
+    this.loadedUiOrigin = null;
     const formatted = formatDesktopError({ kind, rawMessage: message });
     void win.loadURL(
       buildStartingPageDataUrl({
@@ -577,6 +606,8 @@ export class DesktopAppController {
         error: formatted.detail,
         actionLabel: formatted.actionLabel,
         actionHref: formatted.actionHref,
+        secondaryActionLabel: formatted.secondaryActionLabel,
+        secondaryActionHref: formatted.secondaryActionHref,
       }),
     );
   }

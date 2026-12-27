@@ -54,6 +54,10 @@ interface ElectronRunResult {
   darkClassOnLoad?: boolean;
   themeOnLoad?: string | null;
   reopenKeptSamePid?: boolean;
+  sawOllamaScreen?: boolean;
+  sawOpenAnywayButton?: boolean;
+  providerKeysOpened?: boolean;
+  stayedOnWebUiAfterReopen?: boolean;
 }
 
 function runElectronPhase(options: {
@@ -65,24 +69,34 @@ function runElectronPhase(options: {
   workspace: string;
   smokeScriptPath: string;
   resultPath: string;
-  phase: "first" | "second_same_port" | "third_busy_port";
+  phase: "first" | "second_same_port" | "third_busy_port" | "ollama_open_anyway";
+  noKeysAndOllamaOff?: boolean;
 }): Promise<{ code: number | null; stdout: string; stderr: string; result: ElectronRunResult }> {
   return new Promise((resolve, reject) => {
     const isPackagedMel = options.electronBin.endsWith("/Mel");
     const args = isPackagedMel ? [] : [options.desktopDir];
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: options.fakeHome,
+      MEL_EXECUTABLE: options.melBin,
+      MEL_WORKSPACE: options.workspace,
+      MEL_DESKTOP_USER_DATA: options.userDataDir,
+      MEL_DESKTOP_SMOKE_TEST_SCRIPT: options.smokeScriptPath,
+      MEL_E2E_PHASE: options.phase,
+      MEL_E2E_RESULT_PATH: options.resultPath,
+    };
+    if (options.noKeysAndOllamaOff) {
+      delete childEnv["OPENAI_API_KEY"];
+      delete childEnv["ANTHROPIC_API_KEY"];
+      delete childEnv["OPENROUTER_API_KEY"];
+      childEnv["OLLAMA_BASE_URL"] = "http://127.0.0.1:1/v1";
+      childEnv["LMSTUDIO_BASE_URL"] = "http://127.0.0.1:1/v1";
+    } else {
+      childEnv["OPENAI_API_KEY"] = "sk-electron-e2e-test";
+    }
     const proc = childProcess.spawn(options.electronBin, args, {
       cwd: options.desktopDir,
-      env: {
-        ...process.env,
-        HOME: options.fakeHome,
-        OPENAI_API_KEY: "sk-electron-e2e-test",
-        MEL_EXECUTABLE: options.melBin,
-        MEL_WORKSPACE: options.workspace,
-        MEL_DESKTOP_USER_DATA: options.userDataDir,
-        MEL_DESKTOP_SMOKE_TEST_SCRIPT: options.smokeScriptPath,
-        MEL_E2E_PHASE: options.phase,
-        MEL_E2E_RESULT_PATH: options.resultPath,
-      },
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -340,5 +354,146 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
       }
     },
     120_000,
+  );
+
+  it.skipIf(!melBin || !electronBin || !fs.existsSync(distMain))(
+    "shows Ollama screen with 'Open Mel anyway' when no keys and Ollama is off; clicking it opens Web UI and Provider Keys, and stays dismissed on reopen",
+    async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mel-electron-ollama-"));
+      const fakeHome = path.join(tmpRoot, "home");
+      const userDataDir = path.join(tmpRoot, "userdata");
+      const workspace = path.join(tmpRoot, "project");
+      fs.mkdirSync(fakeHome);
+      fs.mkdirSync(userDataDir);
+      fs.mkdirSync(workspace);
+
+      const smokeScriptPath = path.join(tmpRoot, "smoke-ollama.cjs");
+      fs.writeFileSync(
+        smokeScriptPath,
+        `
+const fs = require("node:fs");
+
+async function waitFor(predicate, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("Timed out waiting for: " + label);
+}
+
+exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
+  const resultPath = process.env.MEL_E2E_RESULT_PATH;
+  const getBw = () => BrowserWindow.getAllWindows().find((w) => !w.isDestroyed()) || null;
+
+  const snap = await waitFor(() => {
+    const s = launcher.getState();
+    return s.state === "ready" && s.baseUrl ? s : null;
+  }, 25000, "launcher ready");
+
+  // 1. Wait for Ollama-not-running screen with Retry and Open Mel anyway.
+  await waitFor(async () => {
+    const bw = getBw();
+    if (!bw || bw.webContents.isLoading()) return false;
+    const text = await bw.webContents.executeJavaScript("document.body ? document.body.innerText : ''");
+    return text.includes("Ollama isn't running") && text.includes("Open Mel anyway");
+  }, 15000, "Ollama screen rendered");
+
+  const bw = getBw();
+  const hasButtons = await bw.webContents.executeJavaScript(\`
+    Boolean(document.querySelector('a[href="mel-action://retry"]')) &&
+    Boolean(document.querySelector('a[href="mel-action://open-anyway"]'))
+  \`);
+
+  // 2. Click "Open Mel anyway" in the real window.
+  await bw.webContents.executeJavaScript(\`
+    document.querySelector('a[href="mel-action://open-anyway"]').click();
+  \`, true);
+
+  // 3. Wait for the real Web UI to load and show the Provider Keys button.
+  await waitFor(async () => {
+    const w = getBw();
+    if (!w || w.webContents.isLoading()) return false;
+    if (!w.webContents.getURL().startsWith(snap.baseUrl)) return false;
+    return await w.webContents.executeJavaScript(\`
+      Array.from(document.querySelectorAll("button")).some((b) =>
+        (b.textContent || "").includes("Provider Keys")
+      )
+    \`);
+  }, 20000, "Provider Keys button visible in Web UI");
+
+  // 4. Click "Provider Keys" and confirm the Provider Keys modal opens.
+  await bw.webContents.executeJavaScript(\`
+    const btn = Array.from(document.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("Provider Keys")
+    );
+    if (!btn) throw new Error("Provider Keys button not found");
+    btn.click();
+  \`, true);
+
+  const providerKeysOpened = await waitFor(async () => {
+    const w = getBw();
+    if (!w) return false;
+    return await w.webContents.executeJavaScript(\`
+      (document.body.innerText || "").includes("Provider Keys & Local Servers")
+    \`);
+  }, 10000, "Provider Keys modal opened");
+
+  // 5. Close and reopen window: Ollama screen must NOT appear again in this app run.
+  bw.close();
+  await waitFor(() => BrowserWindow.getAllWindows().length === 0, 5000, "window closed");
+  controller.handleActivate();
+  const stayedOnWebUiAfterReopen = await waitFor(async () => {
+    const w2 = getBw();
+    if (!w2 || w2.webContents.isLoading()) return false;
+    return w2.webContents.getURL().startsWith(snap.baseUrl);
+  }, 10000, "reopened directly to Web UI");
+
+  const out = {
+    port: Number(new URL(snap.baseUrl).port),
+    melPid: snap.pid,
+    nodeIntegrationOff: true,
+    blockedRequests: logger
+      .getEntries()
+      .map((e) => e.message)
+      .filter((m) => m.includes("Blocked disallowed network request")),
+    sawOllamaScreen: true,
+    sawOpenAnywayButton: Boolean(hasButtons),
+    providerKeysOpened: Boolean(providerKeysOpened),
+    stayedOnWebUiAfterReopen: Boolean(stayedOnWebUiAfterReopen),
+  };
+
+  fs.writeFileSync(resultPath, JSON.stringify(out, null, 2));
+  app.quit();
+};
+`,
+      );
+
+      try {
+        const r = await runElectronPhase({
+          electronBin: electronBin!,
+          desktopDir,
+          melBin: melBin!,
+          fakeHome,
+          userDataDir,
+          workspace,
+          smokeScriptPath,
+          resultPath: path.join(tmpRoot, "res-ollama.json"),
+          phase: "ollama_open_anyway",
+          noKeysAndOllamaOff: true,
+        });
+
+        expect(r.result.sawOllamaScreen).toBe(true);
+        expect(r.result.sawOpenAnywayButton).toBe(true);
+        expect(r.result.providerKeysOpened).toBe(true);
+        expect(r.result.stayedOnWebUiAfterReopen).toBe(true);
+        expect(r.result.blockedRequests).toEqual([]);
+        expect(await waitForPidExit(r.result.melPid, 10_000)).toBe(true);
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 });

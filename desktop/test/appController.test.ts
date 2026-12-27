@@ -861,6 +861,16 @@ describe("DesktopAppController (M46 Phases 3–5)", () => {
         const rendered = decodeURIComponent(win.getURL()).replace(/&#39;/g, "'");
         expect(rendered, tc.name).toContain(tc.expectedHeading);
         expect(rendered, tc.name).toContain("mel-action://retry");
+        if (tc.mode === "missing") {
+          expect(rendered).toContain(
+            "uv tool install git+https://github.com/a-ramakrishnan/maverick_harness",
+          );
+          expect(rendered).not.toContain("uv tool install maverick-harness");
+        }
+        if (tc.mode === "ollama") {
+          expect(rendered).toContain("Open Mel anyway");
+          expect(rendered).toContain("mel-action://open-anyway");
+        }
 
         // Clicking Retry after fixing the cause recovers and loads the live Web UI.
         recovered = true;
@@ -871,6 +881,104 @@ describe("DesktopAppController (M46 Phases 3–5)", () => {
         await launcher.stop();
       }
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Phase 5: 'Open Mel anyway' dismisses the Ollama screen until app restart, even after close/reopen or retry", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mel-desktop-ollama-bypass-"));
+    const userDataDir = path.join(tmpDir, "userdata");
+    const projectDir = path.join(tmpDir, "project");
+    fs.mkdirSync(projectDir);
+    const fakeBin = makeFakeMelBinary(tmpDir);
+
+    const spawnFn = (() => {
+      const p = new FakeChildProcess();
+      queueMicrotask(() => {
+        p.stdout.write(
+          JSON.stringify({
+            event: "ready",
+            host: "127.0.0.1",
+            port: 58950,
+            pid: 58950,
+            version: "0.12.0",
+            api_version: 1,
+          }) + "\n",
+        );
+      });
+      return p as unknown as childProcess.ChildProcess;
+    }) as unknown as SpawnFn;
+
+    const ollamaDownFetch = async () =>
+      new Response(
+        JSON.stringify({
+          status: "ok",
+          version: "0.12.0",
+          api_version: 1,
+          models: [],
+          default_model: "ollama:qwen3.5:4b",
+          unavailable_providers: { ollama: "Connection refused at http://127.0.0.1:11434" },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const launcher = new MelServerLauncher<SimpleHealthClient>({
+      getConfig: async () => ({
+        executablePath: fakeBin,
+        attachUrl: "",
+        attachToken: "",
+        extraArgs: [],
+        allowApiAutoApprove: false,
+        workspaceRoot: projectDir,
+      }),
+      logger: new DesktopLogger({ sink: () => {} }),
+      createClient: createSimpleHealthClient,
+      checkHealth: (c) => c.getHealth(),
+      spawnFn,
+      fetchImpl: ollamaDownFetch,
+      healthPollMs: 0,
+    });
+
+    const windows: FakeManagedWindow[] = [];
+    const controller = new DesktopAppController({
+      launcher,
+      logger: new DesktopLogger({ sink: () => {} }),
+      userDataDir,
+      configuredWorkspace: projectDir,
+      fetchImpl: ollamaDownFetch,
+      requestSingleInstanceLock: () => true,
+      createWindow: () => {
+        const w = new FakeManagedWindow();
+        windows.push(w);
+        return w;
+      },
+      openExternal: vi.fn(),
+      quitApp: vi.fn(),
+    });
+
+    try {
+      await controller.onAppReady();
+      const win1 = windows[0]!;
+      const rendered = decodeURIComponent(win1.getURL()).replace(/&#39;/g, "'");
+      expect(rendered).toContain("Ollama isn't running");
+      expect(rendered).toContain("mel-action://open-anyway");
+
+      // Click "Open Mel anyway" -> loads live Web UI.
+      expect(win1.simulateNavigate("mel-action://open-anyway").prevented).toBe(true);
+      expect(win1.getURL()).toMatch(/^http:\/\/127\.0\.0\.1:58950\/#token=/);
+
+      // Closing and reopening window must NOT bring the Ollama screen back.
+      win1.simulateClose();
+      controller.handleWindowAllClosed();
+      controller.handleActivate();
+      const win2 = windows[1]!;
+      expect(win2.getURL()).toMatch(/^http:\/\/127\.0\.0\.1:58950\/#token=/);
+
+      // Even a server restart within the same app session must NOT show the Ollama screen again.
+      await controller.retryStart();
+      expect(win2.getURL()).toMatch(/^http:\/\/127\.0\.0\.1:58950\/#token=/);
+    } finally {
+      await launcher.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

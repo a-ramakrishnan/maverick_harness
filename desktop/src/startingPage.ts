@@ -9,12 +9,19 @@ function escapeHtml(text: string): string {
     .replaceAll("'", "&#39;");
 }
 
+export type StartingPageActionHref =
+  | "mel-action://retry"
+  | "mel-action://choose-folder"
+  | "mel-action://open-anyway";
+
 export interface StartingPageOptions {
   heading?: string;
   subtitle?: string;
   error?: string | null;
   actionLabel?: string | null;
-  actionHref?: "mel-action://retry" | "mel-action://choose-folder" | null;
+  actionHref?: StartingPageActionHref | null;
+  secondaryActionLabel?: string | null;
+  secondaryActionHref?: StartingPageActionHref | null;
 }
 
 /**
@@ -38,10 +45,19 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
       : isError
         ? ""
         : `<div class="spinner" aria-hidden="true"></div>`;
+  const actionButtons: string[] = [];
+  if (options.actionLabel && options.actionHref) {
+    actionButtons.push(
+      `<a class="btn" href="${escapeHtml(options.actionHref)}">${escapeHtml(options.actionLabel)}</a>`,
+    );
+  }
+  if (options.secondaryActionLabel && options.secondaryActionHref) {
+    actionButtons.push(
+      `<a class="btn btn-secondary" href="${escapeHtml(options.secondaryActionHref)}">${escapeHtml(options.secondaryActionLabel)}</a>`,
+    );
+  }
   const actionBlock =
-    options.actionLabel && options.actionHref
-      ? `<div class="actions"><a class="btn" href="${escapeHtml(options.actionHref)}">${escapeHtml(options.actionLabel)}</a></div>`
-      : "";
+    actionButtons.length > 0 ? `<div class="actions">${actionButtons.join("")}</div>` : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -145,6 +161,12 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
       font-weight: 500;
     }
     .btn:hover { background: #27272a; }
+    .btn-secondary {
+      background: #ffffff;
+      color: #18181b;
+      border: 1px solid #d4d4d8;
+    }
+    .btn-secondary:hover { background: #f4f4f5; }
   </style>
 </head>
 <body>

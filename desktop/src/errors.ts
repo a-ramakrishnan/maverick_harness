@@ -1,4 +1,5 @@
 import type { HealthCheckResponse, LauncherErrorKind } from "../../shared/mel-launcher";
+import type { StartingPageActionHref } from "./startingPage";
 
 export type DesktopErrorKind = LauncherErrorKind | "ollama_not_running" | "no_folder";
 
@@ -8,7 +9,9 @@ export interface FormattedDesktopError {
   subtitle: string;
   detail: string | null;
   actionLabel: string;
-  actionHref: "mel-action://retry" | "mel-action://choose-folder";
+  actionHref: StartingPageActionHref;
+  secondaryActionLabel?: string | null;
+  secondaryActionHref?: StartingPageActionHref | null;
 }
 
 /**
@@ -55,7 +58,7 @@ export function formatDesktopError(options: {
       kind: "missing_mel",
       heading: "Mel isn't installed",
       subtitle:
-        "Could not find the `mel` command on your Mac. Install Mel (`uv tool install maverick-harness`) or set a custom path in desktop settings, then click Retry.",
+        "Could not find the `mel` command on your Mac. Install Mel (`uv tool install git+https://github.com/a-ramakrishnan/maverick_harness`) or set a custom path in desktop settings, then click Retry.",
       detail: raw,
       actionLabel: "Retry",
       actionHref: "mel-action://retry",
@@ -101,10 +104,13 @@ export function formatDesktopError(options: {
     return {
       kind: "ollama_not_running",
       heading: "Ollama isn't running",
-      subtitle: "Start Ollama on your Mac, then click Retry.",
+      subtitle:
+        "Start Ollama on your Mac and click Retry, or open Mel anyway to add API keys or view saved chats.",
       detail: raw,
       actionLabel: "Retry",
       actionHref: "mel-action://retry",
+      secondaryActionLabel: "Open Mel anyway",
+      secondaryActionHref: "mel-action://open-anyway",
     };
   }
 
