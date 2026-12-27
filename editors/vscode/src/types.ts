@@ -12,6 +12,7 @@ export interface ServerCapabilities {
   sleep?: boolean;
   steer?: boolean;
   interrupt?: boolean;
+  detached_turns?: boolean;
 }
 
 export interface HumanInputSubmitRequest {
@@ -242,6 +243,7 @@ export type HarnessEvent =
   | {
       event_type: string;
       ts: string;
+      seq?: number;
       [key: string]: unknown;
     };
 
@@ -324,6 +326,8 @@ export interface PanelSnapshot {
   readOnlyReason: string | null;
   events: HarnessEvent[];
   streaming: boolean;
+  reconnecting?: boolean;
+  reconnectingHasActiveTask?: boolean;
   models: string[];
   unavailableProviders: Record<string, string>;
   roles: RoleResolutionInfo[];

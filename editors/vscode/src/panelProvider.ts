@@ -113,6 +113,19 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private readOnlyReason: string | null = null;
   private events: HarnessEvent[] = [];
   private streaming = false;
+  private streamingSessionId: string | null = null;
+  private reconnectingSessionId: string | null = null;
+  private reconnectingHasActiveTask = false;
+  private reconnectAbort: AbortController | null = null;
+  private pendingSend: {
+    sessionId: string;
+    prompt: string;
+    beforeSeq: number;
+    beforeEventCount: number;
+    beforeTurns: number;
+    acknowledged: boolean;
+  } | null = null;
+  private readonly reconnectDelaysMs: readonly number[];
   private streamAbort: AbortController | null = null;
   private streamPromise: Promise<void> | null = null;
   private models: string[] = [];
@@ -146,12 +159,17 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     changesProvider: MelChangesTreeProvider;
     approvalCoordinator: ApprovalCoordinator;
     showLogs: () => void;
+    reconnectDelaysMs?: readonly number[];
   }) {
     this.extensionUri = options.extensionUri;
     this.serverManager = options.serverManager;
     this.changesProvider = options.changesProvider;
     this.approvalCoordinator = options.approvalCoordinator;
     this.showLogs = options.showLogs;
+    this.reconnectDelaysMs =
+      options.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
+        ? options.reconnectDelaysMs
+        : [500, 1000, 2000, 3000];
     this.workspaceRoot = this.computeWorkspaceRoot();
 
     this.unsubscribeServerState = this.serverManager.onStateChange((snap) => {
@@ -177,6 +195,110 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
 
   isStreaming(): boolean {
     return this.streaming;
+  }
+
+  hasAnyActiveTurn(): boolean {
+    if (this.streaming || this.reconnectingSessionId !== null) return true;
+    return this.sessions.some(
+      (s) =>
+        s.status === "running" ||
+        s.status === "awaiting_approval" ||
+        s.status === "awaiting_input",
+    );
+  }
+
+  private static isRetryableStreamError(err: unknown): boolean {
+    if (err instanceof MelApiError) {
+      return err.status < 400 || err.status >= 500;
+    }
+    return true;
+  }
+
+  private static waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(true);
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private cancelReconnect(): void {
+    if (this.reconnectAbort) {
+      this.reconnectAbort.abort();
+      this.reconnectAbort = null;
+    }
+    this.reconnectingSessionId = null;
+    this.reconnectingHasActiveTask = false;
+  }
+
+  private didServerReceivePendingSend(
+    pending: {
+      prompt: string;
+      beforeSeq: number;
+      beforeEventCount: number;
+      beforeTurns: number;
+      acknowledged: boolean;
+    },
+    loadedEvents: readonly HarnessEvent[],
+    latestInfo?: SessionInfo | null,
+  ): boolean {
+    if (pending.acknowledged) return true;
+    const newEvents = loadedEvents.filter((ev, idx) => {
+      const seq = (ev as { seq?: unknown }).seq;
+      if (typeof seq === "number" && seq > 0 && pending.beforeSeq > 0) {
+        return seq > pending.beforeSeq;
+      }
+      return idx >= pending.beforeEventCount;
+    });
+    if (
+      newEvents.some(
+        (ev) => ev.event_type === "TurnStarted" && ev["prompt"] === pending.prompt,
+      )
+    ) {
+      return true;
+    }
+    if (newEvents.length > 0) return true;
+    if (latestInfo && latestInfo.turns > pending.beforeTurns) return true;
+    if (latestInfo && MelPanelProvider.isActiveStatus(latestInfo.status)) return true;
+    return false;
+  }
+
+  private static isActiveStatus(status: SessionInfo["status"] | undefined): boolean {
+    return (
+      status === "running" ||
+      status === "awaiting_approval" ||
+      status === "awaiting_input"
+    );
+  }
+
+  private static lastEventSeq(events: readonly HarnessEvent[]): number {
+    let maxSeq = 0;
+    for (const ev of events) {
+      const seq = (ev as { seq?: unknown }).seq;
+      if (typeof seq === "number" && seq > maxSeq) {
+        maxSeq = seq;
+      }
+    }
+    return maxSeq;
+  }
+
+  private detachStream(): void {
+    // Detach only the client-side SSE reader; the server-owned turn keeps running (F146).
+    this.cancelReconnect();
+    if (this.streamAbort) {
+      this.streamAbort.abort();
+      this.streamAbort = null;
+    }
+    this.streaming = false;
+    this.streamingSessionId = null;
   }
 
   private computeWorkspaceRoot(): string | null {
@@ -261,6 +383,13 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       readOnlyReason: this.readOnlyReason,
       events: this.events,
       streaming: this.streaming,
+      reconnecting:
+        this.reconnectingSessionId !== null &&
+        this.reconnectingSessionId === this.activeSessionId,
+      reconnectingHasActiveTask:
+        this.reconnectingSessionId !== null &&
+        this.reconnectingSessionId === this.activeSessionId &&
+        this.reconnectingHasActiveTask,
       models: this.models,
       unavailableProviders: this.unavailableProviders,
       roles: this.roles,
@@ -409,6 +538,12 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.pendingApprovals = info.status === "idle" ? [] : findPendingApprovals(events);
       this.pendingQuestion = info.status === "idle" ? null : findLastPendingQuestion(events);
       this.upsertSessionList(info);
+      if (
+        MelPanelProvider.isActiveStatus(info.status) &&
+        !(this.streaming && this.streamingSessionId === sessionId)
+      ) {
+        void this.attachToSessionStream(client, sessionId);
+      }
     } catch (err) {
       if (err instanceof MelApiError && err.status === 409) {
         // Session is locked by another VS Code window -> open read-only!
@@ -454,10 +589,13 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const client = await this.requireClient();
     if (!client) return;
 
-    if (!(await this.confirmAndStopActiveTurnForSwitch())) {
-      return;
+    // Switching away to a new chat never cancels an active turn on the old chat (F146).
+    const prevRunning =
+      this.streaming || MelPanelProvider.isActiveStatus(this.activeSession?.status);
+    this.detachStream();
+    if (!prevRunning) {
+      await this.releaseActiveSession();
     }
-    await this.releaseActiveSession();
     this.workspaceRoot = this.computeWorkspaceRoot();
     try {
       const created = await client.createSession({
@@ -485,10 +623,13 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const client = this.serverManager.getClient();
     if (!client) return;
     if (this.activeSessionId && this.activeSessionId !== sessionId) {
-      if (!(await this.confirmAndStopActiveTurnForSwitch())) {
-        return;
+      // Switching chats detaches our live viewer without stopping the running task (F146).
+      const prevRunning =
+        this.streaming || MelPanelProvider.isActiveStatus(this.activeSession?.status);
+      this.detachStream();
+      if (!prevRunning) {
+        await this.releaseActiveSession();
       }
-      await this.releaseActiveSession();
     }
     this.activeSessionId = sessionId;
     this.notice = null;
@@ -501,81 +642,14 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.pushState();
   }
 
-  private async confirmAndStopActiveTurnForSwitch(): Promise<boolean> {
-    if (!this.streaming || !this.activeSessionId) {
-      return true;
-    }
-    const title = this.activeSession?.title ?? this.activeSessionId;
-    const choice = await vscode.window.showWarningMessage(
-      `A turn is currently running in "${title}". Stop it and switch sessions?`,
-      {
-        modal: true,
-        detail:
-          "Switching sessions stops the active turn and releases this session's lock so other windows can open it.",
-      },
-      "Stop Turn & Switch",
-    );
-    if (choice !== "Stop Turn & Switch") {
-      // Snap the webview session selector back to the active session.
-      this.pushState();
-      return false;
-    }
-
-    const client = this.serverManager.getClient();
-    const sid = this.activeSessionId;
-    if (client && sid) {
-      this.stopRequestedForSession.add(sid);
-      this.stopRestoredCount.set(sid, 0);
-      try {
-        const res = await client.cancelSession(sid);
-        const returned = res.returned_messages ?? [];
-        const already = this.stopRestoredCount.get(sid) ?? 0;
-        if (this.stopRequestedForSession.has(sid) && returned.length > already) {
-          this.stopRestoredCount.set(sid, returned.length);
-          this.pushRestoreInput(sid, returned.slice(already));
-        }
-      } catch {
-        this.stopRequestedForSession.delete(sid);
-        this.stopRestoredCount.delete(sid);
-      }
-    }
-    await this.waitForStreamEnd(10_000);
-    return true;
-  }
-
-  private async waitForStreamEnd(timeoutMs: number): Promise<void> {
-    const inflight = this.streamPromise;
-    if (!inflight) {
-      return;
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        inflight.catch(() => {}),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, timeoutMs);
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-    if (this.streamAbort && this.streaming) {
-      this.streamAbort.abort();
-      this.streamAbort = null;
-      this.streaming = false;
-      await inflight.catch(() => {});
-    }
-  }
-
   async releaseActiveSession(): Promise<void> {
     const client = this.serverManager.getClient();
     const sid = this.activeSessionId;
-    if (this.streaming && client && sid) {
-      await client.cancelSession(sid).catch(() => {});
-      await this.waitForStreamEnd(3_000);
-    }
     if (!client || !sid || this.readOnly) return;
-    // Retry briefly on HTTP 409 while the server's stream finally block finishes releasing active_turn.
+    if (this.streaming || MelPanelProvider.isActiveStatus(this.activeSession?.status)) {
+      return;
+    }
+    // Retry briefly on HTTP 409 while the server finishes releasing active_turn.
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         await client.releaseSession(sid);
@@ -874,6 +948,378 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private handleStreamEvent(sid: string, ev: HarnessEvent): void {
+    if (this.activeSessionId !== sid) {
+      // Still forward returned messages for a session the user just switched away from
+      // so the webview can restore them when they return (F102).
+      if (ev.event_type === "TurnStopped" && ev["reason"] === "cancelled") {
+        if (this.stopRequestedForSession.has(sid)) {
+          const already = this.stopRestoredCount.get(sid) ?? 0;
+          const incoming = Array.isArray(ev["returned_messages"])
+            ? (ev["returned_messages"] as unknown[]).filter(
+                (x): x is string => typeof x === "string",
+              )
+            : [];
+          if (incoming.length > already) {
+            this.stopRestoredCount.set(sid, incoming.length);
+            this.pushRestoreInput(sid, incoming.slice(already));
+          }
+        }
+      } else if (ev.event_type === "RunError") {
+        const returned = Array.isArray(ev["returned_messages"])
+          ? (ev["returned_messages"] as unknown[]).filter(
+              (x): x is string => typeof x === "string",
+            )
+          : [];
+        if (returned.length > 0) {
+          this.pushRestoreInput(sid, returned);
+        }
+      }
+      return;
+    }
+
+    const evSeq = (ev as { seq?: unknown }).seq;
+    if (
+      typeof evSeq === "number" &&
+      evSeq > 0 &&
+      this.events.some((existing) => (existing as { seq?: unknown }).seq === evSeq)
+    ) {
+      return;
+    }
+    if (
+      ev.event_type === "ApprovalResolved" &&
+      typeof ev["call_id"] === "string" &&
+      this.events.some(
+        (existing) =>
+          existing.event_type === "ApprovalResolved" &&
+          existing["call_id"] === ev["call_id"],
+      )
+    ) {
+      // Already optimistically recorded locally; still update pendingApprovals below.
+    } else if (ev.event_type !== "QueueUpdated") {
+      this.events = [...this.events, ev];
+    }
+
+    if (isApprovalRequired(ev)) {
+      if (!this.pendingApprovals.some((a) => a.call_id === ev.call_id)) {
+        this.pendingApprovals = [...this.pendingApprovals, ev];
+      }
+      if (this.activeSession) {
+        this.activeSession = { ...this.activeSession, status: "awaiting_approval" };
+      }
+      void this.approvalCoordinator.promptForApproval(ev, {
+        allowApiAutoApprove: this.allowApiAutoApprove,
+        onDecide: (cid, decision) => this.resolveApproval(cid, decision),
+      });
+    } else if (isQuestionAsked(ev)) {
+      this.pendingQuestion = ev;
+      if (this.activeSession) {
+        this.activeSession = { ...this.activeSession, status: "awaiting_input" };
+      }
+      if (!this.view || !this.view.visible) {
+        const promptLabel =
+          ev.kind === "plan_approval"
+            ? `Mel has a plan ready for approval: ${ev.question}`
+            : `Mel is waiting for your answer: ${ev.question}`;
+        void vscode.window
+          .showInformationMessage(promptLabel, "Open Mel Panel")
+          .then((picked) => {
+            if (picked === "Open Mel Panel") {
+              if (this.view) {
+                this.view.show?.(true);
+              } else {
+                void vscode.commands.executeCommand("mel.chatView.focus");
+              }
+            }
+          });
+      }
+    } else if (
+      ev.event_type === "QuestionAnswered" ||
+      ev.event_type === "QuestionExpired"
+    ) {
+      const rid = typeof ev["request_id"] === "string" ? ev["request_id"] : "";
+      if (this.pendingQuestion?.request_id === rid) {
+        this.pendingQuestion = null;
+      }
+      if (this.activeSession && this.activeSession.status === "awaiting_input") {
+        this.activeSession = {
+          ...this.activeSession,
+          status: ev.event_type === "QuestionExpired" ? "idle" : "running",
+        };
+      }
+    } else if (ev.event_type === "PlanModeChanged") {
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          plan_mode: Boolean(ev["active"]),
+          ...(typeof ev["permission_mode"] === "string"
+            ? { permission_mode: ev["permission_mode"] as PermissionMode }
+            : {}),
+        };
+      }
+    } else if (ev.event_type === "ApprovalResolved") {
+      const cid = typeof ev["call_id"] === "string" ? ev["call_id"] : "";
+      if (cid) {
+        this.approvalCoordinator.markResolved(cid);
+        this.pendingApprovals = this.pendingApprovals.filter((a) => a.call_id !== cid);
+      }
+      if (this.activeSession && this.activeSession.status === "awaiting_approval") {
+        this.activeSession = {
+          ...this.activeSession,
+          status: this.pendingApprovals.length > 0 ? "awaiting_approval" : "running",
+        };
+      }
+    } else if (ev.event_type === "QueueUpdated" && Array.isArray(ev["queued"])) {
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          queued_prompts: ev["queued"] as SessionInfo["queued_prompts"],
+        };
+      }
+      this.pushState();
+      return;
+    } else if (ev.event_type === "SteerQueued") {
+      const steerId = typeof ev["steer_id"] === "string" ? ev["steer_id"] : "";
+      const text = typeof ev["text"] === "string" ? ev["text"] : "";
+      if (this.activeSession && steerId) {
+        const existing = this.activeSession.pending_steers ?? [];
+        if (!existing.some((s) => s.steer_id === steerId)) {
+          this.activeSession = {
+            ...this.activeSession,
+            pending_steers: [...existing, { steer_id: steerId, text }],
+          };
+        }
+      }
+    } else if (ev.event_type === "SteerDelivered") {
+      const steerId = typeof ev["steer_id"] === "string" ? ev["steer_id"] : "";
+      if (this.activeSession && steerId) {
+        this.activeSession = {
+          ...this.activeSession,
+          pending_steers: (this.activeSession.pending_steers ?? []).filter(
+            (s) => s.steer_id !== steerId,
+          ),
+        };
+      }
+    } else if (ev.event_type === "TurnStopped") {
+      this.pendingApprovals = [];
+      const reason = typeof ev["reason"] === "string" ? ev["reason"] : "";
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          status: reason === "steered" || reason === "interrupted" ? "running" : "idle",
+          pending_steers: [],
+        };
+      }
+      if (reason === "cancelled") {
+        if (this.stopRequestedForSession.has(sid)) {
+          const already = this.stopRestoredCount.get(sid) ?? 0;
+          const incoming = Array.isArray(ev["returned_messages"])
+            ? (ev["returned_messages"] as unknown[]).filter(
+                (x): x is string => typeof x === "string",
+              )
+            : [];
+          if (incoming.length > already) {
+            this.stopRestoredCount.set(sid, incoming.length);
+            this.pushRestoreInput(sid, incoming.slice(already));
+          }
+        }
+      }
+    } else if (ev.event_type === "RunError") {
+      this.pendingApprovals = [];
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          status: "error",
+          pending_steers: [],
+        };
+      }
+      const returned = Array.isArray(ev["returned_messages"])
+        ? (ev["returned_messages"] as unknown[]).filter(
+            (x): x is string => typeof x === "string",
+          )
+        : [];
+      if (returned.length > 0) {
+        this.pushRestoreInput(sid, returned);
+      }
+    } else if (ev.event_type === "AssistantReply") {
+      this.pendingApprovals = [];
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          pending_steers: [],
+        };
+      }
+    }
+    this.post({ type: "event", sessionId: sid, event: ev });
+  }
+
+  private async reconnectSessionStream(
+    client: MelApiClient,
+    sid: string,
+    hasActiveTask = false,
+  ): Promise<void> {
+    this.cancelReconnect();
+    const abort = new AbortController();
+    this.reconnectAbort = abort;
+    this.reconnectingSessionId = sid;
+    this.reconnectingHasActiveTask = hasActiveTask;
+    this.pushState();
+
+    const maxAttempts = 60;
+    try {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const delayMs =
+          this.reconnectDelaysMs[
+            Math.min(attempt, this.reconnectDelaysMs.length - 1)
+          ] ?? 1000;
+        const ok = await MelPanelProvider.waitAbortable(delayMs, abort.signal);
+        if (!ok || abort.signal.aborted || this.activeSessionId !== sid) {
+          return;
+        }
+        try {
+          const info = await client.getSession(sid);
+          const events = await client.getSessionEvents(sid);
+          if (abort.signal.aborted || this.activeSessionId !== sid) {
+            return;
+          }
+          const pending =
+            this.pendingSend && this.pendingSend.sessionId === sid
+              ? this.pendingSend
+              : null;
+          if (pending) this.pendingSend = null;
+
+          this.activeSession = info;
+          this.events = events;
+          this.readOnly = false;
+          this.readOnlyReason = null;
+          this.pendingApprovals =
+            info.status === "idle" ? [] : findPendingApprovals(events);
+          this.pendingQuestion =
+            info.status === "idle" ? null : findLastPendingQuestion(events);
+          this.upsertSessionList(info);
+          this.reconnectingSessionId = null;
+          this.reconnectingHasActiveTask = false;
+          this.syncChangesView();
+
+          if (pending && !this.didServerReceivePendingSend(pending, events, info)) {
+            this.notice = "Message wasn't sent — connection was lost.";
+            this.pushState();
+            this.pushRestoreInput(sid, [pending.prompt]);
+            return;
+          }
+
+          this.pushState();
+          if (
+            MelPanelProvider.isActiveStatus(info.status) &&
+            !(this.streaming && this.streamingSessionId === sid)
+          ) {
+            void this.attachToSessionStream(client, sid);
+          }
+          return;
+        } catch (err) {
+          if (err instanceof MelApiError && err.status === 404) {
+            if (this.pendingSend?.sessionId === sid) this.pendingSend = null;
+            this.reconnectingSessionId = null;
+            this.reconnectingHasActiveTask = false;
+            this.pushState();
+            return;
+          }
+          this.reconnectingSessionId = sid;
+          this.reconnectingHasActiveTask = hasActiveTask;
+        }
+      }
+      const unsent =
+        this.pendingSend && this.pendingSend.sessionId === sid ? this.pendingSend : null;
+      if (unsent && !unsent.acknowledged) {
+        this.pendingSend = null;
+        this.notice = "Message wasn't sent — connection was lost.";
+        this.pushRestoreInput(sid, [unsent.prompt]);
+      }
+      if (this.reconnectingSessionId === sid) {
+        this.reconnectingSessionId = null;
+        this.reconnectingHasActiveTask = false;
+        this.pushState();
+      }
+    } finally {
+      if (this.reconnectAbort === abort) {
+        this.reconnectAbort = null;
+      }
+    }
+  }
+
+  private async attachToSessionStream(
+    client: MelApiClient,
+    sid: string,
+  ): Promise<void> {
+    if (typeof client.streamSessionEvents !== "function") return;
+    if (this.streaming && this.streamingSessionId === sid) return;
+    this.detachStream();
+
+    const afterSeq = MelPanelProvider.lastEventSeq(this.events);
+    this.streaming = true;
+    this.streamingSessionId = sid;
+    const abort = new AbortController();
+    this.streamAbort = abort;
+
+    const runFollow = async (): Promise<void> => {
+      let shouldReconnect = false;
+      try {
+        await client.streamSessionEvents(
+          sid,
+          afterSeq,
+          (ev) => this.handleStreamEvent(sid, ev),
+          abort.signal,
+        );
+      } catch (err) {
+        if (!abort.signal.aborted) {
+          if (MelPanelProvider.isRetryableStreamError(err)) {
+            shouldReconnect = true;
+            this.reconnectingSessionId = sid;
+            this.reconnectingHasActiveTask = true;
+            this.pushState();
+          } else {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.pushError(msg);
+          }
+        }
+      } finally {
+        if (this.streamAbort === abort) {
+          this.streamAbort = null;
+          this.streaming = false;
+          this.streamingSessionId = null;
+        }
+        if (shouldReconnect && !abort.signal.aborted && this.activeSessionId === sid) {
+          void this.reconnectSessionStream(client, sid, true);
+        } else if (!abort.signal.aborted && this.activeSessionId === sid) {
+          if (
+            this.activeSession &&
+            MelPanelProvider.isActiveStatus(this.activeSession.status)
+          ) {
+            this.activeSession = {
+              ...this.activeSession,
+              status: "idle",
+              queued_prompts: [],
+              pending_steers: [],
+            };
+          }
+          await this.refreshActiveSession(client, sid).catch(() => {});
+          this.syncChangesView();
+          this.pushState();
+        }
+      }
+    };
+
+    const promise = runFollow();
+    this.streamPromise = promise;
+    try {
+      await promise;
+    } finally {
+      if (this.streamPromise === promise) {
+        this.streamPromise = null;
+      }
+    }
+  }
+
   private async sendPrompt(prompt: string): Promise<void> {
     const client = await this.requireClient();
     if (!client || this.readOnly) return;
@@ -883,7 +1329,17 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const sid = this.activeSessionId;
     if (!sid) return;
 
+    this.cancelReconnect();
+    this.pendingSend = {
+      sessionId: sid,
+      prompt,
+      beforeSeq: MelPanelProvider.lastEventSeq(this.events),
+      beforeEventCount: this.events.length,
+      beforeTurns: this.activeSession?.turns ?? 0,
+      acknowledged: false,
+    };
     this.streaming = true;
+    this.streamingSessionId = sid;
     this.stopRequestedForSession.delete(sid);
     this.stopRestoredCount.delete(sid);
     this.notice = null;
@@ -896,217 +1352,64 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.streamAbort = abort;
 
     const runStream = async (): Promise<void> => {
+      let shouldReconnect = false;
+      let hasActiveTask = false;
       try {
         await client.streamTurn(
           sid,
           prompt,
           (ev) => {
-            if (this.activeSessionId !== sid) {
-              // Still forward returned messages for a session the user just switched away from
-              // so the webview can restore them when they return (F102).
-              if (ev.event_type === "TurnStopped" && ev["reason"] === "cancelled") {
-                if (this.stopRequestedForSession.has(sid)) {
-                  const already = this.stopRestoredCount.get(sid) ?? 0;
-                  const incoming = Array.isArray(ev["returned_messages"])
-                    ? (ev["returned_messages"] as unknown[]).filter(
-                        (x): x is string => typeof x === "string",
-                      )
-                    : [];
-                  if (incoming.length > already) {
-                    this.stopRestoredCount.set(sid, incoming.length);
-                    this.pushRestoreInput(sid, incoming.slice(already));
-                  }
-                }
-              } else if (ev.event_type === "RunError") {
-                const returned = Array.isArray(ev["returned_messages"])
-                  ? (ev["returned_messages"] as unknown[]).filter(
-                      (x): x is string => typeof x === "string",
-                    )
-                  : [];
-                if (returned.length > 0) {
-                  this.pushRestoreInput(sid, returned);
-                }
-              }
-              return;
+            if (this.pendingSend && this.pendingSend.sessionId === sid) {
+              this.pendingSend.acknowledged = true;
             }
-            this.events = [...this.events, ev];
-            if (isApprovalRequired(ev)) {
-              if (!this.pendingApprovals.some((a) => a.call_id === ev.call_id)) {
-                this.pendingApprovals = [...this.pendingApprovals, ev];
-              }
-              if (this.activeSession) {
-                this.activeSession = { ...this.activeSession, status: "awaiting_approval" };
-              }
-              void this.approvalCoordinator.promptForApproval(ev, {
-                allowApiAutoApprove: this.allowApiAutoApprove,
-                onDecide: (cid, decision) => this.resolveApproval(cid, decision),
-              });
-            } else if (isQuestionAsked(ev)) {
-              this.pendingQuestion = ev;
-              if (this.activeSession) {
-                this.activeSession = { ...this.activeSession, status: "awaiting_input" };
-              }
-              if (!this.view || !this.view.visible) {
-                const promptLabel =
-                  ev.kind === "plan_approval"
-                    ? `Mel has a plan ready for approval: ${ev.question}`
-                    : `Mel is waiting for your answer: ${ev.question}`;
-                void vscode.window
-                  .showInformationMessage(promptLabel, "Open Mel Panel")
-                  .then((picked) => {
-                    if (picked === "Open Mel Panel") {
-                      if (this.view) {
-                        this.view.show?.(true);
-                      } else {
-                        void vscode.commands.executeCommand("mel.chatView.focus");
-                      }
-                    }
-                  });
-              }
-            } else if (
-              ev.event_type === "QuestionAnswered" ||
-              ev.event_type === "QuestionExpired"
-            ) {
-              const rid = typeof ev["request_id"] === "string" ? ev["request_id"] : "";
-              if (this.pendingQuestion?.request_id === rid) {
-                this.pendingQuestion = null;
-              }
-              if (this.activeSession && this.activeSession.status === "awaiting_input") {
-                this.activeSession = {
-                  ...this.activeSession,
-                  status: ev.event_type === "QuestionExpired" ? "idle" : "running",
-                };
-              }
-            } else if (ev.event_type === "PlanModeChanged") {
-              if (this.activeSession) {
-                this.activeSession = {
-                  ...this.activeSession,
-                  plan_mode: Boolean(ev["active"]),
-                  ...(typeof ev["permission_mode"] === "string"
-                    ? { permission_mode: ev["permission_mode"] as PermissionMode }
-                    : {}),
-                };
-              }
-            } else if (ev.event_type === "ApprovalResolved") {
-              const cid = typeof ev["call_id"] === "string" ? ev["call_id"] : "";
-              if (cid) {
-                this.approvalCoordinator.markResolved(cid);
-                this.pendingApprovals = this.pendingApprovals.filter((a) => a.call_id !== cid);
-              }
-              if (this.activeSession && this.activeSession.status === "awaiting_approval") {
-                this.activeSession = {
-                  ...this.activeSession,
-                  status: this.pendingApprovals.length > 0 ? "awaiting_approval" : "running",
-                };
-              }
-            } else if (ev.event_type === "QueueUpdated" && Array.isArray(ev["queued"])) {
-              if (this.activeSession) {
-                this.activeSession = {
-                  ...this.activeSession,
-                  queued_prompts: ev["queued"] as SessionInfo["queued_prompts"],
-                };
-              }
-              this.pushState();
-              return;
-            } else if (ev.event_type === "SteerQueued") {
-              const steerId = typeof ev["steer_id"] === "string" ? ev["steer_id"] : "";
-              const text = typeof ev["text"] === "string" ? ev["text"] : "";
-              if (this.activeSession && steerId) {
-                const existing = this.activeSession.pending_steers ?? [];
-                if (!existing.some((s) => s.steer_id === steerId)) {
-                  this.activeSession = {
-                    ...this.activeSession,
-                    pending_steers: [...existing, { steer_id: steerId, text }],
-                  };
-                }
-              }
-            } else if (ev.event_type === "SteerDelivered") {
-              const steerId = typeof ev["steer_id"] === "string" ? ev["steer_id"] : "";
-              if (this.activeSession && steerId) {
-                this.activeSession = {
-                  ...this.activeSession,
-                  pending_steers: (this.activeSession.pending_steers ?? []).filter(
-                    (s) => s.steer_id !== steerId,
-                  ),
-                };
-              }
-            } else if (ev.event_type === "TurnStopped") {
-              this.pendingApprovals = [];
-              const reason = typeof ev["reason"] === "string" ? ev["reason"] : "";
-              if (this.activeSession) {
-                this.activeSession = {
-                  ...this.activeSession,
-                  status:
-                    reason === "steered" || reason === "interrupted" ? "running" : "idle",
-                  pending_steers: [],
-                };
-              }
-              if (reason === "cancelled") {
-                if (this.stopRequestedForSession.has(sid)) {
-                  const already = this.stopRestoredCount.get(sid) ?? 0;
-                  const incoming = Array.isArray(ev["returned_messages"])
-                    ? (ev["returned_messages"] as unknown[]).filter(
-                        (x): x is string => typeof x === "string",
-                      )
-                    : [];
-                  if (incoming.length > already) {
-                    this.stopRestoredCount.set(sid, incoming.length);
-                    this.pushRestoreInput(sid, incoming.slice(already));
-                  }
-                }
-              }
-            } else if (ev.event_type === "RunError") {
-              this.pendingApprovals = [];
-              if (this.activeSession) {
-                this.activeSession = {
-                  ...this.activeSession,
-                  status: "error",
-                  pending_steers: [],
-                };
-              }
-              const returned = Array.isArray(ev["returned_messages"])
-                ? (ev["returned_messages"] as unknown[]).filter(
-                    (x): x is string => typeof x === "string",
-                  )
-                : [];
-              if (returned.length > 0) {
-                this.pushRestoreInput(sid, returned);
-              }
-            } else if (ev.event_type === "AssistantReply") {
-              this.pendingApprovals = [];
-              if (this.activeSession) {
-                this.activeSession = {
-                  ...this.activeSession,
-                  pending_steers: [],
-                };
-              }
-            }
-            this.post({ type: "event", sessionId: sid, event: ev });
+            this.handleStreamEvent(sid, ev);
           },
           abort.signal,
         );
       } catch (err) {
         if (!abort.signal.aborted) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.pushError(msg);
+          if (
+            MelPanelProvider.isRetryableStreamError(err) &&
+            typeof client.streamSessionEvents === "function"
+          ) {
+            shouldReconnect = true;
+            hasActiveTask = !(
+              this.pendingSend &&
+              this.pendingSend.sessionId === sid &&
+              !this.pendingSend.acknowledged
+            );
+            this.reconnectingSessionId = sid;
+            this.reconnectingHasActiveTask = hasActiveTask;
+            this.pushState();
+          } else {
+            if (this.pendingSend?.sessionId === sid) this.pendingSend = null;
+            const msg = err instanceof Error ? err.message : String(err);
+            this.pushError(msg);
+          }
         }
       } finally {
         if (this.streamAbort === abort) {
           this.streamAbort = null;
+          this.streaming = false;
+          this.streamingSessionId = null;
         }
-        this.streaming = false;
-        if (this.activeSessionId === sid) {
-          if (this.activeSession && this.activeSession.status === "running") {
-            this.activeSession = {
-              ...this.activeSession,
-              status: "idle",
-              queued_prompts: [],
-              pending_steers: [],
-            };
+        if (shouldReconnect && !abort.signal.aborted && this.activeSessionId === sid) {
+          void this.reconnectSessionStream(client, sid, hasActiveTask);
+        } else {
+          if (this.pendingSend?.sessionId === sid) this.pendingSend = null;
+          if (!abort.signal.aborted && this.activeSessionId === sid) {
+            if (this.activeSession && this.activeSession.status === "running") {
+              this.activeSession = {
+                ...this.activeSession,
+                status: "idle",
+                queued_prompts: [],
+                pending_steers: [],
+              };
+            }
+            await this.refreshActiveSession(client, sid).catch(() => {});
+            this.syncChangesView();
+            this.pushState();
           }
-          await this.refreshActiveSession(client, sid).catch(() => {});
-          this.syncChangesView();
-          this.pushState();
         }
       }
     };
@@ -1301,6 +1604,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   async dispose(): Promise<void> {
     this.unsubscribeServerState?.();
     this.unsubscribeServerState = null;
+    this.detachStream();
     await this.releaseActiveSession();
   }
 }

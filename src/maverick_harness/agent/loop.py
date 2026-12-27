@@ -495,6 +495,7 @@ class CodingAgent:
         self.message_history = []
         self.approved_plan = ""
         self.policy.plan_mode = False
+        self.policy.plan_mode_source = None
         self.policy.pre_plan_mode = None
         self.output_store.clear()
 

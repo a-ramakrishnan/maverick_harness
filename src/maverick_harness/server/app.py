@@ -589,9 +589,9 @@ class _ManagedSession:
     pending_input_requests: dict[str, HumanInputRequest] = field(default_factory=dict)
     resolved_input_ids: set[str] = field(default_factory=set)
     expired_input_ids: set[str] = field(default_factory=set)
-    event_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+    subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
-    active_turn_task: asyncio.Task[bool] | None = None
+    active_turn_task: asyncio.Task[Any] | None = None
     producer_task: asyncio.Task[None] | None = None
     cancel_reason: Literal["", "cancelled", "interrupted"] = ""
     returned_messages_on_cancel: list[str] = field(default_factory=list)
@@ -600,6 +600,17 @@ class _ManagedSession:
     tracer: TraceLogger | None = None
     session_lock: SessionLock | None = None
     checks_enabled: bool = True
+
+    def publish_event(self, event: dict[str, Any]) -> None:
+        """Broadcast ``event`` to every live SSE subscriber attached to this session (F146)."""
+        for sub in list(self.subscribers):
+            sub.put_nowait(event)
+
+    def close_subscribers(self) -> None:
+        """Signal end-of-stream to all attached SSE subscribers."""
+        for sub in list(self.subscribers):
+            sub.put_nowait(None)
+        self.subscribers.clear()
 
     def queued_list(self) -> list[dict[str, str]]:
         return [q.to_dict() for q in self.queued_prompts]
@@ -713,6 +724,13 @@ class _ManagedSession:
 AgentBuilder = Callable[..., CodingAgent]
 
 
+DEFAULT_SSE_KEEPALIVE_SECONDS: float = 5.0
+SSE_RESPONSE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+}
+
+
 def create_app(
     *,
     traces_dir: Path | None = None,
@@ -749,8 +767,10 @@ def create_app(
     max_session_tokens: int | None = None,
     cache_ttl: str | None = None,
     workspace_picker_fn: Callable[[Path | None], Any] | None = None,
+    sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
+    keepalive_interval = max(0.01, float(sse_keepalive_seconds))
     sessions: dict[str, _ManagedSession] = {}
     hydrating_locks: dict[str, asyncio.Lock] = {}
     workspace_pick_lock = asyncio.Lock()
@@ -842,6 +862,31 @@ def create_app(
     shutdown_scheduled = False
     shutdown_wait_task: asyncio.Task[None] | None = None
 
+    async def _stop_and_await_session_turn(
+        sess: _ManagedSession, *, timeout: float = 5.0
+    ) -> None:
+        """Cancel an active server-owned turn (e.g. on delete/reset) and wait for cleanup."""
+        if not (
+            sess.active_turn
+            or (sess.producer_task is not None and not sess.producer_task.done())
+        ):
+            return
+        waiting_steers = sess.runner.drain_undelivered_steers()
+        if waiting_steers and sess.tracer is not None:
+            for s_txt in waiting_steers:
+                sess.tracer.log_event(SteerReturned(text=s_txt, reason="cancelled"))
+        sess.returned_messages_on_cancel = [
+            *waiting_steers,
+            *(q.prompt for q in sess.queued_prompts),
+        ]
+        sess.queued_prompts.clear()
+        _cancel_active_turn(sess, reason="cancelled")
+        prod = sess.producer_task
+        if prod is not None and not prod.done():
+            with suppress(Exception):
+                await asyncio.wait({prod}, timeout=timeout)
+        sess.close_subscribers()
+
     async def _cancel_all_active_sessions() -> None:
         nonlocal shutting_down
         shutting_down = True
@@ -873,6 +918,8 @@ def create_app(
         if active_producers:
             with suppress(Exception):
                 await asyncio.wait(active_producers, timeout=4.0)
+        for managed in list(sessions.values()):
+            managed.close_subscribers()
 
     def _begin_graceful_shutdown() -> None:
         nonlocal shutting_down, shutdown_scheduled
@@ -1341,14 +1388,13 @@ def create_app(
                 if preview is not None:
                     record["preview"] = preview
             redacted_record = _record_and_persist_event(sess, record)
+            sess.publish_event(redacted_record)
             _persist_session(
                 sess,
                 conversation_override=(
                     sess.runner.live_messages or sess.runner.agent.message_history
                 ),
             )
-            if sess.event_queue is not None:
-                await sess.event_queue.put(redacted_record)
             try:
                 reply = await fut
                 return reply if return_decision else bool(reply)
@@ -1363,8 +1409,7 @@ def create_app(
                         "decision": "deny",
                     }
                     redacted_resolved = _record_and_persist_event(sess, resolved_rec)
-                    if sess.event_queue is not None:
-                        sess.event_queue.put_nowait(redacted_resolved)
+                    sess.publish_event(redacted_resolved)
                 if sess.status == "awaiting_approval" and not sess.pending_approvals:
                     sess.status = "running"
 
@@ -1723,6 +1768,7 @@ def create_app(
                 "lsp_approval": True,
                 "workspaces": True,
                 "workspace_picker": picker_supported,
+                "detached_turns": True,
             },
             "session_locks": session_locks,
             "agents": sorted(loaded_workers.workers),
@@ -2042,6 +2088,83 @@ def create_app(
                 status_code=404, detail=f"Session '{session_id}' not found."
             )
         return store.load_events(session_id)
+
+    @app.get("/api/sessions/{session_id}/stream")
+    async def follow_session_events(
+        session_id: str,
+        after_seq: int = Query(default=0, ge=0),
+    ) -> StreamingResponse:
+        """Attach an independent live SSE subscriber from ``after_seq`` (F146).
+
+        Replays any recorded events with ``seq > after_seq`` and then streams live
+        events until the active server-owned turn finishes. Closing this stream
+        never cancels the running task.
+        """
+        sess = sessions.get(session_id)
+        if sess is None:
+            if store.get_session(session_id) is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Session '{session_id}' not found."
+                )
+            stored_backlog = [
+                e
+                for e in store.load_events(session_id)
+                if int(e.get("seq", 0)) > after_seq
+            ]
+
+            async def _replay_idle_stream() -> AsyncIterator[str]:
+                for ev in stored_backlog:
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+
+            return StreamingResponse(
+                _replay_idle_stream(),
+                media_type="text/event-stream",
+                headers=SSE_RESPONSE_HEADERS,
+            )
+
+        sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        is_live = bool(
+            sess.active_turn
+            or (sess.producer_task is not None and not sess.producer_task.done())
+        )
+        if is_live:
+            sess.subscribers.add(sub_q)
+        backlog = [e for e in sess.events if int(e.get("seq", 0)) > after_seq]
+
+        async def _follow_stream() -> AsyncIterator[str]:
+            last_sent_seq = after_seq
+            try:
+                for ev in backlog:
+                    ev_seq = int(ev.get("seq", 0))
+                    if ev_seq > 0 and ev_seq <= last_sent_seq:
+                        continue
+                    last_sent_seq = max(last_sent_seq, ev_seq)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                if not is_live:
+                    return
+                while True:
+                    try:
+                        item = await asyncio.wait_for(
+                            sub_q.get(), timeout=keepalive_interval
+                        )
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                        continue
+                    if item is None:
+                        break
+                    ev_seq = int(item.get("seq", 0))
+                    if ev_seq > 0 and ev_seq <= last_sent_seq:
+                        continue
+                    last_sent_seq = max(last_sent_seq, ev_seq)
+                    yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            finally:
+                sess.subscribers.discard(sub_q)
+
+        return StreamingResponse(
+            _follow_stream(),
+            media_type="text/event-stream",
+            headers=SSE_RESPONSE_HEADERS,
+        )
 
     @app.post("/api/sessions", response_model=SessionInfo)
     async def create_session(req: CreateSessionRequest) -> SessionInfo:
@@ -2825,11 +2948,11 @@ def create_app(
                 status_code=409,
                 detail=f"Session '{session_id}' is already open in another window.",
             )
-        if sess is not None and sess.active_turn:
-            raise HTTPException(
-                status_code=409,
-                detail="Cannot delete a session while a turn is running.",
-            )
+        if sess is not None and (
+            sess.active_turn
+            or (sess.producer_task is not None and not sess.producer_task.done())
+        ):
+            await _stop_and_await_session_turn(sess)
 
         wt_path = (
             sess.worktree_path
@@ -3204,10 +3327,10 @@ def create_app(
     @app.post("/api/sessions/{session_id}/reset")
     async def reset_session(session_id: str) -> SessionInfo:
         sess = await _get_session(session_id)
-        if sess.active_turn:
-            raise HTTPException(
-                status_code=409, detail="Cannot reset while a turn is running."
-            )
+        if sess.active_turn or (
+            sess.producer_task is not None and not sess.producer_task.done()
+        ):
+            await _stop_and_await_session_turn(sess)
         sess.runner.reset()
         sess.events.clear()
         sess.next_seq = 1
@@ -3499,7 +3622,7 @@ def create_app(
         else:
             reply = ApprovalReply(decision="deny", decided_by="user_web")
         fut.set_result(reply)
-        _record_and_persist_event(
+        resolved_rec = _record_and_persist_event(
             sess,
             {
                 "ts": _utc_now(),
@@ -3508,6 +3631,7 @@ def create_app(
                 "decision": effective_decision,
             },
         )
+        sess.publish_event(resolved_rec)
         return {
             "call_id": call_id,
             "approved": allowed,
@@ -3588,9 +3712,8 @@ def create_app(
             "event_type": "QueueUpdated",
             "queued": sess.queued_list(),
         }
-        _record_and_persist_event(sess, record)
-        if sess.event_queue is not None:
-            await sess.event_queue.put(record)
+        redacted = _record_and_persist_event(sess, record)
+        sess.publish_event(redacted)
 
     @app.get("/api/sessions/{session_id}/queue")
     async def list_queued_prompts(session_id: str) -> dict[str, Any]:
@@ -3826,24 +3949,58 @@ def create_app(
                 status_code=409,
                 detail=f"A turn is already running for session '{session_id}'.",
             )
+        sess.cancel_reason = ""
         sess.active_turn = True
         sess.status = "running"
         emitted: list[dict[str, Any]] = []
+
+        async def _run_verify_task() -> None:
+            try:
+                async for event in sess.runner.run_verify_now():
+                    if sess.tracer is not None:
+                        sess.tracer.log_event(event)
+                    record = {
+                        "ts": _utc_now(),
+                        "event_type": type(event).__name__,
+                        **event.model_dump(),
+                    }
+                    redacted = _record_and_persist_event(sess, record)
+                    sess.publish_event(redacted)
+                    emitted.append(redacted)
+            except asyncio.CancelledError:
+                if sess.cancel_reason:
+                    stop_rec = _record_and_persist_event(
+                        sess,
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "TurnStopped",
+                            "reason": sess.cancel_reason,
+                        },
+                    )
+                    sess.publish_event(stop_rec)
+                    emitted.append(stop_rec)
+                raise
+            finally:
+                sess.active_turn = False
+                sess.active_turn_task = None
+                sess.producer_task = None
+                sess.status = "idle"
+                sess.updated_at = _utc_now()
+                _persist_session(sess)
+                sess.close_subscribers()
+
+        verify_task = asyncio.create_task(_run_verify_task())
+        sess.active_turn_task = verify_task
+        sess.producer_task = verify_task
         try:
-            async for event in sess.runner.run_verify_now():
-                if sess.tracer is not None:
-                    sess.tracer.log_event(event)
-                record = {
-                    "ts": _utc_now(),
-                    "event_type": type(event).__name__,
-                    **event.model_dump(),
+            await asyncio.shield(verify_task)
+        except asyncio.CancelledError:
+            if verify_task.cancelled():
+                return {
+                    "events": emitted,
+                    "session": sess.to_info().model_dump(),
                 }
-                redacted = _record_and_persist_event(sess, record)
-                emitted.append(redacted)
-        finally:
-            sess.active_turn = False
-            sess.status = "idle"
-            _persist_session(sess)
+            raise
         return {
             "events": emitted,
             "session": sess.to_info().model_dump(),
@@ -3879,9 +4036,9 @@ def create_app(
             if auto_title:
                 sess.title = auto_title
 
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         sess.active_turn = True
-        sess.event_queue = queue
+        sess.subscribers.add(sub_q)
         sess.status = "running"
         sess.updated_at = _utc_now()
 
@@ -3912,7 +4069,7 @@ def create_app(
                         "budget": sess.runner.budget_tracker.snapshot(),
                     }
                     redacted_record = _record_and_persist_event(sess, record)
-                    await queue.put(redacted_record)
+                    sess.publish_event(redacted_record)
                 finally:
                     _persist_session(sess)
                 return False
@@ -3931,7 +4088,7 @@ def create_app(
                                 **clear_ev.model_dump(),
                             },
                         )
-                        await queue.put(todo_rec)
+                        sess.publish_event(todo_rec)
                         reply_text = "Todo list cleared."
                     elif not arg:
                         reply_text = format_todo_list(sess.runner.todos)
@@ -3951,7 +4108,7 @@ def create_app(
                             "context_window": sess.current_context_window(),
                         },
                     )
-                    await queue.put(reply_rec)
+                    sess.publish_event(reply_rec)
                 finally:
                     _persist_session(sess)
                 return False
@@ -3968,7 +4125,7 @@ def create_app(
                                 **event.model_dump(),
                             }
                             redacted_record = _record_and_persist_event(sess, record)
-                            await queue.put(redacted_record)
+                            sess.publish_event(redacted_record)
                     else:
                         if arg == "on":
                             sess.runner.verify_enabled = True
@@ -4006,7 +4163,7 @@ def create_app(
                             "context_window": sess.current_context_window(),
                         }
                         redacted_record = _record_and_persist_event(sess, record)
-                        await queue.put(redacted_record)
+                        sess.publish_event(redacted_record)
                 finally:
                     _persist_session(sess)
                 return False
@@ -4038,7 +4195,7 @@ def create_app(
                                     **pm_ev.model_dump(),
                                 },
                             )
-                            await queue.put(pm_rec)
+                            sess.publish_event(pm_rec)
                             reply_text = (
                                 "Plan mode ON — file edits are refused until your plan is approved."
                                 if pm_ev.active
@@ -4062,7 +4219,7 @@ def create_app(
                             "context_window": sess.current_context_window(),
                         },
                     )
-                    await queue.put(reply_rec)
+                    sess.publish_event(reply_rec)
                 finally:
                     _persist_session(sess)
                 return False
@@ -4098,7 +4255,7 @@ def create_app(
                         "context_window": sess.current_context_window(),
                     }
                     redacted_record = _record_and_persist_event(sess, record)
-                    await queue.put(redacted_record)
+                    sess.publish_event(redacted_record)
                 finally:
                     _persist_session(sess)
                 return False
@@ -4147,6 +4304,7 @@ def create_app(
                                         SteerReturned(text=s_txt, reason="error")
                                     )
                     redacted_record = _record_and_persist_event(sess, record)
+                    sess.publish_event(redacted_record)
                     if isinstance(event, ToolCallFinished):
                         snapshot = list(
                             sess.runner.live_messages
@@ -4157,7 +4315,6 @@ def create_app(
                             await asyncio.to_thread(
                                 _persist_session, sess, conversation_override=snapshot
                             )
-                    await queue.put(redacted_record)
             finally:
                 if sess.turns == turns_before and ran_tool:
                     sess.turns += 1
@@ -4194,7 +4351,7 @@ def create_app(
                             redacted_check = _record_and_persist_event(
                                 sess, check_record
                             )
-                            await queue.put(redacted_check)
+                            sess.publish_event(redacted_check)
             return turn_had_error
 
         async def _producer() -> None:
@@ -4243,8 +4400,8 @@ def create_app(
                         if reason == "cancelled":
                             sess.queued_prompts.clear()
                             await _emit_queue_updated(sess)
-                        _record_and_persist_event(sess, stop_rec)
-                        await queue.put(stop_rec)
+                        redacted_stop = _record_and_persist_event(sess, stop_rec)
+                        sess.publish_event(redacted_stop)
                         _persist_session(sess)
                         if reason == "cancelled":
                             break
@@ -4262,35 +4419,44 @@ def create_app(
                 raise
             finally:
                 if outer_cancelled:
-                    _record_and_persist_event(
+                    redacted_outer = _record_and_persist_event(
                         sess, {"ts": _utc_now(), "event_type": "TurnStopped"}
                     )
+                    sess.publish_event(redacted_outer)
                 sess.active_turn_task = None
                 sess.cancel_reason = ""
                 sess.queued_prompts.clear()
-                sess.event_queue = None
                 sess.active_turn = False
                 sess.status = "error" if had_error else "idle"
+                if sess.producer_task is asyncio.current_task():
+                    sess.producer_task = None
                 _persist_session(sess)
-                await queue.put(None)
+                sess.close_subscribers()
+
+        # Server owns the producer task: closing/reloading the page only detaches sub_q (F146).
+        sess.producer_task = asyncio.create_task(_producer())
 
         async def _event_stream() -> AsyncIterator[str]:
-            task = asyncio.create_task(_producer())
-            sess.producer_task = task
             try:
                 while True:
-                    item = await queue.get()
+                    try:
+                        item = await asyncio.wait_for(
+                            sub_q.get(), timeout=keepalive_interval
+                        )
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                        continue
                     if item is None:
                         break
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             finally:
-                if not task.done():
-                    sess.runner.agent.sandbox.cancel_running()
-                    task.cancel()
-                if sess.producer_task is task:
-                    sess.producer_task = None
+                sess.subscribers.discard(sub_q)
 
-        return StreamingResponse(_event_stream(), media_type="text/event-stream")
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers=SSE_RESPONSE_HEADERS,
+        )
 
     @app.post("/api/swarm/run")
     async def run_swarm(req: SwarmRunRequest) -> dict[str, Any]:

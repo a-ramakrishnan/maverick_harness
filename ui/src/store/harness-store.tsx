@@ -35,7 +35,43 @@ export interface HarnessState {
   recentWorkspaces?: api.WorkspaceEntry[];
   workspacePickerSupported?: boolean;
   pendingRestore?: Record<string, { token: string; messages: string[] }>;
+  reconnectingSessions?: Record<string, boolean>;
+  reconnectingHasActiveTask?: Record<string, boolean>;
   connectionError: string | null;
+}
+
+interface PendingSendRecord {
+  prompt: string;
+  beforeSeq: number;
+  beforeEventCount: number;
+  beforeTurns: number;
+  acknowledged: boolean;
+}
+
+const DEFAULT_RECONNECT_DELAYS_MS: readonly number[] = [500, 1000, 2000, 3000];
+const MAX_RECONNECT_ATTEMPTS = 60;
+
+function isNonRetryableStreamError(error: unknown): boolean {
+  if (error instanceof api.HttpError) {
+    return error.status >= 400 && error.status < 500;
+  }
+  return false;
+}
+
+function waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 const now = () => new Date().toISOString();
@@ -82,6 +118,8 @@ function initialState(): HarnessState {
     recentWorkspaces: [],
     workspacePickerSupported: false,
     pendingRestore: {},
+    reconnectingSessions: {},
+    reconnectingHasActiveTask: {},
     connectionError: null,
   };
 }
@@ -91,10 +129,20 @@ export class HarnessStore {
   private listeners = new Set<() => void>();
   private controllers = new Map<string, AbortController>();
   private activeStreams = new Map<string, Promise<void>>();
+  private reconnectControllers = new Map<string, AbortController>();
+  private pendingSends = new Map<string, PendingSendRecord>();
+  private readonly reconnectDelaysMs: readonly number[];
   private stopRequestedInWindow = new Set<string>();
   private stopRestoredCount = new Map<string, number>();
   private restoreSeq = 0;
   private started = false;
+
+  constructor(options?: { reconnectDelaysMs?: readonly number[] }) {
+    this.reconnectDelaysMs =
+      options?.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
+        ? options.reconnectDelaysMs
+        : DEFAULT_RECONNECT_DELAYS_MS;
+  }
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -116,11 +164,252 @@ export class HarnessStore {
   }
 
   private append(id: string, ev: TimelineEntry) {
-    this.set((s) => ({
-      ...s,
-      sessions: s.sessions.map((info) => (info.session_id === id ? applyEvent(info, ev) : info)),
-      events: { ...s.events, [id]: [...(s.events[id] ?? []), ev] },
-    }));
+    this.set((s) => {
+      const existing = s.events[id] ?? [];
+      const evSeq = (ev as { seq?: unknown }).seq;
+      if (
+        typeof evSeq === "number" &&
+        evSeq > 0 &&
+        existing.some((item) => (item as { seq?: unknown }).seq === evSeq)
+      ) {
+        return s;
+      }
+      if (
+        ev.event_type === "ApprovalResolved" &&
+        existing.some(
+          (item) => item.event_type === "ApprovalResolved" && item.call_id === ev.call_id,
+        )
+      ) {
+        return {
+          ...s,
+          sessions: s.sessions.map((info) =>
+            info.session_id === id ? applyEvent(info, ev) : info,
+          ),
+        };
+      }
+      return {
+        ...s,
+        sessions: s.sessions.map((info) => (info.session_id === id ? applyEvent(info, ev) : info)),
+        events: { ...s.events, [id]: [...existing, ev] },
+      };
+    });
+  }
+
+  private lastEventSeq(events: readonly TimelineEntry[]): number {
+    let maxSeq = 0;
+    for (const ev of events) {
+      const seq = (ev as { seq?: unknown }).seq;
+      if (typeof seq === "number" && seq > maxSeq) {
+        maxSeq = seq;
+      }
+    }
+    return maxSeq;
+  }
+
+  private setReconnecting(id: string, active: boolean, hasActiveTask = false) {
+    this.set((s) => {
+      const cur = Boolean(s.reconnectingSessions?.[id]);
+      const curTask = Boolean(s.reconnectingHasActiveTask?.[id]);
+      if (cur === active && (!active || curTask === hasActiveTask)) return s;
+      const next = { ...(s.reconnectingSessions ?? {}) };
+      const nextTask = { ...(s.reconnectingHasActiveTask ?? {}) };
+      if (active) {
+        next[id] = true;
+        if (hasActiveTask) {
+          nextTask[id] = true;
+        } else {
+          delete nextTask[id];
+        }
+      } else {
+        delete next[id];
+        delete nextTask[id];
+      }
+      return {
+        ...s,
+        reconnectingSessions: next,
+        reconnectingHasActiveTask: nextTask,
+      };
+    });
+  }
+
+  private cancelReconnect(id: string) {
+    const ctrl = this.reconnectControllers.get(id);
+    if (ctrl) {
+      ctrl.abort();
+      this.reconnectControllers.delete(id);
+    }
+    this.setReconnecting(id, false);
+  }
+
+  private didServerReceivePendingSend(
+    pending: PendingSendRecord,
+    loadedEvents: readonly TimelineEntry[],
+    latestInfo?: SessionInfo,
+  ): boolean {
+    if (pending.acknowledged) return true;
+    const newEvents = loadedEvents.filter((ev, idx) => {
+      const seq = (ev as { seq?: unknown }).seq;
+      if (typeof seq === "number" && seq > 0 && pending.beforeSeq > 0) {
+        return seq > pending.beforeSeq;
+      }
+      return idx >= pending.beforeEventCount;
+    });
+    if (newEvents.some((ev) => ev.event_type === "TurnStarted" && ev.prompt === pending.prompt)) {
+      return true;
+    }
+    if (newEvents.length > 0) return true;
+    if (latestInfo && latestInfo.turns > pending.beforeTurns) return true;
+    if (
+      latestInfo &&
+      (latestInfo.status === "running" ||
+        latestInfo.status === "awaiting_approval" ||
+        latestInfo.status === "awaiting_input")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private mergeLoadedEvents(
+    id: string,
+    loadedEvents: readonly TimelineEntry[],
+    latestInfo?: SessionInfo,
+  ): TimelineEntry[] {
+    let mergedResult: TimelineEntry[] = [...loadedEvents];
+    this.set((s) => {
+      const existing = s.events[id] ?? [];
+      const seenSeqs = new Set<number>();
+      const seenResolved = new Set<string>();
+      const merged: TimelineEntry[] = [];
+      const pushUnique = (item: TimelineEntry) => {
+        const seq = (item as { seq?: unknown }).seq;
+        if (typeof seq === "number" && seq > 0) {
+          if (seenSeqs.has(seq)) return;
+          seenSeqs.add(seq);
+        }
+        if (item.event_type === "ApprovalResolved") {
+          if (seenResolved.has(item.call_id)) return;
+          seenResolved.add(item.call_id);
+        }
+        merged.push(item);
+      };
+      for (const item of loadedEvents) pushUnique(item);
+      for (const item of existing) {
+        const seq = (item as { seq?: unknown }).seq;
+        // Preserve any local-only or newer sequenced events not yet in loadedEvents.
+        if (typeof seq === "number" && seq > 0) {
+          pushUnique(item);
+        } else if (item.event_type === "ApprovalResolved") {
+          pushUnique(item);
+        }
+      }
+      mergedResult = merged;
+      const nextReconnecting = { ...(s.reconnectingSessions ?? {}) };
+      delete nextReconnecting[id];
+      const nextReconnectingTask = { ...(s.reconnectingHasActiveTask ?? {}) };
+      delete nextReconnectingTask[id];
+      return {
+        ...s,
+        connectionError: null,
+        reconnectingSessions: nextReconnecting,
+        reconnectingHasActiveTask: nextReconnectingTask,
+        events: { ...s.events, [id]: merged },
+        sessions: latestInfo
+          ? s.sessions.map((info) => (info.session_id === id ? latestInfo : info))
+          : s.sessions,
+      };
+    });
+    return mergedResult;
+  }
+
+  private async reconnectSession(id: string, hasActiveTask = false) {
+    this.cancelReconnect(id);
+    const reconnectCtrl = new AbortController();
+    this.reconnectControllers.set(id, reconnectCtrl);
+    this.setReconnecting(id, true, hasActiveTask);
+
+    try {
+      for (let attempt = 0; attempt < MAX_RECONNECT_ATTEMPTS; attempt += 1) {
+        const delayMs =
+          this.reconnectDelaysMs[Math.min(attempt, this.reconnectDelaysMs.length - 1)] ?? 1000;
+        const waited = await waitAbortable(delayMs, reconnectCtrl.signal);
+        if (!waited || reconnectCtrl.signal.aborted) return;
+        if (this.controllers.has(id)) {
+          this.setReconnecting(id, false);
+          return;
+        }
+        try {
+          const [loadedEvents, sessionsList] = await Promise.all([
+            api.getSessionEvents(id),
+            typeof api.listSessions === "function"
+              ? api.listSessions().catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          if (reconnectCtrl.signal.aborted) return;
+          const latestInfo = sessionsList?.find((s) => s.session_id === id);
+          const pending = this.pendingSends.get(id);
+          this.pendingSends.delete(id);
+          const merged = this.mergeLoadedEvents(id, loadedEvents, latestInfo);
+          if (pending && !this.didServerReceivePendingSend(pending, loadedEvents, latestInfo)) {
+            this.emitRestore(id, [pending.prompt]);
+            toast.error("Message wasn't sent — connection was lost.");
+            return;
+          }
+          const status = latestInfo?.status ?? this.info(id)?.status;
+          if (
+            status === "running" ||
+            status === "awaiting_approval" ||
+            status === "awaiting_input"
+          ) {
+            this.attachLiveStream(id, merged);
+          } else if (typeof api.listSessionCheckpoints === "function") {
+            void api
+              .listSessionCheckpoints(id)
+              .then((cps) => {
+                this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
+              })
+              .catch(() => undefined);
+          }
+          return;
+        } catch (err) {
+          if (err instanceof api.HttpError && err.status === 404) {
+            this.pendingSends.delete(id);
+            this.setReconnecting(id, false);
+            return;
+          }
+          this.setReconnecting(id, true, hasActiveTask);
+        }
+      }
+      const unsent = this.pendingSends.get(id);
+      if (unsent && !unsent.acknowledged) {
+        this.pendingSends.delete(id);
+        this.emitRestore(id, [unsent.prompt]);
+        toast.error("Message wasn't sent — connection was lost.");
+      }
+      this.setReconnecting(id, false);
+    } finally {
+      if (this.reconnectControllers.get(id) === reconnectCtrl) {
+        this.reconnectControllers.delete(id);
+      }
+    }
+  }
+
+  private attachLiveStream(id: string, loadedEvents?: readonly TimelineEntry[]) {
+    if (api.USE_MOCK_DATA || this.controllers.has(id)) return;
+    if (typeof api.streamSessionEvents !== "function") return;
+    this.cancelReconnect(id);
+    const baseEvents = loadedEvents ?? this.state.events[id] ?? [];
+    const afterSeq = this.lastEventSeq(baseEvents);
+    const seed =
+      typeof api.computeOpenTurnTokenSeed === "function"
+        ? api.computeOpenTurnTokenSeed(baseEvents as HarnessEvent[])
+        : undefined;
+    const controller = new AbortController();
+    void this.consume(
+      id,
+      api.streamSessionEvents(id, afterSeq, controller.signal, seed),
+      controller,
+    );
   }
 
   private info(id: string) {
@@ -217,6 +506,7 @@ export class HarnessStore {
           interrupt: false,
           workspaces: false,
           workspace_picker: false,
+          detached_turns: false,
         },
         currentWorkspace: recentWs ? recentWs.current : fallbackCurrent,
         recentWorkspaces: recentWs ? recentWs.recent : (s.recentWorkspaces ?? []),
@@ -230,6 +520,18 @@ export class HarnessStore {
         autoApprove: health.allow_api_auto_approve ? s.autoApprove : false,
         connectionError: null,
       }));
+      // Re-attach live SSE streams for any server-owned turns still active after reload (F146).
+      if (health.capabilities?.detached_turns) {
+        for (const sess of sessions) {
+          if (
+            sess.status === "running" ||
+            sess.status === "awaiting_approval" ||
+            sess.status === "awaiting_input"
+          ) {
+            this.attachLiveStream(sess.session_id, eventsMap[sess.session_id]);
+          }
+        }
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Unable to reach engine";
       this.set((s) => ({ ...s, connectionError: msg }));
@@ -242,9 +544,19 @@ export class HarnessStore {
     controller: AbortController,
   ) {
     this.controllers.set(id, controller);
+    let shouldReconnect = false;
+    let reconnectHasActiveTask = false;
     const run = (async () => {
       try {
         for await (const ev of stream) {
+          const pending = this.pendingSends.get(id);
+          if (pending) {
+            pending.acknowledged = true;
+            this.pendingSends.delete(id);
+          }
+          if (this.state.reconnectingSessions?.[id]) {
+            this.setReconnecting(id, false);
+          }
           if (ev.event_type === "QueueUpdated") {
             this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
             continue;
@@ -295,8 +607,21 @@ export class HarnessStore {
         }
       } catch (error) {
         if (controller.signal.aborted) {
-          this.append(id, { event_type: "TurnStopped", ts: now() });
+          // Only mock mode uses local abort as Stop; on a real server, closing a
+          // client stream never stops the server-owned turn (F146).
+          if (api.USE_MOCK_DATA) {
+            this.append(id, { event_type: "TurnStopped", ts: now() });
+          }
+        } else if (!api.USE_MOCK_DATA && !isNonRetryableStreamError(error)) {
+          // Network drop (e.g. Firefox "Error in input stream"): the server-owned turn
+          // and any pending approvals stay alive; show "Reconnecting…" and re-attach
+          // instead of appending a fake "Run failed" error (F146).
+          shouldReconnect = true;
+          const pending = this.pendingSends.get(id);
+          reconnectHasActiveTask = !(pending && !pending.acknowledged);
+          this.setReconnecting(id, true, reconnectHasActiveTask);
         } else {
+          this.pendingSends.delete(id);
           this.append(id, {
             event_type: "RunError",
             ts: now(),
@@ -309,19 +634,31 @@ export class HarnessStore {
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
-        this.updateInfo(id, (i) => ({
-          ...i,
-          status: i.status === "running" ? "idle" : i.status,
-          queued_prompts: [],
-          pending_steers: [],
-        }));
-        if (!api.USE_MOCK_DATA) {
-          void api
-            .listSessionCheckpoints(id)
-            .then((cps) => {
-              this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
-            })
-            .catch(() => undefined);
+        if (shouldReconnect) {
+          void this.reconnectSession(id, reconnectHasActiveTask);
+        } else {
+          this.pendingSends.delete(id);
+          if (!controller.signal.aborted || api.USE_MOCK_DATA) {
+            this.updateInfo(id, (i) => ({
+              ...i,
+              status:
+                i.status === "running" ||
+                i.status === "awaiting_approval" ||
+                i.status === "awaiting_input"
+                  ? "idle"
+                  : i.status,
+              queued_prompts: [],
+              pending_steers: [],
+            }));
+          }
+          if (!api.USE_MOCK_DATA && !controller.signal.aborted) {
+            void api
+              .listSessionCheckpoints(id)
+              .then((cps) => {
+                this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
+              })
+              .catch(() => undefined);
+          }
         }
       }
     })();
@@ -334,7 +671,7 @@ export class HarnessStore {
   }
 
   isBusy(id: string) {
-    return this.controllers.has(id);
+    return this.controllers.has(id) || Boolean(this.state.reconnectingSessions?.[id]);
   }
 
   async refreshWorkspaces(): Promise<void> {
@@ -463,6 +800,14 @@ export class HarnessStore {
         ...s,
         sessions: [updated, ...s.sessions.filter((i) => i.session_id !== id)],
       };
+    });
+    const beforeEvents = this.state.events[id] ?? [];
+    this.pendingSends.set(id, {
+      prompt: text,
+      beforeSeq: this.lastEventSeq(beforeEvents),
+      beforeEventCount: beforeEvents.length,
+      beforeTurns: info.turns,
+      acknowledged: false,
     });
     const controller = new AbortController();
     void this.consume(id, api.streamTurn(id, text, controller.signal), controller);
@@ -610,6 +955,8 @@ export class HarnessStore {
     this.stopRequestedInWindow.add(id);
     this.stopRestoredCount.set(id, 0);
     if (!api.USE_MOCK_DATA) {
+      // Stop always goes through the server's cancel endpoint; never rely on aborting
+      // the SSE connection to cancel a server-owned task (F146).
       void api
         .cancelSessionTurn(id)
         .then((res) => {
@@ -621,10 +968,11 @@ export class HarnessStore {
           }
           this.updateInfo(id, (i) => ({ ...i, queued_prompts: [], pending_steers: [] }));
         })
-        .catch(() => {
+        .catch((error) => {
           this.stopRequestedInWindow.delete(id);
           this.stopRestoredCount.delete(id);
-          this.controllers.get(id)?.abort();
+          const msg = error instanceof Error ? error.message : "Failed to stop turn";
+          toast.error(msg);
         });
       return;
     }
@@ -955,6 +1303,8 @@ export class HarnessStore {
   }
 
   async clear(id: string) {
+    this.pendingSends.delete(id);
+    this.cancelReconnect(id);
     this.stop(id);
     const inflight = this.activeStreams.get(id);
     if (inflight) {

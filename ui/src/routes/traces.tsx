@@ -94,6 +94,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   VerifyFinished: "success",
   TodoUpdated: "info",
   ContextCompacted: "compact",
+  AssistantTextDelta: "neutral",
   AssistantReply: "pinned",
   SteerQueued: "info",
   SteerDelivered: "success",
@@ -153,6 +154,8 @@ function summarize(ev: HarnessEvent): string {
           : "";
       return `${who}${ev.before_messages} → ${ev.after_messages} msgs (~${formatTokens(ev.tokens_before)} → ~${formatTokens(ev.tokens_after)} tokens)${stages}`;
     }
+    case "AssistantTextDelta":
+      return ev.text.split("\n")[0] ?? "";
     case "AssistantReply":
       return ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? "";
     case "SteerQueued":
