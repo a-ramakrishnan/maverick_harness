@@ -2868,6 +2868,261 @@ class HarnessRunner:
             ),
         )
 
+    async def _maybe_prompt_implicit_plan_approval(
+        self,
+        *,
+        final_reply_text: str,
+        turn_messages: list[ModelMessage],
+        pre_turn_len: int,
+        implicit_plan_prompted_ref: list[bool],
+        interaction_bridge: HumanInputBridge,
+        outcome_ref: dict[str, Any],
+    ) -> AsyncIterator[HarnessEvent]:
+        """F152: prompt for plan approval when a model-initiated plan ends as plain text."""
+        called_exit_plan_mode = any(
+            isinstance(p, ToolCallPart) and p.tool_name == "exit_plan_mode"
+            for m in turn_messages[pre_turn_len:]
+            if isinstance(m, ModelResponse)
+            for p in m.parts
+        )
+        if (
+            self.is_subagent
+            or self.agent.read_only
+            or not self.agent.policy.plan_mode
+            or self.agent.policy.plan_mode_source != "model"
+            or self.human_input_handler is None
+            or called_exit_plan_mode
+            or implicit_plan_prompted_ref[0]
+            or not final_reply_text.strip()
+            or is_question_only_reply(final_reply_text)
+        ):
+            return
+
+        implicit_plan_prompted_ref[0] = True
+        plan_text = final_reply_text.strip()[:MAX_PLAN_CHARS]
+        plan_req = HumanInputRequest.new(
+            kind="plan_approval",
+            question="Review and approve this plan",
+            options=(
+                "Approve",
+                "Approve & auto-accept edits",
+                "Reject with feedback",
+            ),
+            plan=plan_text,
+            agent_name=self.agent.agent_name,
+        )
+        yield QuestionAsked(
+            request_id=plan_req.request_id,
+            question=plan_req.question,
+            options=list(plan_req.options),
+            kind="plan_approval",
+            plan=plan_req.plan,
+            agent_name=self.agent.agent_name,
+        )
+        plan_resp = await interaction_bridge.request_input(plan_req)
+        plan_decision = resolve_plan_decision(plan_resp)
+        yield QuestionAnswered(
+            request_id=plan_req.request_id,
+            kind="plan_approval",
+            answer=plan_resp.answer,
+            selected_option=plan_resp.selected_option,
+            plan_decision=plan_decision,
+            answered_by=plan_resp.answered_by,
+            cancelled=plan_resp.cancelled,
+            agent_name=self.agent.agent_name,
+        )
+        if not plan_resp.cancelled and plan_decision in {
+            "approve",
+            "approve_auto_edits",
+        }:
+            prev_mode = self.agent.policy.mode
+            restored_mode = self.agent.policy.exit_plan_mode(plan_decision)
+            self._record_approved_plan(plan_text)
+            yield PlanModeChanged(
+                active=False,
+                source="plan_approved",
+                previous_permission_mode=prev_mode,
+                permission_mode=restored_mode,
+                plan_summary=plan_req.question,
+                agent_name=self.agent.agent_name,
+            )
+            if plan_decision == "approve_auto_edits" and restored_mode == "auto_edits":
+                cont_note = (
+                    f"{PLAN_APPROVED_RESULT_PREFIX} with auto-accept edits enabled "
+                    "(permission mode is now 'auto_edits'; protected paths still require approval). "
+                    "Plan mode is now off. Begin executing the approved plan in this turn."
+                )
+            else:
+                cont_note = (
+                    f"{PLAN_APPROVED_RESULT_PREFIX}. Plan mode is now off "
+                    f"(permission mode is '{restored_mode}'). "
+                    "Begin executing the approved plan in this turn."
+                )
+            outcome_ref["continue_messages"] = [
+                *turn_messages,
+                ModelRequest(parts=[UserPromptPart(content=cont_note)]),
+            ]
+            return
+
+        feedback = (plan_resp.answer or "").strip()
+        if not plan_resp.cancelled and feedback:
+            reject_note = (
+                f"Plan rejected — remaining in plan mode.\n"
+                f"User feedback: {feedback}\n"
+                "Revise the plan and call exit_plan_mode(plan=...) when ready."
+            )
+            outcome_ref["continue_messages"] = [
+                *turn_messages,
+                ModelRequest(parts=[UserPromptPart(content=reject_note)]),
+            ]
+
+    async def _run_post_reply_hooks(
+        self,
+        *,
+        final_reply_text: str,
+        turn_messages: list[ModelMessage],
+        pre_turn_len: int,
+        implicit_plan_prompted_ref: list[bool],
+        interaction_bridge: HumanInputBridge,
+        verify_attempt_ref: list[int],
+        turn_start_snapshot: Any,
+        mutated_in_turn: bool,
+        mutated_paths: list[str],
+        pending_budget_warnings: list[BudgetWarning],
+        pending_cache_events: list[HarnessEvent],
+        repeat_tracker: RepeatTracker,
+        outcome_ref: dict[str, Any],
+    ) -> AsyncIterator[HarnessEvent]:
+        """Run F152 implicit plan approval and M5/F60 post-reply verification hooks."""
+        plan_outcome: dict[str, Any] = {}
+        async for plan_ev in self._maybe_prompt_implicit_plan_approval(
+            final_reply_text=final_reply_text,
+            turn_messages=turn_messages,
+            pre_turn_len=pre_turn_len,
+            implicit_plan_prompted_ref=implicit_plan_prompted_ref,
+            interaction_bridge=interaction_bridge,
+            outcome_ref=plan_outcome,
+        ):
+            yield plan_ev
+        plan_continue_msgs = plan_outcome.get("continue_messages")
+        if plan_continue_msgs is not None:
+            self.agent.message_history = plan_continue_msgs
+            repeat_tracker.reset()
+            outcome_ref["should_continue"] = True
+            outcome_ref["next_history"] = plan_continue_msgs
+            outcome_ref["clear_reply"] = True
+            return
+
+        verify_outcome: dict[str, Any] = {}
+        async for v_ev in self._run_verify_after_reply(
+            verify_attempt_ref=verify_attempt_ref,
+            turn_start_snapshot=turn_start_snapshot,
+            mutated_in_turn=mutated_in_turn,
+            mutated_paths=mutated_paths,
+            turn_messages=turn_messages,
+            pending_budget_warnings=pending_budget_warnings,
+            pending_cache_events=pending_cache_events,
+            outcome_ref=verify_outcome,
+        ):
+            yield v_ev
+        should_cont, next_hist, verify_status = self._resolve_post_verify_continuation(
+            verify_outcome=verify_outcome,
+            turn_messages=turn_messages,
+            repeat_tracker=repeat_tracker,
+        )
+        outcome_ref["should_continue"] = should_cont
+        outcome_ref["next_history"] = next_hist
+        outcome_ref["verify_status"] = verify_status
+
+    def _collect_pre_turn_events(
+        self,
+        *,
+        user_prompt: str,
+        return_switch_ev: HarnessEvent | None,
+        elapsed_ms: int,
+    ) -> tuple[list[HarnessEvent], bool]:
+        """Collect pre-turn warnings/pins and check pre-turn budget breach.
+
+        Returns ``(events, should_abort)``.
+        """
+        events: list[HarnessEvent] = []
+        if return_switch_ev is not None:
+            events.append(return_switch_ev)
+
+        tel_warn = self.budget_tracker.consume_telemetry_warning()
+        if tel_warn:
+            events.append(
+                BudgetWarning(
+                    scope="telemetry",
+                    dimension="telemetry",
+                    message=tel_warn,
+                    model_spec=self.agent.model_spec,
+                )
+            )
+        unpriced_warn = self.budget_tracker.check_unpriced_model_warning(
+            self.agent.model_spec
+        )
+        if unpriced_warn:
+            events.append(
+                BudgetWarning(
+                    scope="model",
+                    dimension="unpriced",
+                    message=unpriced_warn,
+                    model_spec=self.agent.model_spec,
+                )
+            )
+        if not self.is_subagent:
+            pre_turn_breach = self.budget_tracker.check_before_turn(
+                self.agent.model_spec
+            )
+            if pre_turn_breach is not None:
+                self._turn_active = False
+                self._live_turn_events = None
+                events.append(
+                    RunError(
+                        message=self.budget_tracker.format_breach_message(
+                            pre_turn_breach
+                        ),
+                        kind="budget_exceeded",
+                        duration_ms=elapsed_ms,
+                        cost_usd=0.0
+                        if self.budget_tracker.session_cost_usd_or_none is not None
+                        else None,
+                        session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+                        session_tokens=self.budget_tracker.session_tokens,
+                    )
+                )
+                return events, True
+            self.budget_tracker.start_turn()
+
+        new_pins = extract_pins_from_text(user_prompt)
+        if new_pins:
+            existing_pins = extract_pinned_instructions(
+                from_pydantic_messages(self.agent.message_history)
+            )
+            merged = list(existing_pins)
+            for rule in new_pins:
+                if rule not in merged:
+                    merged.append(rule)
+            dropped = (
+                merged[:-MAX_PINNED_RULES] if len(merged) > MAX_PINNED_RULES else []
+            )
+            events.append(RulePinned(rules=new_pins, dropped=dropped))
+
+        # Repair any dangling tool calls left over from an interrupted turn
+        if self.agent.message_history:
+            self.agent.message_history = repair_dangling_tool_calls(
+                self.agent.message_history
+            )
+
+        # M9 Step 5 (Decision 6): if main model's window is smaller than the
+        # current context, switch to a bigger-window model instead of compacting.
+        pre_upgrade_ev = self._maybe_pre_turn_context_upgrade(user_prompt)
+        if pre_upgrade_ev is not None:
+            events.append(pre_upgrade_ev)
+
+        return events, False
+
     async def run_turn(self, user_prompt: str) -> AsyncIterator[HarnessEvent]:
         """Run one user turn and yield live tool & reply events."""
         async with self._lock:
@@ -2917,74 +3172,15 @@ class HarnessRunner:
                 cache_ttl=self.agent.cache_ttl,
                 prefix_hash=self.agent.prefix_fingerprint()[0],
             )
-            if return_switch_ev is not None:
-                yield return_switch_ev
-
-            tel_warn = self.budget_tracker.consume_telemetry_warning()
-            if tel_warn:
-                yield BudgetWarning(
-                    scope="telemetry",
-                    dimension="telemetry",
-                    message=tel_warn,
-                    model_spec=self.agent.model_spec,
-                )
-            unpriced_warn = self.budget_tracker.check_unpriced_model_warning(
-                self.agent.model_spec
+            pre_turn_events, pre_turn_aborted = self._collect_pre_turn_events(
+                user_prompt=user_prompt,
+                return_switch_ev=return_switch_ev,
+                elapsed_ms=_elapsed_ms(),
             )
-            if unpriced_warn:
-                yield BudgetWarning(
-                    scope="model",
-                    dimension="unpriced",
-                    message=unpriced_warn,
-                    model_spec=self.agent.model_spec,
-                )
-            if not self.is_subagent:
-                pre_turn_breach = self.budget_tracker.check_before_turn(
-                    self.agent.model_spec
-                )
-                if pre_turn_breach is not None:
-                    self._turn_active = False
-                    self._live_turn_events = None
-                    yield RunError(
-                        message=self.budget_tracker.format_breach_message(
-                            pre_turn_breach
-                        ),
-                        kind="budget_exceeded",
-                        duration_ms=_elapsed_ms(),
-                        cost_usd=0.0
-                        if self.budget_tracker.session_cost_usd_or_none is not None
-                        else None,
-                        session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
-                        session_tokens=self.budget_tracker.session_tokens,
-                    )
-                    return
-                self.budget_tracker.start_turn()
-
-            new_pins = extract_pins_from_text(user_prompt)
-            if new_pins:
-                existing_pins = extract_pinned_instructions(
-                    from_pydantic_messages(self.agent.message_history)
-                )
-                merged = list(existing_pins)
-                for rule in new_pins:
-                    if rule not in merged:
-                        merged.append(rule)
-                dropped = (
-                    merged[:-MAX_PINNED_RULES] if len(merged) > MAX_PINNED_RULES else []
-                )
-                yield RulePinned(rules=new_pins, dropped=dropped)
-
-            # Repair any dangling tool calls left over from an interrupted turn
-            if self.agent.message_history:
-                self.agent.message_history = repair_dangling_tool_calls(
-                    self.agent.message_history
-                )
-
-            # M9 Step 5 (Decision 6): if main model's window is smaller than the
-            # current context, switch to a bigger-window model instead of compacting.
-            pre_upgrade_ev = self._maybe_pre_turn_context_upgrade(user_prompt)
-            if pre_upgrade_ev is not None:
-                yield pre_upgrade_ev
+            for ev in pre_turn_events:
+                yield ev
+            if pre_turn_aborted:
+                return
 
             # Between-turn compaction pass before starting the model loop
             try:
@@ -3177,7 +3373,7 @@ class HarnessRunner:
                 turn_tool_calls_ref = [0]
                 mutated_in_turn_ref = [mutated_in_turn]
                 fallback_retried_for_request = False
-                implicit_plan_prompted_in_turn = False
+                implicit_plan_prompted_ref = [False]
 
                 while True:
                     self.agent._history_processor = _mid_turn_processor
@@ -3428,143 +3624,32 @@ class HarnessRunner:
                         self._last_request_message_count = len(turn_messages)
                     final_reply_text = str(run.result.output)
 
-                    # F152: if the model entered plan mode itself and ended with a written plan
-                    # instead of calling exit_plan_mode, show the normal plan approval card.
-                    called_exit_plan_mode = any(
-                        isinstance(p, ToolCallPart) and p.tool_name == "exit_plan_mode"
-                        for m in turn_messages[pre_turn_len:]
-                        if isinstance(m, ModelResponse)
-                        for p in m.parts
-                    )
-                    if (
-                        not self.is_subagent
-                        and not self.agent.read_only
-                        and self.agent.policy.plan_mode
-                        and self.agent.policy.plan_mode_source == "model"
-                        and self.human_input_handler is not None
-                        and not called_exit_plan_mode
-                        and not implicit_plan_prompted_in_turn
-                        and final_reply_text.strip()
-                        and not is_question_only_reply(final_reply_text)
-                    ):
-                        implicit_plan_prompted_in_turn = True
-                        plan_text = final_reply_text.strip()[:MAX_PLAN_CHARS]
-                        plan_req = HumanInputRequest.new(
-                            kind="plan_approval",
-                            question="Review and approve this plan",
-                            options=(
-                                "Approve",
-                                "Approve & auto-accept edits",
-                                "Reject with feedback",
-                            ),
-                            plan=plan_text,
-                            agent_name=self.agent.agent_name,
-                        )
-                        yield QuestionAsked(
-                            request_id=plan_req.request_id,
-                            question=plan_req.question,
-                            options=list(plan_req.options),
-                            kind="plan_approval",
-                            plan=plan_req.plan,
-                            agent_name=self.agent.agent_name,
-                        )
-                        awaiting_partial_msgs = list(turn_messages)
-                        plan_resp = await interaction_bridge.request_input(plan_req)
-                        plan_decision = resolve_plan_decision(plan_resp)
-                        yield QuestionAnswered(
-                            request_id=plan_req.request_id,
-                            kind="plan_approval",
-                            answer=plan_resp.answer,
-                            selected_option=plan_resp.selected_option,
-                            plan_decision=plan_decision,
-                            answered_by=plan_resp.answered_by,
-                            cancelled=plan_resp.cancelled,
-                            agent_name=self.agent.agent_name,
-                        )
-                        if not plan_resp.cancelled and plan_decision in {
-                            "approve",
-                            "approve_auto_edits",
-                        }:
-                            prev_mode = self.agent.policy.mode
-                            restored_mode = self.agent.policy.exit_plan_mode(
-                                plan_decision
-                            )
-                            self._record_approved_plan(plan_text)
-                            yield PlanModeChanged(
-                                active=False,
-                                source="plan_approved",
-                                previous_permission_mode=prev_mode,
-                                permission_mode=restored_mode,
-                                plan_summary=plan_req.question,
-                                agent_name=self.agent.agent_name,
-                            )
-                            if (
-                                plan_decision == "approve_auto_edits"
-                                and restored_mode == "auto_edits"
-                            ):
-                                cont_note = (
-                                    f"{PLAN_APPROVED_RESULT_PREFIX} with auto-accept edits enabled "
-                                    "(permission mode is now 'auto_edits'; protected paths still require approval). "
-                                    "Plan mode is now off. Begin executing the approved plan in this turn."
-                                )
-                            else:
-                                cont_note = (
-                                    f"{PLAN_APPROVED_RESULT_PREFIX}. Plan mode is now off "
-                                    f"(permission mode is '{restored_mode}'). "
-                                    "Begin executing the approved plan in this turn."
-                                )
-                            turn_messages = [
-                                *turn_messages,
-                                ModelRequest(parts=[UserPromptPart(content=cont_note)]),
-                            ]
-                            self.agent.message_history = turn_messages
-                            repeat_tracker.reset()
-                            next_history = turn_messages
-                            next_prompt = None
-                            final_reply_text = None
-                            continue
-                        feedback = (plan_resp.answer or "").strip()
-                        if not plan_resp.cancelled and feedback:
-                            reject_note = (
-                                f"Plan rejected — remaining in plan mode.\n"
-                                f"User feedback: {feedback}\n"
-                                "Revise the plan and call exit_plan_mode(plan=...) when ready."
-                            )
-                            turn_messages = [
-                                *turn_messages,
-                                ModelRequest(
-                                    parts=[UserPromptPart(content=reject_note)]
-                                ),
-                            ]
-                            self.agent.message_history = turn_messages
-                            repeat_tracker.reset()
-                            next_history = turn_messages
-                            next_prompt = None
-                            final_reply_text = None
-                            continue
-
-                    # M5 / F60: verify-before-finishing hook (editable non-subagent turns only).
-                    verify_outcome: dict[str, Any] = {}
-                    async for v_ev in self._run_verify_after_reply(
+                    # F152 implicit plan approval + M5/F60 verify-before-finishing hooks.
+                    awaiting_partial_msgs = list(turn_messages)
+                    post_outcome: dict[str, Any] = {}
+                    async for post_ev in self._run_post_reply_hooks(
+                        final_reply_text=final_reply_text,
+                        turn_messages=turn_messages,
+                        pre_turn_len=pre_turn_len,
+                        implicit_plan_prompted_ref=implicit_plan_prompted_ref,
+                        interaction_bridge=interaction_bridge,
                         verify_attempt_ref=verify_attempt_ref,
                         turn_start_snapshot=turn_start_snapshot,
                         mutated_in_turn=mutated_in_turn,
                         mutated_paths=mutated_paths,
-                        turn_messages=turn_messages,
                         pending_budget_warnings=pending_budget_warnings,
                         pending_cache_events=pending_cache_events,
-                        outcome_ref=verify_outcome,
+                        repeat_tracker=repeat_tracker,
+                        outcome_ref=post_outcome,
                     ):
-                        yield v_ev
-                    should_cont, next_history, final_verify_status = (
-                        self._resolve_post_verify_continuation(
-                            verify_outcome=verify_outcome,
-                            turn_messages=turn_messages,
-                            repeat_tracker=repeat_tracker,
-                        )
-                    )
-                    if should_cont:
+                        yield post_ev
+                    if post_outcome.get("verify_status") is not None:
+                        final_verify_status = post_outcome["verify_status"]
+                    if post_outcome.get("should_continue"):
+                        next_history = post_outcome["next_history"]
                         next_prompt = None
+                        if post_outcome.get("clear_reply"):
+                            final_reply_text = None
                         continue
                     break
 
