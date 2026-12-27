@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -17,9 +17,10 @@
     />
     <script>
       try {
-        var t = localStorage.getItem("mel_theme");
-        if (t === "light") document.documentElement.classList.remove("dark");
-        else document.documentElement.classList.add("dark");
+        var t = localStorage.getItem("maverick-theme");
+        var d = t === "dark";
+        document.documentElement.classList.toggle("dark", d);
+        document.documentElement.style.colorScheme = d ? "dark" : "light";
       } catch (e) {}
     </script>
   </head>

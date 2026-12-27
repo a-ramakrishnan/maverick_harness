@@ -7,8 +7,8 @@ type Theme = "light" | "dark";
 
 export const THEME_STORAGE_KEY = "maverick-theme";
 
-/** Runs before hydration so a saved or device theme never flashes the wrong colors. */
-export const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("${THEME_STORAGE_KEY}");var d=t==="dark"||(t!=="light"&&window.matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.classList.toggle("dark",d);document.documentElement.style.colorScheme=d?"dark":"light";}catch(e){}})()`;
+/** Runs before hydration so a saved theme never flashes the wrong colors; defaults to light. */
+export const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("${THEME_STORAGE_KEY}");var d=t==="dark";document.documentElement.classList.toggle("dark",d);document.documentElement.style.colorScheme=d?"dark":"light";}catch(e){}})()`;
 
 function applyTheme(theme: Theme) {
   document.documentElement.classList.toggle("dark", theme === "dark");
@@ -16,24 +16,13 @@ function applyTheme(theme: Theme) {
 }
 
 export function ThemeToggle({ collapsed = false }: { collapsed?: boolean }) {
-  // SSR always starts dark; the effect reconciles with the class set by the head script.
-  const [theme, setTheme] = useState<Theme>("dark");
+  // SSR always starts light; the effect reconciles with the class set by the head script.
+  const [theme, setTheme] = useState<Theme>("light");
 
   useEffect(() => {
-    setTheme(document.documentElement.classList.contains("dark") ? "dark" : "light");
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const followDevice = (event: MediaQueryListEvent) => {
-      try {
-        if (localStorage.getItem(THEME_STORAGE_KEY)) return;
-      } catch {
-        // Storage can be unavailable; following the device still works.
-      }
-      const next: Theme = event.matches ? "dark" : "light";
-      applyTheme(next);
-      setTheme(next);
-    };
-    media.addEventListener("change", followDevice);
-    return () => media.removeEventListener("change", followDevice);
+    const current: Theme = document.documentElement.classList.contains("dark") ? "dark" : "light";
+    applyTheme(current);
+    setTheme(current);
   }, []);
 
   const choose = (next: Theme) => {
