@@ -2879,9 +2879,17 @@ class HarnessRunner:
         outcome_ref: dict[str, Any],
     ) -> AsyncIterator[HarnessEvent]:
         """F152: prompt for plan approval when a model-initiated plan ends as plain text."""
+        last_enter_idx = -1
+        for idx, msg in enumerate(turn_messages):
+            if isinstance(msg, ModelResponse) and any(
+                isinstance(p, ToolCallPart) and p.tool_name == "enter_plan_mode"
+                for p in msg.parts
+            ):
+                last_enter_idx = idx
+        scan_start = last_enter_idx if last_enter_idx >= 0 else pre_turn_len
         called_exit_plan_mode = any(
             isinstance(p, ToolCallPart) and p.tool_name == "exit_plan_mode"
-            for m in turn_messages[pre_turn_len:]
+            for m in turn_messages[scan_start:]
             if isinstance(m, ModelResponse)
             for p in m.parts
         )
