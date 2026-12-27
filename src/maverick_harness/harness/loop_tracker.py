@@ -19,6 +19,8 @@ from typing import Any, Literal
 # Fixed loop-detection thresholds (single source of truth; M8 can expose them later).
 REPEAT_NOTE_THRESHOLD = 3
 REPEAT_STOP_THRESHOLD = 4
+FAILED_EDIT_NOTE_THRESHOLD = 3
+FAILED_EDIT_STOP_THRESHOLD = 5
 
 MUTATING_FILE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file"})
 
@@ -102,17 +104,44 @@ _READONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
 )
 
 RepeatAction = Literal["none", "note", "stop"]
+RepeatReason = Literal["identical_call", "consecutive_sleep", "failed_edits"]
 
 
 @dataclass(frozen=True)
 class RepeatDecision:
-    """Outcome of recording one tool call in RepeatTracker."""
+    """Outcome of recording one tool call or failed edit in RepeatTracker."""
 
     action: RepeatAction
     tool_name: str
     args_json: str
     count: int
     note: str = ""
+    reason: RepeatReason = "identical_call"
+    target_path: str = ""
+
+
+def _extract_edit_path(args: str | dict[str, Any] | None) -> str | None:
+    """Extract and normalize the target ``path`` from ``edit_file`` / ``write_file`` args."""
+    if args is None:
+        return None
+    parsed: Any = args
+    if isinstance(args, str):
+        raw = args.strip()
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_path = parsed.get("path")
+    if not isinstance(raw_path, str):
+        return None
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return None
+    return os.path.normpath(cleaned.replace("\\", "/"))
 
 
 def canonicalize_tool_args(args: str | dict[str, Any] | None) -> str:
@@ -315,33 +344,59 @@ def workspace_snapshot(workspace_root: Path | None) -> str | None:
 
 
 class RepeatTracker:
-    """Tracks identical (tool, args) calls within one turn and resets on workspace changes."""
+    """Tracks identical (tool, args) calls and consecutive failed edits per file within one turn."""
 
     def __init__(
         self,
         *,
         note_threshold: int = REPEAT_NOTE_THRESHOLD,
         stop_threshold: int = REPEAT_STOP_THRESHOLD,
+        failed_edit_note_threshold: int = FAILED_EDIT_NOTE_THRESHOLD,
+        failed_edit_stop_threshold: int = FAILED_EDIT_STOP_THRESHOLD,
     ) -> None:
         if note_threshold < 2 or stop_threshold <= note_threshold:
             raise ValueError(
                 "Thresholds must satisfy 2 <= note_threshold < stop_threshold."
             )
+        if (
+            failed_edit_note_threshold < 2
+            or failed_edit_stop_threshold <= failed_edit_note_threshold
+        ):
+            raise ValueError(
+                "Failed-edit thresholds must satisfy "
+                "2 <= failed_edit_note_threshold < failed_edit_stop_threshold."
+            )
         self.note_threshold = note_threshold
         self.stop_threshold = stop_threshold
+        self.failed_edit_note_threshold = failed_edit_note_threshold
+        self.failed_edit_stop_threshold = failed_edit_stop_threshold
         self._counts: dict[tuple[str, str], int] = {}
+        self._failed_edit_counts: dict[str, int] = {}
         self._last_tool_name: str | None = None
         self._consecutive_sleeps: int = 0
+        self._last_result_decision: RepeatDecision | None = None
+
+    @property
+    def last_result_decision(self) -> RepeatDecision | None:
+        """Most recent decision produced by ``record_tool_result`` (e.g. F150 failed edits)."""
+        return self._last_result_decision
 
     def reset(self) -> None:
-        """Clear all per-call counts (called on new user turn, steer, or workspace change)."""
+        """Clear all per-call and per-file counts (called on new user turn or steer)."""
         self._counts.clear()
+        self._failed_edit_counts.clear()
         self._consecutive_sleeps = 0
         self._last_tool_name = None
+        self._last_result_decision = None
 
     def count_for(self, tool_name: str, args: str | dict[str, Any] | None) -> int:
         """Return the current repeat count for a specific (tool_name, args) pair."""
         return self._counts.get((tool_name, canonicalize_tool_args(args)), 0)
+
+    def failed_edit_count_for(self, path: str) -> int:
+        """Return the current consecutive failed ``edit_file`` count for ``path`` (F150)."""
+        norm = _extract_edit_path({"path": path})
+        return self._failed_edit_counts.get(norm, 0) if norm is not None else 0
 
     def record_call(
         self, tool_name: str, args: str | dict[str, Any] | None
@@ -370,6 +425,7 @@ class RepeatTracker:
                     tool_name=tool_name,
                     args_json=canonical,
                     count=count,
+                    reason="consecutive_sleep",
                 )
             if count == self.note_threshold:
                 note = (
@@ -382,6 +438,7 @@ class RepeatTracker:
                     args_json=canonical,
                     count=count,
                     note=note,
+                    reason="consecutive_sleep",
                 )
             return RepeatDecision(
                 action="none",
@@ -440,19 +497,78 @@ class RepeatTracker:
         command: str | None = None,
         args: str | dict[str, Any] | None = None,
     ) -> bool:
-        """Reset repeat counts when a tool call successfully modifies the workspace.
+        """Update repeat & per-file failed-edit counters from a tool's outcome.
 
-        When ``args`` is supplied, the mutating call's own signature keeps its
-        count so repeating the exact same write/command 4 times is still caught,
-        while all other signatures (such as test runs or file reads) reset to 0.
-        Returns True when counts were reset, False otherwise.
+        - Resets identical-call repeat counts when a tool call successfully
+          modifies the workspace (keeping the mutating call's own signature so
+          repeating the exact same write/command 4 times is still caught).
+        - Tracks consecutive failed ``edit_file`` calls per file (F150), even
+          when ``old_text``/``new_text`` differ:
+          * After 3 in a row on the same file -> ``last_result_decision.action == "note"``
+            suggesting a smaller edit or rewriting the file.
+          * After 5 in a row on the same file -> ``last_result_decision.action == "stop"``.
+          * A successful edit (or write) to that file resets its count; reading
+            files does not reset it, and failures on different files are tracked
+            independently.
+
+        Returns True when identical-call counts were reset, False otherwise.
         """
-        if not succeeded:
-            return False
-        keep_sig = (
-            (tool_name, canonicalize_tool_args(args)) if args is not None else None
+        canonical = canonicalize_tool_args(args)
+        edit_path = (
+            _extract_edit_path(args) if tool_name in MUTATING_FILE_TOOLS else None
         )
+        self._last_result_decision = RepeatDecision(
+            action="none",
+            tool_name=tool_name,
+            args_json=canonical,
+            count=0,
+            reason="failed_edits",
+            target_path=edit_path or "",
+        )
+
+        if not succeeded:
+            if tool_name == "edit_file" and edit_path is not None:
+                count = self._failed_edit_counts.get(edit_path, 0) + 1
+                self._failed_edit_counts[edit_path] = count
+                if count >= self.failed_edit_stop_threshold:
+                    self._last_result_decision = RepeatDecision(
+                        action="stop",
+                        tool_name=tool_name,
+                        args_json=canonical,
+                        count=count,
+                        reason="failed_edits",
+                        target_path=edit_path,
+                    )
+                elif count == self.failed_edit_note_threshold:
+                    note = (
+                        f"\n\n[Mel note: edit_file has failed {count} times in a row "
+                        f"on '{edit_path}'. Inspect the exact lines with read_file and "
+                        "make a small, targeted edit, or rewrite the file with write_file.]"
+                    )
+                    self._last_result_decision = RepeatDecision(
+                        action="note",
+                        tool_name=tool_name,
+                        args_json=canonical,
+                        count=count,
+                        note=note,
+                        reason="failed_edits",
+                        target_path=edit_path,
+                    )
+                else:
+                    self._last_result_decision = RepeatDecision(
+                        action="none",
+                        tool_name=tool_name,
+                        args_json=canonical,
+                        count=count,
+                        reason="failed_edits",
+                        target_path=edit_path,
+                    )
+            return False
+
+        keep_sig = (tool_name, canonical) if args is not None else None
         if tool_name in MUTATING_FILE_TOOLS:
+            if edit_path is not None:
+                self._failed_edit_counts.pop(edit_path, None)
             self._reset_others(keep_sig)
             return True
         if tool_name == "run_bash":

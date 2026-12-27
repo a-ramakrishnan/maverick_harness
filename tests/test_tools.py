@@ -39,7 +39,10 @@ def test_edit_file_mismatch_gives_line_hint(
 
     err = edit_file("sample.py", "beta = 2\nwrong_line = 9", "beta = 20")
     assert "old_text not found" in err
-    assert "line(s): 2" in err
+    assert "lines 2..3" in err
+    assert "line 3:" in err
+    assert "wrong_line = 9" in err
+    assert "gamma = 3" in err
 
 
 def test_secret_and_escape_protection(
