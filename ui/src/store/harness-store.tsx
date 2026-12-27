@@ -13,7 +13,7 @@ import type {
 } from "@/api/client";
 import * as mock from "@/api/mock/engine";
 import { applyEvent } from "@/lib/harness/session";
-import { pendingApproval, type TimelineEntry } from "@/lib/harness/timeline";
+import { pendingApproval, pendingApprovals, type TimelineEntry } from "@/lib/harness/timeline";
 
 export interface HarnessState {
   sessions: SessionInfo[];
@@ -631,11 +631,12 @@ export class HarnessStore {
     this.controllers.get(id)?.abort();
   }
 
-  async decide(id: string, decision: ApprovalDecision) {
-    const pending = pendingApproval(this.state.events[id] ?? []);
-    if (!pending) return;
+  async decide(id: string, decision: ApprovalDecision, callId?: string) {
+    const events = this.state.events[id] ?? [];
+    const targetCallId = callId ?? pendingApproval(events, this.info(id)?.status)?.call_id;
+    if (!targetCallId) return;
     try {
-      const res = await api.submitApproval(id, pending.call_id, decision);
+      const res = await api.submitApproval(id, targetCallId, decision);
       if (res?.permission_mode) {
         const nextMode = res.permission_mode;
         this.updateInfo(id, (i) => ({
@@ -649,9 +650,14 @@ export class HarnessStore {
       this.append(id, {
         event_type: "ApprovalResolved",
         ts: now(),
-        call_id: pending.call_id,
+        call_id: targetCallId,
         decision: effectiveDecision,
       });
+      // Keep status awaiting_approval while earlier/sibling approvals are still unanswered (F142).
+      const remaining = pendingApprovals(this.state.events[id] ?? [], "running");
+      if (remaining.length > 0) {
+        this.updateInfo(id, (i) => ({ ...i, status: "awaiting_approval" }));
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Approval failed";
       toast.error(msg);

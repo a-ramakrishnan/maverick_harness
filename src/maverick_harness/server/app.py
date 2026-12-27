@@ -1365,7 +1365,7 @@ def create_app(
                     redacted_resolved = _record_and_persist_event(sess, resolved_rec)
                     if sess.event_queue is not None:
                         sess.event_queue.put_nowait(redacted_resolved)
-                if sess.status == "awaiting_approval":
+                if sess.status == "awaiting_approval" and not sess.pending_approvals:
                     sess.status = "running"
 
         return approve

@@ -13,7 +13,7 @@ import { collectPins } from "@/lib/harness/pins";
 import {
   activeTurnMetrics,
   buildTimeline,
-  pendingApproval,
+  pendingApprovals,
   pendingQuestion,
   pendingSteersFromEvents,
   prependReturnedMessages,
@@ -79,10 +79,11 @@ function ChatView() {
     if (decisionFilter === "hide") return items.filter((item) => item.kind !== "decision");
     return items;
   }, [items, decisionFilter]);
-  const approval = useMemo(
-    () => (session ? pendingApproval(events, session.status) : null),
+  const approvals = useMemo(
+    () => (session ? pendingApprovals(events, session.status) : []),
     [events, session],
   );
+  const approval = approvals[0] ?? null;
   const openQuestion = useMemo(
     () => (session ? pendingQuestion(events, session.status) : null),
     [events, session],
@@ -310,7 +311,9 @@ function ChatView() {
               )}
               {approval && (
                 <ApprovalBanner
+                  key={approval.call_id}
                   approval={approval}
+                  pendingCount={approvals.length}
                   allowSession={state.allowApiAutoApprove}
                   permissionMode={session.permission_mode}
                   onViewDiff={(filePath) => {
@@ -318,7 +321,7 @@ function ChatView() {
                     setInspectorTab("changes");
                     setFocusDiffFile(filePath);
                   }}
-                  onDecide={(d) => void store.decide(id, d)}
+                  onDecide={(d) => void store.decide(id, d, approval.call_id)}
                 />
               )}
               {session.workspace_missing && (

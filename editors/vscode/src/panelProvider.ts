@@ -56,20 +56,37 @@ function findLastPendingQuestion(events: HarnessEvent[]): QuestionAskedEvent | n
   return null;
 }
 
-function findLastPendingApproval(events: HarnessEvent[]): ApprovalRequiredEvent | null {
+function findPendingApprovals(events: HarnessEvent[]): ApprovalRequiredEvent[] {
+  let turnStartIdx = 0;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (
+      ev.event_type === "TurnStopped" ||
+      ev.event_type === "RunError" ||
+      ev.event_type === "AssistantReply"
+    ) {
+      turnStartIdx = i + 1;
+      break;
+    }
+  }
   const resolved = new Set<string>();
-  for (const ev of events) {
-    if (ev.event_type === "ApprovalResolved" && typeof ev["call_id"] === "string") {
+  for (let i = turnStartIdx; i < events.length; i++) {
+    const ev = events[i];
+    if (ev && ev.event_type === "ApprovalResolved" && typeof ev["call_id"] === "string") {
       resolved.add(ev["call_id"]);
     }
   }
-  for (let i = events.length - 1; i >= 0; i--) {
+  const pending: ApprovalRequiredEvent[] = [];
+  const seen = new Set<string>();
+  for (let i = turnStartIdx; i < events.length; i++) {
     const ev = events[i];
-    if (ev && isApprovalRequired(ev) && !resolved.has(ev.call_id)) {
-      return ev;
-    }
+    if (!ev || !isApprovalRequired(ev)) continue;
+    if (resolved.has(ev.call_id) || seen.has(ev.call_id)) continue;
+    seen.add(ev.call_id);
+    pending.push(ev);
   }
-  return null;
+  return pending;
 }
 
 /**
@@ -110,7 +127,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     steer: false,
     interrupt: false,
   };
-  private pendingApproval: ApprovalRequiredEvent | null = null;
+  private pendingApprovals: ApprovalRequiredEvent[] = [];
   private pendingQuestion: QuestionAskedEvent | null = null;
   private notice: string | null = null;
   private unsubscribeServerState: (() => void) | null = null;
@@ -250,7 +267,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       workers: this.workers,
       allowApiAutoApprove: this.allowApiAutoApprove,
       serverCapabilities: this.serverCapabilities,
-      pendingApproval: this.pendingApproval,
+      pendingApproval: this.pendingApprovals[0] ?? null,
+      pendingApprovals: [...this.pendingApprovals],
       pendingQuestion: this.pendingQuestion,
       notice: this.notice,
     };
@@ -388,7 +406,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.events = events;
       this.readOnly = false;
       this.readOnlyReason = null;
-      this.pendingApproval = findLastPendingApproval(events);
+      this.pendingApprovals = info.status === "idle" ? [] : findPendingApprovals(events);
       this.pendingQuestion = info.status === "idle" ? null : findLastPendingQuestion(events);
       this.upsertSessionList(info);
     } catch (err) {
@@ -404,7 +422,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         this.readOnly = true;
         this.readOnlyReason =
           err.detail || "This session is open in another window and is read-only here.";
-        this.pendingApproval = null;
+        this.pendingApprovals = [];
         this.pendingQuestion = null;
       } else {
         throw err;
@@ -452,7 +470,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.events = [];
       this.readOnly = false;
       this.readOnlyReason = null;
-      this.pendingApproval = null;
+      this.pendingApprovals = [];
       this.pendingQuestion = null;
       this.notice = null;
       this.upsertSessionList(created);
@@ -614,7 +632,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   }): void {
     this.activeSession = res.session;
     this.events = res.events;
-    this.pendingApproval = null;
+    this.pendingApprovals = [];
     this.pendingQuestion = null;
     this.upsertSessionList(res.session);
     this.syncChangesView();
@@ -631,14 +649,36 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     try {
       const res = await client.resolveApproval(sid, callId, decision);
       this.approvalCoordinator.markResolved(callId);
-      if (this.pendingApproval?.call_id === callId) {
-        this.pendingApproval = null;
+      this.pendingApprovals = this.pendingApprovals.filter((a) => a.call_id !== callId);
+      const alreadyRecorded = this.events.some(
+        (ev) => ev.event_type === "ApprovalResolved" && ev["call_id"] === callId,
+      );
+      if (!alreadyRecorded) {
+        this.events = [
+          ...this.events,
+          {
+            event_type: "ApprovalResolved",
+            ts: new Date().toISOString(),
+            call_id: callId,
+            decision,
+          },
+        ];
       }
-      if (this.activeSession && res.permission_mode) {
+      if (this.activeSession) {
         this.activeSession = {
           ...this.activeSession,
-          permission_mode: res.permission_mode,
-          auto_approve: Boolean(res.auto_approve),
+          ...(res.permission_mode
+            ? {
+                permission_mode: res.permission_mode,
+                auto_approve: Boolean(res.auto_approve),
+              }
+            : {}),
+          status:
+            this.pendingApprovals.length > 0
+              ? "awaiting_approval"
+              : this.activeSession.status === "awaiting_approval"
+                ? "running"
+                : this.activeSession.status,
         };
       }
       this.pushState();
@@ -694,7 +734,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   async openApprovalDiff(callId: string): Promise<void> {
     const approval =
       this.approvalCoordinator.getPendingApproval(callId) ??
-      (this.pendingApproval?.call_id === callId ? this.pendingApproval : undefined);
+      this.pendingApprovals.find((a) => a.call_id === callId);
     if (!approval) {
       void vscode.window.showInformationMessage("No pending file edit preview for that approval.");
       return;
@@ -891,7 +931,9 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
             }
             this.events = [...this.events, ev];
             if (isApprovalRequired(ev)) {
-              this.pendingApproval = ev;
+              if (!this.pendingApprovals.some((a) => a.call_id === ev.call_id)) {
+                this.pendingApprovals = [...this.pendingApprovals, ev];
+              }
               if (this.activeSession) {
                 this.activeSession = { ...this.activeSession, status: "awaiting_approval" };
               }
@@ -947,9 +989,15 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
               }
             } else if (ev.event_type === "ApprovalResolved") {
               const cid = typeof ev["call_id"] === "string" ? ev["call_id"] : "";
-              if (cid) this.approvalCoordinator.markResolved(cid);
-              if (this.pendingApproval?.call_id === cid) {
-                this.pendingApproval = null;
+              if (cid) {
+                this.approvalCoordinator.markResolved(cid);
+                this.pendingApprovals = this.pendingApprovals.filter((a) => a.call_id !== cid);
+              }
+              if (this.activeSession && this.activeSession.status === "awaiting_approval") {
+                this.activeSession = {
+                  ...this.activeSession,
+                  status: this.pendingApprovals.length > 0 ? "awaiting_approval" : "running",
+                };
               }
             } else if (ev.event_type === "QueueUpdated" && Array.isArray(ev["queued"])) {
               if (this.activeSession) {
@@ -983,6 +1031,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
                 };
               }
             } else if (ev.event_type === "TurnStopped") {
+              this.pendingApprovals = [];
               const reason = typeof ev["reason"] === "string" ? ev["reason"] : "";
               if (this.activeSession) {
                 this.activeSession = {
@@ -1007,6 +1056,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
                 }
               }
             } else if (ev.event_type === "RunError") {
+              this.pendingApprovals = [];
               if (this.activeSession) {
                 this.activeSession = {
                   ...this.activeSession,
@@ -1023,6 +1073,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
                 this.pushRestoreInput(sid, returned);
               }
             } else if (ev.event_type === "AssistantReply") {
+              this.pendingApprovals = [];
               if (this.activeSession) {
                 this.activeSession = {
                   ...this.activeSession,
@@ -1237,7 +1288,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       const updated = await client.resetSession(sid);
       this.activeSession = updated;
       this.events = [];
-      this.pendingApproval = null;
+      this.pendingApprovals = [];
       this.pendingQuestion = null;
       this.upsertSessionList(updated);
       this.syncChangesView();

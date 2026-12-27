@@ -199,6 +199,7 @@ def _check_permission_sync(
     tool_call_id: str = "",
     on_decision: DecisionCallback | None = None,
     agent_name: str = "",
+    pending_write: Any = None,
 ) -> str | None:
     """Return a denial message string if blocked, or None if execution is allowed."""
     blocked_map = ACTIVE_STEP_BLOCKED_CALLS.get()
@@ -257,11 +258,18 @@ def _check_permission_sync(
                 f"Permission denied for '{tool_name}': approval required "
                 "but running non-interactively without --auto-approve."
             )
-        raw_answer = _call_approver(approver, tool_name, kwargs, result)
-        if inspect.isawaitable(raw_answer):
-            raise TypeError(
-                "Async approver cannot be used in a synchronous tool wrapper."
-            )
+        tracker = policy.provenance_tracker
+        if pending_write is not None and tracker is not None:
+            tracker.set_pending_write_awaiting_approval(pending_write, True)
+        try:
+            raw_answer = _call_approver(approver, tool_name, kwargs, result)
+            if inspect.isawaitable(raw_answer):
+                raise TypeError(
+                    "Async approver cannot be used in a synchronous tool wrapper."
+                )
+        finally:
+            if pending_write is not None and tracker is not None:
+                tracker.set_pending_write_awaiting_approval(pending_write, False)
         allowed, outcome, decided_by, src_ov, reason_ov = _normalize_approver_result(
             raw_answer
         )
@@ -317,6 +325,7 @@ async def check_permission_async(
     tool_call_id: str = "",
     on_decision: DecisionCallback | None = None,
     agent_name: str = "",
+    pending_write: Any = None,
 ) -> PermissionCheckResult:
     """Evaluate a tool call against ``policy`` (prompting ``approver`` if needed).
 
@@ -406,9 +415,16 @@ async def check_permission_async(
                 source=result.source,
                 reason=result.reason,
             )
-        raw_answer = _call_approver(approver, tool_name, kwargs, result)
-        if inspect.isawaitable(raw_answer):
-            raw_answer = await raw_answer
+        tracker = policy.provenance_tracker
+        if pending_write is not None and tracker is not None:
+            tracker.set_pending_write_awaiting_approval(pending_write, True)
+        try:
+            raw_answer = _call_approver(approver, tool_name, kwargs, result)
+            if inspect.isawaitable(raw_answer):
+                raw_answer = await raw_answer
+        finally:
+            if pending_write is not None and tracker is not None:
+                tracker.set_pending_write_awaiting_approval(pending_write, False)
         allowed, outcome, decided_by, src_ov, reason_ov = _normalize_approver_result(
             raw_answer
         )
@@ -488,6 +504,7 @@ async def _check_permission_async(
     tool_call_id: str = "",
     on_decision: DecisionCallback | None = None,
     agent_name: str = "",
+    pending_write: Any = None,
 ) -> str | None:
     """Async version of _check_permission supporting both sync and async approvers."""
     res = await check_permission_async(
@@ -499,8 +516,57 @@ async def _check_permission_async(
         tool_call_id=tool_call_id,
         on_decision=on_decision,
         agent_name=agent_name,
+        pending_write=pending_write,
     )
     return res.denial_message
+
+
+def _check_denied_pending_writes_for_bash(
+    kwargs: dict[str, Any],
+    policy: PermissionPolicy,
+    *,
+    tool_call_id: str = "",
+    on_decision: DecisionCallback | None = None,
+    agent_name: str = "",
+) -> str | None:
+    """Block a same-step ``run_bash`` if a file write it references was denied by the user (F143)."""
+    tracker = policy.provenance_tracker
+    if tracker is None:
+        return None
+    command = str(kwargs.get("command", ""))
+    workdir = str(kwargs.get("workdir", "."))
+    denied_refs = tracker.denied_pending_writes_for_command(command, workdir=workdir)
+    if not denied_refs:
+        return None
+    if len(denied_refs) == 1:
+        display_path, _origin = denied_refs[0]
+        msg = (
+            f"Command not run: the write to '{display_path}' was denied by the user, "
+            "so the file was not written."
+        )
+    else:
+        names = ", ".join(f"'{p}'" for p, _ in denied_refs)
+        msg = (
+            f"Command not run: the writes to {names} were denied by the user, "
+            "so those files were not written."
+        )
+    blocked_result = PolicyResult(
+        decision=Decision.DENY,
+        risk_class=policy.classify("run_bash"),
+        source="denied_pending_write",
+        reason=msg,
+    )
+    _emit_decision(
+        tool_name="run_bash",
+        tool_call_id=tool_call_id,
+        kwargs=kwargs,
+        result=blocked_result,
+        outcome="denied_rule",
+        decided_by="policy",
+        on_decision=on_decision,
+        agent_name=agent_name,
+    )
+    return msg
 
 
 def _is_write_result_error(result: Any) -> bool:
@@ -607,9 +673,19 @@ def wrap_tool_with_permission(
                     )
                     else None
                 )
+                write_denied = False
                 try:
                     if tracker is not None and tool_fn.__name__ == "run_bash":
                         await tracker.wait_for_pending_writes()
+                        blocked_by_write = _check_denied_pending_writes_for_bash(
+                            kwargs,
+                            policy,
+                            tool_call_id=call_id,
+                            on_decision=on_decision,
+                            agent_name=agent_name,
+                        )
+                        if blocked_by_write is not None:
+                            return blocked_by_write
                     denied = await _check_permission_async(
                         tool_fn.__name__,
                         kwargs,
@@ -618,8 +694,10 @@ def wrap_tool_with_permission(
                         tool_call_id=call_id,
                         on_decision=on_decision,
                         agent_name=agent_name,
+                        pending_write=pending_write,
                     )
                     if denied is not None:
+                        write_denied = True
                         return denied
                     pre_snap = (
                         tracker.snapshot_for_bash()
@@ -681,7 +759,7 @@ def wrap_tool_with_permission(
                         ACTIVE_TOOL_CALL_ID.reset(call_tok)
                 finally:
                     if pending_write is not None and tracker is not None:
-                        tracker.end_pending_write(pending_write)
+                        tracker.end_pending_write(pending_write, denied=write_denied)
 
             _attach_ctx_signature(gated_async_ctx_tool, tool_fn)
             return gated_async_ctx_tool
@@ -697,9 +775,18 @@ def wrap_tool_with_permission(
                 )
                 else None
             )
+            write_denied = False
             try:
                 if tracker is not None and tool_fn.__name__ == "run_bash":
                     await tracker.wait_for_pending_writes()
+                    blocked_by_write = _check_denied_pending_writes_for_bash(
+                        kwargs,
+                        policy,
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    if blocked_by_write is not None:
+                        return blocked_by_write
                 denied = await _check_permission_async(
                     tool_fn.__name__,
                     kwargs,
@@ -707,8 +794,10 @@ def wrap_tool_with_permission(
                     approver,
                     on_decision=on_decision,
                     agent_name=agent_name,
+                    pending_write=pending_write,
                 )
                 if denied is not None:
+                    write_denied = True
                     return denied
                 pre_snap = (
                     tracker.snapshot_for_bash()
@@ -759,7 +848,7 @@ def wrap_tool_with_permission(
                     raise
             finally:
                 if pending_write is not None and tracker is not None:
-                    tracker.end_pending_write(pending_write)
+                    tracker.end_pending_write(pending_write, denied=write_denied)
 
         return gated_async_tool
 
@@ -781,9 +870,19 @@ def wrap_tool_with_permission(
                 )
                 else None
             )
+            write_denied = False
             try:
                 if tracker is not None and tool_fn.__name__ == "run_bash":
                     tracker.wait_for_pending_writes_sync()
+                    blocked_by_write = _check_denied_pending_writes_for_bash(
+                        kwargs,
+                        policy,
+                        tool_call_id=call_id,
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    if blocked_by_write is not None:
+                        return blocked_by_write
                 denied = _check_permission_sync(
                     tool_name=tool_fn.__name__,
                     kwargs=kwargs,
@@ -792,8 +891,10 @@ def wrap_tool_with_permission(
                     tool_call_id=call_id,
                     on_decision=on_decision,
                     agent_name=agent_name,
+                    pending_write=pending_write,
                 )
                 if denied is not None:
+                    write_denied = True
                     return denied
                 pre_snap = (
                     tracker.snapshot_for_bash()
@@ -818,7 +919,7 @@ def wrap_tool_with_permission(
                     ACTIVE_TOOL_CALL_ID.reset(call_tok)
             finally:
                 if pending_write is not None and tracker is not None:
-                    tracker.end_pending_write(pending_write)
+                    tracker.end_pending_write(pending_write, denied=write_denied)
 
         _attach_ctx_signature(gated_ctx_tool, tool_fn)
         return gated_ctx_tool
@@ -831,9 +932,18 @@ def wrap_tool_with_permission(
             if (tracker is not None and tool_fn.__name__ in {"write_file", "edit_file"})
             else None
         )
+        write_denied = False
         try:
             if tracker is not None and tool_fn.__name__ == "run_bash":
                 tracker.wait_for_pending_writes_sync()
+                blocked_by_write = _check_denied_pending_writes_for_bash(
+                    kwargs,
+                    policy,
+                    on_decision=on_decision,
+                    agent_name=agent_name,
+                )
+                if blocked_by_write is not None:
+                    return blocked_by_write
             denied = _check_permission_sync(
                 tool_name=tool_fn.__name__,
                 kwargs=kwargs,
@@ -841,8 +951,10 @@ def wrap_tool_with_permission(
                 approver=approver,
                 on_decision=on_decision,
                 agent_name=agent_name,
+                pending_write=pending_write,
             )
             if denied is not None:
+                write_denied = True
                 return denied
             pre_snap = (
                 tracker.snapshot_for_bash()
@@ -862,6 +974,6 @@ def wrap_tool_with_permission(
             return res
         finally:
             if pending_write is not None and tracker is not None:
-                tracker.end_pending_write(pending_write)
+                tracker.end_pending_write(pending_write, denied=write_denied)
 
     return gated_tool

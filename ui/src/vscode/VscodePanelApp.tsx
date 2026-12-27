@@ -27,7 +27,7 @@ import { AGENTS } from "@/lib/harness/models";
 import {
   activeTurnMetrics,
   buildTimeline,
-  pendingApproval as findPendingApproval,
+  pendingApprovals as findPendingApprovals,
   pendingQuestion as findPendingQuestion,
   pendingSteersFromEvents,
   prependReturnedMessages,
@@ -66,6 +66,7 @@ const INITIAL_SNAPSHOT: PanelSnapshot = {
     interrupt: false,
   },
   pendingApproval: null,
+  pendingApprovals: [],
   pendingQuestion: null,
   notice: null,
 };
@@ -139,9 +140,41 @@ export function VscodePanelApp({
         setSnapshot((prev) => {
           if (prev.activeSessionId !== msg.sessionId) return prev;
           const nextEvents = [...prev.events, msg.event];
+          const prevQueue =
+            prev.pendingApprovals !== undefined
+              ? prev.pendingApprovals
+              : prev.pendingApproval
+                ? [prev.pendingApproval]
+                : findPendingApprovals(
+                    prev.events,
+                    prev.streaming ? "running" : prev.activeSession?.status,
+                  );
+          let nextPendingApprovals = prevQueue;
+          if (msg.event.event_type === "ApprovalRequired") {
+            const reqEv = msg.event;
+            if (!prevQueue.some((a) => a.call_id === reqEv.call_id)) {
+              nextPendingApprovals = [...prevQueue, reqEv];
+            }
+          } else if (msg.event.event_type === "ApprovalResolved") {
+            const resolvedId = msg.event.call_id;
+            nextPendingApprovals = prevQueue.filter((a) => a.call_id !== resolvedId);
+          } else if (
+            msg.event.event_type === "TurnStopped" ||
+            msg.event.event_type === "RunError" ||
+            msg.event.event_type === "AssistantReply"
+          ) {
+            nextPendingApprovals = [];
+          }
           let nextSession = prev.activeSession;
           if (nextSession) {
-            if (msg.event.event_type === "QuestionAsked") {
+            if (msg.event.event_type === "ApprovalRequired") {
+              nextSession = { ...nextSession, status: "awaiting_approval" };
+            } else if (msg.event.event_type === "ApprovalResolved") {
+              nextSession = {
+                ...nextSession,
+                status: nextPendingApprovals.length > 0 ? "awaiting_approval" : "running",
+              };
+            } else if (msg.event.event_type === "QuestionAsked") {
               nextSession = { ...nextSession, status: "awaiting_input" };
             } else if (msg.event.event_type === "QuestionAnswered") {
               nextSession = { ...nextSession, status: "running" };
@@ -193,12 +226,8 @@ export function VscodePanelApp({
             ...prev,
             activeSession: nextSession,
             events: nextEvents,
-            pendingApproval:
-              msg.event.event_type === "ApprovalRequired"
-                ? msg.event
-                : msg.event.event_type === "ApprovalResolved"
-                  ? null
-                  : prev.pendingApproval,
+            pendingApprovals: nextPendingApprovals,
+            pendingApproval: nextPendingApprovals[0] ?? null,
             pendingQuestion:
               msg.event.event_type === "QuestionAsked"
                 ? msg.event
@@ -223,11 +252,17 @@ export function VscodePanelApp({
   const items = useMemo(() => buildTimeline(events), [events]);
   const usage = useMemo(() => sumUsage(events), [events]);
   const liveTurn = useMemo(() => activeTurnMetrics(events), [events]);
-  const approval = useMemo(
-    () =>
-      snapshot.pendingApproval ?? (session ? findPendingApproval(events, session.status) : null),
-    [snapshot.pendingApproval, events, session],
-  );
+  const approvals = useMemo(() => {
+    const fromEvents = session
+      ? findPendingApprovals(events, snapshot.streaming ? "running" : session.status)
+      : [];
+    if (snapshot.pendingApprovals !== undefined) {
+      return snapshot.pendingApprovals.length > 0 ? snapshot.pendingApprovals : fromEvents;
+    }
+    if (fromEvents.length > 0) return fromEvents;
+    return snapshot.pendingApproval ? [snapshot.pendingApproval] : [];
+  }, [snapshot.pendingApprovals, snapshot.pendingApproval, events, session, snapshot.streaming]);
+  const approval = approvals[0] ?? null;
   const openQuestion = useMemo(
     () =>
       snapshot.pendingQuestion ?? (session ? findPendingQuestion(events, session.status) : null),
@@ -830,7 +865,9 @@ export function VscodePanelApp({
       {approval && !snapshot.readOnly && (
         <div className="shrink-0 border-t border-border bg-card px-3 py-2">
           <ApprovalBanner
+            key={approval.call_id}
             approval={approval}
+            pendingCount={approvals.length}
             allowSession={snapshot.allowApiAutoApprove}
             permissionMode={currentPermMode}
             onDecide={(decision) =>
