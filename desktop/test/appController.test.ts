@@ -99,7 +99,7 @@ class FakeManagedWindow implements ManagedWindow {
     const bag = { ...(this.storageByOrigin.get(origin) ?? {}) };
     let changed = false;
     for (const [k, v] of Object.entries(entries)) {
-      if (bag[k] === undefined) {
+      if (bag[k] !== v) {
         bag[k] = v;
         changed = true;
       }
@@ -979,6 +979,215 @@ describe("DesktopAppController (M46 Phases 3–5)", () => {
       expect(win2.getURL()).toMatch(/^http:\/\/127\.0\.0\.1:58950\/#token=/);
     } finally {
       await launcher.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("F158: saved theme replaces stale page localStorage when returning to an older port (dark on A -> light on B -> back on A shows light)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mel-desktop-f158-"));
+    const userDataDir = path.join(tmpDir, "userdata");
+    const projectDir = path.join(tmpDir, "project");
+    fs.mkdirSync(projectDir);
+    const fakeBin = makeFakeMelBinary(tmpDir);
+
+    // Shared simulated Chromium per-origin localStorage across launches.
+    const sharedBrowserStorage = new Map<string, Record<string, string>>();
+    const makeWindow = () => {
+      const w = new FakeManagedWindow();
+      w.storageByOrigin = sharedBrowserStorage;
+      return w;
+    };
+
+    const okFetch = async (input: string | URL): Promise<Response> => {
+      if (String(input).endsWith("/api/sessions")) {
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(
+        JSON.stringify({ status: "ok", version: "0.12.0", api_version: 1, active_turns: 0 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const bootOnPort = async (port: number) => {
+      const proc = new FakeChildProcess();
+      const launcher = new MelServerLauncher<SimpleHealthClient>({
+        getConfig: async () => ({
+          executablePath: fakeBin,
+          attachUrl: "",
+          attachToken: "",
+          extraArgs: [],
+          allowApiAutoApprove: false,
+          workspaceRoot: projectDir,
+        }),
+        logger: new DesktopLogger({ sink: () => {} }),
+        createClient: createSimpleHealthClient,
+        checkHealth: (c) => c.getHealth(),
+        spawnFn: (() => {
+          queueMicrotask(() => {
+            proc.stdout.write(
+              JSON.stringify({
+                event: "ready",
+                host: "127.0.0.1",
+                port,
+                pid: port,
+                version: "0.12.0",
+                api_version: 1,
+              }) + "\n",
+            );
+          });
+          return proc as unknown as childProcess.ChildProcess;
+        }) as unknown as SpawnFn,
+        fetchImpl: okFetch,
+        healthPollMs: 0,
+      });
+      const win = makeWindow();
+      const ctrl = new DesktopAppController({
+        launcher,
+        logger: new DesktopLogger({ sink: () => {} }),
+        userDataDir,
+        configuredWorkspace: projectDir,
+        fetchImpl: okFetch,
+        requestSingleInstanceLock: () => true,
+        createWindow: () => win,
+        openExternal: vi.fn(),
+        quitApp: vi.fn(),
+      });
+      await ctrl.onAppReady();
+      win.triggerDidFinishLoad();
+      await new Promise((r) => setTimeout(r, 15));
+      return { ctrl, win };
+    };
+
+    try {
+      // 1. Dark on port A (56301).
+      const runA1 = await bootOnPort(56301);
+      runA1.win.setStorageItem("maverick-theme", "dark");
+      await runA1.ctrl.handleBeforeQuit();
+      expect(sharedBrowserStorage.get("http://127.0.0.1:56301")?.["maverick-theme"]).toBe("dark");
+
+      // 2. Switch to Light on port B (56302).
+      const runB = await bootOnPort(56302);
+      expect(sharedBrowserStorage.get("http://127.0.0.1:56302")?.["maverick-theme"]).toBe("dark");
+      runB.win.setStorageItem("maverick-theme", "light");
+      await runB.ctrl.handleBeforeQuit();
+      expect(runB.ctrl.getPersistedState().pageStorage["maverick-theme"]).toBe("light");
+
+      // 3. Back on port A (56301, whose Chromium storage still has stale "dark"):
+      //    saved "light" must overwrite stale "dark" and reload!
+      const runA2 = await bootOnPort(56301);
+      expect(sharedBrowserStorage.get("http://127.0.0.1:56301")?.["maverick-theme"]).toBe("light");
+      expect(runA2.win.reloaded).toBe(1);
+      await runA2.ctrl.handleBeforeQuit();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("F159: quit warning and health-check guard count running swarm and eval runs (Cancel keeps running)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mel-desktop-f159-"));
+    const projectDir = path.join(tmpDir, "project");
+    fs.mkdirSync(projectDir);
+    const fakeBin = makeFakeMelBinary(tmpDir);
+
+    try {
+      for (const kind of ["swarm", "eval"] as const) {
+        const userDataDir = path.join(tmpDir, `ud-${kind}`);
+        let healthShouldFail = false;
+        const proc = new FakeChildProcess();
+
+        const fetchImpl = async (input: string | URL): Promise<Response> => {
+          const u = String(input);
+          if (u.endsWith("/api/sessions")) {
+            // No active chats — only swarm or eval is running!
+            return new Response("[]", {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (healthShouldFail) {
+            return new Response("busy", { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({
+              status: "ok",
+              version: "0.12.0",
+              api_version: 1,
+              active_turns: 1,
+              active_swarm_runs: kind === "swarm" ? 1 : 0,
+              active_eval_runs: kind === "eval" ? 1 : 0,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        };
+
+        const launcher = new MelServerLauncher<SimpleHealthClient>({
+          getConfig: async () => ({
+            executablePath: fakeBin,
+            attachUrl: "",
+            attachToken: "",
+            extraArgs: [],
+            allowApiAutoApprove: false,
+            workspaceRoot: projectDir,
+          }),
+          logger: new DesktopLogger({ sink: () => {} }),
+          createClient: createSimpleHealthClient,
+          checkHealth: (c) => c.getHealth(),
+          spawnFn: (() => {
+            queueMicrotask(() => {
+              proc.stdout.write(
+                JSON.stringify({
+                  event: "ready",
+                  host: "127.0.0.1",
+                  port: 56400,
+                  pid: 56400,
+                  version: "0.12.0",
+                  api_version: 1,
+                }) + "\n",
+              );
+            });
+            return proc as unknown as childProcess.ChildProcess;
+          }) as unknown as SpawnFn,
+          fetchImpl,
+          healthPollMs: 0,
+          healthFailureThreshold: 3,
+        });
+
+        const confirmQuit = vi.fn(async () => false);
+        const controller = new DesktopAppController({
+          launcher,
+          logger: new DesktopLogger({ sink: () => {} }),
+          userDataDir,
+          configuredWorkspace: projectDir,
+          confirmQuitWithActiveTasks: confirmQuit,
+          fetchImpl,
+          requestSingleInstanceLock: () => true,
+          createWindow: () => new FakeManagedWindow(),
+          openExternal: vi.fn(),
+          quitApp: vi.fn(),
+        });
+
+        await controller.onAppReady();
+
+        // Active task count includes running swarm/eval even with 0 chats.
+        expect(await controller.getActiveTaskCount(), kind).toBe(1);
+
+        // Cmd-Q warns; Cancel keeps Mel & the swarm/eval run alive.
+        const shouldQuit = await controller.handleBeforeQuit();
+        expect(confirmQuit, kind).toHaveBeenCalledWith(1);
+        expect(shouldQuit, kind).toBe(false);
+        expect(proc.killed, kind).toBe(false);
+
+        // 3 consecutive health failures must NOT restart Mel while swarm/eval is active.
+        healthShouldFail = true;
+        await launcher.checkHealthOnce();
+        await launcher.checkHealthOnce();
+        await launcher.checkHealthOnce();
+        expect(proc.killed, kind).toBe(false);
+        expect(launcher.getState().state, kind).toBe("ready");
+
+        await launcher.stop();
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

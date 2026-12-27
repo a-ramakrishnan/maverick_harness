@@ -1,4 +1,5 @@
 import {
+  fetchActiveHealthTasksCount,
   fetchActiveSessionsSummary,
   NonRetryableServerError,
   type FetchLike,
@@ -107,7 +108,8 @@ export class DesktopAppController {
   private window: ManagedWindow | null = null;
   private allowedOrigin: string | null = null;
   private activeWorkspace: string | null = null;
-  private lastKnownActiveTurns = 0;
+  private lastKnownHealthActiveTasks = 0;
+  private lastKnownSessionActiveTasks = 0;
   private quitting = false;
   private unsubscribeLauncher: (() => void) | null = null;
   private loadedUiOrigin: string | null = null;
@@ -179,19 +181,31 @@ export class DesktopAppController {
   }
 
   /**
-   * Query the managed server for currently active tasks (`running` / `awaiting_approval` / `awaiting_input`).
-   * Works even when the Electron window is closed in the Dock.
+   * Query the managed server for currently active tasks: running/waiting chats,
+   * swarm runs, and eval runs (F159). Works even when the Electron window is closed.
    */
   async getActiveTaskCount(): Promise<number> {
     const snap = this.launcher.getState();
     if (snap.state !== "ready" || !snap.baseUrl) {
-      this.lastKnownActiveTurns = 0;
+      this.lastKnownHealthActiveTasks = 0;
+      this.lastKnownSessionActiveTasks = 0;
       return 0;
     }
     const token = this.launcher.getToken() ?? "";
-    const summary = await fetchActiveSessionsSummary(snap.baseUrl, token, this.fetchImpl);
+    const [healthActive, summary] = await Promise.all([
+      fetchActiveHealthTasksCount(snap.baseUrl, token, this.fetchImpl),
+      fetchActiveSessionsSummary(snap.baseUrl, token, this.fetchImpl),
+    ]);
+    if (healthActive !== null) {
+      this.lastKnownHealthActiveTasks = healthActive;
+    } else {
+      const lastHealthTurns = this.launcher.getLastHealth()?.active_turns;
+      if (typeof lastHealthTurns === "number" && lastHealthTurns > 0) {
+        this.lastKnownHealthActiveTasks = lastHealthTurns;
+      }
+    }
     if (summary !== null) {
-      this.lastKnownActiveTurns = summary.activeCount;
+      this.lastKnownSessionActiveTasks = summary.activeCount;
       if (summary.latestWorkspaceRoot) {
         const checked = validateProjectFolder(summary.latestWorkspaceRoot, this.homeDir);
         if (checked.ok && this.state.lastWorkspace !== checked.path) {
@@ -199,13 +213,8 @@ export class DesktopAppController {
           this.persistStateSafe();
         }
       }
-      return summary.activeCount;
     }
-    const lastHealthTurns = this.launcher.getLastHealth()?.active_turns;
-    if (typeof lastHealthTurns === "number" && lastHealthTurns > 0) {
-      this.lastKnownActiveTurns = lastHealthTurns;
-    }
-    return this.lastKnownActiveTurns;
+    return Math.max(this.lastKnownHealthActiveTasks, this.lastKnownSessionActiveTasks);
   }
 
   async onAppReady(): Promise<void> {
@@ -554,7 +563,7 @@ export class DesktopAppController {
       this.setAllowedOrigin(origin);
       const health = this.launcher.getLastHealth();
       if (typeof health?.active_turns === "number") {
-        this.lastKnownActiveTurns = health.active_turns;
+        this.lastKnownHealthActiveTasks = health.active_turns;
       }
       const ollamaErr = this.ollamaWarningDismissed ? null : detectOllamaNotRunning(health);
       if (ollamaErr) {

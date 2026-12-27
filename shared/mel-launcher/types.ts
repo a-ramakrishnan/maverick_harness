@@ -28,6 +28,8 @@ export interface HealthCheckResponse {
   api_version?: number;
   session_locks?: boolean;
   active_turns?: number;
+  active_swarm_runs?: number;
+  active_eval_runs?: number;
   workspace_root?: string;
   allow_api_auto_approve?: boolean;
   default_model?: string;

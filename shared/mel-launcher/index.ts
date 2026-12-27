@@ -5,6 +5,7 @@ export {
   detectNewerDatabaseSchemaStderr,
   detectOutdatedMelStderr,
   detectPortInUseStderr,
+  fetchActiveHealthTasksCount,
   fetchActiveSessionsCount,
   fetchActiveSessionsSummary,
   fetchMelHealth,

@@ -166,7 +166,7 @@ function createElectronWindow(): ManagedWindow {
           let changed = false;
           try {
             for (const [k, v] of Object.entries(saved)) {
-              if (window.localStorage.getItem(k) === null) {
+              if (window.localStorage.getItem(k) !== v) {
                 window.localStorage.setItem(k, v);
                 changed = true;
               }
@@ -342,10 +342,12 @@ if (controller.acquireSingleInstance()) {
       callback({ cancel: !allowed });
     });
 
-    // Optional automated test hook (only active when MEL_DESKTOP_SMOKE_TEST_SCRIPT is set).
+    // Optional automated test hook — strictly disabled in packaged Mel.app builds (F160).
     await controller.onAppReady();
 
-    const smokeScript = process.env["MEL_DESKTOP_SMOKE_TEST_SCRIPT"]?.trim();
+    const smokeScript = !app.isPackaged
+      ? process.env["MEL_DESKTOP_SMOKE_TEST_SCRIPT"]?.trim()
+      : undefined;
     if (smokeScript) {
       try {
         const dynamicRequire = createRequire(__filename);

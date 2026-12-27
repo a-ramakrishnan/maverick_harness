@@ -225,6 +225,50 @@ export async function fetchActiveSessionsSummary(
 }
 
 /**
+ * Query `GET /api/health` with a short timeout to read the server's active work count
+ * (chats + swarm runs + eval runs). Returns `null` if the server could not be reached.
+ */
+export async function fetchActiveHealthTasksCount(
+  baseUrl: string,
+  token: string,
+  fetchImpl: FetchLike = globalThis.fetch.bind(globalThis),
+  timeoutMs = 3_000,
+): Promise<number | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    const resp = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/api/health`, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as HealthCheckResponse;
+    const fromTotal =
+      typeof data.active_turns === "number" && Number.isFinite(data.active_turns)
+        ? Math.max(0, data.active_turns)
+        : 0;
+    const swarm =
+      typeof data.active_swarm_runs === "number" && Number.isFinite(data.active_swarm_runs)
+        ? Math.max(0, data.active_swarm_runs)
+        : 0;
+    const evals =
+      typeof data.active_eval_runs === "number" && Number.isFinite(data.active_eval_runs)
+        ? Math.max(0, data.active_eval_runs)
+        : 0;
+    return Math.max(fromTotal, swarm + evals);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Query `GET /api/sessions` and count sessions currently running or waiting on user input/approval.
  * Returns `null` if the server could not be reached.
  */

@@ -13,16 +13,23 @@ function findRepoMelBinary(): string | null {
   return null;
 }
 
-function findElectronBinary(): string | null {
+/**
+ * Return ONLY the unpackaged Electron binary (never `out/Mel.app`), because
+ * packaged builds ignore `MEL_DESKTOP_SMOKE_TEST_SCRIPT` (F160).
+ */
+function findUnpackagedElectronBinary(): string | null {
   if (process.platform !== "darwin") return null;
-  const candidates = [
-    path.resolve(__dirname, "../node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"),
-    path.resolve(__dirname, "../out/Mel.app/Contents/MacOS/Mel"),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return null;
+  const candidate = path.resolve(
+    __dirname,
+    "../node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+  );
+  return fs.existsSync(candidate) ? candidate : null;
+}
+
+function findPackagedMelAppBinary(): string | null {
+  if (process.platform !== "darwin") return null;
+  const candidate = path.resolve(__dirname, "../out/Mel.app/Contents/MacOS/Mel");
+  return fs.existsSync(candidate) ? candidate : null;
 }
 
 function isPidAlive(pid: number): boolean {
@@ -69,7 +76,12 @@ function runElectronPhase(options: {
   workspace: string;
   smokeScriptPath: string;
   resultPath: string;
-  phase: "first" | "second_same_port" | "third_busy_port" | "ollama_open_anyway";
+  phase:
+    | "first"
+    | "second_same_port"
+    | "third_busy_port"
+    | "fourth_back_on_port_a_light"
+    | "ollama_open_anyway";
   noKeysAndOllamaOff?: boolean;
 }): Promise<{ code: number | null; stdout: string; stderr: string; result: ElectronRunResult }> {
   return new Promise((resolve, reject) => {
@@ -132,9 +144,10 @@ function runElectronPhase(options: {
   });
 }
 
-describe("real Electron window E2E (Fixes 1, 2, 3 & lifecycle)", () => {
+describe("real Electron window E2E (Fixes 1, 2, 3, F158, F160 & lifecycle)", () => {
   const melBin = findRepoMelBinary();
-  const electronBin = findElectronBinary();
+  const electronBin = findUnpackagedElectronBinary();
+  const packagedMelBin = findPackagedMelAppBinary();
   const desktopDir = path.resolve(__dirname, "..");
   const distMain = path.join(desktopDir, "dist", "main.js");
 
@@ -249,6 +262,23 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
       return w2.webContents.getURL().startsWith(snap.baseUrl) && !w2.webContents.isLoading();
     }, 10000, "window reopened");
     out.reopenKeptSamePid = launcher.getState().pid === melPid;
+  } else if (phase === "fourth_back_on_port_a_light") {
+    // F158: returning to Port A (which still had stale "dark" in Chromium storage) must show "light"!
+    await waitFor(async () => {
+      const w = getBw();
+      if (!w || w.webContents.isLoading()) return false;
+      return await w.webContents.executeJavaScript(
+        "!document.documentElement.classList.contains('dark') && window.localStorage.getItem('maverick-theme') === 'light'"
+      );
+    }, 10000, "light theme restored over stale dark on port A");
+
+    const w = getBw();
+    out.themeOnLoad = await w.webContents.executeJavaScript(
+      "window.localStorage.getItem('maverick-theme')"
+    );
+    out.darkClassOnLoad = await w.webContents.executeJavaScript(
+      "document.documentElement.classList.contains('dark')"
+    );
   } else {
     // Wait for localStorage restore + reload to settle on busy-port fallback.
     await waitFor(async () => {
@@ -267,6 +297,15 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
     out.darkClassOnLoad = await w.webContents.executeJavaScript(
       "document.documentElement.classList.contains('dark')"
     );
+
+    if (phase === "third_busy_port") {
+      // Switch to light mode on Port B before quitting (for F158 verification in phase 4).
+      await w.webContents.executeJavaScript(\`
+        window.localStorage.setItem("maverick-theme", "light");
+        document.documentElement.classList.remove("dark");
+        document.documentElement.style.colorScheme = "light";
+      \`);
+    }
   }
 
   out.blockedRequests = logger
@@ -346,6 +385,36 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
         expect(r3.result.darkClassOnLoad).toBe(true);
         expect(r3.result.blockedRequests).toEqual([]);
         expect(await waitForPidExit(r3.result.melPid, 10_000)).toBe(true);
+
+        // Phase 4 (F158): release Port A, point state.json.lastPort back to Port A (which still
+        // holds stale "dark" in Chromium's origin storage), reopen -> saved "light" from Port B wins!
+        await new Promise<void>((resolve) => blockerServer!.close(() => resolve()));
+        blockerServer = null;
+        const statePath = path.join(userDataDir, "state.json");
+        const savedState = JSON.parse(fs.readFileSync(statePath, "utf-8")) as Record<
+          string,
+          unknown
+        >;
+        savedState["lastPort"] = r1.result.port;
+        fs.writeFileSync(statePath, JSON.stringify(savedState, null, 2));
+
+        const r4 = await runElectronPhase({
+          electronBin: electronBin!,
+          desktopDir,
+          melBin: melBin!,
+          fakeHome,
+          userDataDir,
+          workspace,
+          smokeScriptPath,
+          resultPath: path.join(tmpRoot, "res4.json"),
+          phase: "fourth_back_on_port_a_light",
+        });
+
+        expect(r4.result.port).toBe(r1.result.port);
+        expect(r4.result.themeOnLoad).toBe("light");
+        expect(r4.result.darkClassOnLoad).toBe(false);
+        expect(r4.result.blockedRequests).toEqual([]);
+        expect(await waitForPidExit(r4.result.melPid, 10_000)).toBe(true);
       } finally {
         if (blockerServer) {
           await new Promise<void>((resolve) => blockerServer!.close(() => resolve()));
@@ -495,5 +564,84 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
       }
     },
     60_000,
+  );
+
+  it.skipIf(!melBin || !packagedMelBin)(
+    "F160: packaged Mel.app ignores MEL_DESKTOP_SMOKE_TEST_SCRIPT",
+    async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mel-packaged-f160-"));
+      const fakeHome = path.join(tmpRoot, "home");
+      const userDataDir = path.join(tmpRoot, "userdata");
+      const workspace = path.join(tmpRoot, "project");
+      fs.mkdirSync(fakeHome);
+      fs.mkdirSync(userDataDir);
+      fs.mkdirSync(workspace);
+
+      const sentinelPath = path.join(tmpRoot, "should-not-exist.txt");
+      const smokeScriptPath = path.join(tmpRoot, "evil-smoke.cjs");
+      fs.writeFileSync(
+        smokeScriptPath,
+        `const fs = require("node:fs");
+exports.run = async () => {
+  fs.writeFileSync(${JSON.stringify(sentinelPath)}, "EXECUTED");
+};
+`,
+      );
+
+      const proc = childProcess.spawn(packagedMelBin!, [], {
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          OPENAI_API_KEY: "sk-f160-test",
+          MEL_EXECUTABLE: melBin!,
+          MEL_WORKSPACE: workspace,
+          MEL_DESKTOP_USER_DATA: userDataDir,
+          MEL_DESKTOP_SMOKE_TEST_SCRIPT: smokeScriptPath,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      try {
+        // Wait until Mel.app has started mel (state.json written with lastPort) or 5s.
+        const stateFile = path.join(userDataDir, "state.json");
+        const deadline = Date.now() + 15_000;
+        let sawReadyState = false;
+        while (Date.now() < deadline) {
+          if (fs.existsSync(stateFile)) {
+            const parsed = JSON.parse(fs.readFileSync(stateFile, "utf-8")) as {
+              lastPort?: number | null;
+            };
+            if (typeof parsed.lastPort === "number") {
+              sawReadyState = true;
+              break;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        // Give a moment after ready so any smoke hook would definitely have fired if enabled.
+        await new Promise((r) => setTimeout(r, 1_000));
+
+        expect(sawReadyState).toBe(true);
+        expect(fs.existsSync(sentinelPath)).toBe(false);
+      } finally {
+        try {
+          proc.kill("SIGTERM");
+        } catch {}
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(() => {
+            try {
+              proc.kill("SIGKILL");
+            } catch {}
+            resolve();
+          }, 5_000);
+          proc.once("exit", () => {
+            clearTimeout(t);
+            resolve();
+          });
+        });
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    },
+    30_000,
   );
 });
