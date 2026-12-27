@@ -118,11 +118,38 @@ describe("MelPanelProvider session switching during active turn", () => {
         return { released: "s1" };
       }),
       streamTurn: vi.fn().mockImplementation(
-        async (_sid: string, _prompt: string, _onEv: (e: HarnessEvent) => void) => {
+        async (
+          _sid: string,
+          _prompt: string,
+          _onEv: (e: HarnessEvent) => void,
+          signal?: AbortSignal,
+        ) => {
           streamActive = true;
           await new Promise<void>((resolve) => {
             finishStream = resolve;
+            signal?.addEventListener("abort", () => {
+              streamActive = false;
+              resolve();
+            });
           });
+        },
+      ),
+      streamSessionEvents: vi.fn().mockImplementation(
+        async (
+          _sid: string,
+          _afterSeq: number,
+          onEv: (e: HarnessEvent) => void,
+          signal?: AbortSignal,
+        ) => {
+          onEv({
+            event_type: "AssistantReply",
+            ts: new Date().toISOString(),
+            seq: 2,
+            text: "finished after reconnect",
+          });
+          if (!signal?.aborted) {
+            return;
+          }
         },
       ),
     } as unknown as MelApiClient;
@@ -132,7 +159,7 @@ describe("MelPanelProvider session switching during active turn", () => {
       getState: () => ({
         state: "ready" as const,
         error: null,
-        version: "0.10.1",
+        version: "0.12.0",
         apiVersion: 1,
         attachMode: false,
         baseUrl: "http://127.0.0.1:8420",
@@ -157,7 +184,7 @@ describe("MelPanelProvider session switching during active turn", () => {
     await panel.refreshAll();
     expect(panel.getActiveSession()?.session_id).toBe("s1");
 
-    // Start a turn (stays running until cancelled)
+    // Start a turn (stays running on the server)
     const sendPromise = (
       panel as unknown as { handleMessage: (m: unknown) => Promise<void> }
     ).handleMessage({ type: "sendPrompt", prompt: "long task" });
@@ -165,23 +192,32 @@ describe("MelPanelProvider session switching during active turn", () => {
     expect(panel.isStreaming()).toBe(true);
     expect(streamActive).toBe(true);
 
-    // 1. User declines switch -> turn keeps running, stays on s1, no cancel/release
-    showWarningMock.mockResolvedValueOnce(undefined);
-    await panel.selectSession("s2");
-    expect(panel.getActiveSession()?.session_id).toBe("s1");
-    expect(panel.isStreaming()).toBe(true);
-    expect(cancelCalls).toBe(0);
-    expect(releaseCalls).toBe(0);
-
-    // 2. User confirms "Stop Turn & Switch" -> cancels cleanly, waits for stream, releases lock (retrying 409), switches to s2
-    showWarningMock.mockResolvedValueOnce("Stop Turn & Switch");
+    // F146: switching chats detaches the client SSE reader WITHOUT stopping s1 or prompting!
     await panel.selectSession("s2");
     await sendPromise;
 
-    expect(cancelCalls).toBe(1);
-    expect(releaseCalls).toBe(2);
-    expect(panel.isStreaming()).toBe(false);
+    expect(showWarningMock).not.toHaveBeenCalled();
+    expect(cancelCalls).toBe(0);
+    expect(releaseCalls).toBe(0);
     expect(panel.getActiveSession()?.session_id).toBe("s2");
+
+    // Switching back to s1 while still running reloads saved events and re-attaches live via streamSessionEvents
+    const s1Running = { ...s1, status: "running" as const };
+    (fakeClient.getSession as ReturnType<typeof vi.fn>).mockResolvedValueOnce(s1Running);
+    (fakeClient.getSessionEvents as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+      { event_type: "TurnStarted", ts: new Date().toISOString(), seq: 1, prompt: "long task" },
+    ]);
+    await panel.selectSession("s1");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fakeClient.streamSessionEvents).toHaveBeenCalledWith(
+      "s1",
+      1,
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    expect(cancelCalls).toBe(0);
+    // Re-attaching never duplicates seq=1 and delivers seq=2
+    expect(panel.getActiveSession()?.session_id).toBe("s1");
   });
 
   it("notifies when waiting for input while hidden, submits answers, and stays compatible with 0.11.0 server", async () => {
@@ -634,7 +670,8 @@ describe("MelPanelProvider session switching during active turn", () => {
     const turnPromise = dispatch({ type: "sendPrompt", prompt: "running on s1" });
     await new Promise((r) => setTimeout(r, 10));
 
-    showWarningMock.mockResolvedValueOnce("Stop Turn & Switch");
+    // User clicks Stop, then immediately switches sessions; returned messages still restore for s1 (F102).
+    await dispatch({ type: "cancelTurn" });
     await dispatch({ type: "selectSession", sessionId: "s2" });
     await turnPromise;
 
@@ -800,5 +837,387 @@ describe("MelPanelProvider session switching during active turn", () => {
 
     endStream();
     await turnPromise;
+  });
+
+  it("F146 addition: auto-reconnects with reconnecting state instead of error banner when stream drops during three approvals", async () => {
+    const s1Idle = makeSession("s1", "Chat");
+    const s1Waiting = { ...s1Idle, status: "awaiting_approval" as const };
+    const posted: Array<{
+      type: string;
+      message?: string;
+      snapshot?: {
+        reconnecting?: boolean;
+        pendingApprovals?: Array<{ call_id: string }>;
+        activeSession?: { status: string } | null;
+      };
+    }> = [];
+
+    const approvalEvents: HarnessEvent[] = [
+      {
+        event_type: "TurnStarted",
+        ts: "2026-12-27T00:00:01Z",
+        prompt: "run 3",
+        agent_name: "build",
+        seq: 1,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:02Z",
+        call_id: "c1",
+        tool_name: "run_bash",
+        args: { command: "echo 1" },
+        reason: "Run 1",
+        seq: 2,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:03Z",
+        call_id: "c2",
+        tool_name: "run_bash",
+        args: { command: "echo 2" },
+        reason: "Run 2",
+        seq: 3,
+      },
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-27T00:00:04Z",
+        call_id: "c3",
+        tool_name: "run_bash",
+        args: { command: "echo 3" },
+        reason: "Run 3",
+        seq: 4,
+      },
+    ];
+
+    let finishFollow!: () => void;
+    const streamSessionEventsMock = vi.fn().mockImplementation(
+      async (
+        _sid: string,
+        _afterSeq: number,
+        onEv: (e: HarnessEvent) => void,
+      ) => {
+        await new Promise<void>((resolve) => {
+          finishFollow = resolve;
+        });
+        onEv({
+          event_type: "AssistantReply",
+          ts: "2026-12-27T00:00:10Z",
+          text: "All 3 done",
+          seq: 5,
+        });
+      },
+    );
+
+    const getSessionMock = vi
+      .fn()
+      .mockResolvedValueOnce(s1Idle)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(s1Waiting);
+    const getSessionEventsMock = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValue(approvalEvents);
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.12.0",
+        api_version: 1,
+        capabilities: {
+          interaction: true,
+          plan_mode: true,
+          sleep: true,
+          steer: true,
+          interrupt: true,
+          detached_turns: true,
+        },
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: true,
+      }),
+      getModels: vi.fn().mockResolvedValue({ default_model: "openai:gpt-5.4", models: ["openai:gpt-5.4"] }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1Idle]),
+      getSession: getSessionMock,
+      getSessionEvents: getSessionEventsMock,
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      resolveApproval: vi.fn().mockResolvedValue({ approved: true }),
+      streamTurn: vi.fn().mockImplementation(
+        async (_sid: string, _prompt: string, onEv: (e: HarnessEvent) => void) => {
+          for (const ev of approvalEvents) {
+            onEv(ev);
+          }
+          throw new TypeError("Error in input stream");
+        },
+      ),
+      streamSessionEvents: streamSessionEventsMock,
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.12.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 901,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const approvalCoordinator = new ApprovalCoordinator(diffProvider);
+    vi.spyOn(approvalCoordinator, "promptForApproval").mockResolvedValue(undefined);
+
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator,
+      showLogs: () => {},
+      reconnectDelaysMs: [15, 15],
+    });
+    (panel as unknown as { view: unknown }).view = {
+      visible: true,
+      webview: { postMessage: (m: unknown) => posted.push(m as (typeof posted)[number]) },
+    };
+
+    await panel.refreshAll();
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    await dispatch({ type: "sendPrompt", prompt: "run 3" });
+
+    // Never pushed an error banner ("Error in input stream"), and entered reconnecting state
+    expect(posted.some((m) => m.type === "error")).toBe(false);
+    expect(posted.some((m) => m.type === "state" && m.snapshot?.reconnecting === true)).toBe(true);
+
+    // Wait for automatic reconnect retry to complete
+    await new Promise((r) => setTimeout(r, 70));
+
+    const snap = (
+      panel as unknown as {
+        getSnapshot: () => {
+          reconnecting?: boolean;
+          pendingApprovals?: Array<{ call_id: string }>;
+        };
+      }
+    ).getSnapshot();
+    expect(snap.reconnecting).toBe(false);
+    expect(snap.pendingApprovals?.map((a) => a.call_id)).toEqual(["c1", "c2", "c3"]);
+    expect(streamSessionEventsMock).toHaveBeenCalledWith(
+      "s1",
+      4,
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+
+    // Answer all three approvals after reconnect
+    await panel.resolveApproval("c1", "allow");
+    await panel.resolveApproval("c2", "allow");
+    await panel.resolveApproval("c3", "allow");
+
+    finishFollow();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(posted.some((m) => m.type === "error")).toBe(false);
+    await panel.dispose();
+  });
+
+  it("PR #130 fix 3: restores unsent prompt when offline before send, and follows turn without duplicate send when cut just after server receives it", async () => {
+    const s1Idle = makeSession("s1", "Chat");
+    const s1Running = { ...s1Idle, status: "running" as const };
+    const posted: Array<{
+      type: string;
+      sessionId?: string;
+      messages?: string[];
+      snapshot?: {
+        reconnecting?: boolean;
+        reconnectingHasActiveTask?: boolean;
+        notice?: string | null;
+      };
+    }> = [];
+
+    const streamTurnMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new TypeError("Error in input stream"));
+    const streamSessionEventsMock = vi.fn().mockImplementation(
+      async (_sid: string, _afterSeq: number, onEv: (e: HarnessEvent) => void) => {
+        onEv({
+          event_type: "AssistantReply",
+          ts: "2026-12-27T00:00:05Z",
+          text: "Completed after reconnect",
+          seq: 2,
+        });
+      },
+    );
+
+    const getSessionMock = vi
+      .fn()
+      // Initial refreshAll
+      .mockResolvedValueOnce(s1Idle)
+      // Case 3a reconnect: offline once, then idle (server never got message)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(s1Idle)
+      // Case 3b reconnect: server DID receive message (running)
+      .mockResolvedValueOnce(s1Running)
+      // Post-stream refresh
+      .mockResolvedValue(s1Idle);
+
+    const startedEv: HarnessEvent = {
+      event_type: "TurnStarted",
+      ts: "2026-12-27T00:00:01Z",
+      prompt: "sent just before drop",
+      agent_name: "build",
+      seq: 1,
+    };
+
+    const getSessionEventsMock = vi
+      .fn()
+      // Initial refreshAll
+      .mockResolvedValueOnce([])
+      // Case 3a reconnect: still empty
+      .mockResolvedValueOnce([])
+      // Case 3b reconnect: server has TurnStarted
+      .mockResolvedValueOnce([startedEv])
+      .mockResolvedValue([startedEv]);
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.12.0",
+        api_version: 1,
+        capabilities: {
+          interaction: true,
+          plan_mode: true,
+          sleep: true,
+          steer: true,
+          interrupt: true,
+          detached_turns: true,
+        },
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: true,
+      }),
+      getModels: vi.fn().mockResolvedValue({ default_model: "openai:gpt-5.4", models: ["openai:gpt-5.4"] }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1Idle]),
+      getSession: getSessionMock,
+      getSessionEvents: getSessionEventsMock,
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      streamTurn: streamTurnMock,
+      streamSessionEvents: streamSessionEventsMock,
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.12.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 902,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const approvalCoordinator = new ApprovalCoordinator(diffProvider);
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator,
+      showLogs: () => {},
+      reconnectDelaysMs: [15, 15],
+    });
+    (panel as unknown as { view: unknown }).view = {
+      visible: true,
+      webview: { postMessage: (m: unknown) => posted.push(m as (typeof posted)[number]) },
+    };
+
+    await panel.refreshAll();
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    // Case 3a: connection down before send
+    await dispatch({ type: "sendPrompt", prompt: "never reached server" });
+    expect(
+      posted.some(
+        (m) =>
+          m.type === "state" &&
+          m.snapshot?.reconnecting === true &&
+          m.snapshot?.reconnectingHasActiveTask === false,
+      ),
+    ).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 70));
+
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: "restoreInput",
+        sessionId: "s1",
+        messages: ["never reached server"],
+      }),
+    );
+    expect(
+      posted.some(
+        (m) =>
+          m.type === "state" &&
+          typeof m.snapshot?.notice === "string" &&
+          /wasn't sent/i.test(m.snapshot.notice),
+      ),
+    ).toBe(true);
+    expect(streamTurnMock).toHaveBeenCalledTimes(1);
+    expect(streamSessionEventsMock).not.toHaveBeenCalled();
+
+    // Case 3b: connection cut just after server received the message
+    posted.length = 0;
+    await dispatch({ type: "sendPrompt", prompt: "sent just before drop" });
+    await new Promise((r) => setTimeout(r, 70));
+
+    expect(posted.some((m) => m.type === "restoreInput")).toBe(false);
+    expect(
+      posted.some(
+        (m) =>
+          m.type === "state" &&
+          typeof m.snapshot?.notice === "string" &&
+          /wasn't sent/i.test(m.snapshot.notice),
+      ),
+    ).toBe(false);
+    expect(streamTurnMock).toHaveBeenCalledTimes(2);
+    expect(streamSessionEventsMock).toHaveBeenCalledWith(
+      "s1",
+      1,
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    await panel.dispose();
   });
 });

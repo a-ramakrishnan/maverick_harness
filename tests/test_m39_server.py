@@ -81,6 +81,7 @@ def test_server_health_exposes_interaction_capabilities(tmp_path: Path) -> None:
             "lsp_approval": True,
             "workspaces": True,
             "workspace_picker": sys.platform == "darwin",
+            "detached_turns": True,
         }
 
 

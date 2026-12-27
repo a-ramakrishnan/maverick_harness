@@ -389,6 +389,37 @@ export class MelApiClient {
         signal,
       },
     );
+    await this.consumeSseResponse(resp, onEvent);
+  }
+
+  /**
+   * Follow live events for an active server-owned turn starting after ``afterSeq``
+   * (`GET /api/sessions/{id}/stream?after_seq=...`) (F146).
+   */
+  async streamSessionEvents(
+    sessionId: string,
+    afterSeq: number,
+    onEvent: (event: HarnessEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const safeSeq = Math.max(0, Math.floor(afterSeq));
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/stream?after_seq=${safeSeq}`,
+      {
+        method: "GET",
+        headers: this.headers({
+          Accept: "text/event-stream",
+        }),
+        signal,
+      },
+    );
+    await this.consumeSseResponse(resp, onEvent);
+  }
+
+  private async consumeSseResponse(
+    resp: Response,
+    onEvent: (event: HarnessEvent) => void,
+  ): Promise<void> {
     if (!resp.ok) {
       let detail = resp.statusText || `HTTP ${resp.status}`;
       try {

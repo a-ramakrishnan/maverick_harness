@@ -501,6 +501,15 @@ def test_server_disconnect_during_approval_records_deny_and_turn_stopped(
                     stale_call_id = ev["call_id"]
                     break  # Simulate client disconnect / page reload
 
+            # F146: disconnecting keeps the pending approval alive until explicitly stopped.
+            await asyncio.sleep(0.05)
+            sessions_list = (await client.get("/api/sessions")).json()
+            assert sessions_list[0]["status"] == "awaiting_approval"
+
+            # Explicit Stop (/cancel) cancels the pending approval and transitions to idle.
+            cancel_res = await client.post(f"/api/sessions/{sid}/cancel")
+            assert cancel_res.status_code == 200
+
             deadline = time.monotonic() + 20.0
             sessions_list = (await client.get("/api/sessions")).json()
             while sessions_list[0]["status"] != "idle" and time.monotonic() < deadline:

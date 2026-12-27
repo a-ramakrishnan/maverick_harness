@@ -77,8 +77,8 @@ Core workflow:
             ""
             if autonomous
             else (
-                "\n8. Ask or plan before risky work: use `ask_user` only when an ambiguous requirement materially changes the work (one focused question at a time), "
-                "and use `enter_plan_mode` / `exit_plan_mode` to propose and confirm a plan before large or risky changes."
+                "\n8. Ask or plan before risky work: use `ask_user` only when an ambiguous requirement materially changes the work (one focused question at a time). "
+                "Use `enter_plan_mode` / `exit_plan_mode` ONLY for large or risky work, or when the user asks for a plan — do NOT use plan mode for small, clear requests."
             )
         )
         workflow = f"""\

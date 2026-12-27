@@ -64,7 +64,7 @@ export function activate(context: vscode.ExtensionContext): void {
     showLogs: () => output.show(true),
   });
   activePanelProvider = panelProvider;
-  serverManager.setTurnActiveChecker(() => panelProvider.isStreaming());
+  serverManager.setTurnActiveChecker(() => panelProvider.hasAnyActiveTurn());
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(

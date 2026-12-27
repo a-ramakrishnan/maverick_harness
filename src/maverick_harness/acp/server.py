@@ -1764,6 +1764,7 @@ class MelAcpAgent:
                 auto_approve=False, workspace_root=sess.workspace_root
             )
             new_policy.plan_mode = old_agent.policy.plan_mode
+            new_policy.plan_mode_source = old_agent.policy.plan_mode_source
             new_approver = self._make_acp_approver([sess])
             try:
                 new_agent = self._build_agent(
