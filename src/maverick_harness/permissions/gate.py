@@ -311,6 +311,52 @@ def _check_permission_sync_result(
                 source=result.source,
                 reason=result.reason,
             )
+        tracker = policy.provenance_tracker
+        if tool_name == "edit_file" and tracker is not None:
+            waited = tracker.wait_for_earlier_pending_writes_for_path_sync(
+                kwargs.get("path"),
+                before_entry=pending_write,
+            )
+            if waited:
+                result = policy.evaluate_detailed(tool_name, kwargs)
+                if result.decision is Decision.DENY:
+                    _emit_decision(
+                        tool_name=tool_name,
+                        tool_call_id=tool_call_id,
+                        kwargs=kwargs,
+                        result=result,
+                        outcome="denied_rule",
+                        decided_by="policy",
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    return PermissionCheckResult(
+                        allowed=False,
+                        outcome="denied_rule",
+                        denial_message=f"Permission denied for '{tool_name}': {result.reason}",
+                        once_only=result.once_only,
+                        source=result.source,
+                        reason=result.reason,
+                    )
+                if result.decision is Decision.ALLOW:
+                    _emit_decision(
+                        tool_name=tool_name,
+                        tool_call_id=tool_call_id,
+                        kwargs=kwargs,
+                        result=result,
+                        outcome="allowed_auto",
+                        decided_by="policy",
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    return PermissionCheckResult(
+                        allowed=True,
+                        outcome="allowed_auto",
+                        denial_message=None,
+                        once_only=result.once_only,
+                        source=result.source,
+                        reason=result.reason,
+                    )
         preflight_err = _preflight_edit_before_ask(
             tool_name,
             kwargs,
@@ -327,7 +373,6 @@ def _check_permission_sync_result(
                 source="edit_preflight",
                 reason=preflight_err,
             )
-        tracker = policy.provenance_tracker
         if pending_write is not None and tracker is not None:
             tracker.set_pending_write_awaiting_approval(pending_write, True)
         try:
@@ -388,6 +433,11 @@ def _check_permission_sync_result(
             reason=reason_ov or result.reason,
         )
 
+    if tool_name == "edit_file" and policy.provenance_tracker is not None:
+        policy.provenance_tracker.wait_for_earlier_pending_writes_for_path_sync(
+            kwargs.get("path"),
+            before_entry=pending_write,
+        )
     _emit_decision(
         tool_name=tool_name,
         tool_call_id=tool_call_id,
@@ -539,6 +589,52 @@ async def check_permission_async(
                 source=result.source,
                 reason=result.reason,
             )
+        tracker = policy.provenance_tracker
+        if tool_name == "edit_file" and tracker is not None:
+            waited = await tracker.wait_for_earlier_pending_writes_for_path(
+                kwargs.get("path"),
+                before_entry=pending_write,
+            )
+            if waited and precomputed is None:
+                result = policy.evaluate_detailed(tool_name, kwargs)
+                if result.decision is Decision.DENY:
+                    _emit_decision(
+                        tool_name=tool_name,
+                        tool_call_id=tool_call_id,
+                        kwargs=kwargs,
+                        result=result,
+                        outcome="denied_rule",
+                        decided_by="policy",
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    return PermissionCheckResult(
+                        allowed=False,
+                        outcome="denied_rule",
+                        denial_message=f"Permission denied for '{tool_name}': {result.reason}",
+                        once_only=result.once_only,
+                        source=result.source,
+                        reason=result.reason,
+                    )
+                if result.decision is Decision.ALLOW:
+                    _emit_decision(
+                        tool_name=tool_name,
+                        tool_call_id=tool_call_id,
+                        kwargs=kwargs,
+                        result=result,
+                        outcome="allowed_auto",
+                        decided_by="policy",
+                        on_decision=on_decision,
+                        agent_name=agent_name,
+                    )
+                    return PermissionCheckResult(
+                        allowed=True,
+                        outcome="allowed_auto",
+                        denial_message=None,
+                        once_only=result.once_only,
+                        source=result.source,
+                        reason=result.reason,
+                    )
         preflight_err = _preflight_edit_before_ask(
             tool_name,
             kwargs,
@@ -555,7 +651,6 @@ async def check_permission_async(
                 source="edit_preflight",
                 reason=preflight_err,
             )
-        tracker = policy.provenance_tracker
         if pending_write is not None and tracker is not None:
             tracker.set_pending_write_awaiting_approval(pending_write, True)
         try:
@@ -614,6 +709,11 @@ async def check_permission_async(
             reason=reason_ov or result.reason,
         )
 
+    if tool_name == "edit_file" and policy.provenance_tracker is not None:
+        await policy.provenance_tracker.wait_for_earlier_pending_writes_for_path(
+            kwargs.get("path"),
+            before_entry=pending_write,
+        )
     _emit_decision(
         tool_name=tool_name,
         tool_call_id=tool_call_id,

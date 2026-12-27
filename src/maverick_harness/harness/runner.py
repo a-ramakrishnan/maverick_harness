@@ -121,6 +121,7 @@ from maverick_harness.harness.loop_tracker import (
     MUTATING_FILE_TOOLS,
     RepeatDecision,
     RepeatTracker,
+    is_permission_denial_result,
     is_tool_error_result,
     workspace_snapshot,
 )
@@ -421,6 +422,7 @@ def _check_repeats_in_turn_messages(
 
             content_str = str(part.content)
             succeeded = not is_tool_error_result(content_str)
+            permission_denied = is_permission_denial_result(content_str)
             ws_changed = (
                 bash_workspace_changed.pop(part.tool_call_id, None)
                 if tool_name == "run_bash"
@@ -449,6 +451,7 @@ def _check_repeats_in_turn_messages(
                 workspace_changed=ws_changed,
                 command=str(cmd) if cmd is not None else None,
                 args=args_json,
+                permission_denied=permission_denied,
             )
             result_decision = repeat_tracker.last_result_decision
             if result_decision is not None and result_decision.action == "note":

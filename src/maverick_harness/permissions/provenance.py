@@ -2956,6 +2956,169 @@ class ProvenanceTracker:
             out.append((display, denied_by_path[canon]))
         return out
 
+    def _first_earlier_pending_write_for_path(
+        self,
+        resolved_path: str,
+        before_entry: _PendingWriteEntry | None,
+    ) -> _PendingWriteEntry | None:
+        """Return the first pending write for ``resolved_path`` strictly before ``before_entry``.
+
+        Must be called while holding ``self._pending_cond``. Never returns
+        ``before_entry`` itself or any entry registered after it, preventing
+        deadlocks across concurrent same-step edits.
+        """
+        if not resolved_path:
+            return None
+        if before_entry is not None:
+            try:
+                limit = self._pending_writes.index(before_entry)
+            except ValueError:
+                return None
+            candidates = self._pending_writes[:limit]
+        else:
+            candidates = self._pending_writes
+        for entry in candidates:
+            if entry.path == resolved_path:
+                return entry
+        return None
+
+    def wait_for_earlier_pending_writes_for_path_sync(
+        self,
+        raw_path: Path | str | None,
+        *,
+        before_entry: _PendingWriteEntry | None = None,
+        timeout: float | None = None,
+    ) -> bool:
+        """Block until earlier same-step writes/edits to ``raw_path`` finish or are denied.
+
+        Time spent waiting for user approval on an earlier write does not count
+        against ``timeout``. Returns True if any wait occurred, False otherwise.
+        """
+        resolved_path = (
+            before_entry.path
+            if (before_entry is not None and before_entry.path)
+            else self._resolve_pending_path(raw_path)
+        )
+        if not resolved_path:
+            return False
+        effective_timeout = max(
+            0.0,
+            PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS if timeout is None else timeout,
+        )
+        non_approval_elapsed = 0.0
+        waited = False
+        with self._pending_cond:
+            while True:
+                entry = self._first_earlier_pending_write_for_path(
+                    resolved_path, before_entry
+                )
+                if entry is None:
+                    return waited
+                waited = True
+                if entry.awaiting_approval:
+                    self._pending_cond.wait()
+                    continue
+                remaining = effective_timeout - non_approval_elapsed
+                if remaining <= 0:
+                    logger.warning(
+                        "Timed out after %.1fs waiting for earlier pending write(s) on %s.",
+                        effective_timeout,
+                        resolved_path,
+                    )
+                    return waited
+                t0 = time.monotonic()
+                self._pending_cond.wait(timeout=remaining)
+                elapsed = time.monotonic() - t0
+                if entry in self._pending_writes and not entry.awaiting_approval:
+                    non_approval_elapsed += elapsed
+
+    async def wait_for_earlier_pending_writes_for_path(
+        self,
+        raw_path: Path | str | None,
+        *,
+        before_entry: _PendingWriteEntry | None = None,
+        timeout: float | None = None,
+    ) -> bool:
+        """Await earlier same-step writes/edits to ``raw_path`` before preflighting an edit.
+
+        Never waits on ``before_entry`` itself or any later call, so same-step
+        chains cannot deadlock. Time spent awaiting user approval on an earlier
+        write does not count against ``timeout``. Returns True if any wait occurred.
+        """
+        resolved_path = (
+            before_entry.path
+            if (before_entry is not None and before_entry.path)
+            else self._resolve_pending_path(raw_path)
+        )
+        if not resolved_path:
+            return False
+        effective_timeout = max(
+            0.0,
+            PROVENANCE_PENDING_WRITE_TIMEOUT_SECONDS if timeout is None else timeout,
+        )
+        non_approval_elapsed = 0.0
+        running_loop = asyncio.get_running_loop()
+        waited = False
+
+        def _wait_cond_slice(target: _PendingWriteEntry, slice_timeout: float) -> bool:
+            with self._pending_cond:
+                if target not in self._pending_writes:
+                    return True
+                self._pending_cond.wait(timeout=slice_timeout)
+                return target not in self._pending_writes
+
+        while True:
+            with self._pending_cond:
+                entry = self._first_earlier_pending_write_for_path(
+                    resolved_path, before_entry
+                )
+                if entry is None:
+                    return waited
+                waited = True
+                is_waiting_approval = entry.awaiting_approval
+                state_ev = entry.state_event
+                same_loop = state_ev is not None and entry.loop is running_loop
+
+            if is_waiting_approval:
+                if same_loop and state_ev is not None:
+                    await state_ev.wait()
+                else:
+                    await asyncio.to_thread(_wait_cond_slice, entry, 0.1)
+                continue
+
+            remaining = effective_timeout - non_approval_elapsed
+            if remaining <= 0:
+                logger.warning(
+                    "Timed out after %.1fs waiting for earlier pending write(s) on %s.",
+                    effective_timeout,
+                    resolved_path,
+                )
+                return waited
+
+            t0 = time.monotonic()
+            if same_loop and state_ev is not None:
+                try:
+                    await asyncio.wait_for(state_ev.wait(), timeout=remaining)
+                except TimeoutError:
+                    with self._pending_cond:
+                        still_pending = entry in self._pending_writes
+                        entered_approval = entry.awaiting_approval
+                    if still_pending and not entered_approval:
+                        logger.warning(
+                            "Timed out after %.1fs waiting for earlier pending write(s) on %s.",
+                            effective_timeout,
+                            resolved_path,
+                        )
+                        return waited
+                    continue
+            else:
+                await asyncio.to_thread(_wait_cond_slice, entry, min(remaining, 0.1))
+
+            elapsed = time.monotonic() - t0
+            with self._pending_cond:
+                if entry in self._pending_writes and not entry.awaiting_approval:
+                    non_approval_elapsed += elapsed
+
     def wait_for_pending_writes_sync(self, timeout: float | None = None) -> None:
         """Block a worker-thread ``run_bash`` until same-step ``write_file``/``edit_file`` calls finish.
 

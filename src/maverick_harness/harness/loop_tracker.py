@@ -169,6 +169,17 @@ def canonicalize_tool_args(args: str | dict[str, Any] | None) -> str:
     return raw
 
 
+_PERMISSION_DENIAL_PREFIXES: tuple[str, ...] = (
+    "Permission denied",
+    "Denied:",
+)
+
+
+def is_permission_denial_result(content: str) -> bool:
+    """Return True when a tool result indicates a permission denial/rejection (F151)."""
+    return content.lstrip().startswith(_PERMISSION_DENIAL_PREFIXES)
+
+
 def is_tool_error_result(content: str) -> bool:
     """Return True when a tool result string indicates a failure or non-zero shell exit."""
     stripped = content.lstrip()
@@ -496,6 +507,7 @@ class RepeatTracker:
         workspace_changed: bool | None = None,
         command: str | None = None,
         args: str | dict[str, Any] | None = None,
+        permission_denied: bool = False,
     ) -> bool:
         """Update repeat & per-file failed-edit counters from a tool's outcome.
 
@@ -510,6 +522,8 @@ class RepeatTracker:
           * A successful edit (or write) to that file resets its count; reading
             files does not reset it, and failures on different files are tracked
             independently.
+          * Permission denials/rejections (``permission_denied=True``) are not
+            counted as failed edits (F151).
 
         Returns True when identical-call counts were reset, False otherwise.
         """
@@ -527,7 +541,11 @@ class RepeatTracker:
         )
 
         if not succeeded:
-            if tool_name == "edit_file" and edit_path is not None:
+            if (
+                tool_name == "edit_file"
+                and edit_path is not None
+                and not permission_denied
+            ):
                 count = self._failed_edit_counts.get(edit_path, 0) + 1
                 self._failed_edit_counts[edit_path] = count
                 if count >= self.failed_edit_stop_threshold:

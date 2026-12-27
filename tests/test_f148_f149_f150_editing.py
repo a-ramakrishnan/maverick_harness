@@ -1004,3 +1004,487 @@ def test_f150_runner_resets_counter_after_successful_edit(
     assert "Finished after recovery" in replies[0].text
     assert not errors
     agent.close()
+
+
+# ---------------------------------------------------------------------------
+# F149 follow-up: Same-step write/edit ordering before preflight in Ask mode
+# ---------------------------------------------------------------------------
+
+
+def test_f149_same_step_create_then_edit_waits_for_write_and_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[tuple[str, str]] = []
+    seen_returns: dict[str, str] = {}
+    step = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(p, ToolReturnPart) and p.tool_call_id:
+                        seen_returns[p.tool_call_id] = str(p.content)
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "write_file",
+                        {"path": "new.txt", "content": "alpha = 1\nbeta = 2\n"},
+                        "c_write",
+                    ),
+                    ToolCallPart(
+                        "edit_file",
+                        {
+                            "path": "new.txt",
+                            "old_text": "beta = 2",
+                            "new_text": "beta = 20",
+                        },
+                        "c_edit",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Created and edited new.txt.")])
+
+    async def slow_approver(tool_name: str, args: dict[str, Any]) -> bool:
+        asked.append((tool_name, str(args.get("path"))))
+        if tool_name == "write_file":
+            # Give the concurrent edit_file task plenty of time to hit preflight first
+            await asyncio.sleep(0.05)
+        return True
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(model_fn),
+    )
+
+    agent = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        approver=slow_approver,
+        include_lsp=False,
+    )
+    runner = HarnessRunner(agent)
+    try:
+        asyncio.run(_collect_events(runner, "Create and edit new.txt"))
+    finally:
+        agent.close()
+
+    assert asked == [("write_file", "new.txt"), ("edit_file", "new.txt")]
+    assert "Wrote" in seen_returns["c_write"]
+    assert "Successfully edited new.txt" in seen_returns["c_edit"]
+    assert (tmp_path / "new.txt").read_text(
+        encoding="utf-8"
+    ) == "alpha = 1\nbeta = 20\n"
+
+
+def test_f149_same_step_two_dependent_edits_wait_and_succeed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "chain.txt"
+    target.write_text("stage = 1\n", encoding="utf-8")
+
+    asked: list[str] = []
+    seen_returns: dict[str, str] = {}
+    step = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(p, ToolReturnPart) and p.tool_call_id:
+                        seen_returns[p.tool_call_id] = str(p.content)
+        step += 1
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "edit_file",
+                        {
+                            "path": "chain.txt",
+                            "old_text": "stage = 1",
+                            "new_text": "stage = 2",
+                        },
+                        "e1",
+                    ),
+                    ToolCallPart(
+                        "edit_file",
+                        {
+                            "path": "chain.txt",
+                            "old_text": "stage = 2",
+                            "new_text": "stage = 3",
+                        },
+                        "e2",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Both edits done.")])
+
+    async def slow_approver(_tool_name: str, args: dict[str, Any]) -> bool:
+        asked.append(str(args.get("old_text")))
+        if args.get("old_text") == "stage = 1":
+            await asyncio.sleep(0.05)
+        return True
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(model_fn),
+    )
+
+    agent = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        approver=slow_approver,
+        include_lsp=False,
+    )
+    runner = HarnessRunner(agent)
+    try:
+        asyncio.run(_collect_events(runner, "Apply two chained edits"))
+    finally:
+        agent.close()
+
+    assert asked == ["stage = 1", "stage = 2"]
+    assert "Successfully edited chain.txt" in seen_returns["e1"]
+    assert "Successfully edited chain.txt" in seen_returns["e2"]
+    assert target.read_text(encoding="utf-8") == "stage = 3\n"
+
+
+def test_f149_same_step_first_denied_skips_prompt_for_dependent_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Case A: write_file new.txt denied -> dependent edit_file asks nothing
+    asked_a: list[str] = []
+    returns_a: dict[str, str] = {}
+    step_a = 0
+
+    def model_a(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step_a
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(p, ToolReturnPart) and p.tool_call_id:
+                        returns_a[p.tool_call_id] = str(p.content)
+        step_a += 1
+        if step_a == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "write_file",
+                        {"path": "fresh.txt", "content": "x = 1\n"},
+                        "w_deny",
+                    ),
+                    ToolCallPart(
+                        "edit_file",
+                        {"path": "fresh.txt", "old_text": "x = 1", "new_text": "x = 2"},
+                        "e_after_deny",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Stopped after denial.")])
+
+    async def deny_first(tool_name: str, _args: dict[str, Any]) -> bool:
+        asked_a.append(tool_name)
+        await asyncio.sleep(0.03)
+        return False
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(model_a),
+    )
+
+    agent_a = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        approver=deny_first,
+        include_lsp=False,
+    )
+    runner_a = HarnessRunner(agent_a)
+    try:
+        asyncio.run(_collect_events(runner_a, "Create and edit fresh.txt"))
+    finally:
+        agent_a.close()
+
+    assert asked_a == ["write_file"]
+    assert "Permission denied" in returns_a["w_deny"]
+    assert "file not found" in returns_a["e_after_deny"]
+    assert not (tmp_path / "fresh.txt").exists()
+
+    # Case B: first edit denied -> dependent second edit asks nothing
+    existing = tmp_path / "dep.txt"
+    existing.write_text("v1\n", encoding="utf-8")
+    asked_b: list[str] = []
+    returns_b: dict[str, str] = {}
+    step_b = 0
+
+    def model_b(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step_b
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(p, ToolReturnPart) and p.tool_call_id:
+                        returns_b[p.tool_call_id] = str(p.content)
+        step_b += 1
+        if step_b == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "edit_file",
+                        {"path": "dep.txt", "old_text": "v1", "new_text": "v2"},
+                        "e1_deny",
+                    ),
+                    ToolCallPart(
+                        "edit_file",
+                        {"path": "dep.txt", "old_text": "v2", "new_text": "v3"},
+                        "e2_after_deny",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Done.")])
+
+    async def deny_edit1(_tool_name: str, args: dict[str, Any]) -> bool:
+        asked_b.append(str(args.get("old_text")))
+        await asyncio.sleep(0.03)
+        return False
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(model_b),
+    )
+
+    agent_b = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        approver=deny_edit1,
+        include_lsp=False,
+    )
+    runner_b = HarnessRunner(agent_b)
+    try:
+        asyncio.run(_collect_events(runner_b, "Two edits on dep.txt"))
+    finally:
+        agent_b.close()
+
+    assert asked_b == ["v1"]
+    assert "Permission denied" in returns_b["e1_deny"]
+    assert "old_text not found" in returns_b["e2_after_deny"]
+    assert existing.read_text(encoding="utf-8") == "v1\n"
+
+
+def test_f149_stop_while_edit_waits_for_earlier_write_cancels_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    write_waiting = asyncio.Event()
+    step = 0
+
+    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "write_file",
+                    {"path": "stop.txt", "content": "a = 1\n"},
+                    "w_stop",
+                ),
+                ToolCallPart(
+                    "edit_file",
+                    {"path": "stop.txt", "old_text": "a = 1", "new_text": "a = 2"},
+                    "e_stop",
+                ),
+            ]
+        )
+
+    async def blocking_approver(tool_name: str, _args: dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        write_waiting.set()
+        await asyncio.sleep(60)
+        return True
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(model_fn),
+    )
+
+    agent = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        approver=blocking_approver,
+        include_lsp=False,
+    )
+    runner = HarnessRunner(agent)
+
+    async def _run() -> None:
+        task = asyncio.create_task(_collect_events(runner, "Create then edit stop.txt"))
+        await asyncio.wait_for(write_waiting.wait(), timeout=5.0)
+        # Allow edit_file to enter its wait on write_file before Stop cancels the turn
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+    try:
+        asyncio.run(_run())
+    finally:
+        agent.close()
+
+    assert asked == ["write_file"]
+    assert not (tmp_path / "stop.txt").exists()
+    assert agent.policy.provenance_tracker is not None
+    assert agent.policy.provenance_tracker._pending_writes == []
+
+
+def test_f149_no_deadlock_with_later_calls_and_broken_first_edit_asks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "order.txt"
+    target.write_text("line1 = 1\nline2 = 2\n", encoding="utf-8")
+
+    asked: list[str] = []
+    returns: dict[str, str] = {}
+    step = 0
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(p, ToolReturnPart) and p.tool_call_id:
+                        returns[p.tool_call_id] = str(p.content)
+        step += 1
+        if step == 1:
+            # First edit cannot match; second edit is valid. First must not wait on
+            # itself or the later call, must ask nothing, and second must proceed.
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "edit_file",
+                        {
+                            "path": "order.txt",
+                            "old_text": "does_not_exist = 999",
+                            "new_text": "x = 1",
+                        },
+                        "e_broken",
+                    ),
+                    ToolCallPart(
+                        "edit_file",
+                        {
+                            "path": "order.txt",
+                            "old_text": "line2 = 2",
+                            "new_text": "line2 = 200",
+                        },
+                        "e_valid",
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Done.")])
+
+    async def approve_all(_tool_name: str, args: dict[str, Any]) -> bool:
+        asked.append(str(args.get("old_text")))
+        return True
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(model_fn),
+    )
+
+    agent = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        approver=approve_all,
+        include_lsp=False,
+    )
+    runner = HarnessRunner(agent)
+    try:
+        asyncio.run(_collect_events(runner, "Broken edit then valid edit"))
+    finally:
+        agent.close()
+
+    assert asked == ["line2 = 2"]
+    assert "old_text not found" in returns["e_broken"]
+    assert "Successfully edited order.txt" in returns["e_valid"]
+    assert target.read_text(encoding="utf-8") == "line1 = 1\nline2 = 200\n"
+
+
+# ---------------------------------------------------------------------------
+# F151: Denied edits are not counted as failed edits
+# ---------------------------------------------------------------------------
+
+
+def test_f151_denied_edits_do_not_count_as_failed_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Unit check on RepeatTracker
+    tracker = RepeatTracker()
+    for i in range(1, 6):
+        args = {"path": "guarded.py", "old_text": f"a{i}", "new_text": f"b{i}"}
+        tracker.record_call("edit_file", args)
+        tracker.record_tool_result(
+            "edit_file", succeeded=False, args=args, permission_denied=True
+        )
+        assert tracker.failed_edit_count_for("guarded.py") == 0
+        assert tracker.last_result_decision is not None
+        assert tracker.last_result_decision.action == "none"
+
+    # 2. End-to-end runner check: 4 user-denied edits on the same file do not
+    #    inject a "rewrite the file" note or stop for failed edits.
+    (tmp_path / "guarded.py").write_text(
+        "a = 1\nb = 2\nc = 3\nd = 4\n", encoding="utf-8"
+    )
+    step = 0
+    seen_notes: list[str] = []
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        for m in messages:
+            if isinstance(m, ModelRequest):
+                for p in m.parts:
+                    if isinstance(
+                        p, (SystemPromptPart, UserPromptPart)
+                    ) and "[Mel note:" in str(p.content):
+                        seen_notes.append(str(p.content))
+        step += 1
+        if step <= 4:
+            keys = ["a = 1", "b = 2", "c = 3", "d = 4"]
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "edit_file",
+                        {
+                            "path": "guarded.py",
+                            "old_text": keys[step - 1],
+                            "new_text": f"x_{step} = 99",
+                        },
+                        f"deny_{step}",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Respected user denials.")])
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _s: FunctionModel(model_fn),
+    )
+
+    agent = CodingAgent(
+        workspace_root=tmp_path,
+        policy=PermissionPolicy(mode="supervised", workspace_root=tmp_path),
+        approver=lambda _t, _a: False,
+        include_lsp=False,
+    )
+    runner = HarnessRunner(agent)
+    try:
+        events = asyncio.run(_collect_events(runner, "Try editing guarded.py"))
+    finally:
+        agent.close()
+
+    repeated = [e for e in events if isinstance(e, RepeatedCall)]
+    errors = [e for e in events if isinstance(e, RunError)]
+    replies = [e for e in events if isinstance(e, AssistantReply)]
+
+    assert repeated == []
+    assert seen_notes == []
+    assert errors == []
+    assert len(replies) == 1
+    assert "Respected user denials" in replies[0].text
