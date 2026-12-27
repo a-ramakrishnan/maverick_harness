@@ -118,7 +118,7 @@ function RootShell({ children }: { children: ReactNode }) {
     return <>{children}</>;
   }
   return (
-    <html lang="en" className="dark" suppressHydrationWarning>
+    <html lang="en" suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         <HeadContent />
