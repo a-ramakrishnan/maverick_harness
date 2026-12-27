@@ -160,6 +160,7 @@ export interface ServerCapabilities {
   interrupt?: boolean;
   workspaces?: boolean;
   workspace_picker?: boolean;
+  detached_turns?: boolean;
 }
 
 export interface HealthInfo {
@@ -605,6 +606,11 @@ export type HarnessEvent =
       agent_name?: string;
       still_over_budget?: boolean;
       note?: string;
+    }
+  | {
+      event_type: "AssistantTextDelta";
+      ts: string;
+      text: string;
     }
   | {
       event_type: "AssistantReply";
@@ -1517,11 +1523,63 @@ const post = <T>(path: string, body?: unknown, signal?: AbortSignal) =>
     ...(signal ? { signal } : {}),
   });
 
-function makeDeltaConverter() {
+export interface OpenTurnTokenSeed {
+  prevIn: number;
+  prevOut: number;
+  prevCache: number;
+  prevReqs: number;
+}
+
+export function computeOpenTurnTokenSeed(
+  events: readonly {
+    event_type: string;
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_tokens?: number;
+    requests?: number;
+  }[],
+): OpenTurnTokenSeed {
+  let startIdx = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (
+      ev.event_type === "AssistantReply" ||
+      ev.event_type === "RunError" ||
+      ev.event_type === "TurnStopped"
+    ) {
+      break;
+    }
+    if (ev.event_type === "TurnStarted") {
+      startIdx = i;
+      break;
+    }
+  }
+  if (startIdx === -1) {
+    return { prevIn: 0, prevOut: 0, prevCache: 0, prevReqs: 0 };
+  }
   let prevIn = 0;
   let prevOut = 0;
   let prevCache = 0;
   let prevReqs = 0;
+  for (let i = startIdx + 1; i < events.length; i++) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (ev.event_type === "ToolCallFinished") {
+      prevIn += ev.input_tokens ?? 0;
+      prevOut += ev.output_tokens ?? 0;
+      prevCache += ev.cache_read_tokens ?? 0;
+      prevReqs += ev.requests ?? 0;
+    }
+  }
+  return { prevIn, prevOut, prevCache, prevReqs };
+}
+
+function makeDeltaConverter(initial?: Partial<OpenTurnTokenSeed>) {
+  let prevIn = initial?.prevIn ?? 0;
+  let prevOut = initial?.prevOut ?? 0;
+  let prevCache = initial?.prevCache ?? 0;
+  let prevReqs = initial?.prevReqs ?? 0;
   return (ev: HarnessEvent): HarnessEvent => {
     if (ev.event_type === "TurnStarted") {
       prevIn = prevOut = prevCache = prevReqs = 0;
@@ -1552,6 +1610,38 @@ function makeDeltaConverter() {
   };
 }
 
+async function* readSseResponse(
+  res: Response,
+  initialSeed?: Partial<OpenTurnTokenSeed>,
+): AsyncGenerator<HarnessEvent> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const toDelta = makeDeltaConverter(initialSeed);
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        const data = frame
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trim())
+          .join("\n");
+        if (!data) continue;
+        yield toDelta(JSON.parse(data) as HarnessEvent);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function* sse(
   path: string,
   body: unknown,
@@ -1566,27 +1656,23 @@ async function* sse(
   if (!res.ok || !res.body) {
     throw new Error(`POST ${path} failed with ${res.status}`);
   }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const toDelta = makeDeltaConverter();
+  yield* readSseResponse(res);
+}
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r?\n\r?\n/);
-    buffer = frames.pop() ?? "";
-    for (const frame of frames) {
-      const data = frame
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trim())
-        .join("\n");
-      if (!data) continue;
-      yield toDelta(JSON.parse(data) as HarnessEvent);
-    }
+async function* sseGet(
+  path: string,
+  signal: AbortSignal,
+  initialSeed?: Partial<OpenTurnTokenSeed>,
+): AsyncGenerator<HarnessEvent> {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: "GET",
+    headers: authHeaders({ Accept: "text/event-stream" }),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`GET ${path} failed with ${res.status}`);
   }
+  yield* readSseResponse(res, initialSeed);
 }
 
 // ---- Health & Sessions ----
@@ -1643,6 +1729,22 @@ export const streamTurn = (
   USE_MOCK_DATA
     ? mock.streamTurn(id, prompt, signal)
     : sse(`/api/sessions/${id}/turns`, { prompt }, signal);
+
+export const streamSessionEvents = (
+  id: string,
+  afterSeq: number,
+  signal: AbortSignal,
+  initialSeed?: Partial<OpenTurnTokenSeed>,
+): AsyncGenerator<HarnessEvent> =>
+  USE_MOCK_DATA
+    ? (async function* () {
+        /* no-op in mock mode */
+      })()
+    : sseGet(
+        `/api/sessions/${encodeURIComponent(id)}/stream?after_seq=${Math.max(0, Math.floor(afterSeq))}`,
+        signal,
+        initialSeed,
+      );
 
 export const submitApproval = (
   id: string,

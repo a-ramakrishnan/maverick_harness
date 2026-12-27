@@ -118,11 +118,38 @@ describe("MelPanelProvider session switching during active turn", () => {
         return { released: "s1" };
       }),
       streamTurn: vi.fn().mockImplementation(
-        async (_sid: string, _prompt: string, _onEv: (e: HarnessEvent) => void) => {
+        async (
+          _sid: string,
+          _prompt: string,
+          _onEv: (e: HarnessEvent) => void,
+          signal?: AbortSignal,
+        ) => {
           streamActive = true;
           await new Promise<void>((resolve) => {
             finishStream = resolve;
+            signal?.addEventListener("abort", () => {
+              streamActive = false;
+              resolve();
+            });
           });
+        },
+      ),
+      streamSessionEvents: vi.fn().mockImplementation(
+        async (
+          _sid: string,
+          _afterSeq: number,
+          onEv: (e: HarnessEvent) => void,
+          signal?: AbortSignal,
+        ) => {
+          onEv({
+            event_type: "AssistantReply",
+            ts: new Date().toISOString(),
+            seq: 2,
+            text: "finished after reconnect",
+          });
+          if (!signal?.aborted) {
+            return;
+          }
         },
       ),
     } as unknown as MelApiClient;
@@ -132,7 +159,7 @@ describe("MelPanelProvider session switching during active turn", () => {
       getState: () => ({
         state: "ready" as const,
         error: null,
-        version: "0.10.1",
+        version: "0.12.0",
         apiVersion: 1,
         attachMode: false,
         baseUrl: "http://127.0.0.1:8420",
@@ -157,7 +184,7 @@ describe("MelPanelProvider session switching during active turn", () => {
     await panel.refreshAll();
     expect(panel.getActiveSession()?.session_id).toBe("s1");
 
-    // Start a turn (stays running until cancelled)
+    // Start a turn (stays running on the server)
     const sendPromise = (
       panel as unknown as { handleMessage: (m: unknown) => Promise<void> }
     ).handleMessage({ type: "sendPrompt", prompt: "long task" });
@@ -165,23 +192,32 @@ describe("MelPanelProvider session switching during active turn", () => {
     expect(panel.isStreaming()).toBe(true);
     expect(streamActive).toBe(true);
 
-    // 1. User declines switch -> turn keeps running, stays on s1, no cancel/release
-    showWarningMock.mockResolvedValueOnce(undefined);
-    await panel.selectSession("s2");
-    expect(panel.getActiveSession()?.session_id).toBe("s1");
-    expect(panel.isStreaming()).toBe(true);
-    expect(cancelCalls).toBe(0);
-    expect(releaseCalls).toBe(0);
-
-    // 2. User confirms "Stop Turn & Switch" -> cancels cleanly, waits for stream, releases lock (retrying 409), switches to s2
-    showWarningMock.mockResolvedValueOnce("Stop Turn & Switch");
+    // F146: switching chats detaches the client SSE reader WITHOUT stopping s1 or prompting!
     await panel.selectSession("s2");
     await sendPromise;
 
-    expect(cancelCalls).toBe(1);
-    expect(releaseCalls).toBe(2);
-    expect(panel.isStreaming()).toBe(false);
+    expect(showWarningMock).not.toHaveBeenCalled();
+    expect(cancelCalls).toBe(0);
+    expect(releaseCalls).toBe(0);
     expect(panel.getActiveSession()?.session_id).toBe("s2");
+
+    // Switching back to s1 while still running reloads saved events and re-attaches live via streamSessionEvents
+    const s1Running = { ...s1, status: "running" as const };
+    (fakeClient.getSession as ReturnType<typeof vi.fn>).mockResolvedValueOnce(s1Running);
+    (fakeClient.getSessionEvents as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+      { event_type: "TurnStarted", ts: new Date().toISOString(), seq: 1, prompt: "long task" },
+    ]);
+    await panel.selectSession("s1");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fakeClient.streamSessionEvents).toHaveBeenCalledWith(
+      "s1",
+      1,
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    expect(cancelCalls).toBe(0);
+    // Re-attaching never duplicates seq=1 and delivers seq=2
+    expect(panel.getActiveSession()?.session_id).toBe("s1");
   });
 
   it("notifies when waiting for input while hidden, submits answers, and stays compatible with 0.11.0 server", async () => {
@@ -634,7 +670,8 @@ describe("MelPanelProvider session switching during active turn", () => {
     const turnPromise = dispatch({ type: "sendPrompt", prompt: "running on s1" });
     await new Promise((r) => setTimeout(r, 10));
 
-    showWarningMock.mockResolvedValueOnce("Stop Turn & Switch");
+    // User clicks Stop, then immediately switches sessions; returned messages still restore for s1 (F102).
+    await dispatch({ type: "cancelTurn" });
     await dispatch({ type: "selectSession", sessionId: "s2" });
     await turnPromise;
 

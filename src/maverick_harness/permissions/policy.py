@@ -3,7 +3,7 @@ import re
 import shlex
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from maverick_harness.permissions.evaluators import (
     Decision,
@@ -435,18 +435,23 @@ class PermissionPolicy:
         )
         self.provenance_tracker: ProvenanceTracker | None = provenance_tracker
         self.plan_mode: bool = plan_mode
+        self.plan_mode_source: Literal["model", "user"] | None = (
+            "user" if plan_mode else None
+        )
         self.pre_plan_mode: PermissionMode | None = pre_plan_mode
 
-    def enter_plan_mode(self) -> bool:
+    def enter_plan_mode(self, *, source: Literal["model", "user"] = "model") -> bool:
         """Activate the M39 plan-mode lock without altering the underlying permission mode."""
         if self.plan_mode:
             return False
         self.plan_mode = True
+        self.plan_mode_source = source
         return True
 
     def exit_plan_mode(self, decision: str = "approve") -> PermissionMode:
         """Leave plan mode, keeping the current permission mode (or raising supervised to auto_edits)."""
         self.plan_mode = False
+        self.plan_mode_source = None
         self.pre_plan_mode = None
         if decision == "approve_auto_edits" and self.mode == "supervised":
             self.mode = "auto_edits"

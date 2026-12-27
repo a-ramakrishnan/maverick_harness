@@ -96,6 +96,8 @@ from maverick_harness.harness.events import (
     ModelSwitch,
     PlanModeChanged,
     ProviderUnavailable,
+    QuestionAnswered,
+    QuestionAsked,
     RepeatedCall,
     RulePinned,
     RunError,
@@ -112,9 +114,12 @@ from maverick_harness.harness.interaction import (
     ACTIVE_HUMAN_INPUT_BRIDGE,
     ACTIVE_STEP_BLOCKED_CALLS,
     EXCLUSIVE_INTERACTION_TOOLS,
+    MAX_PLAN_CHARS,
+    PLAN_APPROVED_RESULT_PREFIX,
     AwaitingHumanInput,
     HumanInputBridge,
     HumanInputHandler,
+    HumanInputRequest,
     SubagentQuestionRaised,
 )
 from maverick_harness.harness.loop_tracker import (
@@ -140,6 +145,10 @@ from maverick_harness.harness.verify import (
 from maverick_harness.permissions.gate import (
     ACTIVE_DECISION_CONTEXT,
     check_permission_async,
+)
+from maverick_harness.tools.interaction import (
+    is_question_only_reply,
+    resolve_plan_decision,
 )
 from maverick_harness.tools.sleep import SleepBudget, load_sleep_config
 from maverick_harness.tools.todo import (
@@ -1501,7 +1510,7 @@ class HarnessRunner:
             if policy.plan_mode:
                 return None
             prev_mode = policy.mode
-            policy.enter_plan_mode()
+            policy.enter_plan_mode(source=source)
             if source == "user":
                 self._pending_plan_mode_note = (
                     "[Mel note: The user turned plan mode ON. File writes/edits are refused "
@@ -1591,7 +1600,7 @@ class HarnessRunner:
                     blocked_calls is None or call.tool_call_id not in blocked_calls
                 ):
                     prev_mode = self.agent.policy.mode
-                    self.agent.policy.enter_plan_mode()
+                    self.agent.policy.enter_plan_mode(source="model")
                     interaction_bridge.preactivated_plan_mode_call_id = (
                         call.tool_call_id
                     )
@@ -1680,6 +1689,7 @@ class HarnessRunner:
             if preactivated_here and interaction_bridge.preactivated_plan_mode_call_id:
                 # enter_plan_mode never ran (e.g., failed argument validation): revert.
                 self.agent.policy.plan_mode = False
+                self.agent.policy.plan_mode_source = None
                 self.agent.policy.pre_plan_mode = None
                 interaction_bridge.preactivated_plan_mode_call_id = ""
                 interaction_bridge.preactivated_prev_mode = ""
@@ -3167,6 +3177,7 @@ class HarnessRunner:
                 turn_tool_calls_ref = [0]
                 mutated_in_turn_ref = [mutated_in_turn]
                 fallback_retried_for_request = False
+                implicit_plan_prompted_in_turn = False
 
                 while True:
                     self.agent._history_processor = _mid_turn_processor
@@ -3416,6 +3427,121 @@ class HarnessRunner:
                     if self._last_request_input_tokens:
                         self._last_request_message_count = len(turn_messages)
                     final_reply_text = str(run.result.output)
+
+                    # F152: if the model entered plan mode itself and ended with a written plan
+                    # instead of calling exit_plan_mode, show the normal plan approval card.
+                    called_exit_plan_mode = any(
+                        isinstance(p, ToolCallPart) and p.tool_name == "exit_plan_mode"
+                        for m in turn_messages[pre_turn_len:]
+                        if isinstance(m, ModelResponse)
+                        for p in m.parts
+                    )
+                    if (
+                        not self.is_subagent
+                        and not self.agent.read_only
+                        and self.agent.policy.plan_mode
+                        and self.agent.policy.plan_mode_source == "model"
+                        and self.human_input_handler is not None
+                        and not called_exit_plan_mode
+                        and not implicit_plan_prompted_in_turn
+                        and final_reply_text.strip()
+                        and not is_question_only_reply(final_reply_text)
+                    ):
+                        implicit_plan_prompted_in_turn = True
+                        plan_text = final_reply_text.strip()[:MAX_PLAN_CHARS]
+                        plan_req = HumanInputRequest.new(
+                            kind="plan_approval",
+                            question="Review and approve this plan",
+                            options=(
+                                "Approve",
+                                "Approve & auto-accept edits",
+                                "Reject with feedback",
+                            ),
+                            plan=plan_text,
+                            agent_name=self.agent.agent_name,
+                        )
+                        yield QuestionAsked(
+                            request_id=plan_req.request_id,
+                            question=plan_req.question,
+                            options=list(plan_req.options),
+                            kind="plan_approval",
+                            plan=plan_req.plan,
+                            agent_name=self.agent.agent_name,
+                        )
+                        awaiting_partial_msgs = list(turn_messages)
+                        plan_resp = await interaction_bridge.request_input(plan_req)
+                        plan_decision = resolve_plan_decision(plan_resp)
+                        yield QuestionAnswered(
+                            request_id=plan_req.request_id,
+                            kind="plan_approval",
+                            answer=plan_resp.answer,
+                            selected_option=plan_resp.selected_option,
+                            plan_decision=plan_decision,
+                            answered_by=plan_resp.answered_by,
+                            cancelled=plan_resp.cancelled,
+                            agent_name=self.agent.agent_name,
+                        )
+                        if not plan_resp.cancelled and plan_decision in {
+                            "approve",
+                            "approve_auto_edits",
+                        }:
+                            prev_mode = self.agent.policy.mode
+                            restored_mode = self.agent.policy.exit_plan_mode(
+                                plan_decision
+                            )
+                            self._record_approved_plan(plan_text)
+                            yield PlanModeChanged(
+                                active=False,
+                                source="plan_approved",
+                                previous_permission_mode=prev_mode,
+                                permission_mode=restored_mode,
+                                plan_summary=plan_req.question,
+                                agent_name=self.agent.agent_name,
+                            )
+                            if (
+                                plan_decision == "approve_auto_edits"
+                                and restored_mode == "auto_edits"
+                            ):
+                                cont_note = (
+                                    f"{PLAN_APPROVED_RESULT_PREFIX} with auto-accept edits enabled "
+                                    "(permission mode is now 'auto_edits'; protected paths still require approval). "
+                                    "Plan mode is now off. Begin executing the approved plan in this turn."
+                                )
+                            else:
+                                cont_note = (
+                                    f"{PLAN_APPROVED_RESULT_PREFIX}. Plan mode is now off "
+                                    f"(permission mode is '{restored_mode}'). "
+                                    "Begin executing the approved plan in this turn."
+                                )
+                            turn_messages = [
+                                *turn_messages,
+                                ModelRequest(parts=[UserPromptPart(content=cont_note)]),
+                            ]
+                            self.agent.message_history = turn_messages
+                            repeat_tracker.reset()
+                            next_history = turn_messages
+                            next_prompt = None
+                            final_reply_text = None
+                            continue
+                        feedback = (plan_resp.answer or "").strip()
+                        if not plan_resp.cancelled and feedback:
+                            reject_note = (
+                                f"Plan rejected — remaining in plan mode.\n"
+                                f"User feedback: {feedback}\n"
+                                "Revise the plan and call exit_plan_mode(plan=...) when ready."
+                            )
+                            turn_messages = [
+                                *turn_messages,
+                                ModelRequest(
+                                    parts=[UserPromptPart(content=reject_note)]
+                                ),
+                            ]
+                            self.agent.message_history = turn_messages
+                            repeat_tracker.reset()
+                            next_history = turn_messages
+                            next_prompt = None
+                            final_reply_text = None
+                            continue
 
                     # M5 / F60: verify-before-finishing hook (editable non-subagent turns only).
                     verify_outcome: dict[str, Any] = {}

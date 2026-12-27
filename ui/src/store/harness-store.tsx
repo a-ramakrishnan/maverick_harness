@@ -116,11 +116,63 @@ export class HarnessStore {
   }
 
   private append(id: string, ev: TimelineEntry) {
-    this.set((s) => ({
-      ...s,
-      sessions: s.sessions.map((info) => (info.session_id === id ? applyEvent(info, ev) : info)),
-      events: { ...s.events, [id]: [...(s.events[id] ?? []), ev] },
-    }));
+    this.set((s) => {
+      const existing = s.events[id] ?? [];
+      const evSeq = (ev as { seq?: unknown }).seq;
+      if (
+        typeof evSeq === "number" &&
+        evSeq > 0 &&
+        existing.some((item) => (item as { seq?: unknown }).seq === evSeq)
+      ) {
+        return s;
+      }
+      if (
+        ev.event_type === "ApprovalResolved" &&
+        existing.some(
+          (item) => item.event_type === "ApprovalResolved" && item.call_id === ev.call_id,
+        )
+      ) {
+        return {
+          ...s,
+          sessions: s.sessions.map((info) =>
+            info.session_id === id ? applyEvent(info, ev) : info,
+          ),
+        };
+      }
+      return {
+        ...s,
+        sessions: s.sessions.map((info) => (info.session_id === id ? applyEvent(info, ev) : info)),
+        events: { ...s.events, [id]: [...existing, ev] },
+      };
+    });
+  }
+
+  private lastEventSeq(events: readonly TimelineEntry[]): number {
+    let maxSeq = 0;
+    for (const ev of events) {
+      const seq = (ev as { seq?: unknown }).seq;
+      if (typeof seq === "number" && seq > maxSeq) {
+        maxSeq = seq;
+      }
+    }
+    return maxSeq;
+  }
+
+  private attachLiveStream(id: string, loadedEvents?: readonly TimelineEntry[]) {
+    if (api.USE_MOCK_DATA || this.controllers.has(id)) return;
+    if (typeof api.streamSessionEvents !== "function") return;
+    const baseEvents = loadedEvents ?? this.state.events[id] ?? [];
+    const afterSeq = this.lastEventSeq(baseEvents);
+    const seed =
+      typeof api.computeOpenTurnTokenSeed === "function"
+        ? api.computeOpenTurnTokenSeed(baseEvents as HarnessEvent[])
+        : undefined;
+    const controller = new AbortController();
+    void this.consume(
+      id,
+      api.streamSessionEvents(id, afterSeq, controller.signal, seed),
+      controller,
+    );
   }
 
   private info(id: string) {
@@ -217,6 +269,7 @@ export class HarnessStore {
           interrupt: false,
           workspaces: false,
           workspace_picker: false,
+          detached_turns: false,
         },
         currentWorkspace: recentWs ? recentWs.current : fallbackCurrent,
         recentWorkspaces: recentWs ? recentWs.recent : (s.recentWorkspaces ?? []),
@@ -230,6 +283,18 @@ export class HarnessStore {
         autoApprove: health.allow_api_auto_approve ? s.autoApprove : false,
         connectionError: null,
       }));
+      // Re-attach live SSE streams for any server-owned turns still active after reload (F146).
+      if (health.capabilities?.detached_turns) {
+        for (const sess of sessions) {
+          if (
+            sess.status === "running" ||
+            sess.status === "awaiting_approval" ||
+            sess.status === "awaiting_input"
+          ) {
+            this.attachLiveStream(sess.session_id, eventsMap[sess.session_id]);
+          }
+        }
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Unable to reach engine";
       this.set((s) => ({ ...s, connectionError: msg }));
@@ -295,7 +360,11 @@ export class HarnessStore {
         }
       } catch (error) {
         if (controller.signal.aborted) {
-          this.append(id, { event_type: "TurnStopped", ts: now() });
+          // Only mock mode uses local abort as Stop; on a real server, closing a
+          // client stream never stops the server-owned turn (F146).
+          if (api.USE_MOCK_DATA) {
+            this.append(id, { event_type: "TurnStopped", ts: now() });
+          }
         } else {
           this.append(id, {
             event_type: "RunError",
@@ -309,13 +378,20 @@ export class HarnessStore {
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
-        this.updateInfo(id, (i) => ({
-          ...i,
-          status: i.status === "running" ? "idle" : i.status,
-          queued_prompts: [],
-          pending_steers: [],
-        }));
-        if (!api.USE_MOCK_DATA) {
+        if (!controller.signal.aborted || api.USE_MOCK_DATA) {
+          this.updateInfo(id, (i) => ({
+            ...i,
+            status:
+              i.status === "running" ||
+              i.status === "awaiting_approval" ||
+              i.status === "awaiting_input"
+                ? "idle"
+                : i.status,
+            queued_prompts: [],
+            pending_steers: [],
+          }));
+        }
+        if (!api.USE_MOCK_DATA && !controller.signal.aborted) {
           void api
             .listSessionCheckpoints(id)
             .then((cps) => {
@@ -610,6 +686,8 @@ export class HarnessStore {
     this.stopRequestedInWindow.add(id);
     this.stopRestoredCount.set(id, 0);
     if (!api.USE_MOCK_DATA) {
+      // Stop always goes through the server's cancel endpoint; never rely on aborting
+      // the SSE connection to cancel a server-owned task (F146).
       void api
         .cancelSessionTurn(id)
         .then((res) => {
@@ -621,10 +699,11 @@ export class HarnessStore {
           }
           this.updateInfo(id, (i) => ({ ...i, queued_prompts: [], pending_steers: [] }));
         })
-        .catch(() => {
+        .catch((error) => {
           this.stopRequestedInWindow.delete(id);
           this.stopRestoredCount.delete(id);
-          this.controllers.get(id)?.abort();
+          const msg = error instanceof Error ? error.message : "Failed to stop turn";
+          toast.error(msg);
         });
       return;
     }

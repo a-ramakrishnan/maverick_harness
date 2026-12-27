@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -27,8 +28,10 @@ from maverick_harness.permissions.gate import ACTIVE_TOOL_CALL_ID
 __all__ = [
     "PLAN_APPROVED_RESULT_PREFIX",
     "extract_approved_plan_from_transcript",
+    "is_question_only_reply",
     "make_ask_user_tool",
     "make_plan_mode_tools",
+    "resolve_plan_decision",
 ]
 
 
@@ -157,9 +160,14 @@ def make_plan_mode_tools() -> tuple[
     async def enter_plan_mode(reason: str = "") -> str:
         """Enter plan mode to explore and design a plan before editing any files.
 
+        Use plan mode ONLY for large, multi-file, or risky work, or when the
+        user explicitly asks for a plan. Do NOT enter plan mode for small,
+        clear, or straightforward requests — inspect and implement them directly.
+
         While in plan mode, file writes/edits are refused, shell and MCP calls
         require approval every time, and only read-only subagents may run.
-        Call ``exit_plan_mode(plan=...)`` once your plan is ready for approval.
+        When your plan is ready, call ``exit_plan_mode(plan=...)`` to submit it
+        for approval rather than ending with only a plain text reply.
 
         Args:
             reason: Optional short note explaining why you are entering plan mode.
@@ -184,7 +192,7 @@ def make_plan_mode_tools() -> tuple[
         else:
             prev_mode = policy.mode
             already_active = bool(policy.plan_mode)
-            policy.enter_plan_mode()
+            policy.enter_plan_mode(source="model")
         if not already_active:
             if bridge.on_plan_mode_changed is not None:
                 bridge.on_plan_mode_changed(True)
@@ -262,7 +270,7 @@ def make_plan_mode_tools() -> tuple[
         )
 
         resp = await bridge.request_input(req)
-        decision: PlanApprovalDecision = _resolve_plan_decision(resp)
+        decision: PlanApprovalDecision = resolve_plan_decision(resp)
 
         bridge.emit(
             QuestionAnswered(
@@ -318,7 +326,70 @@ def make_plan_mode_tools() -> tuple[
     return enter_plan_mode, exit_plan_mode
 
 
-def _resolve_plan_decision(resp: Any) -> PlanApprovalDecision:
+_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_PLAN_STEP_RE = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s+\S")
+_HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_QUESTION_LEADIN_RE = re.compile(
+    r"^(?:before\b|quick question|one question|a (?:few|couple of) questions|"
+    r"to clarify|could you clarify|can you clarify|(?:please )?(?:clarify|confirm|let me know)|"
+    r"i need to know|questions?:)",
+    re.IGNORECASE,
+)
+
+
+def is_question_only_reply(text: str) -> bool:
+    """Return True when ``text`` is empty or only asks the user clarifying question(s) (F152)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    stripped = _CODE_FENCE_RE.sub("", cleaned).strip()
+    if not stripped:
+        return False
+    if "?" not in stripped:
+        return False
+
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if not lines:
+        return True
+
+    non_question_plan_lines = 0
+    question_sentences = 0
+    has_non_question_step = False
+    for line in lines:
+        if _HEADING_RE.match(line):
+            continue
+        if _PLAN_STEP_RE.match(line):
+            if line.endswith("?"):
+                question_sentences += 1
+            else:
+                non_question_plan_lines += 2
+                has_non_question_step = True
+            continue
+        for sent in _SENTENCE_SPLIT_RE.split(line):
+            part = sent.strip()
+            if not part:
+                continue
+            if part.endswith("?"):
+                question_sentences += 1
+            elif part.endswith(":") or _QUESTION_LEADIN_RE.match(part):
+                continue
+            else:
+                non_question_plan_lines += 1
+
+    if question_sentences == 0:
+        return len(stripped) <= 240 and stripped.endswith("?")
+    if non_question_plan_lines == 0:
+        return True
+    return (
+        len(stripped) <= 240
+        and non_question_plan_lines <= 1
+        and stripped.endswith("?")
+        and not has_non_question_step
+    )
+
+
+def resolve_plan_decision(resp: Any) -> PlanApprovalDecision:
     if resp.cancelled:
         return "reject"
     if resp.plan_decision in {"approve", "approve_auto_edits", "reject"}:
@@ -329,3 +400,6 @@ def _resolve_plan_decision(resp: Any) -> PlanApprovalDecision:
     if raw in {"approve", "yes", "y", "1", "ok"}:
         return "approve"
     return "reject"
+
+
+_resolve_plan_decision = resolve_plan_decision
