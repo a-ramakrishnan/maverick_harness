@@ -585,7 +585,7 @@ class SessionStore:
             current = int(row["v"]) if row is not None else 0
             if current > SCHEMA_VERSION:
                 raise NewerSchemaError(
-                    f"Update Mel: {self.db_path} was created by a newer version of Mel "
+                    f"Update Mel: {self.db_path} was created by a newer Mel "
                     f"(schema {current}, this Mel supports up to {SCHEMA_VERSION})."
                 )
             for version, migrate_fn in _MIGRATIONS:

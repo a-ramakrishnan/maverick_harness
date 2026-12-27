@@ -80,5 +80,5 @@ def test_mel_serve_prints_one_clean_line_on_newer_schema_db(tmp_path: Path) -> N
     combined = f"{proc.stdout}\n{proc.stderr}"
     assert proc.returncode == 1
     assert "Update Mel" in combined
-    assert "newer version of Mel" in combined
+    assert "newer Mel" in combined
     assert "Traceback (most recent call last)" not in combined
