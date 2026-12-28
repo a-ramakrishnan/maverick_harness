@@ -2554,7 +2554,10 @@ def main(
             stderr_uvicorn_log_config,
             watch_parent_pid,
         )
-        from maverick_harness.store.sessions import DatabaseLockedError
+        from maverick_harness.store.sessions import (
+            DatabaseLockedError,
+            NewerSchemaError,
+        )
 
         if parent_pid is not None and parent_pid <= 0:
             raise click.UsageError("--parent-pid must be a positive integer.")
@@ -2597,7 +2600,7 @@ def main(
                 max_session_tokens=max_session_tokens,
                 cache_ttl=cache_ttl,
             )
-        except DatabaseLockedError as e:
+        except (DatabaseLockedError, NewerSchemaError) as e:
             if listen_sock is not None:
                 listen_sock.close()
             click.echo(f"[error] {e}", err=True)

@@ -176,6 +176,21 @@ npm run dev
 
 > **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
 
+#### Mel Desktop App (macOS)
+
+You can also run the Web UI in a standalone macOS desktop app (`desktop/`) that starts and stops your installed `mel` automatically without a terminal:
+
+```bash
+cd desktop
+npm install
+npm run build:app        # Builds desktop/out/Mel.app
+open out/Mel.app         # Or run directly in dev with `npm start`
+```
+
+- Uses your installed `mel` by default (set `MEL_EXECUTABLE=/path/to/mel` or `executablePath` in `~/Library/Application Support/mel-desktop/settings.json` to test another build).
+- Remembers your last project folder (and asks you to pick one on first launch; never starts in `/` or your home folder).
+- Keeps running tasks alive when you close the window, warns on `Cmd-Q` while a task is active, and stops `mel` cleanly when you quit. `"Allow everything"` stays off by default.
+
 ### 3. Using Mel in an editor (ACP)
 
 Mel runs as an **Agent Client Protocol (ACP)** stdio agent via `mel acp` (or `maverick-harness acp`). It is tested with **Zed**; other ACP v1 clients (such as T3 Code) should work as well.

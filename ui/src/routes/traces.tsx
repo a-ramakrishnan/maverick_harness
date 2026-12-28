@@ -12,6 +12,7 @@ import {
   Upload,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
 
 import * as api from "@/api/client";
 import type { FailureKind, HarnessEvent } from "@/api/client";
@@ -586,8 +587,19 @@ export function MakeEvalCaseDialog({
               size="sm"
               className="h-8 gap-1.5 text-xs"
               onClick={async () => {
-                await navigator.clipboard.writeText(previewJson);
-                setCopied(true);
+                try {
+                  if (!navigator.clipboard?.writeText) {
+                    throw new Error("Clipboard API unavailable");
+                  }
+                  await navigator.clipboard.writeText(previewJson);
+                  setCopied(true);
+                  setError(null);
+                } catch (err) {
+                  const detail = err instanceof Error ? err.message : "permission denied";
+                  const msg = `Could not copy to clipboard (${detail}).`;
+                  setError(msg);
+                  toast.error(msg);
+                }
               }}
             >
               {copied ? <ClipboardCheck className="size-3.5" /> : <Copy className="size-3.5" />}

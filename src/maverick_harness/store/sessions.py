@@ -63,6 +63,10 @@ class DatabaseLockedError(RuntimeError):
     """Raised when another Mel server already holds the exclusive lock on sessions.db."""
 
 
+class NewerSchemaError(RuntimeError):
+    """Raised when sessions.db was created by a newer version of Mel (F145)."""
+
+
 class SessionLockedError(RuntimeError):
     """Raised when a session is already open in another Mel window/server."""
 
@@ -580,9 +584,9 @@ class SessionStore:
             ).fetchone()
             current = int(row["v"]) if row is not None else 0
             if current > SCHEMA_VERSION:
-                raise RuntimeError(
-                    f"{self.db_path} was created by a newer Mel (schema {current}, "
-                    f"this Mel supports {SCHEMA_VERSION}). Upgrade Mel or move the file."
+                raise NewerSchemaError(
+                    f"Update Mel: {self.db_path} was created by a newer Mel "
+                    f"(schema {current}, this Mel supports up to {SCHEMA_VERSION})."
                 )
             for version, migrate_fn in _MIGRATIONS:
                 if version > current:

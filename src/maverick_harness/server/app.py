@@ -772,6 +772,8 @@ def create_app(
     """Create the local Maverick Control Plane FastAPI app."""
     keepalive_interval = max(0.01, float(sse_keepalive_seconds))
     sessions: dict[str, _ManagedSession] = {}
+    active_swarm_runs = 0
+    active_eval_runs = 0
     hydrating_locks: dict[str, asyncio.Lock] = {}
     workspace_pick_lock = asyncio.Lock()
     mcp_warnings_shown: set[str] = set()
@@ -1753,6 +1755,8 @@ def create_app(
         loaded_workers = load_worker_catalog(server_workspace_root)
         pool = build_model_pool(default_model or None)
         picker_supported = workspace_picker_fn is not None or sys.platform == "darwin"
+        active_chat_turns = sum(1 for s in sessions.values() if s.active_turn)
+        active_total = active_chat_turns + active_swarm_runs + active_eval_runs
         return {
             "status": "ok",
             "version": app_version,
@@ -1771,6 +1775,9 @@ def create_app(
                 "detached_turns": True,
             },
             "session_locks": session_locks,
+            "active_turns": active_total,
+            "active_swarm_runs": active_swarm_runs,
+            "active_eval_runs": active_eval_runs,
             "agents": sorted(loaded_workers.workers),
             "providers": list(SUPPORTED_PROVIDERS),
             "default_model": default_model,
@@ -4460,6 +4467,7 @@ def create_app(
 
     @app.post("/api/swarm/run")
     async def run_swarm(req: SwarmRunRequest) -> dict[str, Any]:
+        nonlocal active_swarm_runs
         task_requests_full = any(
             t.auto_approve is True or t.permission_mode == "full_access"
             for t in req.tasks
@@ -4480,11 +4488,16 @@ def create_app(
             mcp_config_path=mcp_config_path,
             mcp_enabled=mcp_enabled,
         )
-        report = await swarm.run_all(req.tasks)
-        return report.model_dump()
+        active_swarm_runs += 1
+        try:
+            report = await swarm.run_all(req.tasks)
+            return report.model_dump()
+        finally:
+            active_swarm_runs = max(0, active_swarm_runs - 1)
 
     @app.post("/api/evals/run")
     async def run_evals(req: EvalRunRequest) -> dict[str, Any]:
+        nonlocal active_eval_runs
         if req.trials > 1 and req.isolation != "copy":
             raise HTTPException(
                 status_code=400,
@@ -4557,8 +4570,12 @@ def create_app(
             max_suite_cost_usd=req.max_suite_cost_usd,
             cache_ttl=cache_ttl,
         )
-        report = await runner.run(cases)
-        return report.model_dump()
+        active_eval_runs += 1
+        try:
+            report = await runner.run(cases)
+            return report.model_dump()
+        finally:
+            active_eval_runs = max(0, active_eval_runs - 1)
 
     def _index_traces() -> dict[str, Path]:
         index: dict[str, Path] = {}
