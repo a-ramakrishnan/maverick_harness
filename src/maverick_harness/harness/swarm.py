@@ -4,6 +4,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -32,6 +33,10 @@ from maverick_harness.harness.events import (
     VerifyFinished,
 )
 from maverick_harness.harness.interaction import HumanInputHandler
+from maverick_harness.harness.keep_awake import (
+    ACTIVE_KEEP_AWAKE_LEASE,
+    get_keep_awake_manager,
+)
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.approval import ApprovalState, approval_state_for_config
@@ -384,6 +389,12 @@ class SwarmRunner:
         output_session_dir: Path | None = None,
     ) -> SwarmTaskResult:
         async with semaphore:
+            ka_mgr = get_keep_awake_manager()
+            ka_lease: str | None = None
+            ka_token = None
+            if ACTIVE_KEEP_AWAKE_LEASE.get() is None:
+                ka_lease = ka_mgr.acquire(f"swarm:{task.id}")
+                ka_token = ACTIVE_KEEP_AWAKE_LEASE.set(ka_lease)
             start = time.monotonic()
             effective_workspace = (
                 workspace_root.resolve()
@@ -593,131 +604,145 @@ class SwarmRunner:
                     tool_starts_by_name: dict[str, int] = {}
                     tool_finishes_by_name: dict[str, int] = {}
 
-                    async for event in runner.run_turn(turn_prompt):
-                        if tracer is not None:
-                            tracer.log_event(event)
-                        if isinstance(event, TurnStarted):
-                            _maybe_fire_steers(
-                                "turn_start",
-                                cur_turn=turn_idx,
-                                starts_total=tool_starts_in_turn,
-                                finishes_total=tool_finishes_in_turn,
-                                starts_by_name=tool_starts_by_name,
-                                finishes_by_name=tool_finishes_by_name,
-                            )
-                        elif isinstance(event, SteerQueued):
-                            steers_queued += 1
-                        elif isinstance(event, SteerDelivered):
-                            steers_delivered += 1
-                        elif isinstance(event, ToolCallStarted):
-                            tool_calls.append(event.tool_name)
-                            if event.tool_name == "recall_output":
-                                recall_calls += 1
-                            tool_starts_in_turn += 1
-                            tool_starts_by_name[event.tool_name] = (
-                                tool_starts_by_name.get(event.tool_name, 0) + 1
-                            )
-                            _maybe_fire_steers(
-                                "tool_start",
-                                cur_turn=turn_idx,
-                                starts_total=tool_starts_in_turn,
-                                finishes_total=tool_finishes_in_turn,
-                                starts_by_name=tool_starts_by_name,
-                                finishes_by_name=tool_finishes_by_name,
-                                tname=event.tool_name,
-                            )
-                        elif isinstance(event, RepeatedCall):
-                            repeated_calls += 1
-                        elif isinstance(event, TodoUpdated):
-                            todo_events.append(event.model_dump())
-                        elif isinstance(event, VerifyFinished):
-                            if event.status in {"passed", "failed", "timeout", "error"}:
-                                verify_runs += 1
-                            if event.status == "failed":
-                                turn_verify_failed = True
-                            elif event.status == "passed" and turn_verify_failed:
-                                verify_fixes += 1
-                                turn_verify_failed = False
-                            verify_status = event.status
-                        elif isinstance(event, PermissionDecision):
-                            decisions.append(
-                                DecisionRecord(
-                                    tool_name=event.tool_name,
-                                    outcome=event.outcome,
-                                    source=event.source,
-                                    risk_class=event.risk_class,
-                                    decided_by=event.decided_by,
-                                    reason=event.reason,
+                    async with aclosing(runner.run_turn(turn_prompt)) as turn_events:
+                        async for event in turn_events:
+                            if tracer is not None:
+                                tracer.log_event(event)
+                            if isinstance(event, TurnStarted):
+                                _maybe_fire_steers(
+                                    "turn_start",
+                                    cur_turn=turn_idx,
+                                    starts_total=tool_starts_in_turn,
+                                    finishes_total=tool_finishes_in_turn,
+                                    starts_by_name=tool_starts_by_name,
+                                    finishes_by_name=tool_finishes_by_name,
                                 )
-                            )
-                        elif isinstance(event, ContextCompacted):
-                            if (
-                                not event.agent_name
-                                or event.agent_name == agent.agent_name
-                            ):
-                                compactions += 1
-                        elif isinstance(event, ToolCallFinished):
-                            if event.tool_name == "recall_output":
-                                prev_lower = (event.output_preview or "").lower()
+                            elif isinstance(event, SteerQueued):
+                                steers_queued += 1
+                            elif isinstance(event, SteerDelivered):
+                                steers_delivered += 1
+                            elif isinstance(event, ToolCallStarted):
+                                tool_calls.append(event.tool_name)
+                                if event.tool_name == "recall_output":
+                                    recall_calls += 1
+                                tool_starts_in_turn += 1
+                                tool_starts_by_name[event.tool_name] = (
+                                    tool_starts_by_name.get(event.tool_name, 0) + 1
+                                )
+                                _maybe_fire_steers(
+                                    "tool_start",
+                                    cur_turn=turn_idx,
+                                    starts_total=tool_starts_in_turn,
+                                    finishes_total=tool_finishes_in_turn,
+                                    starts_by_name=tool_starts_by_name,
+                                    finishes_by_name=tool_finishes_by_name,
+                                    tname=event.tool_name,
+                                )
+                            elif isinstance(event, RepeatedCall):
+                                repeated_calls += 1
+                            elif isinstance(event, TodoUpdated):
+                                todo_events.append(event.model_dump())
+                            elif isinstance(event, VerifyFinished):
+                                if event.status in {
+                                    "passed",
+                                    "failed",
+                                    "timeout",
+                                    "error",
+                                }:
+                                    verify_runs += 1
+                                if event.status == "failed":
+                                    turn_verify_failed = True
+                                elif event.status == "passed" and turn_verify_failed:
+                                    verify_fixes += 1
+                                    turn_verify_failed = False
+                                verify_status = event.status
+                            elif isinstance(event, PermissionDecision):
+                                decisions.append(
+                                    DecisionRecord(
+                                        tool_name=event.tool_name,
+                                        outcome=event.outcome,
+                                        source=event.source,
+                                        risk_class=event.risk_class,
+                                        decided_by=event.decided_by,
+                                        reason=event.reason,
+                                    )
+                                )
+                            elif isinstance(event, ContextCompacted):
                                 if (
-                                    "is no longer available" in prev_lower
-                                    or "output has only" in prev_lower
+                                    not event.agent_name
+                                    or event.agent_name == agent.agent_name
                                 ):
-                                    recall_misses += 1
-                            if isinstance(event.output_ref, dict):
-                                rpath = str(event.output_ref.get("path", "") or "")
-                                rsize = int(event.output_ref.get("size_bytes", 0) or 0)
-                                if rpath and rpath not in seen_output_paths:
-                                    seen_output_paths.add(rpath)
-                                    outputs_bytes += max(0, rsize)
-                            turn_in = max(turn_in, event.input_tokens)
-                            turn_out = max(turn_out, event.output_tokens)
-                            turn_cache = max(turn_cache, event.cache_read_tokens)
-                            turn_cw = max(turn_cw, event.cache_write_tokens)
-                            turn_cw_1h = max(turn_cw_1h, event.cache_write_1h_tokens)
-                            turn_req = max(turn_req, event.requests)
-                            tool_finishes_in_turn += 1
-                            tool_finishes_by_name[event.tool_name] = (
-                                tool_finishes_by_name.get(event.tool_name, 0) + 1
-                            )
-                            _maybe_fire_steers(
-                                "tool_finish",
-                                cur_turn=turn_idx,
-                                starts_total=tool_starts_in_turn,
-                                finishes_total=tool_finishes_in_turn,
-                                starts_by_name=tool_starts_by_name,
-                                finishes_by_name=tool_finishes_by_name,
-                                tname=event.tool_name,
-                            )
-                        elif isinstance(event, QuestionAsked):
-                            if event.kind == "plan_approval":
-                                plan_approvals_requested += 1
-                            else:
-                                questions_asked += 1
-                        elif isinstance(event, AssistantReply):
-                            reply = event
-                            if event.verify_status:
-                                verify_status = event.verify_status
-                            if event.awaiting_input:
-                                awaiting_input = True
-                                awaiting_input_kind = event.awaiting_input_kind
-                            turn_in = max(turn_in, event.input_tokens)
-                            turn_out = max(turn_out, event.output_tokens)
-                            turn_cache = max(turn_cache, event.cache_read_tokens)
-                            turn_cw = max(turn_cw, event.cache_write_tokens)
-                            turn_cw_1h = max(turn_cw_1h, event.cache_write_1h_tokens)
-                            turn_req = max(turn_req, event.requests)
-                        elif isinstance(event, RunError):
-                            errors.append(event.message)
-                            if event.kind:
-                                error_kind = event.kind
-                            turn_in = max(turn_in, event.input_tokens)
-                            turn_out = max(turn_out, event.output_tokens)
-                            turn_cache = max(turn_cache, event.cache_read_tokens)
-                            turn_cw = max(turn_cw, event.cache_write_tokens)
-                            turn_cw_1h = max(turn_cw_1h, event.cache_write_1h_tokens)
-                            turn_req = max(turn_req, event.requests)
-                            turn_errored = True
+                                    compactions += 1
+                            elif isinstance(event, ToolCallFinished):
+                                if event.tool_name == "recall_output":
+                                    prev_lower = (event.output_preview or "").lower()
+                                    if (
+                                        "is no longer available" in prev_lower
+                                        or "output has only" in prev_lower
+                                    ):
+                                        recall_misses += 1
+                                if isinstance(event.output_ref, dict):
+                                    rpath = str(event.output_ref.get("path", "") or "")
+                                    rsize = int(
+                                        event.output_ref.get("size_bytes", 0) or 0
+                                    )
+                                    if rpath and rpath not in seen_output_paths:
+                                        seen_output_paths.add(rpath)
+                                        outputs_bytes += max(0, rsize)
+                                turn_in = max(turn_in, event.input_tokens)
+                                turn_out = max(turn_out, event.output_tokens)
+                                turn_cache = max(turn_cache, event.cache_read_tokens)
+                                turn_cw = max(turn_cw, event.cache_write_tokens)
+                                turn_cw_1h = max(
+                                    turn_cw_1h, event.cache_write_1h_tokens
+                                )
+                                turn_req = max(turn_req, event.requests)
+                                tool_finishes_in_turn += 1
+                                tool_finishes_by_name[event.tool_name] = (
+                                    tool_finishes_by_name.get(event.tool_name, 0) + 1
+                                )
+                                _maybe_fire_steers(
+                                    "tool_finish",
+                                    cur_turn=turn_idx,
+                                    starts_total=tool_starts_in_turn,
+                                    finishes_total=tool_finishes_in_turn,
+                                    starts_by_name=tool_starts_by_name,
+                                    finishes_by_name=tool_finishes_by_name,
+                                    tname=event.tool_name,
+                                )
+                            elif isinstance(event, QuestionAsked):
+                                if event.kind == "plan_approval":
+                                    plan_approvals_requested += 1
+                                else:
+                                    questions_asked += 1
+                            elif isinstance(event, AssistantReply):
+                                reply = event
+                                if event.verify_status:
+                                    verify_status = event.verify_status
+                                if event.awaiting_input:
+                                    awaiting_input = True
+                                    awaiting_input_kind = event.awaiting_input_kind
+                                turn_in = max(turn_in, event.input_tokens)
+                                turn_out = max(turn_out, event.output_tokens)
+                                turn_cache = max(turn_cache, event.cache_read_tokens)
+                                turn_cw = max(turn_cw, event.cache_write_tokens)
+                                turn_cw_1h = max(
+                                    turn_cw_1h, event.cache_write_1h_tokens
+                                )
+                                turn_req = max(turn_req, event.requests)
+                            elif isinstance(event, RunError):
+                                errors.append(event.message)
+                                if event.kind:
+                                    error_kind = event.kind
+                                turn_in = max(turn_in, event.input_tokens)
+                                turn_out = max(turn_out, event.output_tokens)
+                                turn_cache = max(turn_cache, event.cache_read_tokens)
+                                turn_cw = max(turn_cw, event.cache_write_tokens)
+                                turn_cw_1h = max(
+                                    turn_cw_1h, event.cache_write_1h_tokens
+                                )
+                                turn_req = max(turn_req, event.requests)
+                                turn_errored = True
                     total_in += turn_in
                     total_out += turn_out
                     total_cache += turn_cache
@@ -834,6 +859,11 @@ class SwarmRunner:
                     await mcp_session.aclose()
                 if agent is not None:
                     await agent.aclose()
+                if ka_lease is not None:
+                    ka_mgr.release(ka_lease)
+                if ka_token is not None:
+                    with suppress(ValueError):
+                        ACTIVE_KEEP_AWAKE_LEASE.reset(ka_token)
 
     async def run_all(
         self,

@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import webbrowser
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Literal, cast
@@ -247,112 +247,115 @@ async def _run_headless(
     exit_code = 0
 
     try:
-        async for event in runner.run_turn(prompt):
-            if tracer:
-                tracer.log_event(event)
+        async with aclosing(runner.run_turn(prompt)) as turn_events:
+            async for event in turn_events:
+                if tracer:
+                    tracer.log_event(event)
 
-            if isinstance(event, ToolCallStarted):
-                click.echo(f"[tool] {event.tool_name} {event.args}", err=True)
-            elif isinstance(event, VerifyStarted):
-                click.echo(
-                    f"[verify] running (attempt {event.attempt}): {event.command}",
-                    err=True,
-                )
-            elif isinstance(event, VerifyFinished):
-                detail = ""
-                if event.output_preview and event.status in {
-                    "not_approved",
-                    "skipped_missing_tool",
-                    "skipped_no_changes",
-                }:
-                    first_line = event.output_preview.splitlines()[0].strip()
-                    if first_line:
-                        detail = f" — {first_line}"
-                click.echo(
-                    f"[verify] {event.status} (exit={event.exit_code}, {event.duration_ms}ms){detail}",
-                    err=True,
-                )
-            elif isinstance(event, BudgetWarning):
-                click.echo(f"[budget] {event.message}", err=True)
-            elif isinstance(event, CacheBreak):
-                from maverick_harness.harness.cache import is_local_model
-
-                if event.reason == "unknown" and is_local_model(event.model_spec):
-                    click.echo(f"[cache] note: {event.detail}", err=True)
-                else:
+                if isinstance(event, ToolCallStarted):
+                    click.echo(f"[tool] {event.tool_name} {event.args}", err=True)
+                elif isinstance(event, VerifyStarted):
                     click.echo(
-                        f"[cache] break ({event.reason}): {event.detail}",
+                        f"[verify] running (attempt {event.attempt}): {event.command}",
                         err=True,
                     )
-            elif isinstance(event, ProviderUnavailable):
-                click.echo(
-                    f"[provider] {event.provider} {event.action}: {event.reason}",
-                    err=True,
-                )
-            elif isinstance(event, ModelSwitch):
-                reason_txt = event.detail or event.reason
-                click.echo(
-                    f"[model] {event.from_model} \u2192 {event.to_model}: {reason_txt}",
-                    err=True,
-                )
-            elif isinstance(event, SleepStarted):
-                reason_note = f" ({event.reason})" if event.reason else ""
-                click.echo(
-                    f"[sleep] waiting {round(event.seconds)}s{reason_note}",
-                    err=True,
-                )
-            elif isinstance(event, ContextCompacted):
-                if stats is not None:
-                    stats["compactions"] = stats.get("compactions", 0) + 1
-                if event.note:
-                    click.echo(f"[context] {event.note}", err=True)
-            elif isinstance(event, AssistantReply):
-                if stats is not None:
-                    stats["turns"] = stats.get("turns", 0) + 1
-                    stats["input_tokens"] = (
-                        stats.get("input_tokens", 0) + event.input_tokens
+                elif isinstance(event, VerifyFinished):
+                    detail = ""
+                    if event.output_preview and event.status in {
+                        "not_approved",
+                        "skipped_missing_tool",
+                        "skipped_no_changes",
+                    }:
+                        first_line = event.output_preview.splitlines()[0].strip()
+                        if first_line:
+                            detail = f" — {first_line}"
+                    click.echo(
+                        f"[verify] {event.status} (exit={event.exit_code}, {event.duration_ms}ms){detail}",
+                        err=True,
                     )
-                    stats["output_tokens"] = (
-                        stats.get("output_tokens", 0) + event.output_tokens
+                elif isinstance(event, BudgetWarning):
+                    click.echo(f"[budget] {event.message}", err=True)
+                elif isinstance(event, CacheBreak):
+                    from maverick_harness.harness.cache import is_local_model
+
+                    if event.reason == "unknown" and is_local_model(event.model_spec):
+                        click.echo(f"[cache] note: {event.detail}", err=True)
+                    else:
+                        click.echo(
+                            f"[cache] break ({event.reason}): {event.detail}",
+                            err=True,
+                        )
+                elif isinstance(event, ProviderUnavailable):
+                    click.echo(
+                        f"[provider] {event.provider} {event.action}: {event.reason}",
+                        err=True,
                     )
-                    stats["cache_read_tokens"] = (
-                        stats.get("cache_read_tokens", 0) + event.cache_read_tokens
+                elif isinstance(event, ModelSwitch):
+                    reason_txt = event.detail or event.reason
+                    click.echo(
+                        f"[model] {event.from_model} \u2192 {event.to_model}: {reason_txt}",
+                        err=True,
                     )
-                    stats["requests"] = stats.get("requests", 0) + event.requests
-                click.echo(event.text)
-                if event.awaiting_input:
-                    exit_code = EXIT_CODE_AWAITING_INPUT
-                verify_note = (
-                    f" verify={event.verify_status}" if event.verify_status else ""
-                )
-                cost_note = (
-                    f" cost={format_usd(event.cost_usd)}"
-                    if event.cost_usd is not None
-                    else ""
-                )
-                sess_note = (
-                    f" session={format_usd(event.session_cost_usd)}"
-                    if event.session_cost_usd is not None
-                    else ""
-                )
-                cache_pct = format_cache_hit_pct(
-                    event.input_tokens,
-                    event.cache_read_tokens,
-                    cache_write_tokens=event.cache_write_tokens,
-                    model_spec=event.model_spec or runner.agent.model_spec,
-                )
-                click.echo(
-                    f"[usage] steps={event.requests} "
-                    f"in={event.input_tokens} out={event.output_tokens} "
-                    f"cache={cache_pct}"
-                    f"{cost_note}{sess_note}{verify_note}",
-                    err=True,
-                )
-            elif isinstance(event, RunError):
-                click.echo(f"[error] {event.message}", err=True)
-                exit_code = (
-                    EXIT_CODE_BUDGET_EXCEEDED if event.kind == "budget_exceeded" else 1
-                )
+                elif isinstance(event, SleepStarted):
+                    reason_note = f" ({event.reason})" if event.reason else ""
+                    click.echo(
+                        f"[sleep] waiting {round(event.seconds)}s{reason_note}",
+                        err=True,
+                    )
+                elif isinstance(event, ContextCompacted):
+                    if stats is not None:
+                        stats["compactions"] = stats.get("compactions", 0) + 1
+                    if event.note:
+                        click.echo(f"[context] {event.note}", err=True)
+                elif isinstance(event, AssistantReply):
+                    if stats is not None:
+                        stats["turns"] = stats.get("turns", 0) + 1
+                        stats["input_tokens"] = (
+                            stats.get("input_tokens", 0) + event.input_tokens
+                        )
+                        stats["output_tokens"] = (
+                            stats.get("output_tokens", 0) + event.output_tokens
+                        )
+                        stats["cache_read_tokens"] = (
+                            stats.get("cache_read_tokens", 0) + event.cache_read_tokens
+                        )
+                        stats["requests"] = stats.get("requests", 0) + event.requests
+                    click.echo(event.text)
+                    if event.awaiting_input:
+                        exit_code = EXIT_CODE_AWAITING_INPUT
+                    verify_note = (
+                        f" verify={event.verify_status}" if event.verify_status else ""
+                    )
+                    cost_note = (
+                        f" cost={format_usd(event.cost_usd)}"
+                        if event.cost_usd is not None
+                        else ""
+                    )
+                    sess_note = (
+                        f" session={format_usd(event.session_cost_usd)}"
+                        if event.session_cost_usd is not None
+                        else ""
+                    )
+                    cache_pct = format_cache_hit_pct(
+                        event.input_tokens,
+                        event.cache_read_tokens,
+                        cache_write_tokens=event.cache_write_tokens,
+                        model_spec=event.model_spec or runner.agent.model_spec,
+                    )
+                    click.echo(
+                        f"[usage] steps={event.requests} "
+                        f"in={event.input_tokens} out={event.output_tokens} "
+                        f"cache={cache_pct}"
+                        f"{cost_note}{sess_note}{verify_note}",
+                        err=True,
+                    )
+                elif isinstance(event, RunError):
+                    click.echo(f"[error] {event.message}", err=True)
+                    exit_code = (
+                        EXIT_CODE_BUDGET_EXCEEDED
+                        if event.kind == "budget_exceeded"
+                        else 1
+                    )
     finally:
         if tracer is not None:
             turn_issues = await asyncio.to_thread(
@@ -1754,8 +1757,10 @@ def _run_doctor(
 
     tel_status = get_telemetry_status()
     if tel_status.exists:
+        from maverick_harness.harness.timefmt import format_local_datetime
+
         updated_str = (
-            tel_status.last_updated_at[:19].replace("T", " ") + " UTC"
+            format_local_datetime(tel_status.last_updated_at)
             if tel_status.last_updated_at
             else "never"
         )
@@ -4037,8 +4042,10 @@ def sessions_list_cmd(show_all: bool) -> None:
             tbl.add_column("Workspace", style="dim")
         tbl.add_column("Updated", style="dim")
         tbl.add_column("Status")
+        from maverick_harness.harness.timefmt import format_local_datetime
+
         for s in items:
-            updated = (s.updated_at or s.created_at).replace("T", " ")[:19]
+            updated = format_local_datetime(s.updated_at or s.created_at)
             st_label = (
                 "[yellow]in use[/yellow]"
                 if mgr.is_in_use(s.session_id)

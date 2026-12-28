@@ -44,6 +44,7 @@ from maverick_harness.harness.interaction import (
     HumanInputResponse,
     PlanApprovalDecision,
 )
+from maverick_harness.harness.keep_awake import get_keep_awake_manager
 from maverick_harness.harness.swarm import (
     SAFE_TASK_ID_RE,
     AgentFactory,
@@ -2160,10 +2161,11 @@ class EvalRunner:
                 raise ValueError(f"Duplicate eval case id: '{c.id}'")
             seen.add(c.id)
 
-        if self.isolation == "copy":
-            graded = await self._run_isolated_cases(cases)
-        else:
-            graded = await self._run_shared_cases(cases)
+        with get_keep_awake_manager().hold(f"eval:{self.suite_name}"):
+            if self.isolation == "copy":
+                graded = await self._run_isolated_cases(cases)
+            else:
+                graded = await self._run_shared_cases(cases)
         used_models = {r.model_spec for r in graded}
         report_model = (
             (next(iter(used_models)) if len(used_models) == 1 else "mixed")

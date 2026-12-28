@@ -196,6 +196,7 @@ open out/Mel.app         # Or run directly in dev with `npm start`
 - Uses your installed `mel` by default (set `MEL_EXECUTABLE=/path/to/mel` or `executablePath` in `~/Library/Application Support/Mel/settings.json` to test another build).
 - Remembers your last project folder (and asks you to pick one on first launch; never starts in `/` or your home folder).
 - Keeps running tasks alive when you close the window, warns on `Cmd-Q` while a task is active, and stops `mel` cleanly when you quit. `"Allow everything"` stays off by default.
+- **Keep Mac awake while working (macOS):** Across all surfaces (Web UI, Mac app, VS Code, Zed, and Terminal), Mel holds `caffeinate -i` tied to Mel's process while any chat, helper, verify, eval, or swarm run is actively working, and releases it whenever Mel finishes, crashes, or waits for your input (approval, question, or plan). Closing the lid still puts the Mac to sleep. To disable it, set `keep_awake = false` in `~/.maverick/config.toml` (no-op on Linux).
 
 ### 3. Using Mel in an editor (ACP)
 

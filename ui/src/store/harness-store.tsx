@@ -132,16 +132,28 @@ export class HarnessStore {
   private reconnectControllers = new Map<string, AbortController>();
   private pendingSends = new Map<string, PendingSendRecord>();
   private readonly reconnectDelaysMs: readonly number[];
+  private readonly syncPollIntervalMs: number;
   private stopRequestedInWindow = new Set<string>();
   private stopRestoredCount = new Map<string, number>();
   private restoreSeq = 0;
   private started = false;
+  private disposed = false;
+  private syncingSessions = false;
+  private sessionListMutationSeq = 0;
+  private inFlightMutations = 0;
+  private resyncNeeded = false;
+  private loadingSessionEvents = new Set<string>();
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private onWindowFocus: (() => void) | null = null;
+  private onVisibilityChange: (() => void) | null = null;
 
-  constructor(options?: { reconnectDelaysMs?: readonly number[] }) {
+  constructor(options?: { reconnectDelaysMs?: readonly number[]; syncPollIntervalMs?: number }) {
     this.reconnectDelaysMs =
       options?.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
         ? options.reconnectDelaysMs
         : DEFAULT_RECONNECT_DELAYS_MS;
+    this.syncPollIntervalMs =
+      options?.syncPollIntervalMs !== undefined ? options.syncPollIntervalMs : 3000;
   }
 
   subscribe = (listener: () => void) => {
@@ -445,7 +457,7 @@ export class HarnessStore {
 
   /** Runs once in the browser: picks up live sessions (mock) or loads health + sessions + history. */
   start() {
-    if (this.started) return;
+    if (this.started || this.disposed) return;
     this.started = true;
     if (api.USE_MOCK_DATA) {
       for (const info of this.state.sessions) {
@@ -455,6 +467,208 @@ export class HarnessStore {
       }
     } else {
       void this.refresh();
+      this.setupBackgroundSync();
+    }
+  }
+
+  /** Clean up window/visibility listeners and polling timer (F154). */
+  dispose() {
+    this.disposed = true;
+    if (this.syncTimer !== null) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    if (typeof window !== "undefined" && this.onWindowFocus) {
+      window.removeEventListener("focus", this.onWindowFocus);
+      this.onWindowFocus = null;
+    }
+    if (typeof document !== "undefined" && this.onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
+      this.onVisibilityChange = null;
+    }
+  }
+
+  private isTabVisible(): boolean {
+    return typeof document === "undefined" || document.visibilityState !== "hidden";
+  }
+
+  private setupBackgroundSync() {
+    if (typeof window === "undefined") return;
+    this.onWindowFocus = () => {
+      if (!this.disposed) void this.syncRunningSessions();
+    };
+    window.addEventListener("focus", this.onWindowFocus);
+    if (typeof document !== "undefined") {
+      this.onVisibilityChange = () => {
+        if (!this.disposed && this.isTabVisible()) {
+          void this.syncRunningSessions();
+        }
+      };
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
+    }
+    if (this.syncPollIntervalMs > 0) {
+      this.syncTimer = setInterval(() => {
+        if (!this.disposed && this.isTabVisible()) {
+          void this.syncRunningSessions();
+        }
+      }, this.syncPollIntervalMs);
+    }
+  }
+
+  private beginSessionMutation() {
+    this.sessionListMutationSeq += 1;
+    this.inFlightMutations += 1;
+  }
+
+  private finishSessionMutation() {
+    this.sessionListMutationSeq += 1;
+    this.inFlightMutations = Math.max(0, this.inFlightMutations - 1);
+    if (this.inFlightMutations === 0 && this.resyncNeeded && !this.disposed) {
+      this.resyncNeeded = false;
+      void this.syncRunningSessions();
+    }
+  }
+
+  private markSessionMutated() {
+    this.sessionListMutationSeq += 1;
+  }
+
+  /** Ensure a chat's events are loaded (F180: e.g. when opened after being created in another tab). */
+  async ensureSessionEventsLoaded(id: string): Promise<void> {
+    if (api.USE_MOCK_DATA || this.disposed || !id) return;
+    if (this.state.events[id] !== undefined) return;
+    if (this.loadingSessionEvents.has(id)) return;
+    if (typeof api.getSessionEvents !== "function") return;
+    this.loadingSessionEvents.add(id);
+    try {
+      const loaded = await api.getSessionEvents(id);
+      if (this.disposed || !this.info(id)) return;
+      this.mergeLoadedEvents(id, loaded);
+    } catch {
+      // Ignore transient fetch errors; next sync or reopen will retry.
+    } finally {
+      this.loadingSessionEvents.delete(id);
+    }
+  }
+
+  /**
+   * Lightweight cross-tab sync (F154, F180, F181): checks for tasks started or updated
+   * in another tab while this tab is visible, loads events for unseen or changed chats
+   * (including pending approvals), attaches live SSE streams to running chats, and
+   * ignores stale list responses if a local create/delete/rename/change happened while
+   * the request was in flight.
+   */
+  async syncRunningSessions(): Promise<void> {
+    if (api.USE_MOCK_DATA || this.disposed) return;
+    if (typeof api.listSessions !== "function") return;
+    if (this.syncingSessions) {
+      this.resyncNeeded = true;
+      return;
+    }
+    this.syncingSessions = true;
+    let shouldRetry = false;
+    try {
+      const mutationSeqBefore = this.sessionListMutationSeq;
+      const serverSessions = await api.listSessions();
+      if (this.disposed) return;
+      if (this.sessionListMutationSeq !== mutationSeqBefore || this.inFlightMutations > 0) {
+        // F181: a chat was created, deleted, renamed, or changed since this request started.
+        // Ignore this potentially out-of-date snapshot and ask again.
+        shouldRetry = true;
+        return;
+      }
+
+      const prevById = new Map(this.state.sessions.map((s) => [s.session_id, s]));
+      const toAttach: SessionInfo[] = [];
+      const toRefreshEvents: SessionInfo[] = [];
+
+      for (const srv of serverSessions) {
+        const sid = srv.session_id;
+        const alreadyStreaming = this.controllers.has(sid) || this.reconnectControllers.has(sid);
+        const srvActive =
+          srv.status === "running" ||
+          srv.status === "awaiting_approval" ||
+          srv.status === "awaiting_input";
+        if (srvActive && !alreadyStreaming) {
+          toAttach.push(srv);
+        } else if (!alreadyStreaming) {
+          const prev = prevById.get(sid);
+          // F180: also load events for chats whose events were never loaded in this tab.
+          const neverLoaded = this.state.events[sid] === undefined;
+          if (
+            neverLoaded ||
+            !prev ||
+            prev.turns !== srv.turns ||
+            prev.updated_at !== srv.updated_at ||
+            prev.status !== srv.status
+          ) {
+            toRefreshEvents.push(srv);
+          }
+        }
+      }
+
+      this.set((s) => ({
+        ...s,
+        sessions: serverSessions.map((srv) => {
+          const cur = s.sessions.find((item) => item.session_id === srv.session_id);
+          if (cur && this.controllers.has(srv.session_id)) {
+            const qp = cur.queued_prompts ?? srv.queued_prompts;
+            const ps = cur.pending_steers ?? srv.pending_steers;
+            return {
+              ...srv,
+              status: cur.status,
+              ...(qp !== undefined ? { queued_prompts: qp } : {}),
+              ...(ps !== undefined ? { pending_steers: ps } : {}),
+            };
+          }
+          return srv;
+        }),
+      }));
+
+      for (const srv of toAttach) {
+        if (this.disposed || this.controllers.has(srv.session_id) || !this.info(srv.session_id)) {
+          continue;
+        }
+        try {
+          const loaded = await api.getSessionEvents(srv.session_id);
+          if (this.disposed || this.controllers.has(srv.session_id) || !this.info(srv.session_id)) {
+            continue;
+          }
+          const latestInfo = this.sessionListMutationSeq === mutationSeqBefore ? srv : undefined;
+          const merged = this.mergeLoadedEvents(srv.session_id, loaded, latestInfo);
+          this.attachLiveStream(srv.session_id, merged);
+        } catch {
+          // Ignore transient fetch errors; next poll/focus will retry.
+        }
+      }
+
+      for (const srv of toRefreshEvents) {
+        if (this.disposed || this.controllers.has(srv.session_id) || !this.info(srv.session_id)) {
+          continue;
+        }
+        try {
+          const loaded = await api.getSessionEvents(srv.session_id);
+          if (this.disposed || this.controllers.has(srv.session_id) || !this.info(srv.session_id)) {
+            continue;
+          }
+          const latestInfo = this.sessionListMutationSeq === mutationSeqBefore ? srv : undefined;
+          this.mergeLoadedEvents(srv.session_id, loaded, latestInfo);
+        } catch {
+          // Ignore transient errors.
+        }
+      }
+    } catch {
+      // Ignore transient poll errors; full refresh handles connection banners.
+    } finally {
+      this.syncingSessions = false;
+      if ((shouldRetry || this.resyncNeeded) && !this.disposed) {
+        if (this.inFlightMutations === 0) {
+          this.resyncNeeded = false;
+          void this.syncRunningSessions();
+        } else {
+          this.resyncNeeded = true;
+        }
+      }
     }
   }
 
@@ -652,12 +866,39 @@ export class HarnessStore {
             }));
           }
           if (!api.USE_MOCK_DATA && !controller.signal.aborted) {
-            void api
-              .listSessionCheckpoints(id)
-              .then((cps) => {
-                this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
-              })
-              .catch(() => undefined);
+            if (typeof api.listSessionCheckpoints === "function") {
+              const maybeCps = api.listSessionCheckpoints(id);
+              if (maybeCps && typeof maybeCps.then === "function") {
+                void maybeCps
+                  .then((cps) => {
+                    if (!Array.isArray(cps)) return;
+                    this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
+                  })
+                  .catch(() => undefined);
+              }
+            }
+            // F156: refresh authoritative session details (including turn count & usage)
+            // when the stream ends so reloads during a turn always show the exact count.
+            if (typeof api.listSessions === "function") {
+              const maybeList = api.listSessions();
+              if (maybeList && typeof maybeList.then === "function") {
+                void maybeList
+                  .then((list) => {
+                    if (!Array.isArray(list)) return;
+                    const fresh = list.find((item) => item.session_id === id);
+                    if (!fresh) return;
+                    this.updateInfo(id, (cur) => {
+                      const cps = fresh.checkpoints ?? cur.checkpoints;
+                      return {
+                        ...fresh,
+                        status: cur.status,
+                        ...(cps !== undefined ? { checkpoints: cps } : {}),
+                      };
+                    });
+                  })
+                  .catch(() => undefined);
+              }
+            }
           }
         }
       }
@@ -695,6 +936,7 @@ export class HarnessStore {
     use_worktree?: boolean;
     throwOnError?: boolean;
   }): Promise<SessionInfo | null> {
+    this.beginSessionMutation();
     try {
       const requestedMode = opts?.permission_mode ?? this.state.permissionMode;
       const effectiveMode: PermissionMode =
@@ -716,7 +958,7 @@ export class HarnessStore {
       this.set((s) => ({
         ...s,
         connectionError: null,
-        sessions: [info, ...s.sessions],
+        sessions: [info, ...s.sessions.filter((i) => i.session_id !== info.session_id)],
         events: { ...s.events, [info.session_id]: [] },
       }));
       void this.refreshWorkspaces();
@@ -728,10 +970,13 @@ export class HarnessStore {
       }
       toast.error(msg);
       return null;
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
   async openTerminalSession(terminalSessionId: string): Promise<SessionInfo | null> {
+    this.beginSessionMutation();
     try {
       const info = await api.openTerminalSession(terminalSessionId);
       const loadedEvents = api.USE_MOCK_DATA
@@ -748,6 +993,8 @@ export class HarnessStore {
       const msg = error instanceof Error ? error.message : "Failed to open terminal session";
       toast.error(msg);
       return null;
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
@@ -772,6 +1019,7 @@ export class HarnessStore {
     const info = this.info(id);
     const text = prompt.trim();
     if (!info || !text || this.isBusy(id)) return;
+    this.markSessionMutated();
     this.stopRequestedInWindow.delete(id);
     this.stopRestoredCount.delete(id);
     const ts = now();
@@ -818,21 +1066,21 @@ export class HarnessStore {
     const cleaned = api.normalizeSessionTitle(rawTitle);
     if (!info || !cleaned) return false;
     if (cleaned === info.title && info.title_user_set) return true;
+    this.beginSessionMutation();
     try {
       await api.patchSession(id, { title: cleaned });
-      const ts = now();
       this.set((s) => {
         const target = s.sessions.find((i) => i.session_id === id);
         if (!target) return s;
+        // F144: renaming keeps the chat's position and updated_at unchanged.
         const updated: SessionInfo = {
           ...target,
           title: cleaned,
           title_user_set: true,
-          updated_at: ts,
         };
         return {
           ...s,
-          sessions: [updated, ...s.sessions.filter((i) => i.session_id !== id)],
+          sessions: s.sessions.map((i) => (i.session_id === id ? updated : i)),
         };
       });
       return true;
@@ -840,6 +1088,8 @@ export class HarnessStore {
       const msg = error instanceof Error ? error.message : "Cannot rename session";
       toast.error(msg);
       return false;
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
@@ -1040,6 +1290,7 @@ export class HarnessStore {
       toast.error("Cannot toggle plan mode while a turn is running.");
       return;
     }
+    this.beginSessionMutation();
     try {
       await api.patchSession(id, { plan_mode });
       this.updateInfo(id, (i) => ({ ...i, plan_mode }));
@@ -1053,28 +1304,36 @@ export class HarnessStore {
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Cannot toggle plan mode";
       toast.error(msg);
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
   async setAgent(id: string, agent_name: AgentName) {
+    this.beginSessionMutation();
     try {
       await api.patchSession(id, { agent_name });
       this.updateInfo(id, (i) => ({ ...i, agent_name }));
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Cannot switch agent";
       toast.error(msg);
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
   async setModel(id: string, model_spec: string) {
     const info = this.info(id);
     if (!info || info.model_spec === model_spec) return;
+    this.beginSessionMutation();
     try {
       await api.patchSession(id, { model_spec });
       this.append(id, { event_type: "ModelSwitched", ts: now(), model_spec });
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Cannot switch model";
       toast.error(msg);
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
@@ -1083,6 +1342,7 @@ export class HarnessStore {
       toast.error("Full access is disabled by the server (start with --allow-api-auto-approve).");
       return;
     }
+    this.beginSessionMutation();
     try {
       await api.patchSession(id, { permission_mode });
       this.updateInfo(id, (i) => ({
@@ -1093,6 +1353,8 @@ export class HarnessStore {
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Cannot change permission mode";
       toast.error(msg);
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
@@ -1114,6 +1376,7 @@ export class HarnessStore {
       return;
     }
     const permission_mode: PermissionMode = autoApprove ? "full_access" : "supervised";
+    this.beginSessionMutation();
     try {
       await Promise.all(
         this.state.sessions.map((i) => api.patchSession(i.session_id, { permission_mode })),
@@ -1131,6 +1394,8 @@ export class HarnessStore {
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Cannot change Auto-Approve";
       toast.error(msg);
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
@@ -1156,6 +1421,7 @@ export class HarnessStore {
       toast.error("Cannot delete a session while a turn is running.");
       return false;
     }
+    this.beginSessionMutation();
     try {
       const res = await api.deleteSession(id);
       if (res.note) toast.info(res.note);
@@ -1173,6 +1439,8 @@ export class HarnessStore {
       const msg = error instanceof Error ? error.message : "Cannot delete session";
       toast.error(msg);
       return false;
+    } finally {
+      this.finishSessionMutation();
     }
   }
 
@@ -1324,6 +1592,7 @@ export class HarnessStore {
     if (inflight) {
       await inflight.catch(() => undefined);
     }
+    this.beginSessionMutation();
     try {
       await api.resetSession(id);
       this.set((s) => ({
@@ -1346,6 +1615,8 @@ export class HarnessStore {
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Reset failed";
       toast.error(msg);
+    } finally {
+      this.finishSessionMutation();
     }
   }
 }

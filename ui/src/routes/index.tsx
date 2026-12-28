@@ -96,6 +96,12 @@ function ChatView() {
   const activeRestore = activeId ? state.pendingRestore?.[activeId] : undefined;
 
   useEffect(() => {
+    if (activeId && state.events[activeId] === undefined) {
+      void store.ensureSessionEventsLoaded(activeId);
+    }
+  }, [activeId, state.events, store]);
+
+  useEffect(() => {
     if (!activeId || !activeRestore) return;
     if (consumedRestoreTokensRef.current.has(activeRestore.token)) return;
     consumedRestoreTokensRef.current.add(activeRestore.token);

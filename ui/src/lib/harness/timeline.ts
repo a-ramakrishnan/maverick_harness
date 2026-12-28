@@ -47,6 +47,16 @@ export type TimelineItem =
       summary: string | null;
     }
   | {
+      kind: "helper_progress";
+      id: string;
+      ts: string;
+      helper_name: string;
+      tool_name: string;
+      summary: string;
+      status: "running" | "done" | "error" | "stopped";
+      step: number;
+    }
+  | {
       kind: "compaction";
       id: string;
       ts: string;
@@ -293,6 +303,18 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         else open.output = output;
         break;
       }
+      case "HelperProgress":
+        items.push({
+          kind: "helper_progress",
+          id,
+          ts: ev.ts,
+          helper_name: ev.helper_name,
+          tool_name: ev.tool_name ?? "",
+          summary: ev.summary,
+          status: ev.status,
+          step: ev.step,
+        });
+        break;
       case "ContextCompacted":
         items.push({
           kind: "compaction",

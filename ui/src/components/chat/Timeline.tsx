@@ -23,6 +23,7 @@ import { Markdown } from "@/components/common/Markdown";
 import { AgentTag, FailureTag, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import {
+  formatDateTimeTooltip,
   formatDuration,
   formatTime,
   formatTokens,
@@ -116,7 +117,9 @@ function UserCard({ item }: { item: Extract<TimelineItem, { kind: "user" }> }) {
         <span className="font-medium text-foreground">You</span>
         <span aria-hidden>→</span>
         <AgentTag agent={item.agent_name} />
-        <span className="ml-auto font-mono">{formatTime(item.ts)}</span>
+        <span className="ml-auto font-mono" title={formatDateTimeTooltip(item.ts)}>
+          {formatTime(item.ts)}
+        </span>
       </div>
       <div className="space-y-1 text-sm leading-relaxed">
         {item.prompt.split("\n").map((line, i) => {
@@ -261,7 +264,9 @@ function AssistantCard({
             verify: {item.verify_status.replaceAll("_", " ")}
           </Tag>
         )}
-        <span className="ml-auto font-mono">{formatTime(item.ts)}</span>
+        <span className="ml-auto font-mono" title={formatDateTimeTooltip(item.ts)}>
+          {formatTime(item.ts)}
+        </span>
       </div>
       <div className="py-3">
         <Markdown>{item.text}</Markdown>
@@ -335,7 +340,10 @@ function ErrorCard({ item }: { item: Extract<TimelineItem, { kind: "error" }> })
         <AlertOctagon className="size-4 text-destructive" />
         <span className="text-sm font-medium text-destructive">Run failed</span>
         <FailureTag kind={item.failure} />
-        <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+        <span
+          className="ml-auto font-mono text-[11px] text-muted-foreground"
+          title={formatDateTimeTooltip(item.ts)}
+        >
           {formatTime(item.ts)}
         </span>
       </div>
@@ -813,6 +821,35 @@ export function TimelineCard({
           <CornerDownRight className="size-3 shrink-0" />
           <span>Steer delivered: {item.text}</span>
         </Pill>
+      );
+    case "helper_progress":
+      return (
+        <div
+          aria-label={`Helper progress from ${item.helper_name}`}
+          className={cn(
+            "flex flex-wrap items-center gap-1.5 rounded-md border px-3 py-1.5 font-mono text-[11px]",
+            item.status === "stopped"
+              ? "border-warning/35 bg-warning/10 text-warning"
+              : item.status === "error"
+                ? "border-destructive/35 bg-destructive/5 text-destructive"
+                : "border-border/60 bg-muted/30 text-muted-foreground",
+          )}
+        >
+          <Workflow className="size-3 shrink-0 text-primary" />
+          <span className="font-semibold text-foreground">{item.helper_name}</span>
+          {item.step > 0 && item.status !== "stopped" && (
+            <span className="text-[10px] opacity-75">#{item.step}</span>
+          )}
+          <span className="min-w-0 flex-1 break-words">{item.summary}</span>
+          {item.status === "stopped" && <Tag tone="warning">stopped</Tag>}
+          {item.status === "error" && <Tag tone="danger">failed</Tag>}
+          <span
+            className="ml-auto shrink-0 text-[10px] tabular-nums opacity-75"
+            title={formatDateTimeTooltip(item.ts)}
+          >
+            {formatTime(item.ts)}
+          </span>
+        </div>
       );
     case "model_switch":
       return (

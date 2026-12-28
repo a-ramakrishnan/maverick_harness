@@ -28,7 +28,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { formatTime, formatTokens, summarizeArgs } from "@/lib/harness/format";
+import {
+  formatDateTimeTooltip,
+  formatTime,
+  formatTokens,
+  summarizeArgs,
+} from "@/lib/harness/format";
 import { isToolError } from "@/lib/harness/timeline";
 import {
   AUTO_MUST_SUCCEED_FAILURES,
@@ -88,6 +93,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   RulePinned: "warning",
   ToolCallStarted: "info",
   ToolCallFinished: "success",
+  HelperProgress: "info",
   ApprovalRequired: "warning",
   PermissionDecision: "info",
   RepeatedCall: "warning",
@@ -128,6 +134,8 @@ function summarize(ev: HarnessEvent): string {
       return `${ev.tool_name}  ${summarizeArgs(ev.args)}`;
     case "ToolCallFinished":
       return `${ev.tool_name}  ${ev.output_preview.split("\n")[0] ?? ""}`;
+    case "HelperProgress":
+      return `[${ev.helper_name}] ${ev.summary}`;
     case "ApprovalRequired":
       return `${ev.tool_name}  ${ev.reason}`;
     case "PermissionDecision": {
@@ -224,7 +232,10 @@ export function EventRow({
           onClick={() => setOpen((o) => !o)}
           className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-1.5 text-left transition-colors hover:bg-accent/50"
         >
-          <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+          <span
+            className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums"
+            title={formatDateTimeTooltip(ev.ts)}
+          >
             {formatTime(ev.ts)}
           </span>
           <Tag tone={isError(ev) ? "danger" : EVENT_TONES[ev.event_type]}>{ev.event_type}</Tag>

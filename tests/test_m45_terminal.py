@@ -597,9 +597,10 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
     pty_drv = _PtyDriver(driver, ws)
     try:
         pos = pty_drv.read_until("you >")
+        err_turn_start = pos
         pty_drv.send(b"fail-after-tool\r")
-        pos = pty_drv.read_until("steer >", start_pos=pos)
-        pty_drv.drain_for(0.08)
+        pty_drv.read_until("steer >", start_pos=err_turn_start)
+        pos = pty_drv.read_until("pre-err", start_pos=err_turn_start)
 
         # F95: Ctrl-D while busy prints a hint and keeps the live steer prompt alive
         pty_drv.send(b"\x04")
@@ -692,9 +693,12 @@ async def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelRespo
         pos = pty_drv.read_until("you >", start_pos=t1_start)
 
         # Case A: steer "keep-or-drop", Ctrl-C while model is reading it, then delete and ask something else
+        case_a_start = pos
         pty_drv.send(b"case-delete\r")
-        pos = pty_drv.read_until("steer >", start_pos=pos)
-        pty_drv.drain_for(0.08)
+        # F182: wait until both the live steer prompt and the sleep tool call are on screen
+        # rather than sleeping a fixed 0.08s (avoids racing before the first model call).
+        pty_drv.read_until("steer >", start_pos=case_a_start)
+        pos = pty_drv.read_until("prep-del", start_pos=case_a_start)
         pty_drv.send(b"keep-or-drop\r")
         pos = pty_drv.read_until("MODEL_READING_STEER_DEL", start_pos=pos)
         cancel_a = pos
@@ -712,9 +716,10 @@ async def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelRespo
         pos = pty_drv.read_until("you >", start_pos=ask_a)
 
         # Case B: steer "send-once-text", Ctrl-C while model is reading it, then press Enter on returned text
+        case_b_start = pos
         pty_drv.send(b"case-resend\r")
-        pos = pty_drv.read_until("steer >", start_pos=pos)
-        pty_drv.drain_for(0.08)
+        pty_drv.read_until("steer >", start_pos=case_b_start)
+        pos = pty_drv.read_until("prep-res", start_pos=case_b_start)
         pty_drv.send(b"send-once-text\r")
         pos = pty_drv.read_until("MODEL_READING_STEER_RESEND", start_pos=pos)
         cancel_b = pos

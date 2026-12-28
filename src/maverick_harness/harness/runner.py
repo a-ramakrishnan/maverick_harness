@@ -4,8 +4,8 @@ import json
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
-from contextlib import suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -92,6 +92,7 @@ from maverick_harness.harness.events import (
     CacheBreak,
     ContextCompacted,
     HarnessEvent,
+    HelperProgress,
     ModelRequestStats,
     ModelSwitch,
     PlanModeChanged,
@@ -121,6 +122,10 @@ from maverick_harness.harness.interaction import (
     HumanInputHandler,
     HumanInputRequest,
     SubagentQuestionRaised,
+)
+from maverick_harness.harness.keep_awake import (
+    ACTIVE_KEEP_AWAKE_LEASE,
+    get_keep_awake_manager,
 )
 from maverick_harness.harness.loop_tracker import (
     MUTATING_FILE_TOOLS,
@@ -618,9 +623,17 @@ def _collect_processed_call_ids(history: Sequence[ModelMessage]) -> set[str]:
     return ids
 
 
+def _safe_reset_context_var(var: Any, token: Any) -> None:
+    """Reset a ContextVar token without failing if finalized in a different context (F179)."""
+    if token is None:
+        return
+    with suppress(ValueError):
+        var.reset(token)
+
+
 async def _stream_request_deltas(
     node: Any, run_ctx: Any, emitted_text_flag: list[bool]
-) -> AsyncIterator[AssistantTextDelta]:
+) -> AsyncGenerator[AssistantTextDelta, None]:
     """Stream text deltas from a ModelRequestNode, separating multi-step replies."""
     async with node.stream(run_ctx) as request_stream:
         first_in_request = True
@@ -916,6 +929,7 @@ class HarnessRunner:
         self._drained_steer_ids: set[str] = set()
         self._pending_steer_events: list[SteerDelivered] = []
         self._live_turn_events: asyncio.Queue[HarnessEvent] | None = None
+        self._stopped_helper_progress: list[HelperProgress] = []
         self.is_subagent = is_subagent
         self.surface = surface
         self.session_id = session_id
@@ -1146,6 +1160,12 @@ class HarnessRunner:
     def pending_steers(self) -> list[PendingSteer]:
         """Return undelivered steer messages currently waiting for the next step."""
         return [s for s in self._pending_steers if not s.delivered]
+
+    def drain_stopped_helper_progress(self) -> list[HelperProgress]:
+        """Return and clear any partial helper notes captured when Stop interrupted a helper (F133)."""
+        items = list(self._stopped_helper_progress)
+        self._stopped_helper_progress.clear()
+        return items
 
     def drain_undelivered_steers(self) -> list[str]:
         """Remove and return all unconfirmed steer texts in FIFO order (Stop/Ctrl-C/error).
@@ -1557,7 +1577,7 @@ class HarnessRunner:
         interaction_bridge: HumanInputBridge,
         live_interaction_queue: asyncio.Queue[HarnessEvent],
         repeat_tracker: RepeatTracker,
-    ) -> AsyncIterator[HarnessEvent]:
+    ) -> AsyncGenerator[HarnessEvent, None]:
         """Stream one CallToolsNode with M11 provenance & M39 interaction guards."""
         prov_tracker = self.agent.policy.provenance_tracker
         if prov_tracker is not None and not self.agent.read_only:
@@ -1686,7 +1706,8 @@ class HarnessRunner:
                 yield live_interaction_queue.get_nowait()
         finally:
             if blocked_token is not None:
-                ACTIVE_STEP_BLOCKED_CALLS.reset(blocked_token)
+                with suppress(ValueError):
+                    ACTIVE_STEP_BLOCKED_CALLS.reset(blocked_token)
             if preactivated_here and interaction_bridge.preactivated_plan_mode_call_id:
                 # enter_plan_mode never ran (e.g., failed argument validation): revert.
                 self.agent.policy.plan_mode = False
@@ -3133,8 +3154,201 @@ class HarnessRunner:
 
         return events, False
 
-    async def run_turn(self, user_prompt: str) -> AsyncIterator[HarnessEvent]:
+    async def _iter_agent_run(
+        self,
+        *,
+        next_prompt: Any,
+        next_history: list[ModelMessage],
+        limits: UsageLimits,
+        run_usage: RunUsage,
+        active_run_ref: list[Any],
+        run_all_msgs_ref: list[list[ModelMessage]],
+        repeat_tracker: RepeatTracker,
+        pending_compactions: list[ContextCompacted],
+        pending_repeated_calls: list[RepeatedCall],
+        pending_budget_warnings: list[BudgetWarning],
+        pending_cache_events: list[HarnessEvent],
+        fallback_retried_ref: list[bool],
+        inject_80_ref: list[bool],
+        sync_budget_usage: Any,
+        todo_call_args: dict[str, Any],
+        bash_pre_snapshots: dict[str, str | None],
+        bash_workspace_changed: dict[str, bool | None],
+        completed_returns: dict[str, ToolReturnPart],
+        turn_tool_calls_ref: list[int],
+        mutated_in_turn_ref: list[bool],
+        interaction_bridge: HumanInputBridge,
+        live_interaction_queue: asyncio.Queue[HarnessEvent],
+        emitted_text_flag: list[bool],
+    ) -> AsyncGenerator[HarnessEvent, None]:
+        """Run a single ``agent.iter(...)`` loop with explicit ``aclosing`` cleanup (F179)."""
+        closing_gen = False
+        try:
+            async with self.agent._agent.iter(
+                next_prompt,
+                message_history=next_history,
+                usage_limits=limits,
+                usage=run_usage,
+            ) as run:
+                active_run_ref[0] = run
+                self._active_run = run
+                self._requeue_undelivered_steers_onto(run)
+                try:
+                    async for node in run:
+                        run_all_msgs_ref[0] = list(run.all_messages())
+                        self._sync_delivered_steers(run, repeat_tracker=repeat_tracker)
+                        for ev in self._drain_pending_events(
+                            pending_compactions=pending_compactions,
+                            pending_repeated_calls=pending_repeated_calls,
+                            pending_budget_warnings=pending_budget_warnings,
+                            pending_cache_events=pending_cache_events,
+                        ):
+                            yield ev
+                        if Agent.is_call_tools_node(node):
+                            fallback_retried_ref[0] = False
+                            sync_budget_usage()
+                            for ev in self._drain_pending_events(
+                                pending_budget_warnings=pending_budget_warnings,
+                                pending_cache_events=pending_cache_events,
+                                include_compactions=False,
+                            ):
+                                yield ev
+                            node_breach, node_notice = (
+                                self.budget_tracker.check_after_request(
+                                    model_spec=self.agent.model_spec
+                                )
+                            )
+                            if node_notice is not None:
+                                inject_80_ref[0] = True
+                                yield _budget_warning_from_notice(
+                                    node_notice, self.agent.model_spec
+                                )
+                            if node_breach is not None:
+                                raise _BudgetExceeded(
+                                    node_breach, list(run.all_messages())
+                                )
+                            async with aclosing(
+                                self._stream_call_tools_node(
+                                    node,
+                                    run,
+                                    todo_call_args=todo_call_args,
+                                    bash_pre_snapshots=bash_pre_snapshots,
+                                    bash_workspace_changed=bash_workspace_changed,
+                                    completed_returns=completed_returns,
+                                    pending_repeated_calls=pending_repeated_calls,
+                                    run_usage=run_usage,
+                                    turn_tool_calls_ref=turn_tool_calls_ref,
+                                    mutated_in_turn_ref=mutated_in_turn_ref,
+                                    interaction_bridge=interaction_bridge,
+                                    live_interaction_queue=live_interaction_queue,
+                                    repeat_tracker=repeat_tracker,
+                                )
+                            ) as tool_stream:
+                                async for tool_ev in tool_stream:
+                                    yield tool_ev
+                        elif (
+                            self.stream_text
+                            and Agent.is_model_request_node(node)
+                            and _can_stream(self.agent.model)
+                        ):
+                            async with aclosing(
+                                _stream_request_deltas(node, run.ctx, emitted_text_flag)
+                            ) as delta_stream:
+                                async for delta_ev in delta_stream:
+                                    yield delta_ev
+                except GeneratorExit:
+                    closing_gen = True
+                    raise
+                self._sync_delivered_steers(run, repeat_tracker=repeat_tracker)
+                self._active_run = None
+        except Exception:
+            if closing_gen:
+                # Closing run_turn() from another context can make pydantic-ai's
+                # __aexit__ raise ValueError on ContextVar.reset; never treat that
+                # as a provider error or yield during GeneratorExit (F179).
+                raise GeneratorExit from None
+            raise
+
+    async def _finalize_doom_loop_events(
+        self,
+        dl: _DoomLoopDetected,
+        *,
+        pending_compactions: list[ContextCompacted],
+        pending_repeated_calls: list[RepeatedCall],
+        completed_returns: dict[str, ToolReturnPart],
+        run_usage: RunUsage,
+        sync_budget_usage: Any,
+        elapsed_ms: Any,
+    ) -> list[HarnessEvent]:
+        """Build final events and update history when doom-loop protection stops a turn."""
+        self._turn_active = False
+        out: list[HarnessEvent] = list(
+            self._drain_pending_events(
+                pending_compactions=pending_compactions,
+                pending_repeated_calls=pending_repeated_calls,
+                include_budget=False,
+            )
+        )
+        clean_messages = repair_dangling_tool_calls(
+            dl.messages,
+            completed_returns=completed_returns,
+        )
+        summary_text, summary_usage = await self._generate_doom_loop_summary(
+            clean_messages,
+            decision=dl.decision,
+        )
+        run_usage.incr(summary_usage)
+        sync_budget_usage()
+        in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
+        if not self.is_subagent:
+            self.budget_tracker.finish_turn()
+
+        if summary_text:
+            self.agent.message_history = [
+                *clean_messages,
+                ModelResponse(parts=[TextPart(content=summary_text)]),
+            ]
+            out.append(
+                AssistantReply(
+                    text=summary_text,
+                    model_spec=self.agent.model_spec,
+                    input_tokens=in_t,
+                    output_tokens=out_t,
+                    cache_read_tokens=cache_t,
+                    requests=reqs,
+                    duration_ms=elapsed_ms(),
+                    cost_usd=self.budget_tracker.turn_cost_usd_or_none,
+                    session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
+                    session_tokens=self.budget_tracker.session_tokens,
+                )
+            )
+            out.append(
+                self._build_turn_error(
+                    message=str(dl),
+                    kind="doom_loop",
+                    duration_ms=elapsed_ms(),
+                )
+            )
+        else:
+            self.agent.message_history = clean_messages
+            out.append(
+                self._build_turn_error(
+                    message=str(dl),
+                    kind="doom_loop",
+                    duration_ms=elapsed_ms(),
+                    run_usage=run_usage,
+                )
+            )
+        return out
+
+    async def run_turn(self, user_prompt: str) -> AsyncGenerator[HarnessEvent, None]:
         """Run one user turn and yield live tool & reply events."""
+        gen: Any = self._run_turn_impl(user_prompt)
+        async with aclosing(gen) as events:
+            async for ev in events:
+                yield ev
+
+    async def _run_turn_impl(self, user_prompt: str) -> AsyncIterator[HarnessEvent]:
         async with self._lock:
             turn_start = time.monotonic()
 
@@ -3143,6 +3357,7 @@ class HarnessRunner:
 
             live_interaction_queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
             self._live_turn_events = live_interaction_queue
+            self._stopped_helper_progress.clear()
             self._turn_active = True
             self._reset_turn_agent_buffers()
 
@@ -3160,7 +3375,7 @@ class HarnessRunner:
             mutated_paths: list[str] = []
             usage_synced: list[int] = [0, 0, 0, 0, 0, 0]
             compacted_in_turn = False
-            inject_80_model_note_pending = False
+            inject_80_ref = [False]
 
             def _sync_budget_usage() -> None:
                 self._record_request_delta(
@@ -3257,7 +3472,7 @@ class HarnessRunner:
                 messages: list[ModelMessage],
             ) -> list[ModelMessage]:
                 nonlocal prev_cumulative_input, prev_cumulative_cache
-                nonlocal inject_80_model_note_pending, compacted_in_turn
+                nonlocal compacted_in_turn
                 self._sync_delivered_steers(
                     self._active_run,
                     repeat_tracker=repeat_tracker,
@@ -3288,7 +3503,7 @@ class HarnessRunner:
                     pending_budget_warnings.append(
                         _budget_warning_from_notice(notice, self.agent.model_spec)
                     )
-                    inject_80_model_note_pending = True
+                    inject_80_ref[0] = True
 
                 # M9 Step 5 (Decision 6): upgrade main model if context exceeds window
                 # before falling back to compaction.
@@ -3315,10 +3530,10 @@ class HarnessRunner:
                     pending_budget_warnings.append(
                         _budget_warning_from_notice(notice2, self.agent.model_spec)
                     )
-                    inject_80_model_note_pending = True
+                    inject_80_ref[0] = True
 
-                if inject_80_model_note_pending:
-                    inject_80_model_note_pending = False
+                if inject_80_ref[0]:
+                    inject_80_ref[0] = False
                     processed = _append_note_to_last_request(
                         processed, BUDGET_WARN_MODEL_NOTE
                     )
@@ -3357,6 +3572,16 @@ class HarnessRunner:
             decision_ctx_token = ACTIVE_DECISION_CONTEXT.set(
                 (self.agent.record_decision, self.agent.agent_name)
             )
+            keep_awake_mgr = get_keep_awake_manager()
+            existing_lease = ACTIVE_KEEP_AWAKE_LEASE.get()
+            if existing_lease is not None:
+                own_keep_awake_lease: str | None = None
+                keep_awake_ctx_token = None
+            else:
+                own_keep_awake_lease = keep_awake_mgr.acquire(
+                    f"turn:{self.agent.agent_name}"
+                )
+                keep_awake_ctx_token = ACTIVE_KEEP_AWAKE_LEASE.set(own_keep_awake_lease)
             sleep_cfg = load_sleep_config(self.agent.workspace_root)
             interaction_bridge = HumanInputBridge(
                 handler=self.human_input_handler,
@@ -3365,6 +3590,7 @@ class HarnessRunner:
                 agent_name=self.agent.agent_name,
                 is_subagent=self.is_subagent,
                 on_plan_approved=self._record_approved_plan,
+                on_stopped_helper_progress=self._stopped_helper_progress.append,
                 sleep_budget=SleepBudget(
                     max_seconds=sleep_cfg.max_seconds,
                     max_turn_seconds=sleep_cfg.max_turn_seconds,
@@ -3387,90 +3613,47 @@ class HarnessRunner:
 
                 while True:
                     self.agent._history_processor = _mid_turn_processor
-                    run_all_msgs_before_error: list[ModelMessage] = []
-                    active_run: Any = None
+                    run_all_msgs_ref: list[list[ModelMessage]] = [[]]
+                    active_run_ref: list[Any] = [None]
+                    fallback_retried_ref = [fallback_retried_for_request]
                     try:
-                        async with self.agent._agent.iter(
-                            next_prompt,
-                            message_history=next_history,
-                            usage_limits=limits,
-                            usage=run_usage,
-                        ) as run:
-                            active_run = run
-                            self._active_run = run
-                            self._requeue_undelivered_steers_onto(run)
-                            async for node in run:
-                                run_all_msgs_before_error = list(run.all_messages())
-                                self._sync_delivered_steers(
-                                    run, repeat_tracker=repeat_tracker
-                                )
-                                for ev in self._drain_pending_events(
-                                    pending_compactions=pending_compactions,
-                                    pending_repeated_calls=pending_repeated_calls,
-                                    pending_budget_warnings=pending_budget_warnings,
-                                    pending_cache_events=pending_cache_events,
-                                ):
-                                    yield ev
-                                if Agent.is_call_tools_node(node):
-                                    fallback_retried_for_request = False
-                                    _sync_budget_usage()
-                                    for ev in self._drain_pending_events(
-                                        pending_budget_warnings=pending_budget_warnings,
-                                        pending_cache_events=pending_cache_events,
-                                        include_compactions=False,
-                                    ):
-                                        yield ev
-                                    node_breach, node_notice = (
-                                        self.budget_tracker.check_after_request(
-                                            model_spec=self.agent.model_spec
-                                        )
-                                    )
-                                    if node_notice is not None:
-                                        inject_80_model_note_pending = True
-                                        yield _budget_warning_from_notice(
-                                            node_notice, self.agent.model_spec
-                                        )
-                                    if node_breach is not None:
-                                        raise _BudgetExceeded(
-                                            node_breach, list(run.all_messages())
-                                        )
-                                    async for tool_ev in self._stream_call_tools_node(
-                                        node,
-                                        run,
-                                        todo_call_args=todo_call_args,
-                                        bash_pre_snapshots=bash_pre_snapshots,
-                                        bash_workspace_changed=bash_workspace_changed,
-                                        completed_returns=completed_returns,
-                                        pending_repeated_calls=pending_repeated_calls,
-                                        run_usage=run_usage,
-                                        turn_tool_calls_ref=turn_tool_calls_ref,
-                                        mutated_in_turn_ref=mutated_in_turn_ref,
-                                        interaction_bridge=interaction_bridge,
-                                        live_interaction_queue=live_interaction_queue,
-                                        repeat_tracker=repeat_tracker,
-                                    ):
-                                        yield tool_ev
-                                    if mutated_in_turn_ref[0]:
-                                        mutated_in_turn = True
-                                elif (
-                                    self.stream_text
-                                    and Agent.is_model_request_node(node)
-                                    and _can_stream(self.agent.model)
-                                ):
-                                    async for delta_ev in _stream_request_deltas(
-                                        node, run.ctx, emitted_text_flag
-                                    ):
-                                        yield delta_ev
-                            self._sync_delivered_steers(
-                                run, repeat_tracker=repeat_tracker
-                            )
-                            self._active_run = None
+                        async for iter_ev in self._iter_agent_run(
+                            next_prompt=next_prompt,
+                            next_history=next_history,
+                            limits=limits,
+                            run_usage=run_usage,
+                            active_run_ref=active_run_ref,
+                            run_all_msgs_ref=run_all_msgs_ref,
+                            repeat_tracker=repeat_tracker,
+                            pending_compactions=pending_compactions,
+                            pending_repeated_calls=pending_repeated_calls,
+                            pending_budget_warnings=pending_budget_warnings,
+                            pending_cache_events=pending_cache_events,
+                            fallback_retried_ref=fallback_retried_ref,
+                            inject_80_ref=inject_80_ref,
+                            sync_budget_usage=_sync_budget_usage,
+                            todo_call_args=todo_call_args,
+                            bash_pre_snapshots=bash_pre_snapshots,
+                            bash_workspace_changed=bash_workspace_changed,
+                            completed_returns=completed_returns,
+                            turn_tool_calls_ref=turn_tool_calls_ref,
+                            mutated_in_turn_ref=mutated_in_turn_ref,
+                            interaction_bridge=interaction_bridge,
+                            live_interaction_queue=live_interaction_queue,
+                            emitted_text_flag=emitted_text_flag,
+                        ):
+                            yield iter_ev
+                        run = active_run_ref[0]
+                        fallback_retried_for_request = fallback_retried_ref[0]
+                        if mutated_in_turn_ref[0]:
+                            mutated_in_turn = True
                     except UsageLimitExceeded:
+                        active_run = active_run_ref[0]
                         if active_run is not None:
                             _check_repeats_in_messages(list(active_run.all_messages()))
                         self._save_partial_turn_history(
                             active_run=active_run,
-                            fallback_msgs=run_all_msgs_before_error,
+                            fallback_msgs=run_all_msgs_ref[0],
                             pre_turn_len=pre_turn_len,
                             pre_turn_history=pre_turn_history,
                             completed_returns=completed_returns,
@@ -3478,12 +3661,13 @@ class HarnessRunner:
                         )
                         raise
                     except (asyncio.CancelledError, KeyboardInterrupt):
+                        active_run = active_run_ref[0]
                         self.agent.sandbox.cancel_running()
                         self._dequeue_undelivered_steers_from(active_run)
                         self._active_run = None
                         self._save_partial_turn_history(
                             active_run=active_run,
-                            fallback_msgs=run_all_msgs_before_error,
+                            fallback_msgs=run_all_msgs_ref[0],
                             pre_turn_len=pre_turn_len,
                             pre_turn_history=pre_turn_history,
                             completed_returns=completed_returns,
@@ -3498,18 +3682,20 @@ class HarnessRunner:
                         next_prompt = None
                         continue
                     except (AwaitingHumanInput, SubagentQuestionRaised):
+                        active_run = active_run_ref[0]
                         awaiting_partial_msgs = (
                             list(active_run.all_messages())
                             if active_run is not None
-                            else list(run_all_msgs_before_error)
+                            else list(run_all_msgs_ref[0])
                         )
                         raise
                     except (_DoomLoopDetected, _BudgetExceeded):
                         raise
                     except (_ContextLimitExceeded, ContentFilterError) as limit_exc:
+                        active_run = active_run_ref[0]
                         self._save_partial_turn_history(
                             active_run=active_run,
-                            fallback_msgs=run_all_msgs_before_error,
+                            fallback_msgs=run_all_msgs_ref[0],
                             pre_turn_len=pre_turn_len,
                             pre_turn_history=pre_turn_history,
                             completed_returns=completed_returns,
@@ -3518,6 +3704,8 @@ class HarnessRunner:
                         )
                         raise
                     except Exception as req_exc:
+                        active_run = active_run_ref[0]
+                        run_all_msgs_before_error = run_all_msgs_ref[0]
                         if interaction_bridge.pending_unattended is not None:
                             awaiting_partial_msgs = (
                                 list(active_run.all_messages())
@@ -3609,7 +3797,7 @@ class HarnessRunner:
                         model_spec=self.agent.model_spec
                     )
                     if end_notice is not None:
-                        inject_80_model_note_pending = True
+                        inject_80_ref[0] = True
                         yield _budget_warning_from_notice(
                             end_notice, self.agent.model_spec
                         )
@@ -3718,58 +3906,16 @@ class HarnessRunner:
                 )
 
             except _DoomLoopDetected as dl:
-                self._turn_active = False
-                for ev in self._drain_pending_events(
+                for ev in await self._finalize_doom_loop_events(
+                    dl,
                     pending_compactions=pending_compactions,
                     pending_repeated_calls=pending_repeated_calls,
-                    include_budget=False,
+                    completed_returns=completed_returns,
+                    run_usage=run_usage,
+                    sync_budget_usage=_sync_budget_usage,
+                    elapsed_ms=_elapsed_ms,
                 ):
                     yield ev
-
-                clean_messages = repair_dangling_tool_calls(
-                    dl.messages,
-                    completed_returns=completed_returns,
-                )
-                summary_text, summary_usage = await self._generate_doom_loop_summary(
-                    clean_messages,
-                    decision=dl.decision,
-                )
-                run_usage.incr(summary_usage)
-                _sync_budget_usage()
-                in_t, out_t, cache_t, reqs = self._total_usage(run_usage)
-                if not self.is_subagent:
-                    self.budget_tracker.finish_turn()
-
-                if summary_text:
-                    self.agent.message_history = [
-                        *clean_messages,
-                        ModelResponse(parts=[TextPart(content=summary_text)]),
-                    ]
-                    yield AssistantReply(
-                        text=summary_text,
-                        model_spec=self.agent.model_spec,
-                        input_tokens=in_t,
-                        output_tokens=out_t,
-                        cache_read_tokens=cache_t,
-                        requests=reqs,
-                        duration_ms=_elapsed_ms(),
-                        cost_usd=self.budget_tracker.turn_cost_usd_or_none,
-                        session_cost_usd=self.budget_tracker.session_cost_usd_or_none,
-                        session_tokens=self.budget_tracker.session_tokens,
-                    )
-                    yield self._build_turn_error(
-                        message=str(dl),
-                        kind="doom_loop",
-                        duration_ms=_elapsed_ms(),
-                    )
-                else:
-                    self.agent.message_history = clean_messages
-                    yield self._build_turn_error(
-                        message=str(dl),
-                        kind="doom_loop",
-                        duration_ms=_elapsed_ms(),
-                        run_usage=run_usage,
-                    )
 
             except _ContextLimitExceeded as e:
                 for ev in self._drain_pending_events(
@@ -3843,8 +3989,13 @@ class HarnessRunner:
                     self.budget_tracker.finish_turn()
                 if self.agent.policy.provenance_tracker is not None:
                     self.agent.policy.provenance_tracker.clear_pending_writes()
-                ACTIVE_HUMAN_INPUT_BRIDGE.reset(interaction_ctx_token)
-                ACTIVE_DECISION_CONTEXT.reset(decision_ctx_token)
+                if own_keep_awake_lease is not None:
+                    keep_awake_mgr.release(own_keep_awake_lease)
+                _safe_reset_context_var(ACTIVE_KEEP_AWAKE_LEASE, keep_awake_ctx_token)
+                _safe_reset_context_var(
+                    ACTIVE_HUMAN_INPUT_BRIDGE, interaction_ctx_token
+                )
+                _safe_reset_context_var(ACTIVE_DECISION_CONTEXT, decision_ctx_token)
                 self.agent._history_processor = None
                 self.live_messages = None
 
@@ -3904,16 +4055,17 @@ class HarnessRunner:
                 return
 
             yield VerifyStarted(command=cfg.command, attempt=1)
-            try:
-                vres = await asyncio.to_thread(
-                    run_verify_command,
-                    cfg,
-                    self.agent.sandbox,
-                    workspace_root=self.agent.workspace_root,
-                )
-            except asyncio.CancelledError:
-                self.agent.sandbox.cancel_running()
-                raise
+            with get_keep_awake_manager().hold("verify", reuse_parent=True):
+                try:
+                    vres = await asyncio.to_thread(
+                        run_verify_command,
+                        cfg,
+                        self.agent.sandbox,
+                        workspace_root=self.agent.workspace_root,
+                    )
+                except asyncio.CancelledError:
+                    self.agent.sandbox.cancel_running()
+                    raise
 
             self.last_verify_status = vres.status
             yield VerifyFinished(
