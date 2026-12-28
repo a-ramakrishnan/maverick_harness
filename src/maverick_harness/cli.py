@@ -1754,8 +1754,10 @@ def _run_doctor(
 
     tel_status = get_telemetry_status()
     if tel_status.exists:
+        from maverick_harness.harness.timefmt import format_local_datetime
+
         updated_str = (
-            tel_status.last_updated_at[:19].replace("T", " ") + " UTC"
+            format_local_datetime(tel_status.last_updated_at)
             if tel_status.last_updated_at
             else "never"
         )
@@ -4037,8 +4039,10 @@ def sessions_list_cmd(show_all: bool) -> None:
             tbl.add_column("Workspace", style="dim")
         tbl.add_column("Updated", style="dim")
         tbl.add_column("Status")
+        from maverick_harness.harness.timefmt import format_local_datetime
+
         for s in items:
-            updated = (s.updated_at or s.created_at).replace("T", " ")[:19]
+            updated = format_local_datetime(s.updated_at or s.created_at)
             st_label = (
                 "[yellow]in use[/yellow]"
                 if mgr.is_in_use(s.session_id)

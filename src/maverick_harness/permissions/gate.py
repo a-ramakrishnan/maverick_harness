@@ -20,6 +20,7 @@ from maverick_harness.harness.events import (
     PermissionOutcome,
 )
 from maverick_harness.harness.interaction import ACTIVE_STEP_BLOCKED_CALLS
+from maverick_harness.harness.keep_awake import get_keep_awake_manager
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.policy import Decision, PermissionPolicy
 from maverick_harness.tools.files import preflight_edit_file
@@ -424,7 +425,8 @@ def _check_permission_sync_result(
         if pending_write is not None and tracker is not None:
             tracker.set_pending_write_awaiting_approval(pending_write, True)
         try:
-            raw_answer = _call_approver(approver, tool_name, kwargs, result)
+            with get_keep_awake_manager().pause_active():
+                raw_answer = _call_approver(approver, tool_name, kwargs, result)
             if inspect.isawaitable(raw_answer):
                 raise TypeError(
                     "Async approver cannot be used in a synchronous tool wrapper."
@@ -704,9 +706,10 @@ async def check_permission_async(
         if pending_write is not None and tracker is not None:
             tracker.set_pending_write_awaiting_approval(pending_write, True)
         try:
-            raw_answer = _call_approver(approver, tool_name, kwargs, result)
-            if inspect.isawaitable(raw_answer):
-                raw_answer = await raw_answer
+            with get_keep_awake_manager().pause_active():
+                raw_answer = _call_approver(approver, tool_name, kwargs, result)
+                if inspect.isawaitable(raw_answer):
+                    raw_answer = await raw_answer
         finally:
             if pending_write is not None and tracker is not None:
                 tracker.set_pending_write_awaiting_approval(pending_write, False)

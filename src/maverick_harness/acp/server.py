@@ -69,6 +69,7 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     CacheBreak,
     ContextCompacted,
+    HelperProgress,
     ModelSwitch,
     PlanModeChanged,
     ProviderUnavailable,
@@ -1971,6 +1972,18 @@ class MelAcpAgent:
                     event, AssistantTextDelta
                 ):
                     sess.tracer.log_event(event)
+                if isinstance(event, HelperProgress):
+                    await self._send_update(
+                        sess.session_id,
+                        s.AgentThoughtChunk(
+                            session_update="agent_thought_chunk",
+                            content=s.TextContentBlock(
+                                type="text",
+                                text=f"[{event.helper_name}] {event.summary}\n",
+                            ),
+                        ),
+                    )
+                    continue
                 if isinstance(event, ToolCallStarted):
                     streamed = False
                     call_counter += 1
@@ -3027,6 +3040,19 @@ class MelAcpAgent:
             sess.turn_stop_reason = resp.stop_reason
             return resp
         except asyncio.CancelledError:
+            for stopped_hp in sess.runner.drain_stopped_helper_progress():
+                if sess.tracer is not None:
+                    sess.tracer.log_event(stopped_hp)
+                await self._send_update(
+                    sess.session_id,
+                    s.AgentMessageChunk(
+                        session_update="agent_message_chunk",
+                        content=s.TextContentBlock(
+                            type="text",
+                            text=f"\n[{stopped_hp.helper_name}] {stopped_hp.summary}\n",
+                        ),
+                    ),
+                )
             if sess.cancelled:
                 more_unused = sess.runner.drain_undelivered_steers()
                 if more_unused and sess.tracer is not None:

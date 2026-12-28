@@ -132,16 +132,24 @@ export class HarnessStore {
   private reconnectControllers = new Map<string, AbortController>();
   private pendingSends = new Map<string, PendingSendRecord>();
   private readonly reconnectDelaysMs: readonly number[];
+  private readonly syncPollIntervalMs: number;
   private stopRequestedInWindow = new Set<string>();
   private stopRestoredCount = new Map<string, number>();
   private restoreSeq = 0;
   private started = false;
+  private disposed = false;
+  private syncingSessions = false;
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private onWindowFocus: (() => void) | null = null;
+  private onVisibilityChange: (() => void) | null = null;
 
-  constructor(options?: { reconnectDelaysMs?: readonly number[] }) {
+  constructor(options?: { reconnectDelaysMs?: readonly number[]; syncPollIntervalMs?: number }) {
     this.reconnectDelaysMs =
       options?.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
         ? options.reconnectDelaysMs
         : DEFAULT_RECONNECT_DELAYS_MS;
+    this.syncPollIntervalMs =
+      options?.syncPollIntervalMs !== undefined ? options.syncPollIntervalMs : 3000;
   }
 
   subscribe = (listener: () => void) => {
@@ -445,7 +453,7 @@ export class HarnessStore {
 
   /** Runs once in the browser: picks up live sessions (mock) or loads health + sessions + history. */
   start() {
-    if (this.started) return;
+    if (this.started || this.disposed) return;
     this.started = true;
     if (api.USE_MOCK_DATA) {
       for (const info of this.state.sessions) {
@@ -455,6 +463,137 @@ export class HarnessStore {
       }
     } else {
       void this.refresh();
+      this.setupBackgroundSync();
+    }
+  }
+
+  /** Clean up window/visibility listeners and polling timer (F154). */
+  dispose() {
+    this.disposed = true;
+    if (this.syncTimer !== null) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    if (typeof window !== "undefined" && this.onWindowFocus) {
+      window.removeEventListener("focus", this.onWindowFocus);
+      this.onWindowFocus = null;
+    }
+    if (typeof document !== "undefined" && this.onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this.onVisibilityChange);
+      this.onVisibilityChange = null;
+    }
+  }
+
+  private isTabVisible(): boolean {
+    return typeof document === "undefined" || document.visibilityState !== "hidden";
+  }
+
+  private setupBackgroundSync() {
+    if (typeof window === "undefined") return;
+    this.onWindowFocus = () => {
+      if (!this.disposed) void this.syncRunningSessions();
+    };
+    window.addEventListener("focus", this.onWindowFocus);
+    if (typeof document !== "undefined") {
+      this.onVisibilityChange = () => {
+        if (!this.disposed && this.isTabVisible()) {
+          void this.syncRunningSessions();
+        }
+      };
+      document.addEventListener("visibilitychange", this.onVisibilityChange);
+    }
+    if (this.syncPollIntervalMs > 0) {
+      this.syncTimer = setInterval(() => {
+        if (!this.disposed && this.isTabVisible()) {
+          void this.syncRunningSessions();
+        }
+      }, this.syncPollIntervalMs);
+    }
+  }
+
+  /**
+   * Lightweight cross-tab sync (F154): checks for tasks started or updated in another tab
+   * while this tab is visible, loads their latest events (including pending approvals),
+   * and attaches live SSE streams to any running chats not yet attached here.
+   */
+  async syncRunningSessions(): Promise<void> {
+    if (api.USE_MOCK_DATA || this.disposed || this.syncingSessions) return;
+    if (typeof api.listSessions !== "function") return;
+    this.syncingSessions = true;
+    try {
+      const serverSessions = await api.listSessions();
+      if (this.disposed) return;
+
+      const prevById = new Map(this.state.sessions.map((s) => [s.session_id, s]));
+      const toAttach: SessionInfo[] = [];
+      const toRefreshEvents: SessionInfo[] = [];
+
+      for (const srv of serverSessions) {
+        const sid = srv.session_id;
+        const alreadyStreaming = this.controllers.has(sid) || this.reconnectControllers.has(sid);
+        const srvActive =
+          srv.status === "running" ||
+          srv.status === "awaiting_approval" ||
+          srv.status === "awaiting_input";
+        if (srvActive && !alreadyStreaming) {
+          toAttach.push(srv);
+        } else if (!alreadyStreaming && this.state.events[sid] !== undefined) {
+          const prev = prevById.get(sid);
+          if (
+            !prev ||
+            prev.turns !== srv.turns ||
+            prev.updated_at !== srv.updated_at ||
+            prev.status !== srv.status
+          ) {
+            toRefreshEvents.push(srv);
+          }
+        }
+      }
+
+      this.set((s) => ({
+        ...s,
+        sessions: serverSessions.map((srv) => {
+          const cur = s.sessions.find((item) => item.session_id === srv.session_id);
+          if (cur && this.controllers.has(srv.session_id)) {
+            const qp = cur.queued_prompts ?? srv.queued_prompts;
+            const ps = cur.pending_steers ?? srv.pending_steers;
+            return {
+              ...srv,
+              status: cur.status,
+              ...(qp !== undefined ? { queued_prompts: qp } : {}),
+              ...(ps !== undefined ? { pending_steers: ps } : {}),
+            };
+          }
+          return srv;
+        }),
+      }));
+
+      for (const srv of toAttach) {
+        if (this.disposed || this.controllers.has(srv.session_id)) continue;
+        try {
+          const loaded = await api.getSessionEvents(srv.session_id);
+          if (this.disposed || this.controllers.has(srv.session_id)) continue;
+          const merged = this.mergeLoadedEvents(srv.session_id, loaded, srv);
+          this.attachLiveStream(srv.session_id, merged);
+        } catch {
+          // Ignore transient fetch errors; next poll/focus will retry.
+        }
+      }
+
+      for (const srv of toRefreshEvents) {
+        if (this.disposed || this.controllers.has(srv.session_id)) continue;
+        try {
+          const loaded = await api.getSessionEvents(srv.session_id);
+          if (this.disposed || this.controllers.has(srv.session_id)) continue;
+          this.mergeLoadedEvents(srv.session_id, loaded, srv);
+        } catch {
+          // Ignore transient errors.
+        }
+      }
+    } catch {
+      // Ignore transient poll errors; full refresh handles connection banners.
+    } finally {
+      this.syncingSessions = false;
     }
   }
 
@@ -652,12 +791,39 @@ export class HarnessStore {
             }));
           }
           if (!api.USE_MOCK_DATA && !controller.signal.aborted) {
-            void api
-              .listSessionCheckpoints(id)
-              .then((cps) => {
-                this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
-              })
-              .catch(() => undefined);
+            if (typeof api.listSessionCheckpoints === "function") {
+              const maybeCps = api.listSessionCheckpoints(id);
+              if (maybeCps && typeof maybeCps.then === "function") {
+                void maybeCps
+                  .then((cps) => {
+                    if (!Array.isArray(cps)) return;
+                    this.updateInfo(id, (i) => ({ ...i, checkpoints: cps.map((c) => c.turn) }));
+                  })
+                  .catch(() => undefined);
+              }
+            }
+            // F156: refresh authoritative session details (including turn count & usage)
+            // when the stream ends so reloads during a turn always show the exact count.
+            if (typeof api.listSessions === "function") {
+              const maybeList = api.listSessions();
+              if (maybeList && typeof maybeList.then === "function") {
+                void maybeList
+                  .then((list) => {
+                    if (!Array.isArray(list)) return;
+                    const fresh = list.find((item) => item.session_id === id);
+                    if (!fresh) return;
+                    this.updateInfo(id, (cur) => {
+                      const cps = fresh.checkpoints ?? cur.checkpoints;
+                      return {
+                        ...fresh,
+                        status: cur.status,
+                        ...(cps !== undefined ? { checkpoints: cps } : {}),
+                      };
+                    });
+                  })
+                  .catch(() => undefined);
+              }
+            }
           }
         }
       }
@@ -820,19 +986,18 @@ export class HarnessStore {
     if (cleaned === info.title && info.title_user_set) return true;
     try {
       await api.patchSession(id, { title: cleaned });
-      const ts = now();
       this.set((s) => {
         const target = s.sessions.find((i) => i.session_id === id);
         if (!target) return s;
+        // F144: renaming keeps the chat's position and updated_at unchanged.
         const updated: SessionInfo = {
           ...target,
           title: cleaned,
           title_user_set: true,
-          updated_at: ts,
         };
         return {
           ...s,
-          sessions: [updated, ...s.sessions.filter((i) => i.session_id !== id)],
+          sessions: s.sessions.map((i) => (i.session_id === id ? updated : i)),
         };
       });
       return true;

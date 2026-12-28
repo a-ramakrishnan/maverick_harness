@@ -60,6 +60,7 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     CacheBreak,
     ContextCompacted,
+    HelperProgress,
     ModelRequestStats,
     ModelSwitch,
     PermissionDecision,
@@ -1214,6 +1215,13 @@ async def _execute_tui_turn(
                     )
                 _maybe_start_spinner()
                 continue
+            if isinstance(event, HelperProgress):
+                tag = "[yellow]stopped[/yellow] " if event.status == "stopped" else ""
+                console.print(
+                    f"  [dim]↳ helper ({rich_escape(event.helper_name)}):[/dim] "
+                    f"{tag}[dim]{rich_escape(event.summary)}[/dim]"
+                )
+                continue
             if isinstance(event, ToolCallStarted):
                 console.print(
                     f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
@@ -1596,6 +1604,13 @@ async def _execute_tui_turn(
         if draft_after.strip():
             waiting_all.append(draft_after)
         next_draft = "\n".join(waiting_all)
+        for stopped_hp in runner.drain_stopped_helper_progress():
+            if tracer is not None:
+                tracer.log_event(stopped_hp)
+            console.print(
+                f"  [dim]↳ helper ({rich_escape(stopped_hp.helper_name)}):[/dim] "
+                f"[yellow]{rich_escape(stopped_hp.summary)}[/yellow]"
+            )
         console.print("\n[yellow]Interrupted.[/yellow]")
         if waiting_all:
             console.print(
@@ -1800,9 +1815,9 @@ async def run_tui(
         )
 
     def _short_time(iso_ts: str) -> str:
-        if not iso_ts:
-            return ""
-        return iso_ts.replace("T", " ")[:19]
+        from maverick_harness.harness.timefmt import format_local_time
+
+        return format_local_time(iso_ts, include_tz=True)
 
     mode_label = "read-only" if read_only else "full (read/write/bash)"
     checks_enabled = True

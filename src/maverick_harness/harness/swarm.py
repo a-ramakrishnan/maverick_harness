@@ -32,6 +32,10 @@ from maverick_harness.harness.events import (
     VerifyFinished,
 )
 from maverick_harness.harness.interaction import HumanInputHandler
+from maverick_harness.harness.keep_awake import (
+    ACTIVE_KEEP_AWAKE_LEASE,
+    get_keep_awake_manager,
+)
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.mcp.approval import ApprovalState, approval_state_for_config
@@ -384,6 +388,12 @@ class SwarmRunner:
         output_session_dir: Path | None = None,
     ) -> SwarmTaskResult:
         async with semaphore:
+            ka_mgr = get_keep_awake_manager()
+            ka_lease: str | None = None
+            ka_token = None
+            if ACTIVE_KEEP_AWAKE_LEASE.get() is None:
+                ka_lease = ka_mgr.acquire(f"swarm:{task.id}")
+                ka_token = ACTIVE_KEEP_AWAKE_LEASE.set(ka_lease)
             start = time.monotonic()
             effective_workspace = (
                 workspace_root.resolve()
@@ -834,6 +844,10 @@ class SwarmRunner:
                     await mcp_session.aclose()
                 if agent is not None:
                     await agent.aclose()
+                if ka_token is not None:
+                    ACTIVE_KEEP_AWAKE_LEASE.reset(ka_token)
+                if ka_lease is not None:
+                    ka_mgr.release(ka_lease)
 
     async def run_all(
         self,

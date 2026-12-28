@@ -611,6 +611,8 @@ class _ManagedSession:
     active_turn_task: asyncio.Task[Any] | None = None
     producer_task: asyncio.Task[None] | None = None
     cancel_reason: Literal["", "cancelled", "interrupted"] = ""
+    turn_cancel_requested: bool = False
+    finalizing_turn: bool = False
     returned_messages_on_cancel: list[str] = field(default_factory=list)
     last_saved_len: int = 0
     mcp_session: McpSession | None = None
@@ -870,13 +872,21 @@ def create_app(
         *,
         reason: Literal["cancelled", "interrupted"],
     ) -> bool:
-        sess.cancel_reason = reason
+        if not sess.cancel_reason or (
+            sess.cancel_reason == "interrupted" and reason == "cancelled"
+        ):
+            sess.cancel_reason = reason
         for fut in list(sess.pending_approvals.values()):
             if not fut.done():
                 fut.cancel()
         for in_fut in list(sess.pending_inputs.values()):
             if not in_fut.done():
                 in_fut.cancel()
+        # F178: never cancel a turn a second time or once it has started its final
+        # checkpoint + session save, so shutdown or double-Stop cannot abort the save.
+        if sess.finalizing_turn or sess.turn_cancel_requested:
+            return False
+        sess.turn_cancel_requested = True
         if sess.active_turn_task is not None and not sess.active_turn_task.done():
             sess.active_turn_task.cancel()
         return sess.runner.agent.sandbox.cancel_running()
@@ -900,10 +910,12 @@ def create_app(
         if waiting_steers and sess.tracer is not None:
             for s_txt in waiting_steers:
                 sess.tracer.log_event(SteerReturned(text=s_txt, reason="cancelled"))
-        sess.returned_messages_on_cancel = [
+        new_returned = [
             *waiting_steers,
             *(q.prompt for q in sess.queued_prompts),
         ]
+        if new_returned:
+            sess.returned_messages_on_cancel.extend(new_returned)
         sess.queued_prompts.clear()
         _cancel_active_turn(sess, reason="cancelled")
         prod = sess.producer_task
@@ -920,17 +932,20 @@ def create_app(
             if managed.active_turn or (
                 managed.producer_task is not None and not managed.producer_task.done()
             ):
-                waiting_steers = managed.runner.drain_undelivered_steers()
-                if waiting_steers and managed.tracer is not None:
-                    for s_txt in waiting_steers:
-                        managed.tracer.log_event(
-                            SteerReturned(text=s_txt, reason="cancelled")
-                        )
-                managed.returned_messages_on_cancel = [
-                    *waiting_steers,
-                    *(q.prompt for q in managed.queued_prompts),
-                ]
-                managed.queued_prompts.clear()
+                if not managed.turn_cancel_requested and not managed.finalizing_turn:
+                    waiting_steers = managed.runner.drain_undelivered_steers()
+                    if waiting_steers and managed.tracer is not None:
+                        for s_txt in waiting_steers:
+                            managed.tracer.log_event(
+                                SteerReturned(text=s_txt, reason="cancelled")
+                            )
+                    new_returned = [
+                        *waiting_steers,
+                        *(q.prompt for q in managed.queued_prompts),
+                    ]
+                    if new_returned:
+                        managed.returned_messages_on_cancel.extend(new_returned)
+                    managed.queued_prompts.clear()
                 _cancel_active_turn(managed, reason="cancelled")
                 if (
                     managed.producer_task is not None
@@ -978,6 +993,9 @@ def create_app(
             yield
         finally:
             terminate_active_folder_pickers()
+            if shutdown_wait_task is not None and not shutdown_wait_task.done():
+                with suppress(Exception):
+                    await shutdown_wait_task
             await _cancel_all_active_sessions()
             for managed in list(sessions.values()):
                 if managed.mcp_session is not None:
@@ -1187,6 +1205,7 @@ def create_app(
         sess: _ManagedSession,
         *,
         conversation_override: list[ModelMessage] | None = None,
+        touch_updated_at: bool = False,
     ) -> None:
         mode = sess.runner.agent.policy.mode
         history = (
@@ -1194,8 +1213,11 @@ def create_app(
             if conversation_override is not None
             else sess.runner.agent.message_history
         )
-        now = _utc_now()
-        sess.updated_at = now
+        # F144: only starting or finishing a turn updates `updated_at` so renaming a chat
+        # or changing its settings keeps its position in the chat list.
+        if touch_updated_at or not sess.updated_at:
+            sess.updated_at = _utc_now()
+        updated_ts = sess.updated_at
         store.save_session(
             StoredSession(
                 session_id=sess.session_id,
@@ -1234,7 +1256,7 @@ def create_app(
                 approved_plan=sess.runner.agent.approved_plan,
                 conversation_json=serialize_messages(history),
                 created_at=sess.created_at,
-                updated_at=now,
+                updated_at=updated_ts,
             )
         )
 
@@ -4192,7 +4214,8 @@ def create_app(
                 sess.tracer.log_event(SteerReturned(text=s_txt, reason="cancelled"))
         waiting_queued = [q.prompt for q in sess.queued_prompts]
         returned_messages = [*waiting_steers, *waiting_queued]
-        sess.returned_messages_on_cancel = list(returned_messages)
+        if returned_messages:
+            sess.returned_messages_on_cancel.extend(returned_messages)
         sess.queued_prompts.clear()
         if sess.active_turn:
             killed = _cancel_active_turn(sess, reason="cancelled")
@@ -4287,6 +4310,8 @@ def create_app(
                 detail=f"A turn is already running for session '{session_id}'.",
             )
         sess.cancel_reason = ""
+        sess.turn_cancel_requested = False
+        sess.finalizing_turn = False
         sess.active_turn = True
         sess.status = "running"
         emitted: list[dict[str, Any]] = []
@@ -4326,6 +4351,8 @@ def create_app(
                 sess.active_turn = False
                 sess.active_turn_task = None
                 sess.producer_task = None
+                sess.turn_cancel_requested = False
+                sess.finalizing_turn = False
                 sess.status = "idle"
                 sess.updated_at = _utc_now()
                 _persist_session(sess)
@@ -4382,7 +4409,7 @@ def create_app(
         sess.active_turn = True
         sess.subscribers.add(sub_q)
         sess.status = "running"
-        sess.updated_at = _utc_now()
+        _persist_session(sess, touch_updated_at=True)
 
         async def _run_single_turn(prompt_text: str) -> bool:
             turn_had_error = False
@@ -4663,11 +4690,28 @@ def create_app(
                                 _persist_session, sess, conversation_override=snapshot
                             )
             finally:
-                if sess.turns == turns_before and ran_tool:
-                    sess.turns += 1
-                if sess.turns > turns_before:
-                    await _record_checkpoint(sess, sess.turns)
-                _persist_session(sess)
+                sess.finalizing_turn = True
+                try:
+                    # F133: persist any partial helper progress captured on Stop/cancel.
+                    for stopped_hp in sess.runner.drain_stopped_helper_progress():
+                        if sess.tracer is not None:
+                            sess.tracer.log_event(stopped_hp)
+                        hp_rec = _record_and_persist_event(
+                            sess,
+                            {
+                                "ts": _utc_now(),
+                                "event_type": "HelperProgress",
+                                **stopped_hp.model_dump(),
+                            },
+                        )
+                        sess.publish_event(hp_rec)
+                    if sess.turns == turns_before and ran_tool:
+                        sess.turns += 1
+                    if sess.turns > turns_before:
+                        await _record_checkpoint(sess, sess.turns)
+                    _persist_session(sess, touch_updated_at=True)
+                finally:
+                    sess.finalizing_turn = False
                 if sess.tracer is not None and not shutting_down:
                     turn_issues = await asyncio.to_thread(
                         index_and_check_trace_safe,
@@ -4708,6 +4752,8 @@ def create_app(
             try:
                 while next_prompt is not None:
                     sess.cancel_reason = ""
+                    sess.turn_cancel_requested = False
+                    sess.finalizing_turn = False
                     sess.status = "running"
                     turn_task = asyncio.create_task(_run_single_turn(next_prompt))
                     sess.active_turn_task = turn_task
@@ -4718,8 +4764,13 @@ def create_app(
                         if not reason:
                             outer_cancelled = True
                             if not turn_task.done():
-                                turn_task.cancel()
-                                sess.runner.agent.sandbox.cancel_running()
+                                if (
+                                    not sess.finalizing_turn
+                                    and not sess.turn_cancel_requested
+                                ):
+                                    sess.turn_cancel_requested = True
+                                    turn_task.cancel()
+                                    sess.runner.agent.sandbox.cancel_running()
                                 try:
                                     await turn_task
                                 except asyncio.CancelledError:
@@ -4772,12 +4823,14 @@ def create_app(
                     sess.publish_event(redacted_outer)
                 sess.active_turn_task = None
                 sess.cancel_reason = ""
+                sess.turn_cancel_requested = False
+                sess.finalizing_turn = False
                 sess.queued_prompts.clear()
                 sess.active_turn = False
                 sess.status = "error" if had_error else "idle"
                 if sess.producer_task is asyncio.current_task():
                     sess.producer_task = None
-                _persist_session(sess)
+                _persist_session(sess, touch_updated_at=True)
                 sess.close_subscribers()
 
         # Server owns the producer task: closing/reloading the page only detaches sub_q (F146).

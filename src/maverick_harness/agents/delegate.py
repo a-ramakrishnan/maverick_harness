@@ -1,3 +1,5 @@
+import asyncio
+import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -25,7 +27,11 @@ from maverick_harness.agents.catalog import (
     get_agent_spec,
 )
 from maverick_harness.agents.workers import load_worker_catalog
-from maverick_harness.context.compaction import HistorySummarizer
+from maverick_harness.context.compaction import (
+    HistorySummarizer,
+    redact_secrets,
+    redact_structure,
+)
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.harness.budget import BudgetTracker
 from maverick_harness.harness.cache import CacheTtl
@@ -33,17 +39,20 @@ from maverick_harness.harness.events import (
     AssistantReply,
     BudgetWarning,
     ContextCompacted,
+    HelperProgress,
     ModelRequestStats,
     ModelSwitch,
     PermissionDecision,
     RepeatedCall,
     RunError,
     ToolCallFinished,
+    ToolCallStarted,
 )
+from maverick_harness.harness.interaction import ACTIVE_HUMAN_INPUT_BRIDGE
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.mcp.toolsets import filter_toolsets_by_names
-from maverick_harness.permissions.gate import Approver
+from maverick_harness.permissions.gate import ACTIVE_TOOL_CALL_ID, Approver
 from maverick_harness.permissions.policy import (
     PermissionMode,
     PermissionPolicy,
@@ -55,6 +64,103 @@ from maverick_harness.sandbox.base import SandboxBackend
 logger = logging.getLogger(__name__)
 
 MAX_DELEGATE_OUTPUT_CHARS = 6_000
+_MAX_HELPER_SUMMARY_CHARS = 140
+_MAX_STOPPED_HELPER_ITEMS = 12
+
+
+def _short_single_line(text: str, limit: int = 80) -> str:
+    line = " ".join(str(text).splitlines()).strip()
+    redacted = redact_secrets(line)
+    if len(redacted) <= limit:
+        return redacted
+    return redacted[: max(1, limit - 1)].rstrip() + "…"
+
+
+def summarize_helper_tool_call(tool_name: str, raw_args: str) -> str:
+    """Build a short, redacted, content-free progress line for a helper tool call (F133)."""
+    parsed: dict[str, Any] = {}
+    if raw_args:
+        try:
+            obj = json.loads(raw_args)
+            if isinstance(obj, dict):
+                red = redact_structure(obj)
+                if isinstance(red, dict):
+                    parsed = red
+        except (ValueError, TypeError):
+            parsed = {}
+
+    def _str_arg(*keys: str) -> str:
+        for k in keys:
+            val = parsed.get(k)
+            if isinstance(val, str) and val.strip():
+                return _short_single_line(val, 72)
+        return ""
+
+    if tool_name == "read_file":
+        path = _str_arg("path", "file_path") or "file"
+        start = parsed.get("start_line")
+        end = parsed.get("end_line")
+        rng = ""
+        if isinstance(start, int) and isinstance(end, int):
+            rng = f" (L{start}-L{end})"
+        elif isinstance(start, int):
+            rng = f" (from L{start})"
+        summary = f"Read {path}{rng}"
+    elif tool_name == "glob_files":
+        pat = _str_arg("pattern", "glob") or "*"
+        path = _str_arg("path", "directory")
+        summary = f"Find files {pat}" + (f" in {path}" if path else "")
+    elif tool_name == "grep_search":
+        pat = _str_arg("pattern", "query") or ""
+        path = _str_arg("path", "directory")
+        summary = f"Search '{pat}'" if pat else "Search"
+        if path:
+            summary += f" in {path}"
+    elif tool_name == "lsp":
+        action = _str_arg("action") or "lookup"
+        path = _str_arg("path", "file_path")
+        line = parsed.get("line")
+        loc = f" {path}" if path else ""
+        if path and isinstance(line, int):
+            loc += f":{line}"
+        summary = f"LSP {action}{loc}"
+    elif tool_name == "run_bash":
+        cmd = _str_arg("command")
+        summary = f"Run: {cmd}" if cmd else "Run shell command"
+    elif tool_name == "web_search":
+        q = _str_arg("query")
+        summary = f"Web search: {q}" if q else "Web search"
+    elif tool_name == "web_fetch":
+        url = _str_arg("url")
+        summary = f"Fetch {url}" if url else "Fetch URL"
+    elif tool_name == "write_file":
+        path = _str_arg("path", "file_path") or "file"
+        summary = f"Write {path}"
+    elif tool_name == "edit_file":
+        path = _str_arg("path", "file_path") or "file"
+        summary = f"Edit {path}"
+    elif tool_name == "sleep":
+        secs = parsed.get("seconds")
+        summary = f"Wait {secs}s" if secs is not None else "Wait"
+    else:
+        target = _str_arg("path", "file_path", "query", "pattern", "name", "url")
+        summary = f"{tool_name}: {target}" if target else tool_name
+
+    return _short_single_line(summary, _MAX_HELPER_SUMMARY_CHARS)
+
+
+def _format_stopped_helper_summary(
+    helper_name: str, step_count: int, notes: list[str]
+) -> str:
+    if not notes:
+        return f"Helper '{helper_name}' stopped before running any tools."
+    shown = notes[:_MAX_STOPPED_HELPER_ITEMS]
+    extra = len(notes) - len(shown)
+    suffix = f" (+{extra} more)" if extra > 0 else ""
+    body = ", ".join(shown)
+    return redact_secrets(
+        f"Helper '{helper_name}' stopped after {step_count} step(s). Checked: {body}{suffix}"
+    )
 
 
 def _clone_policy_with_mode(
@@ -115,6 +221,7 @@ def make_delegate_tool(
     on_model_request_stats: Callable[[ModelRequestStats], None] | None = None,
     on_model_switch: Callable[[ModelSwitch], None] | None = None,
     on_routing_warning: Callable[[str], None] | None = None,
+    on_helper_progress: Callable[[HelperProgress], None] | None = None,
 ) -> Callable[[str, str], Awaitable[str]]:
     """Create an async `delegate_task(agent_name, task)` tool bound to a catalog & runtime config."""
     seen_routing_warnings: set[str] = set()
@@ -360,10 +467,15 @@ def make_delegate_tool(
             budget_tracker=resolved_parent_budget,
             provider_health=resolved_parent_health,
         )
+        parent_bridge = ACTIVE_HUMAN_INPUT_BRIDGE.get()
+        parent_call_id = ACTIVE_TOOL_CALL_ID.get()
         in_tok = out_tok = cache_tok = reqs = 0
         reply_text: str | None = None
         error_msg: str | None = None
         error_kind: str = ""
+        helper_steps = 0
+        checked_notes: list[str] = []
+        last_step_summary = ""
         try:
             async for event in sub_runner.run_turn(task):
                 if isinstance(event, ContextCompacted):
@@ -384,11 +496,42 @@ def make_delegate_tool(
                 elif isinstance(event, ModelSwitch):
                     if on_model_switch is not None:
                         on_model_switch(event)
+                elif isinstance(event, ToolCallStarted):
+                    helper_steps += 1
+                    summary = summarize_helper_tool_call(event.tool_name, event.args)
+                    last_step_summary = summary
+                    if summary not in checked_notes and len(checked_notes) < 50:
+                        checked_notes.append(summary)
+                    prog_ev = HelperProgress(
+                        helper_name=spec.name,
+                        tool_name=event.tool_name,
+                        summary=summary,
+                        status="running",
+                        step=helper_steps,
+                        parent_tool_call_id=parent_call_id,
+                    )
+                    if parent_bridge is not None:
+                        parent_bridge.emit(prog_ev)
+                    if on_helper_progress is not None:
+                        on_helper_progress(prog_ev)
                 elif isinstance(event, ToolCallFinished):
                     in_tok = max(in_tok, event.input_tokens)
                     out_tok = max(out_tok, event.output_tokens)
                     cache_tok = max(cache_tok, event.cache_read_tokens)
                     reqs = max(reqs, event.requests)
+                    if event.is_error and last_step_summary:
+                        err_ev = HelperProgress(
+                            helper_name=spec.name,
+                            tool_name=event.tool_name,
+                            summary=f"{last_step_summary} (failed)",
+                            status="error",
+                            step=helper_steps,
+                            parent_tool_call_id=parent_call_id,
+                        )
+                        if parent_bridge is not None:
+                            parent_bridge.emit(err_ev)
+                        if on_helper_progress is not None:
+                            on_helper_progress(err_ev)
                 elif isinstance(event, AssistantReply):
                     in_tok = max(in_tok, event.input_tokens)
                     out_tok = max(out_tok, event.output_tokens)
@@ -402,6 +545,21 @@ def make_delegate_tool(
                     reqs = max(reqs, event.requests)
                     error_msg = event.message
                     error_kind = event.kind
+        except asyncio.CancelledError:
+            stopped_ev = HelperProgress(
+                helper_name=spec.name,
+                summary=_format_stopped_helper_summary(
+                    spec.name, helper_steps, checked_notes
+                ),
+                status="stopped",
+                step=helper_steps,
+                parent_tool_call_id=parent_call_id,
+            )
+            if parent_bridge is not None:
+                parent_bridge.record_stopped_helper(stopped_ev)
+            if on_helper_progress is not None:
+                on_helper_progress(stopped_ev)
+            raise
         except Exception as e:  # noqa: BLE001
             return f"Error: subagent '{agent_name}' failed: {e}"
         finally:

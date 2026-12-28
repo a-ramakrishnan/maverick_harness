@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from maverick_harness.harness.timefmt import utc_iso_to_local_day
 from maverick_harness.telemetry.store import (
     VALID_TELEMETRY_SURFACES,
     default_telemetry_db_path,
@@ -329,66 +330,62 @@ def _build_overview(conn: sqlite3.Connection, filters: ReportFilters) -> dict[st
 
     for row in conn.execute(
         f"""
-        SELECT substr(COALESCE(NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
-               COUNT(*) AS runs
+        SELECT COALESCE(NULLIF(tr.started_at, ''), tr.indexed_at) AS ts
         FROM traces tr
         WHERE {tr_where}
-        GROUP BY day
         """,
         tr_params,
     ).fetchall():
-        d = str(row["day"] or "unknown")
-        _day_bucket(d)["runs"] = int(row["runs"])
+        d = utc_iso_to_local_day(row["ts"])
+        _day_bucket(d)["runs"] += 1
 
     for row in conn.execute(
         f"""
-        SELECT substr(COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
-               COUNT(*) AS turns,
-               COALESCE(SUM(tu.input_tokens), 0) AS input_tokens,
-               COALESCE(SUM(tu.cache_read_tokens), 0) AS cache_read_tokens,
-               COALESCE(SUM(tu.output_tokens), 0) AS output_tokens,
-               SUM(tu.cost_usd) AS cost_usd
+        SELECT COALESCE(NULLIF(tu.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at) AS ts,
+               COALESCE(tu.input_tokens, 0) AS input_tokens,
+               COALESCE(tu.cache_read_tokens, 0) AS cache_read_tokens,
+               COALESCE(tu.output_tokens, 0) AS output_tokens,
+               tu.cost_usd AS cost_usd
         FROM turns tu
         JOIN traces tr ON tr.trace_id = tu.trace_id
         WHERE {tu_where}
-        GROUP BY day
         """,
         tu_params,
     ).fetchall():
-        b = _day_bucket(str(row["day"] or "unknown"))
-        b["turns"] = int(row["turns"])
-        b["input_tokens"] = int(row["input_tokens"])
-        b["cache_read_tokens"] = int(row["cache_read_tokens"])
-        b["output_tokens"] = int(row["output_tokens"])
-        b["cost_usd"] = (
-            round(float(row["cost_usd"]), 6) if row["cost_usd"] is not None else None
-        )
+        b = _day_bucket(utc_iso_to_local_day(row["ts"]))
+        b["turns"] += 1
+        b["input_tokens"] += int(row["input_tokens"])
+        b["cache_read_tokens"] += int(row["cache_read_tokens"])
+        b["output_tokens"] += int(row["output_tokens"])
+        if row["cost_usd"] is not None:
+            prev_cost = b["cost_usd"]
+            b["cost_usd"] = round(
+                (float(prev_cost) if prev_cost is not None else 0.0)
+                + float(row["cost_usd"]),
+                6,
+            )
 
     for row in conn.execute(
         f"""
-        SELECT substr(COALESCE(NULLIF(tc.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
-               COUNT(*) AS tool_calls
+        SELECT COALESCE(NULLIF(tc.ts_start, ''), NULLIF(tr.started_at, ''), tr.indexed_at) AS ts
         FROM tool_calls tc
         JOIN traces tr ON tr.trace_id = tc.trace_id
         WHERE {tc_where}
-        GROUP BY day
         """,
         tc_params,
     ).fetchall():
-        _day_bucket(str(row["day"] or "unknown"))["tool_calls"] = int(row["tool_calls"])
+        _day_bucket(utc_iso_to_local_day(row["ts"]))["tool_calls"] += 1
 
     for row in conn.execute(
         f"""
-        SELECT substr(COALESCE(NULLIF(e.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at), 1, 10) AS day,
-               COUNT(*) AS errors
+        SELECT COALESCE(NULLIF(e.ts, ''), NULLIF(tr.started_at, ''), tr.indexed_at) AS ts
         FROM errors e
         JOIN traces tr ON tr.trace_id = e.trace_id
         WHERE {er_where}
-        GROUP BY day
         """,
         er_params,
     ).fetchall():
-        _day_bucket(str(row["day"] or "unknown"))["errors"] = int(row["errors"])
+        _day_bucket(utc_iso_to_local_day(row["ts"]))["errors"] += 1
 
     by_day = sorted(days.values(), key=lambda x: x["day"], reverse=True)
 

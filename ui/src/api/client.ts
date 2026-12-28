@@ -557,6 +557,16 @@ export type HarnessEvent =
       agent_name?: string;
     }
   | {
+      event_type: "HelperProgress";
+      ts: string;
+      helper_name: string;
+      tool_name?: string;
+      summary: string;
+      status: "running" | "done" | "error" | "stopped";
+      step: number;
+      parent_tool_call_id?: string;
+    }
+  | {
       event_type: "RepeatedCall";
       ts: string;
       tool_name: string;

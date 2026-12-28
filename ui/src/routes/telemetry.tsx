@@ -29,7 +29,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { formatTokens } from "@/lib/harness/format";
+import { formatDateTime, formatDateTimeTooltip, formatTokens } from "@/lib/harness/format";
 import { cn } from "@/lib/utils";
 
 const TITLE = "Telemetry · Mel Harness";
@@ -238,9 +238,14 @@ export function TelemetryView() {
             <p className="font-mono text-[11px] text-muted-foreground">
               Index: {data.meta.indexed_traces} trace(s) · {data.meta.indexed_turns} turn(s)
               {data.meta.broken_lines > 0 ? ` · ${data.meta.broken_lines} broken line(s)` : ""}
-              {data.meta.last_updated_at
-                ? ` · updated ${data.meta.last_updated_at.slice(0, 19).replace("T", " ")} UTC`
-                : ""}
+              {data.meta.last_updated_at ? (
+                <span title={formatDateTimeTooltip(data.meta.last_updated_at)}>
+                  {" "}
+                  · updated {formatDateTime(data.meta.last_updated_at)}
+                </span>
+              ) : (
+                ""
+              )}
             </p>
           </div>
         )}

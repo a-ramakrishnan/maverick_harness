@@ -329,6 +329,17 @@ class SteerDelivered(BaseModel):
     text: str
 
 
+class HelperProgress(BaseModel):
+    """Short progress entry emitted while a delegated helper works (F133)."""
+
+    helper_name: str
+    tool_name: str = ""
+    summary: str
+    status: Literal["running", "done", "error", "stopped"] = "running"
+    step: int = 0
+    parent_tool_call_id: str = ""
+
+
 class SteerReturned(BaseModel):
     """Emitted when an unconfirmed steer is returned to the user on stop/interrupt/error (M45)."""
 
@@ -358,6 +369,7 @@ HarnessEvent = (
     | RulePinned
     | ToolCallStarted
     | ToolCallFinished
+    | HelperProgress
     | PermissionDecision
     | ProvenanceRecorded
     | RepeatedCall

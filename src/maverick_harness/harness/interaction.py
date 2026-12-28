@@ -25,6 +25,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from maverick_harness.harness.keep_awake import get_keep_awake_manager
+
 if TYPE_CHECKING:
     from maverick_harness.harness.events import PermissionDecider
 
@@ -159,6 +161,7 @@ class HumanInputBridge:
     is_subagent: bool = False
     on_plan_approved: Callable[[str], None] | None = None
     on_plan_mode_changed: Callable[[bool], None] | None = None
+    on_stopped_helper_progress: Callable[[Any], None] | None = None
     sleep_budget: Any = None
     pending_unattended: AwaitingHumanInput | None = field(default=None, init=False)
     pending_subagent_question: SubagentQuestionRaised | None = field(
@@ -168,6 +171,12 @@ class HumanInputBridge:
     preactivated_prev_mode: str = field(default="", init=False)
 
     def emit(self, event: Any) -> None:
+        if self.emit_event is not None:
+            self.emit_event(event)
+
+    def record_stopped_helper(self, event: Any) -> None:
+        if self.on_stopped_helper_progress is not None:
+            self.on_stopped_helper_progress(event)
         if self.emit_event is not None:
             self.emit_event(event)
 
@@ -182,11 +191,12 @@ class HumanInputBridge:
             self.pending_unattended = exc
             raise exc
         try:
-            raw = self.handler(request)
-            if inspect.isawaitable(raw):
-                res = await raw
-            else:
-                res = raw
+            with get_keep_awake_manager().pause_active():
+                raw = self.handler(request)
+                if inspect.isawaitable(raw):
+                    res = await raw
+                else:
+                    res = raw
         except AwaitingHumanInput as exc:
             self.pending_unattended = exc
             raise

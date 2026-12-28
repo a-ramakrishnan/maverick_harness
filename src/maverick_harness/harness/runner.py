@@ -92,6 +92,7 @@ from maverick_harness.harness.events import (
     CacheBreak,
     ContextCompacted,
     HarnessEvent,
+    HelperProgress,
     ModelRequestStats,
     ModelSwitch,
     PlanModeChanged,
@@ -121,6 +122,10 @@ from maverick_harness.harness.interaction import (
     HumanInputHandler,
     HumanInputRequest,
     SubagentQuestionRaised,
+)
+from maverick_harness.harness.keep_awake import (
+    ACTIVE_KEEP_AWAKE_LEASE,
+    get_keep_awake_manager,
 )
 from maverick_harness.harness.loop_tracker import (
     MUTATING_FILE_TOOLS,
@@ -916,6 +921,7 @@ class HarnessRunner:
         self._drained_steer_ids: set[str] = set()
         self._pending_steer_events: list[SteerDelivered] = []
         self._live_turn_events: asyncio.Queue[HarnessEvent] | None = None
+        self._stopped_helper_progress: list[HelperProgress] = []
         self.is_subagent = is_subagent
         self.surface = surface
         self.session_id = session_id
@@ -1146,6 +1152,12 @@ class HarnessRunner:
     def pending_steers(self) -> list[PendingSteer]:
         """Return undelivered steer messages currently waiting for the next step."""
         return [s for s in self._pending_steers if not s.delivered]
+
+    def drain_stopped_helper_progress(self) -> list[HelperProgress]:
+        """Return and clear any partial helper notes captured when Stop interrupted a helper (F133)."""
+        items = list(self._stopped_helper_progress)
+        self._stopped_helper_progress.clear()
+        return items
 
     def drain_undelivered_steers(self) -> list[str]:
         """Remove and return all unconfirmed steer texts in FIFO order (Stop/Ctrl-C/error).
@@ -3143,6 +3155,7 @@ class HarnessRunner:
 
             live_interaction_queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
             self._live_turn_events = live_interaction_queue
+            self._stopped_helper_progress.clear()
             self._turn_active = True
             self._reset_turn_agent_buffers()
 
@@ -3357,6 +3370,16 @@ class HarnessRunner:
             decision_ctx_token = ACTIVE_DECISION_CONTEXT.set(
                 (self.agent.record_decision, self.agent.agent_name)
             )
+            keep_awake_mgr = get_keep_awake_manager()
+            existing_lease = ACTIVE_KEEP_AWAKE_LEASE.get()
+            if existing_lease is not None:
+                own_keep_awake_lease: str | None = None
+                keep_awake_ctx_token = None
+            else:
+                own_keep_awake_lease = keep_awake_mgr.acquire(
+                    f"turn:{self.agent.agent_name}"
+                )
+                keep_awake_ctx_token = ACTIVE_KEEP_AWAKE_LEASE.set(own_keep_awake_lease)
             sleep_cfg = load_sleep_config(self.agent.workspace_root)
             interaction_bridge = HumanInputBridge(
                 handler=self.human_input_handler,
@@ -3365,6 +3388,7 @@ class HarnessRunner:
                 agent_name=self.agent.agent_name,
                 is_subagent=self.is_subagent,
                 on_plan_approved=self._record_approved_plan,
+                on_stopped_helper_progress=self._stopped_helper_progress.append,
                 sleep_budget=SleepBudget(
                     max_seconds=sleep_cfg.max_seconds,
                     max_turn_seconds=sleep_cfg.max_turn_seconds,
@@ -3845,6 +3869,10 @@ class HarnessRunner:
                     self.agent.policy.provenance_tracker.clear_pending_writes()
                 ACTIVE_HUMAN_INPUT_BRIDGE.reset(interaction_ctx_token)
                 ACTIVE_DECISION_CONTEXT.reset(decision_ctx_token)
+                if keep_awake_ctx_token is not None:
+                    ACTIVE_KEEP_AWAKE_LEASE.reset(keep_awake_ctx_token)
+                if own_keep_awake_lease is not None:
+                    keep_awake_mgr.release(own_keep_awake_lease)
                 self.agent._history_processor = None
                 self.live_messages = None
 
@@ -3904,16 +3932,17 @@ class HarnessRunner:
                 return
 
             yield VerifyStarted(command=cfg.command, attempt=1)
-            try:
-                vres = await asyncio.to_thread(
-                    run_verify_command,
-                    cfg,
-                    self.agent.sandbox,
-                    workspace_root=self.agent.workspace_root,
-                )
-            except asyncio.CancelledError:
-                self.agent.sandbox.cancel_running()
-                raise
+            with get_keep_awake_manager().hold("verify", reuse_parent=True):
+                try:
+                    vres = await asyncio.to_thread(
+                        run_verify_command,
+                        cfg,
+                        self.agent.sandbox,
+                        workspace_root=self.agent.workspace_root,
+                    )
+                except asyncio.CancelledError:
+                    self.agent.sandbox.cancel_running()
+                    raise
 
             self.last_verify_status = vres.status
             yield VerifyFinished(
