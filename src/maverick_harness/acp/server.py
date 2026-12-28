@@ -59,6 +59,7 @@ from maverick_harness.harness.budget import (
 )
 from maverick_harness.harness.cache import (
     format_cache_hit_pct,
+    is_local_model,
     resolve_cache_ttl,
     resolve_resumed_system_prompt,
 )
@@ -127,6 +128,9 @@ from maverick_harness.permissions.provenance import (
     ProvenanceStore,
     ProvenanceTracker,
     format_provenance_preview_markdown,
+)
+from maverick_harness.permissions.readonly_commands import (
+    is_git_viewing_command_eligible,
 )
 from maverick_harness.permissions.risk import classify_tool
 from maverick_harness.permissions.summary import (
@@ -601,8 +605,20 @@ class MelAcpAgent:
             bash_project_eligible = (
                 tool_name == "run_bash"
                 and not is_once_only
+                and policy.allow_project_commands
                 and bash_cwd_rel is not None
                 and is_always_allow_eligible(bash_cmd)[0]
+            )
+            bash_git_viewing_eligible = (
+                tool_name == "run_bash"
+                and not is_once_only
+                and policy.allow_project_commands
+                and not policy.allow_git_viewing_session
+                and is_git_viewing_command_eligible(
+                    bash_cmd,
+                    workspace_root=sess.workspace_root,
+                    workdir=bash_workdir,
+                )[0]
             )
             key = (
                 None
@@ -691,27 +707,38 @@ class MelAcpAgent:
                         kind="allow_once",
                     )
                 )
-            elif bash_project_eligible:
-                proj_name = resolve_project_root(sess.workspace_root).name or str(
-                    sess.workspace_root
-                )
-                short_cmd = bash_cmd if len(bash_cmd) <= 60 else f"{bash_cmd[:57]}..."
-                options.append(
-                    s.PermissionOption(
-                        option_id="allow_always",
-                        name=f"Always allow '{short_cmd}' in {proj_name}",
-                        kind="allow_always",
+            else:
+                if bash_git_viewing_eligible:
+                    options.append(
+                        s.PermissionOption(
+                            option_id="allow_git_viewing_session",
+                            name="Allow Git viewing commands in this session",
+                            kind="allow_always",
+                        )
                     )
-                )
-            elif key is not None:
-                always_name = "Allow always (this session)"
-                options.append(
-                    s.PermissionOption(
-                        option_id="allow_always",
-                        name=always_name,
-                        kind="allow_always",
+                if bash_project_eligible:
+                    proj_name = resolve_project_root(sess.workspace_root).name or str(
+                        sess.workspace_root
                     )
-                )
+                    short_cmd = (
+                        bash_cmd if len(bash_cmd) <= 60 else f"{bash_cmd[:57]}..."
+                    )
+                    options.append(
+                        s.PermissionOption(
+                            option_id="allow_always",
+                            name=f"Always allow '{short_cmd}' in {proj_name}",
+                            kind="allow_always",
+                        )
+                    )
+                elif key is not None:
+                    always_name = "Allow always (this session)"
+                    options.append(
+                        s.PermissionOption(
+                            option_id="allow_always",
+                            name=always_name,
+                            kind="allow_always",
+                        )
+                    )
             options.append(
                 s.PermissionOption(
                     option_id="reject_once",
@@ -747,6 +774,18 @@ class MelAcpAgent:
                         ),
                     )
                     return reply if return_decision else True
+                if outcome.option_id == "allow_git_viewing_session":
+                    if bash_git_viewing_eligible:
+                        policy.allow_git_viewing_session = True
+                        reply = ApprovalReply(
+                            decision="allow_git_viewing_session",
+                            decided_by="user_zed",
+                            source_override="git_viewing_session",
+                            reason_override="Allowed Git viewing commands in this session",
+                        )
+                        return reply if return_decision else True
+                    denied_reply = ApprovalReply(decision="deny", decided_by="user_zed")
+                    return denied_reply if return_decision else False
                 if outcome.option_id == "allow_always":
                     if bash_project_eligible and bash_cwd_rel is not None:
                         store = policy.project_command_store or ProjectCommandStore()
@@ -2164,14 +2203,26 @@ class MelAcpAgent:
                         ),
                     )
                 elif isinstance(event, CacheBreak):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="warning" if event.reason == "unknown" else "info",
-                            title=f"Cache break ({event.reason})",
-                            description=event.detail,
-                        ),
-                    )
+                    if event.reason == "unknown" and is_local_model(event.model_spec):
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="info",
+                                title="Local model reread",
+                                description=event.detail,
+                            ),
+                        )
+                    else:
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="warning"
+                                if event.reason == "unknown"
+                                else "info",
+                                title=f"Cache break ({event.reason})",
+                                description=event.detail,
+                            ),
+                        )
                 elif isinstance(event, AssistantTextDelta):
                     if event.text:
                         streamed = True
@@ -2340,6 +2391,7 @@ class MelAcpAgent:
             reply = f"Compacted context: ~{before:,} -> ~{after:,} tokens."
         elif cmd == "/clear":
             sess.runner.reset()
+            sess.runner.agent.policy.allow_git_viewing_session = False
             sess.awaiting_freeform_input = None
             sess.title = ""
             sess.turns = 0
@@ -2444,8 +2496,16 @@ class MelAcpAgent:
             else:
                 entries, warn = store.list_entries(project_root=sess.workspace_root)
                 proj_root = resolve_project_root(sess.workspace_root)
+                ro_state = (
+                    "on"
+                    if (
+                        pol.allow_project_commands and pol.auto_allow_read_only_commands
+                    )
+                    else "off"
+                )
                 lines = [
                     f"Permissions mode: {pol.mode}",
+                    f"Read-only commands: {ro_state}",
                     f"Project: {proj_root}",
                 ]
                 if warn:

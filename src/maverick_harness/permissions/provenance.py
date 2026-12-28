@@ -3743,6 +3743,31 @@ class ProvenanceTracker:
         elif re.search(r"\bcargo\s+test\b", low_cmd):
             runner_suffixes = (".rs",)
             runner_tool = "cargo test"
+        elif re.search(
+            r"(?:^|[\s/;|&])(?:g?make)\b(?:[^;|&]*\s)?(?:test|check)[^\s;|&]*\b",
+            low_cmd,
+        ):
+            # F171: `make test`, `make test-unit`, `make check`, etc. notice changed code/test files.
+            runner_suffixes = (
+                ".py",
+                ".ts",
+                ".tsx",
+                ".js",
+                ".jsx",
+                ".mjs",
+                ".cjs",
+                ".go",
+                ".rs",
+                ".sh",
+                ".rb",
+                ".c",
+                ".cc",
+                ".cpp",
+                ".h",
+                ".hpp",
+                ".java",
+            )
+            runner_tool = "make"
 
         if runner_suffixes:
             base_dir = Path(workdir).expanduser()

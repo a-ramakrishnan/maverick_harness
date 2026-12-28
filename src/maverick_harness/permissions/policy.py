@@ -30,6 +30,10 @@ from maverick_harness.permissions.provenance import (
     format_provenance_reason,
     normalize_provenance_check,
 )
+from maverick_harness.permissions.readonly_commands import (
+    classify_read_only_command,
+    load_read_only_commands_setting,
+)
 from maverick_harness.permissions.risk import (
     BUILTIN_TOOL_RISK,
     DEFAULT_UNKNOWN_RISK,
@@ -242,6 +246,69 @@ def _strip_workspace_prefix_from_command(
     return scrubbed
 
 
+_GIT_EXCL_PATH_PREDICATES: frozenset[str] = frozenset(
+    {"-path", "-ipath", "-wholename", "-iwholename"}
+)
+
+_GIT_EXCL_UNSAFE_SHELL_CHARS: frozenset[str] = frozenset(
+    {"$", "`", ";", "|", "&", ">", "<", "(", ")", "{", "}", "\n", "\r", "\0", "\\"}
+)
+
+
+def _is_safe_git_exclusion_value(val: str) -> bool:
+    """Return True only when an exclusion value contains no shell syntax (F132)."""
+    if not val:
+        return False
+    return not any(ch in _GIT_EXCL_UNSAFE_SHELL_CHARS for ch in val)
+
+
+def _strip_git_exclusions_from_command(command: str) -> str:
+    """Remove ``.git/`` ONLY where it appears as a safe exclusion pattern (F132).
+
+    Ignores:
+    - ``! -path <pat>`` / ``-not -path <pat>`` (and ``-ipath``, ``-wholename``, ``-iwholename``)
+    - ``--exclude=<pat>`` / ``--exclude <pat>`` / ``--exclude-dir=<pat>`` / ``--exclude-dir <pat>``
+
+    If the exclusion value contains ``$``, backticks, or other shell syntax, or the
+    command cannot be tokenized cleanly, it is NOT stripped (fail closed -> hard floor).
+    """
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return command
+    kept: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        # `! -path '*/.git/*'` or `-not -path '*/.git/*'`
+        if (
+            tok in {"!", "-not"}
+            and i + 2 < n
+            and tokens[i + 1] in _GIT_EXCL_PATH_PREDICATES
+            and _is_safe_git_exclusion_value(tokens[i + 2])
+        ):
+            i += 3
+            continue
+        # `--exclude=.git/*`, `--exclude-dir=.git`
+        if tok.startswith(("--exclude=", "--exclude-dir=")):
+            val = tok.split("=", 1)[1]
+            if _is_safe_git_exclusion_value(val):
+                i += 1
+                continue
+        # `--exclude .git/*`, `--exclude-dir .git`
+        if (
+            tok in {"--exclude", "--exclude-dir"}
+            and i + 1 < n
+            and _is_safe_git_exclusion_value(tokens[i + 1])
+        ):
+            i += 2
+            continue
+        kept.append(tok)
+        i += 1
+    return " ".join(kept)
+
+
 def check_hard_floor(
     tool_name: str,
     args: dict[str, Any],
@@ -262,8 +329,10 @@ def check_hard_floor(
         command = _strip_workspace_prefix_from_command(
             str(args.get("command", "")), workspace_root
         )
+        command_no_git_excl = _strip_git_exclusions_from_command(command)
         for pattern, label in _BASH_HARD_FLOOR_PATTERNS:
-            if pattern.search(command):
+            target_text = command_no_git_excl if ".git/" in label else command
+            if pattern.search(target_text):
                 return label
 
     return None
@@ -404,6 +473,7 @@ class PermissionPolicy:
         provenance_tracker: ProvenanceTracker | None = None,
         project_command_store: ProjectCommandStore | None = None,
         allow_project_commands: bool = True,
+        auto_allow_read_only_commands: bool = True,
         plan_mode: bool = False,
         pre_plan_mode: PermissionMode | None = None,
     ) -> None:
@@ -449,6 +519,10 @@ class PermissionPolicy:
         self.provenance_tracker: ProvenanceTracker | None = provenance_tracker
         self.project_command_store: ProjectCommandStore | None = project_command_store
         self.allow_project_commands: bool = allow_project_commands
+        self.auto_allow_read_only_commands: bool = auto_allow_read_only_commands
+        # In-memory only (never saved, cleared on restart): allows safe git status/diff/log/show
+        # in this chat only once the user clicks "Allow Git viewing commands in this session".
+        self.allow_git_viewing_session: bool = False
         self.plan_mode: bool = plan_mode
         self.plan_mode_source: Literal["model", "user"] | None = (
             "user" if plan_mode else None
@@ -718,6 +792,43 @@ class PermissionPolicy:
                         once_only=False,
                     )
 
+        # 4c. Strict read-only shell command rule (M49 Phase 4 / F134) and
+        # session-scoped Git viewing allowance (PR #134 review):
+        # Runs after hard denies, hard floors, provenance, plan mode, and project allowlist,
+        # and before the default mode table. Ignored for unattended runs, evals, swarm, and
+        # read-only helpers (when use_project_cmds is False). Policy evaluators still tighten.
+        if (
+            tool_name == "run_bash"
+            and use_project_cmds
+            and self.workspace_root is not None
+            and (self.auto_allow_read_only_commands or self.allow_git_viewing_session)
+        ):
+            command = str(args.get("command", ""))
+            workdir = str(args.get("workdir", "."))
+            ro_cls = classify_read_only_command(
+                command,
+                workspace_root=self.workspace_root,
+                workdir=workdir,
+            )
+            if ro_cls.allowed:
+                if ro_cls.has_git:
+                    if self.allow_git_viewing_session:
+                        return PolicyResult(
+                            decision=Decision.ALLOW,
+                            reason="Allowed Git viewing command for this session",
+                            risk_class=risk,
+                            source="git_viewing_session",
+                            once_only=False,
+                        )
+                elif self.auto_allow_read_only_commands:
+                    return PolicyResult(
+                        decision=Decision.ALLOW,
+                        reason="Read-only command",
+                        risk_class=risk,
+                        source="read_only_command",
+                        once_only=False,
+                    )
+
         # 5. Mode table by risk class
         if self.mode == "full_access":
             return PolicyResult(
@@ -792,10 +903,12 @@ def build_policy(
     load_project_file: bool | None = None,
     load_plugins: bool = True,
     user_policy_path: Path | None = None,
+    user_config_path: Path | None = None,
     provenance_check: ProvenanceCheckSetting | str | None = None,
     provenance_tracker: ProvenanceTracker | None = None,
     project_command_store: ProjectCommandStore | None = None,
     allow_project_commands: bool = True,
+    auto_allow_read_only_commands: bool | None = None,
 ) -> PermissionPolicy:
     """Build a PermissionPolicy with TOML rules files, entry-point plugins, and Python evaluators."""
     loaded_evaluators: list[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]] = []
@@ -838,6 +951,16 @@ def build_policy(
         )
     )
 
+    if not allow_project_commands:
+        effective_ro_commands = False
+    elif auto_allow_read_only_commands is not None:
+        effective_ro_commands = bool(auto_allow_read_only_commands)
+    else:
+        effective_ro_commands, ro_warnings = load_read_only_commands_setting(
+            workspace_root, user_config_path=user_config_path
+        )
+        loaded_warnings.extend(ro_warnings)
+
     return PermissionPolicy(
         mode=mode,
         auto_approve=auto_approve,
@@ -854,4 +977,5 @@ def build_policy(
         provenance_tracker=provenance_tracker,
         project_command_store=effective_cmd_store,
         allow_project_commands=allow_project_commands,
+        auto_allow_read_only_commands=effective_ro_commands,
     )

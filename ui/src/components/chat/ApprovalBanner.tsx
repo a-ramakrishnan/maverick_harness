@@ -51,6 +51,8 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
   if (source === "read") return "read-only";
   if (source === "allowed_tools") return "allowed for session";
   if (source === "project_allowlist") return "allowed for this project";
+  if (source === "read_only_command") return "read-only command";
+  if (source === "git_viewing_session") return "Git viewing (session)";
   if (source.startsWith("evaluator:")) {
     const rest = source.slice("evaluator:".length);
     if (rest.startsWith("broken:")) {
@@ -104,6 +106,10 @@ export function ApprovalBanner({
   const allowSessionDisabled = !allowSession && !canAllowSessionWithoutFlag;
   const canAlwaysAllowProject =
     !isOnceOnly && approval.tool_name === "run_bash" && Boolean(approval.always_allow_eligible);
+  const canAllowGitViewingSession =
+    !isOnceOnly &&
+    approval.tool_name === "run_bash" &&
+    Boolean(approval.git_viewing_session_eligible);
   const commandText =
     approval.tool_name === "run_bash" && typeof approval.args["command"] === "string"
       ? approval.args["command"]
@@ -221,6 +227,16 @@ export function ApprovalBanner({
         <Button size="sm" className="h-8 text-xs" onClick={() => onDecide("allow")}>
           {isProvenance ? "Allow once" : isOnceOnly ? "Allow once only" : "Allow Once"}
         </Button>
+        {canAllowGitViewingSession && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs"
+            onClick={() => onDecide("allow_git_viewing_session")}
+          >
+            Allow Git viewing commands in this session
+          </Button>
+        )}
         {canAlwaysAllowProject && (
           <Button
             size="sm"

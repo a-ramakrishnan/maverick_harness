@@ -5,6 +5,7 @@ export type ApprovalDecision =
   | "allow"
   | "allow_session"
   | "allow_project"
+  | "allow_git_viewing_session"
   | "allow_until_changed"
   | "deny";
 export type PlanApprovalDecision = "approve" | "approve_auto_edits" | "reject";
@@ -227,6 +228,7 @@ export interface ApprovalRequiredEvent {
   once_only?: boolean;
   policy_source?: string;
   always_allow_eligible?: boolean;
+  git_viewing_session_eligible?: boolean;
   project_root?: string;
   project_name?: string;
   command_cwd?: string;

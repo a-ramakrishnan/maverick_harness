@@ -275,10 +275,15 @@ async def _run_headless(
             elif isinstance(event, BudgetWarning):
                 click.echo(f"[budget] {event.message}", err=True)
             elif isinstance(event, CacheBreak):
-                click.echo(
-                    f"[cache] break ({event.reason}): {event.detail}",
-                    err=True,
-                )
+                from maverick_harness.harness.cache import is_local_model
+
+                if event.reason == "unknown" and is_local_model(event.model_spec):
+                    click.echo(f"[cache] note: {event.detail}", err=True)
+                else:
+                    click.echo(
+                        f"[cache] break ({event.reason}): {event.detail}",
+                        err=True,
+                    )
             elif isinstance(event, ProviderUnavailable):
                 click.echo(
                     f"[provider] {event.provider} {event.action}: {event.reason}",
@@ -6074,24 +6079,36 @@ def _print_allowed_commands(*, all_projects: bool, as_json: bool) -> None:
         ProjectCommandStore,
         resolve_project_root,
     )
+    from maverick_harness.permissions.readonly_commands import (
+        load_read_only_commands_setting,
+    )
 
     store = ProjectCommandStore()
     cwd = Path.cwd().resolve()
     project_root = None if all_projects else resolve_project_root(cwd)
     entries, warning = store.list_entries(project_root=project_root)
+    ro_enabled, ro_warnings = load_read_only_commands_setting(cwd)
     if as_json:
         click.echo(
             json.dumps(
                 {
                     "project_root": str(project_root) if project_root else None,
+                    "auto_allow_read_only_commands": ro_enabled,
                     "entries": [e.to_dict() for e in entries],
                     "warning": warning,
+                    "config_warnings": ro_warnings,
                 },
                 indent=2,
             )
         )
         return
     console = Console()
+    console.print(
+        f"[dim]Read-only commands: {'on' if ro_enabled else 'off'} "
+        "(set auto_allow_read_only_commands = false in ~/.maverick/config.toml to turn off)[/dim]"
+    )
+    for rw in ro_warnings:
+        console.print(f"[yellow]Warning:[/yellow] {rich_escape(rw)}")
     if warning:
         console.print(f"[yellow]Warning:[/yellow] {rich_escape(warning)}")
     scope = "all projects" if all_projects else str(project_root)

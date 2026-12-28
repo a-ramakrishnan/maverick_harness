@@ -2186,6 +2186,7 @@ class EvalRunner:
             load_user_file=self.include_user_policy,
             load_plugins=self.include_user_policy,
             allow_project_commands=False,
+            auto_allow_read_only_commands=False,
         )
         policy_rules = [
             f"{ev.name} [{ev.origin}]: {ev.detail}"

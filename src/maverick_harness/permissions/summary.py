@@ -80,6 +80,10 @@ def format_policy_why(source: str, mode: PermissionMode | None = None) -> str:
         return "allowed for session"
     if source == "project_allowlist":
         return "allowed for this project"
+    if source == "read_only_command":
+        return "read-only command"
+    if source == "git_viewing_session":
+        return "Git viewing (session)"
     if source.startswith("evaluator:"):
         rest = source[len("evaluator:") :]
         if rest.startswith("broken:"):
@@ -139,6 +143,7 @@ class PolicySummary:
     provenance_check: ProvenanceCheckSetting = "default"
     project_root: str = ""
     allowed_commands: list[AllowedCommandEntry] = field(default_factory=list)
+    auto_allow_read_only_commands: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,6 +157,7 @@ class PolicySummary:
             "provenance_check": self.provenance_check,
             "project_root": self.project_root,
             "allowed_commands": [c.to_dict() for c in self.allowed_commands],
+            "auto_allow_read_only_commands": self.auto_allow_read_only_commands,
         }
 
 
@@ -220,6 +226,9 @@ def describe_policy(
         provenance_check=policy.provenance_check,
         project_root=project_root_str,
         allowed_commands=allowed_commands,
+        auto_allow_read_only_commands=(
+            policy.allow_project_commands and policy.auto_allow_read_only_commands
+        ),
     )
 
 
@@ -233,6 +242,7 @@ def format_permissions_block(
     lines: list[str] = [
         f"Mode: {summary.mode} ({' · '.join(class_parts)})",
         f"Provenance check: {summary.provenance_check}",
+        f"Read-only commands: {'on' if summary.auto_allow_read_only_commands else 'off'}",
     ]
     if summary.allowed_tools:
         lines.append(f"Allow always: {', '.join(summary.allowed_tools)}")

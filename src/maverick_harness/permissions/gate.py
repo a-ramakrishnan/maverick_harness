@@ -24,7 +24,13 @@ from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.policy import Decision, PermissionPolicy
 from maverick_harness.tools.files import preflight_edit_file
 
-ApprovalString = Literal["allow_once", "allow_session", "allow_project", "deny"]
+ApprovalString = Literal[
+    "allow_once",
+    "allow_session",
+    "allow_project",
+    "allow_git_viewing_session",
+    "deny",
+]
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,7 @@ class ApprovalReply:
         "allow_once",
         "allow_session",
         "allow_project",
+        "allow_git_viewing_session",
         "deny",
         "session_allow",
         "unattended",
@@ -125,6 +132,14 @@ def _normalize_approver_result(
                 raw.source_override or "project_allowlist",
                 raw.reason_override or "Allowed for this project",
             )
+        if raw.decision == "allow_git_viewing_session":
+            return (
+                True,
+                "approved_session",
+                raw.decided_by,
+                raw.source_override or "git_viewing_session",
+                raw.reason_override or "Allowed Git viewing commands in this session",
+            )
         if raw.decision == "allow_session":
             return (
                 True,
@@ -165,6 +180,14 @@ def _normalize_approver_result(
                 "user",
                 "project_allowlist",
                 "Allowed for this project",
+            )
+        if norm == "allow_git_viewing_session":
+            return (
+                True,
+                "approved_session",
+                "user",
+                "git_viewing_session",
+                "Allowed Git viewing commands in this session",
             )
         if norm == "allow_session":
             return True, "approved_session", "user", None, None

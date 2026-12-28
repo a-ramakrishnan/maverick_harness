@@ -60,6 +60,17 @@ export function buildApprovalChoices(
     { label: isOnceOnly ? "Allow once" : "Allow Once", decision: "allow" },
   ];
 
+  const canAllowGitViewing =
+    !isOnceOnly &&
+    approval.tool_name === "run_bash" &&
+    Boolean(approval.git_viewing_session_eligible);
+  if (canAllowGitViewing) {
+    choices.push({
+      label: "Allow Git viewing commands in this session",
+      decision: "allow_git_viewing_session",
+    });
+  }
+
   if (isProvenance) {
     const plural = (approval.provenance?.length ?? 0) > 1;
     choices.push({

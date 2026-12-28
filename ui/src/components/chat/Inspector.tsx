@@ -618,6 +618,14 @@ export function Inspector({
                     </Tag>
                   </div>
                 )}
+                {policy.auto_allow_read_only_commands !== undefined && (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-muted-foreground">Read-only commands</span>
+                    <Tag tone={policy.auto_allow_read_only_commands ? "success" : "neutral"}>
+                      {policy.auto_allow_read_only_commands ? "on" : "off"}
+                    </Tag>
+                  </div>
+                )}
                 <dl className="space-y-1 rounded-md border border-border/60 bg-card/50 px-2.5 py-2">
                   {RISK_CLASSES.map((cls) => {
                     const action = policy.class_actions[cls] ?? "ask";
