@@ -26,19 +26,20 @@ def parse_utc_timestamp(iso_ts: str | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
-def _current_local_tz() -> tzinfo:
-    return datetime.now().astimezone().tzinfo or UTC
-
-
 def to_local_datetime(
     iso_ts: str | None, *, tz: tzinfo | None = None
 ) -> datetime | None:
-    """Convert an ISO-8601 timestamp string to the local (or given) timezone."""
+    """Convert an ISO-8601 timestamp string to the local (or given) timezone.
+
+    When ``tz`` is ``None``, uses ``utc_dt.astimezone()`` so each timestamp gets
+    its own local DST offset rather than today's fixed offset (F183).
+    """
     utc_dt = parse_utc_timestamp(iso_ts)
     if utc_dt is None:
         return None
-    target_tz = tz if tz is not None else _current_local_tz()
-    return utc_dt.astimezone(target_tz)
+    if tz is not None:
+        return utc_dt.astimezone(tz)
+    return utc_dt.astimezone()
 
 
 def utc_iso_to_local_day(iso_ts: str | None, *, tz: tzinfo | None = None) -> str:
@@ -79,13 +80,13 @@ def format_local_time(
     """Format an ISO-8601 timestamp in local time, including the date when not today."""
     if not iso_ts:
         return ""
-    target_tz = tz if tz is not None else _current_local_tz()
-    local_dt = to_local_datetime(iso_ts, tz=target_tz)
+    local_dt = to_local_datetime(iso_ts, tz=tz)
     if local_dt is None:
         return iso_ts
-    ref_now = (
-        now.astimezone(target_tz) if now is not None else datetime.now(tz=target_tz)
-    )
+    if now is not None:
+        ref_now = now.astimezone(tz) if tz is not None else now.astimezone()
+    else:
+        ref_now = datetime.now(tz=tz) if tz is not None else datetime.now().astimezone()
     if local_dt.date() == ref_now.date():
         base = local_dt.strftime("%H:%M:%S")
     else:

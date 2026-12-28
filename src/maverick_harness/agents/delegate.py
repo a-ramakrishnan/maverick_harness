@@ -3,6 +3,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,10 @@ from maverick_harness.harness.events import (
     ToolCallStarted,
 )
 from maverick_harness.harness.interaction import ACTIVE_HUMAN_INPUT_BRIDGE
+from maverick_harness.harness.keep_awake import (
+    ACTIVE_KEEP_AWAKE_LEASE,
+    get_keep_awake_manager,
+)
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.mcp.toolsets import filter_toolsets_by_names
@@ -469,82 +474,111 @@ def make_delegate_tool(
         )
         parent_bridge = ACTIVE_HUMAN_INPUT_BRIDGE.get()
         parent_call_id = ACTIVE_TOOL_CALL_ID.get()
+        ka_mgr = get_keep_awake_manager()
+        # F184: give each helper its own keep-awake lease and pause the parent's lease
+        # while waiting on helpers, so one helper waiting for approval does not let the
+        # Mac sleep while a sibling helper is still working.
+        helper_lease = ka_mgr.acquire(f"helper:{spec.name}")
+        parent_lease = ACTIVE_KEEP_AWAKE_LEASE.get()
+        if parent_lease is not None:
+            ka_mgr.pause(parent_lease)
+        helper_ka_token = ACTIVE_KEEP_AWAKE_LEASE.set(helper_lease)
         in_tok = out_tok = cache_tok = reqs = 0
         reply_text: str | None = None
         error_msg: str | None = None
         error_kind: str = ""
         helper_steps = 0
         checked_notes: list[str] = []
-        last_step_summary = ""
+        step_info_by_call_id: dict[str, tuple[int, str]] = {}
         try:
-            async for event in sub_runner.run_turn(task):
-                if isinstance(event, ContextCompacted):
-                    if on_compaction is not None:
-                        on_compaction(event)
-                elif isinstance(event, PermissionDecision):
-                    if on_decision is not None:
-                        on_decision(event)
-                elif isinstance(event, RepeatedCall):
-                    if on_repeated_call is not None:
-                        on_repeated_call(event)
-                elif isinstance(event, BudgetWarning):
-                    if on_budget_warning is not None:
-                        on_budget_warning(event)
-                elif isinstance(event, ModelRequestStats):
-                    if on_model_request_stats is not None:
-                        on_model_request_stats(event)
-                elif isinstance(event, ModelSwitch):
-                    if on_model_switch is not None:
-                        on_model_switch(event)
-                elif isinstance(event, ToolCallStarted):
-                    helper_steps += 1
-                    summary = summarize_helper_tool_call(event.tool_name, event.args)
-                    last_step_summary = summary
-                    if summary not in checked_notes and len(checked_notes) < 50:
-                        checked_notes.append(summary)
-                    prog_ev = HelperProgress(
-                        helper_name=spec.name,
-                        tool_name=event.tool_name,
-                        summary=summary,
-                        status="running",
-                        step=helper_steps,
-                        parent_tool_call_id=parent_call_id,
-                    )
-                    if parent_bridge is not None:
-                        parent_bridge.emit(prog_ev)
-                    if on_helper_progress is not None:
-                        on_helper_progress(prog_ev)
-                elif isinstance(event, ToolCallFinished):
-                    in_tok = max(in_tok, event.input_tokens)
-                    out_tok = max(out_tok, event.output_tokens)
-                    cache_tok = max(cache_tok, event.cache_read_tokens)
-                    reqs = max(reqs, event.requests)
-                    if event.is_error and last_step_summary:
-                        err_ev = HelperProgress(
+            async with aclosing(sub_runner.run_turn(task)) as sub_events:
+                async for event in sub_events:
+                    if isinstance(event, ContextCompacted):
+                        if on_compaction is not None:
+                            on_compaction(event)
+                    elif isinstance(event, PermissionDecision):
+                        if on_decision is not None:
+                            on_decision(event)
+                    elif isinstance(event, RepeatedCall):
+                        if on_repeated_call is not None:
+                            on_repeated_call(event)
+                    elif isinstance(event, BudgetWarning):
+                        if on_budget_warning is not None:
+                            on_budget_warning(event)
+                    elif isinstance(event, ModelRequestStats):
+                        if on_model_request_stats is not None:
+                            on_model_request_stats(event)
+                    elif isinstance(event, ModelSwitch):
+                        if on_model_switch is not None:
+                            on_model_switch(event)
+                    elif isinstance(event, ToolCallStarted):
+                        helper_steps += 1
+                        summary = summarize_helper_tool_call(
+                            event.tool_name, event.args
+                        )
+                        if event.tool_call_id:
+                            step_info_by_call_id[event.tool_call_id] = (
+                                helper_steps,
+                                summary,
+                            )
+                        if summary not in checked_notes and len(checked_notes) < 50:
+                            checked_notes.append(summary)
+                        prog_ev = HelperProgress(
                             helper_name=spec.name,
                             tool_name=event.tool_name,
-                            summary=f"{last_step_summary} (failed)",
-                            status="error",
+                            summary=summary,
+                            status="running",
                             step=helper_steps,
                             parent_tool_call_id=parent_call_id,
                         )
                         if parent_bridge is not None:
-                            parent_bridge.emit(err_ev)
+                            parent_bridge.emit(prog_ev)
                         if on_helper_progress is not None:
-                            on_helper_progress(err_ev)
-                elif isinstance(event, AssistantReply):
-                    in_tok = max(in_tok, event.input_tokens)
-                    out_tok = max(out_tok, event.output_tokens)
-                    cache_tok = max(cache_tok, event.cache_read_tokens)
-                    reqs = max(reqs, event.requests)
-                    reply_text = event.text
-                elif isinstance(event, RunError):
-                    in_tok = max(in_tok, event.input_tokens)
-                    out_tok = max(out_tok, event.output_tokens)
-                    cache_tok = max(cache_tok, event.cache_read_tokens)
-                    reqs = max(reqs, event.requests)
-                    error_msg = event.message
-                    error_kind = event.kind
+                            on_helper_progress(prog_ev)
+                    elif isinstance(event, ToolCallFinished):
+                        in_tok = max(in_tok, event.input_tokens)
+                        out_tok = max(out_tok, event.output_tokens)
+                        cache_tok = max(cache_tok, event.cache_read_tokens)
+                        reqs = max(reqs, event.requests)
+                        # F185: match finished call by tool_call_id, not last step started.
+                        step_entry = (
+                            step_info_by_call_id.pop(event.tool_call_id, None)
+                            if event.tool_call_id
+                            else None
+                        )
+                        if event.is_error:
+                            if step_entry is not None:
+                                err_step, err_summary = step_entry
+                            else:
+                                err_step = helper_steps
+                                err_summary = summarize_helper_tool_call(
+                                    event.tool_name, "{}"
+                                )
+                            err_ev = HelperProgress(
+                                helper_name=spec.name,
+                                tool_name=event.tool_name,
+                                summary=f"{err_summary} (failed)",
+                                status="error",
+                                step=err_step,
+                                parent_tool_call_id=parent_call_id,
+                            )
+                            if parent_bridge is not None:
+                                parent_bridge.emit(err_ev)
+                            if on_helper_progress is not None:
+                                on_helper_progress(err_ev)
+                    elif isinstance(event, AssistantReply):
+                        in_tok = max(in_tok, event.input_tokens)
+                        out_tok = max(out_tok, event.output_tokens)
+                        cache_tok = max(cache_tok, event.cache_read_tokens)
+                        reqs = max(reqs, event.requests)
+                        reply_text = event.text
+                    elif isinstance(event, RunError):
+                        in_tok = max(in_tok, event.input_tokens)
+                        out_tok = max(out_tok, event.output_tokens)
+                        cache_tok = max(cache_tok, event.cache_read_tokens)
+                        reqs = max(reqs, event.requests)
+                        error_msg = event.message
+                        error_kind = event.kind
         except asyncio.CancelledError:
             stopped_ev = HelperProgress(
                 helper_name=spec.name,
@@ -563,6 +597,11 @@ def make_delegate_tool(
         except Exception as e:  # noqa: BLE001
             return f"Error: subagent '{agent_name}' failed: {e}"
         finally:
+            if parent_lease is not None:
+                ka_mgr.resume(parent_lease)
+            ka_mgr.release(helper_lease)
+            with suppress(ValueError):
+                ACTIVE_KEEP_AWAKE_LEASE.reset(helper_ka_token)
             subagent.last_usage = (in_tok, out_tok, cache_tok, reqs)
             if on_usage is not None:
                 on_usage(in_tok, out_tok, cache_tok, reqs)

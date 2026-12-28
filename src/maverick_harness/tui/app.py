@@ -6,7 +6,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1148,337 +1148,347 @@ async def _execute_tui_turn(
 
     async def _consume_turn_events() -> None:
         nonlocal turn_had_error
-        async for event in runner.run_turn(user_input):
-            if tracer:
-                tracer.log_event(event)
-            if isinstance(event, PermissionDecision):
-                if (
-                    event.source in {"project_allowlist", "read_only_command"}
-                    and event.outcome == "allowed_auto"
-                ):
-                    _maybe_stop_spinner()
-                    cmd_preview = str(event.args.get("command", "")).strip()
-                    suffix = f": {rich_escape(cmd_preview)}" if cmd_preview else ""
-                    label = (
-                        "Read-only command"
-                        if event.source == "read_only_command"
-                        else "Allowed for this project"
+        async with aclosing(runner.run_turn(user_input)) as turn_events:
+            async for event in turn_events:
+                if tracer:
+                    tracer.log_event(event)
+                if isinstance(event, PermissionDecision):
+                    if (
+                        event.source in {"project_allowlist", "read_only_command"}
+                        and event.outcome == "allowed_auto"
+                    ):
+                        _maybe_stop_spinner()
+                        cmd_preview = str(event.args.get("command", "")).strip()
+                        suffix = f": {rich_escape(cmd_preview)}" if cmd_preview else ""
+                        label = (
+                            "Read-only command"
+                            if event.source == "read_only_command"
+                            else "Allowed for this project"
+                        )
+                        console.print(f"  [dim green]✓ {label}{suffix}[/dim green]")
+                        _maybe_start_spinner()
+                    continue
+                if isinstance(event, (TurnStarted, ModelRequestStats)):
+                    continue
+                _maybe_stop_spinner()
+                if isinstance(event, SteerQueued):
+                    console.print(
+                        f"  [cyan]↪ Steer queued (waiting for next step):[/cyan] "
+                        f"{rich_escape(event.text)}"
                     )
-                    console.print(f"  [dim green]✓ {label}{suffix}[/dim green]")
                     _maybe_start_spinner()
-                continue
-            if isinstance(event, (TurnStarted, ModelRequestStats)):
-                continue
-            _maybe_stop_spinner()
-            if isinstance(event, SteerQueued):
-                console.print(
-                    f"  [cyan]↪ Steer queued (waiting for next step):[/cyan] "
-                    f"{rich_escape(event.text)}"
-                )
-                _maybe_start_spinner()
-                continue
-            if isinstance(event, SteerDelivered):
-                console.print(
-                    f"  [green]↪ Steer delivered:[/green] {rich_escape(event.text)}"
-                )
-                _maybe_start_spinner()
-                continue
-            if isinstance(event, SleepStarted):
-                secs_lbl = f"waiting {round(event.seconds)}s"
-                if event.reason:
-                    secs_lbl = f"{secs_lbl} ({event.reason})"
-                status_label[0] = secs_lbl
-                if status is not None:
-                    status.update(f"[cyan]{rich_escape(secs_lbl)}[/cyan]")
-                _maybe_start_spinner()
-                continue
-            if isinstance(event, SleepFinished):
-                status_label[0] = "Thinking..."
-                _maybe_start_spinner()
-                continue
-            if isinstance(event, QuestionAsked):
-                # Spinner is stopped; make_terminal_input_handler renders the prompt.
-                continue
-            if isinstance(event, QuestionAnswered):
-                _maybe_start_spinner()
-                continue
-            if isinstance(event, PlanModeChanged):
-                if event.active:
+                    continue
+                if isinstance(event, SteerDelivered):
                     console.print(
-                        "  [bold magenta]📋 Plan mode ON[/bold magenta] "
-                        "[dim](writes disabled; shell/MCP ask)[/dim]"
+                        f"  [green]↪ Steer delivered:[/green] {rich_escape(event.text)}"
                     )
-                else:
-                    console.print(
-                        f"  [cyan]📋 Plan mode OFF[/cyan] "
-                        f"[dim](mode: {event.permission_mode})[/dim]"
-                    )
-                _maybe_start_spinner()
-                continue
-            if isinstance(event, HelperProgress):
-                tag = "[yellow]stopped[/yellow] " if event.status == "stopped" else ""
-                console.print(
-                    f"  [dim]↳ helper ({rich_escape(event.helper_name)}):[/dim] "
-                    f"{tag}[dim]{rich_escape(event.summary)}[/dim]"
-                )
-                continue
-            if isinstance(event, ToolCallStarted):
-                console.print(
-                    f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
-                    f"[dim]{event.args}[/dim]"
-                )
-            elif isinstance(event, ToolCallFinished):
-                first_line = (
-                    event.output_preview.splitlines()[0] if event.output_preview else ""
-                )
-                saved_note = ""
-                if event.output_ref and (
-                    event.output_ref.get("truncated")
-                    or "recall_output(" in (event.output_preview or "")
-                    or "omitted from middle" in (event.output_preview or "")
-                    or int(event.output_ref.get("size_bytes", 0)) > 15_000
-                ):
-                    saved_note = (
-                        f" [dim](saved: {event.output_ref.get('path', '')})[/dim]"
-                    )
-                console.print(
-                    f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]{saved_note}"
-                )
-                _maybe_start_spinner()
-            elif isinstance(event, BudgetWarning):
-                console.print(
-                    f"  [bold yellow]⚠ {rich_escape(event.message)}[/bold yellow]"
-                )
-                _maybe_start_spinner()
-            elif isinstance(event, CacheBreak):
-                if event.reason == "unknown" and is_local_model(event.model_spec):
-                    console.print(f"  [dim]ℹ {rich_escape(event.detail)}[/dim]")
-                else:
-                    cb_style = "bold yellow" if event.reason == "unknown" else "dim"
-                    console.print(
-                        f"  [{cb_style}]⚡ Cache break ({event.reason}): "
-                        f"{rich_escape(event.detail)}[/{cb_style}]"
-                    )
-                _maybe_start_spinner()
-            elif isinstance(event, AssistantReply):
-                totals.turns += 1
-                totals.input_tokens += event.input_tokens
-                totals.output_tokens += event.output_tokens
-                totals.cache_read_tokens += event.cache_read_tokens
-                totals.cache_write_tokens += event.cache_write_tokens
-                totals.requests += event.requests
-                elapsed_ms = (
-                    event.duration_ms
-                    if event.duration_ms > 0
-                    else int((time.monotonic() - turn_t0) * 1000)
-                )
-                active_model = event.model_spec or runner.agent.model_spec
-                turn_cost = (
-                    event.cost_usd
-                    if event.cost_usd is not None
-                    else estimate_cost_usd(
-                        active_model,
-                        event.input_tokens,
-                        event.output_tokens,
-                        event.cache_read_tokens,
-                        cache_write_tokens=event.cache_write_tokens,
-                        cache_write_1h_tokens=event.cache_write_1h_tokens,
-                    )
-                )
-                sess_cost = event.session_cost_usd
-                if sess_cost is None and turn_cost is not None:
-                    sess_cost = (totals.cost_usd or 0.0) + turn_cost
-                if sess_cost is not None:
-                    totals.cost_usd = sess_cost
-                if turn_cost is not None:
-                    sess_part = (
-                        f" (session {format_usd(sess_cost)})"
-                        if sess_cost is not None
-                        else ""
-                    )
-                    cost_str = f" • ~{format_usd(turn_cost)}{sess_part}"
-                elif active_model.lower().startswith(("ollama:", "lmstudio:")):
-                    sess_tok = (
-                        event.session_tokens or runner.budget_tracker.session_tokens
-                    )
-                    cost_str = (
-                        f" • session {format_tokens(sess_tok)} tok"
-                        if sess_tok > 0
-                        else ""
-                    )
-                else:
-                    cost_str = " • cost unknown"
-                verify_note = (
-                    f" • [yellow]verify: {event.verify_status}[/yellow]"
-                    if event.verify_status
-                    in {"verify_failed", "timeout", "not_approved"}
-                    else (
-                        " • [green]verify: passed[/green]"
-                        if event.verify_status == "passed"
-                        else ""
-                    )
-                )
-                cache_pct = format_cache_hit_pct(
-                    event.input_tokens,
-                    event.cache_read_tokens,
-                    cache_write_tokens=event.cache_write_tokens,
-                    model_spec=active_model,
-                )
-                subtitle = (
-                    f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
-                    f"steps: {event.requests} • "
-                    f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {cache_pct}) / "
-                    f"{event.output_tokens:,} out{cost_str}[/dim]{verify_note}"
-                )
-                console.print(
-                    Panel(
-                        Markdown(event.text),
-                        title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
-                        subtitle=subtitle,
-                        border_style="blue",
-                    )
-                )
-            elif isinstance(event, RulePinned):
-                for rule in event.rules:
-                    console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
-                if event.dropped:
-                    console.print(
-                        f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
-                    )
-                _maybe_start_spinner()
-            elif isinstance(event, ContextCompacted):
-                totals.compactions += 1
-                stage_note = (
-                    " ["
-                    + ", ".join(
-                        f"{s['stage']}: -{s['tokens_saved']:,}" for s in event.stages
-                    )
-                    + "]"
-                    if event.stages
-                    else ""
-                )
-                who = (
-                    f"[{event.agent_name}] "
-                    if event.agent_name and event.agent_name != runner.agent.agent_name
-                    else ""
-                )
-                console.print(
-                    f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
-                    f"{event.before_messages} -> {event.after_messages} msgs "
-                    f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
-                )
-                if event.note:
-                    console.print(f"  [dim]Note: {rich_escape(event.note)}[/dim]")
-                _maybe_start_spinner()
-            elif isinstance(event, RepeatedCall):
-                who = (
-                    f"[{event.agent_name}] "
-                    if event.agent_name and event.agent_name != runner.agent.agent_name
-                    else ""
-                )
-                preview = (
-                    f" {rich_escape(event.args_preview)}" if event.args_preview else ""
-                )
-                console.print(
-                    f"  [dim]↻ {who}repeated {rich_escape(event.tool_name)} "
-                    f"(×{event.count}, {event.action}){preview}[/dim]"
-                )
-                _maybe_start_spinner()
-            elif isinstance(event, TodoUpdated):
-                console.print(
-                    Panel.fit(
-                        rich_escape(format_todo_list(event.items)),
-                        title="[bold cyan]Todo List[/bold cyan]",
-                        border_style="cyan",
-                    )
-                )
-                _maybe_start_spinner()
-            elif isinstance(event, VerifyStarted):
-                console.print(
-                    f"  [cyan]🔍 Verifying (attempt {event.attempt}):[/cyan] "
-                    f"[dim]{rich_escape(event.command)}[/dim]"
-                )
-                _maybe_start_spinner()
-            elif isinstance(event, VerifyFinished):
-                if event.status == "passed":
-                    console.print(
-                        f"  [green]✓ Verify passed[/green] "
-                        f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
-                    )
-                elif event.status == "timeout":
-                    console.print(
-                        f"  [yellow]⏱ Verify timed out[/yellow] "
-                        f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
-                    )
-                elif event.status in {
-                    "not_approved",
-                    "skipped_missing_tool",
-                }:
-                    label = (
-                        "Verify not approved"
-                        if event.status == "not_approved"
-                        else "Verify skipped"
+                    _maybe_start_spinner()
+                    continue
+                if isinstance(event, SleepStarted):
+                    secs_lbl = f"waiting {round(event.seconds)}s"
+                    if event.reason:
+                        secs_lbl = f"{secs_lbl} ({event.reason})"
+                    status_label[0] = secs_lbl
+                    if status is not None:
+                        status.update(f"[cyan]{rich_escape(secs_lbl)}[/cyan]")
+                    _maybe_start_spinner()
+                    continue
+                if isinstance(event, SleepFinished):
+                    status_label[0] = "Thinking..."
+                    _maybe_start_spinner()
+                    continue
+                if isinstance(event, QuestionAsked):
+                    # Spinner is stopped; make_terminal_input_handler renders the prompt.
+                    continue
+                if isinstance(event, QuestionAnswered):
+                    _maybe_start_spinner()
+                    continue
+                if isinstance(event, PlanModeChanged):
+                    if event.active:
+                        console.print(
+                            "  [bold magenta]📋 Plan mode ON[/bold magenta] "
+                            "[dim](writes disabled; shell/MCP ask)[/dim]"
+                        )
+                    else:
+                        console.print(
+                            f"  [cyan]📋 Plan mode OFF[/cyan] "
+                            f"[dim](mode: {event.permission_mode})[/dim]"
+                        )
+                    _maybe_start_spinner()
+                    continue
+                if isinstance(event, HelperProgress):
+                    tag = (
+                        "[yellow]stopped[/yellow] " if event.status == "stopped" else ""
                     )
                     console.print(
-                        f"  [yellow]⚠ {label}:[/yellow] "
-                        f"[dim]{rich_escape(event.output_preview)}[/dim]"
+                        f"  [dim]↳ helper ({rich_escape(event.helper_name)}):[/dim] "
+                        f"{tag}[dim]{rich_escape(event.summary)}[/dim]"
                     )
-                else:
+                    continue
+                if isinstance(event, ToolCallStarted):
+                    console.print(
+                        f"  [bold yellow]⚡ {event.tool_name}[/bold yellow] "
+                        f"[dim]{event.args}[/dim]"
+                    )
+                elif isinstance(event, ToolCallFinished):
                     first_line = (
                         event.output_preview.splitlines()[0]
                         if event.output_preview
                         else ""
                     )
+                    saved_note = ""
+                    if event.output_ref and (
+                        event.output_ref.get("truncated")
+                        or "recall_output(" in (event.output_preview or "")
+                        or "omitted from middle" in (event.output_preview or "")
+                        or int(event.output_ref.get("size_bytes", 0)) > 15_000
+                    ):
+                        saved_note = (
+                            f" [dim](saved: {event.output_ref.get('path', '')})[/dim]"
+                        )
                     console.print(
-                        f"  [red]✗ Verify failed[/red] "
-                        f"[dim](attempt {event.attempt}, exit {event.exit_code}, "
-                        f"{format_duration(event.duration_ms)}): "
-                        f"{rich_escape(first_line[:100])}[/dim]"
+                        f"  [green]✓ {event.tool_name}[/green] [dim]{first_line[:100]}[/dim]{saved_note}"
                     )
-                _maybe_start_spinner()
-            elif isinstance(event, ProviderUnavailable):
-                console.print(
-                    f"  [yellow]⚠ Provider '{rich_escape(event.provider)}' "
-                    f"{event.action}:[/yellow] [dim]{rich_escape(event.reason)}[/dim]"
-                )
-            elif isinstance(event, ModelSwitch):
-                reason_txt = event.detail or event.reason
-                console.print(
-                    f"  [yellow][model] {rich_escape(event.from_model)} \u2192 "
-                    f"{rich_escape(event.to_model)}: {rich_escape(reason_txt)}[/yellow]"
-                )
-            elif isinstance(event, RunError):
-                turn_had_error = True
-                elapsed_ms = (
-                    event.duration_ms
-                    if event.duration_ms > 0
-                    else int((time.monotonic() - turn_t0) * 1000)
-                )
-                if event.session_cost_usd is not None:
-                    totals.cost_usd = event.session_cost_usd
-                err_cost = ""
-                if event.cost_usd is not None:
-                    sess_p = (
-                        f" (session {format_usd(event.session_cost_usd)})"
-                        if event.session_cost_usd is not None
-                        else ""
+                    _maybe_start_spinner()
+                elif isinstance(event, BudgetWarning):
+                    console.print(
+                        f"  [bold yellow]⚠ {rich_escape(event.message)}[/bold yellow]"
                     )
-                    err_cost = f" • ~{format_usd(event.cost_usd)}{sess_p}"
-                if event.input_tokens or event.output_tokens or err_cost:
-                    err_cache_pct = format_cache_hit_pct(
+                    _maybe_start_spinner()
+                elif isinstance(event, CacheBreak):
+                    if event.reason == "unknown" and is_local_model(event.model_spec):
+                        console.print(f"  [dim]ℹ {rich_escape(event.detail)}[/dim]")
+                    else:
+                        cb_style = "bold yellow" if event.reason == "unknown" else "dim"
+                        console.print(
+                            f"  [{cb_style}]⚡ Cache break ({event.reason}): "
+                            f"{rich_escape(event.detail)}[/{cb_style}]"
+                        )
+                    _maybe_start_spinner()
+                elif isinstance(event, AssistantReply):
+                    totals.turns += 1
+                    totals.input_tokens += event.input_tokens
+                    totals.output_tokens += event.output_tokens
+                    totals.cache_read_tokens += event.cache_read_tokens
+                    totals.cache_write_tokens += event.cache_write_tokens
+                    totals.requests += event.requests
+                    elapsed_ms = (
+                        event.duration_ms
+                        if event.duration_ms > 0
+                        else int((time.monotonic() - turn_t0) * 1000)
+                    )
+                    active_model = event.model_spec or runner.agent.model_spec
+                    turn_cost = (
+                        event.cost_usd
+                        if event.cost_usd is not None
+                        else estimate_cost_usd(
+                            active_model,
+                            event.input_tokens,
+                            event.output_tokens,
+                            event.cache_read_tokens,
+                            cache_write_tokens=event.cache_write_tokens,
+                            cache_write_1h_tokens=event.cache_write_1h_tokens,
+                        )
+                    )
+                    sess_cost = event.session_cost_usd
+                    if sess_cost is None and turn_cost is not None:
+                        sess_cost = (totals.cost_usd or 0.0) + turn_cost
+                    if sess_cost is not None:
+                        totals.cost_usd = sess_cost
+                    if turn_cost is not None:
+                        sess_part = (
+                            f" (session {format_usd(sess_cost)})"
+                            if sess_cost is not None
+                            else ""
+                        )
+                        cost_str = f" • ~{format_usd(turn_cost)}{sess_part}"
+                    elif active_model.lower().startswith(("ollama:", "lmstudio:")):
+                        sess_tok = (
+                            event.session_tokens or runner.budget_tracker.session_tokens
+                        )
+                        cost_str = (
+                            f" • session {format_tokens(sess_tok)} tok"
+                            if sess_tok > 0
+                            else ""
+                        )
+                    else:
+                        cost_str = " • cost unknown"
+                    verify_note = (
+                        f" • [yellow]verify: {event.verify_status}[/yellow]"
+                        if event.verify_status
+                        in {"verify_failed", "timeout", "not_approved"}
+                        else (
+                            " • [green]verify: passed[/green]"
+                            if event.verify_status == "passed"
+                            else ""
+                        )
+                    )
+                    cache_pct = format_cache_hit_pct(
                         event.input_tokens,
                         event.cache_read_tokens,
                         cache_write_tokens=event.cache_write_tokens,
-                        model_spec=runner.agent.model_spec,
+                        model_spec=active_model,
+                    )
+                    subtitle = (
+                        f"[dim]{event.model_spec} • {format_duration(elapsed_ms)} • "
+                        f"steps: {event.requests} • "
+                        f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {cache_pct}) / "
+                        f"{event.output_tokens:,} out{cost_str}[/dim]{verify_note}"
                     )
                     console.print(
-                        f"[bold red]Error:[/bold red] {event.message}\n"
-                        f"  [dim]{format_duration(elapsed_ms)} • "
-                        f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {err_cache_pct}) / "
-                        f"{event.output_tokens:,} out{err_cost}[/dim]"
+                        Panel(
+                            Markdown(event.text),
+                            title=f"[bold cyan]maverick ({runner.agent.agent_name})[/bold cyan]",
+                            subtitle=subtitle,
+                            border_style="blue",
+                        )
                     )
-                else:
-                    console.print(f"[bold red]Error:[/bold red] {event.message}")
+                elif isinstance(event, RulePinned):
+                    for rule in event.rules:
+                        console.print(f"  [yellow]📌 Pinned:[/yellow] {rule}")
+                    if event.dropped:
+                        console.print(
+                            f"  [yellow]⚠️ Pin limit reached; dropped:[/yellow] {', '.join(event.dropped)}"
+                        )
+                    _maybe_start_spinner()
+                elif isinstance(event, ContextCompacted):
+                    totals.compactions += 1
+                    stage_note = (
+                        " ["
+                        + ", ".join(
+                            f"{s['stage']}: -{s['tokens_saved']:,}"
+                            for s in event.stages
+                        )
+                        + "]"
+                        if event.stages
+                        else ""
+                    )
+                    who = (
+                        f"[{event.agent_name}] "
+                        if event.agent_name
+                        and event.agent_name != runner.agent.agent_name
+                        else ""
+                    )
+                    console.print(
+                        f"  [magenta]📦 {who}Context compacted ({event.decision_source}): "
+                        f"{event.before_messages} -> {event.after_messages} msgs "
+                        f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens){stage_note}[/magenta]"
+                    )
+                    if event.note:
+                        console.print(f"  [dim]Note: {rich_escape(event.note)}[/dim]")
+                    _maybe_start_spinner()
+                elif isinstance(event, RepeatedCall):
+                    who = (
+                        f"[{event.agent_name}] "
+                        if event.agent_name
+                        and event.agent_name != runner.agent.agent_name
+                        else ""
+                    )
+                    preview = (
+                        f" {rich_escape(event.args_preview)}"
+                        if event.args_preview
+                        else ""
+                    )
+                    console.print(
+                        f"  [dim]↻ {who}repeated {rich_escape(event.tool_name)} "
+                        f"(×{event.count}, {event.action}){preview}[/dim]"
+                    )
+                    _maybe_start_spinner()
+                elif isinstance(event, TodoUpdated):
+                    console.print(
+                        Panel.fit(
+                            rich_escape(format_todo_list(event.items)),
+                            title="[bold cyan]Todo List[/bold cyan]",
+                            border_style="cyan",
+                        )
+                    )
+                    _maybe_start_spinner()
+                elif isinstance(event, VerifyStarted):
+                    console.print(
+                        f"  [cyan]🔍 Verifying (attempt {event.attempt}):[/cyan] "
+                        f"[dim]{rich_escape(event.command)}[/dim]"
+                    )
+                    _maybe_start_spinner()
+                elif isinstance(event, VerifyFinished):
+                    if event.status == "passed":
+                        console.print(
+                            f"  [green]✓ Verify passed[/green] "
+                            f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
+                        )
+                    elif event.status == "timeout":
+                        console.print(
+                            f"  [yellow]⏱ Verify timed out[/yellow] "
+                            f"[dim](attempt {event.attempt}, {format_duration(event.duration_ms)})[/dim]"
+                        )
+                    elif event.status in {
+                        "not_approved",
+                        "skipped_missing_tool",
+                    }:
+                        label = (
+                            "Verify not approved"
+                            if event.status == "not_approved"
+                            else "Verify skipped"
+                        )
+                        console.print(
+                            f"  [yellow]⚠ {label}:[/yellow] "
+                            f"[dim]{rich_escape(event.output_preview)}[/dim]"
+                        )
+                    else:
+                        first_line = (
+                            event.output_preview.splitlines()[0]
+                            if event.output_preview
+                            else ""
+                        )
+                        console.print(
+                            f"  [red]✗ Verify failed[/red] "
+                            f"[dim](attempt {event.attempt}, exit {event.exit_code}, "
+                            f"{format_duration(event.duration_ms)}): "
+                            f"{rich_escape(first_line[:100])}[/dim]"
+                        )
+                    _maybe_start_spinner()
+                elif isinstance(event, ProviderUnavailable):
+                    console.print(
+                        f"  [yellow]⚠ Provider '{rich_escape(event.provider)}' "
+                        f"{event.action}:[/yellow] [dim]{rich_escape(event.reason)}[/dim]"
+                    )
+                elif isinstance(event, ModelSwitch):
+                    reason_txt = event.detail or event.reason
+                    console.print(
+                        f"  [yellow][model] {rich_escape(event.from_model)} \u2192 "
+                        f"{rich_escape(event.to_model)}: {rich_escape(reason_txt)}[/yellow]"
+                    )
+                elif isinstance(event, RunError):
+                    turn_had_error = True
+                    elapsed_ms = (
+                        event.duration_ms
+                        if event.duration_ms > 0
+                        else int((time.monotonic() - turn_t0) * 1000)
+                    )
+                    if event.session_cost_usd is not None:
+                        totals.cost_usd = event.session_cost_usd
+                    err_cost = ""
+                    if event.cost_usd is not None:
+                        sess_p = (
+                            f" (session {format_usd(event.session_cost_usd)})"
+                            if event.session_cost_usd is not None
+                            else ""
+                        )
+                        err_cost = f" • ~{format_usd(event.cost_usd)}{sess_p}"
+                    if event.input_tokens or event.output_tokens or err_cost:
+                        err_cache_pct = format_cache_hit_pct(
+                            event.input_tokens,
+                            event.cache_read_tokens,
+                            cache_write_tokens=event.cache_write_tokens,
+                            model_spec=runner.agent.model_spec,
+                        )
+                        console.print(
+                            f"[bold red]Error:[/bold red] {event.message}\n"
+                            f"  [dim]{format_duration(elapsed_ms)} • "
+                            f"tokens: {event.input_tokens:,} in ({event.cache_read_tokens:,} cached, cache: {err_cache_pct}) / "
+                            f"{event.output_tokens:,} out{err_cost}[/dim]"
+                        )
+                    else:
+                        console.print(f"[bold red]Error:[/bold red] {event.message}")
 
     def _cancel_active_turn() -> None:
         prompt_state.cancelled = True

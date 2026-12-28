@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   listTerminalSessions: vi.fn(),
   getRecentWorkspaces: vi.fn(),
   getSessionEvents: vi.fn(),
+  createSession: vi.fn(),
+  deleteSession: vi.fn(),
   patchSession: vi.fn(),
   streamTurn: vi.fn(),
   streamSessionEvents: vi.fn(),
@@ -25,6 +27,8 @@ vi.mock("@/api/client", async () => {
     listTerminalSessions: mocks.listTerminalSessions,
     getRecentWorkspaces: mocks.getRecentWorkspaces,
     getSessionEvents: mocks.getSessionEvents,
+    createSession: mocks.createSession,
+    deleteSession: mocks.deleteSession,
     patchSession: mocks.patchSession,
     streamTurn: mocks.streamTurn,
     streamSessionEvents: mocks.streamSessionEvents,
@@ -294,5 +298,158 @@ describe("M46 PR 3A UI: F133 helper progress, F144 rename order, F153 local time
     expect(store.getState().sessions[0]?.turns).toBe(1);
     expect(store.getState().sessions[0]?.status).toBe("idle");
     store.dispose();
+  });
+
+  it("F180: loads events for a chat created and finished in another tab, and ensureSessionEventsLoaded loads on open", async () => {
+    const s1 = makeSession({ session_id: "s1", title: "Existing" });
+    const s2 = makeSession({
+      session_id: "s2",
+      title: "Created in Tab 1",
+      turns: 1,
+      status: "idle",
+      updated_at: "2026-12-28T08:15:00Z",
+    });
+    const s2Events: HarnessEvent[] = [
+      {
+        event_type: "TurnStarted",
+        ts: "2026-12-28T08:14:55Z",
+        prompt: "say hi",
+        agent_name: "build",
+      },
+      {
+        event_type: "AssistantReply",
+        ts: "2026-12-28T08:15:00Z",
+        text: "Hello from Tab 1!",
+        model_spec: "ollama:qwen3.5:9b",
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 0,
+        requests: 1,
+      },
+    ];
+
+    mocks.listSessions.mockResolvedValueOnce([s1]);
+    mocks.getSessionEvents.mockImplementation(async (sid: string) =>
+      sid === "s2" ? s2Events : [],
+    );
+
+    const tab2 = new HarnessStore({ syncPollIntervalMs: 0 });
+    await tab2.refresh();
+    expect(tab2.getState().events["s2"]).toBeUndefined();
+
+    // Tab 1 creates and finishes s2; Tab 2 runs background sync
+    mocks.listSessions.mockResolvedValue([s2, s1]);
+    await tab2.syncRunningSessions();
+
+    expect(tab2.getState().sessions.map((s) => s.session_id)).toEqual(["s2", "s1"]);
+    const loaded = tab2.getState().events["s2"] ?? [];
+    expect(
+      loaded.some((e) => e.event_type === "AssistantReply" && e.text === "Hello from Tab 1!"),
+    ).toBe(true);
+
+    // Also verify ensureSessionEventsLoaded loads an unseen chat directly when opened
+    const s3 = makeSession({ session_id: "s3", title: "Opened before sync", turns: 1 });
+    const tab3 = new HarnessStore({ syncPollIntervalMs: 0 });
+    mocks.listSessions.mockReset();
+    mocks.listSessions.mockResolvedValueOnce([s3]);
+    mocks.getSessionEvents.mockReset();
+    mocks.getSessionEvents.mockResolvedValueOnce([]);
+    await tab3.refresh();
+    // Simulate unloaded state by clearing cached events for s3, then ensure load on open
+    (tab3 as unknown as { state: { events: Record<string, HarnessEvent[]> } }).state.events = {};
+    mocks.getSessionEvents.mockResolvedValueOnce(s2Events);
+    await tab3.ensureSessionEventsLoaded("s3");
+    expect((tab3.getState().events["s3"] ?? []).length).toBe(2);
+
+    tab2.dispose();
+    tab3.dispose();
+  });
+
+  it("F181: ignores stale syncRunningSessions response across create, delete, rename, and settings change and asks again", async () => {
+    const base = makeSession({
+      session_id: "s1",
+      title: "Original",
+      plan_mode: false,
+      agent_name: "build",
+    });
+
+    const runHeldBackCase = async (kind: "create" | "delete" | "rename" | "change") => {
+      vi.resetAllMocks();
+      mocks.getHealth.mockResolvedValue({
+        status: "ok",
+        agents: ["build", "plan"],
+        providers: ["ollama"],
+        default_model: "ollama:qwen3.5:9b",
+        models: ["ollama:qwen3.5:9b"],
+        allow_api_auto_approve: false,
+        capabilities: { detached_turns: true },
+      });
+      mocks.listTerminalSessions.mockResolvedValue([]);
+      mocks.getRecentWorkspaces.mockResolvedValue({
+        current: null,
+        recent: [],
+        picker_supported: false,
+      });
+      mocks.getSessionEvents.mockResolvedValue([]);
+      mocks.patchSession.mockResolvedValue(undefined);
+      mocks.deleteSession.mockResolvedValue({});
+
+      mocks.listSessions.mockResolvedValueOnce([base]);
+      const store = new HarnessStore({ syncPollIntervalMs: 0 });
+      await store.refresh();
+
+      // Start syncRunningSessions with a held-back stale response
+      let releaseStale!: (v: SessionInfo[]) => void;
+      const stalePromise = new Promise<SessionInfo[]>((resolve) => {
+        releaseStale = resolve;
+      });
+      let updatedSnapshot: SessionInfo[] = [base];
+      mocks.listSessions
+        .mockImplementationOnce(() => stalePromise)
+        .mockImplementation(async () => updatedSnapshot);
+
+      const firstSync = store.syncRunningSessions();
+
+      if (kind === "create") {
+        const created = makeSession({ session_id: "s-new", title: "Brand New" });
+        updatedSnapshot = [created, base];
+        mocks.createSession.mockResolvedValueOnce(created);
+        await store.createSession();
+        releaseStale([base]);
+        await firstSync;
+        await new Promise((r) => setTimeout(r, 20));
+        expect(store.getState().sessions.map((s) => s.session_id)).toEqual(["s-new", "s1"]);
+      } else if (kind === "delete") {
+        updatedSnapshot = [];
+        await store.deleteSession("s1");
+        releaseStale([base]);
+        await firstSync;
+        await new Promise((r) => setTimeout(r, 20));
+        expect(store.getState().sessions).toEqual([]);
+      } else if (kind === "rename") {
+        updatedSnapshot = [{ ...base, title: "Renamed Live", title_user_set: true }];
+        await store.renameSession("s1", "Renamed Live");
+        releaseStale([base]);
+        await firstSync;
+        await new Promise((r) => setTimeout(r, 20));
+        expect(store.getState().sessions[0]?.title).toBe("Renamed Live");
+      } else {
+        updatedSnapshot = [{ ...base, plan_mode: true }];
+        await store.setPlanMode("s1", true);
+        releaseStale([base]);
+        await firstSync;
+        await new Promise((r) => setTimeout(r, 20));
+        expect(store.getState().sessions[0]?.plan_mode).toBe(true);
+      }
+
+      // Must have asked again after discarding the stale snapshot (initial refresh + stale + retry = 3+)
+      expect(mocks.listSessions.mock.calls.length).toBeGreaterThanOrEqual(3);
+      store.dispose();
+    };
+
+    await runHeldBackCase("create");
+    await runHeldBackCase("delete");
+    await runHeldBackCase("rename");
+    await runHeldBackCase("change");
   });
 });

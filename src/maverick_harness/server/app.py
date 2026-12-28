@@ -8,7 +8,7 @@ import sys
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
@@ -4629,66 +4629,70 @@ def create_app(
                     _persist_session(sess)
                 return False
             try:
-                async for event in sess.runner.run_turn(prompt_text):
-                    if sess.tracer is not None:
-                        sess.tracer.log_event(event)
-                    if isinstance(event, (ProvenanceRecorded, ModelRequestStats)):
-                        continue
-                    if isinstance(event, ContextCompacted):
-                        sess.compactions += 1
-                    elif isinstance(event, PlanModeChanged):
-                        _persist_session(sess)
-                    elif isinstance(event, ToolCallFinished):
-                        ran_tool = True
-                    elif isinstance(event, AssistantReply):
-                        sess.turns += 1
-                        sess.input_tokens += event.input_tokens
-                        sess.output_tokens += event.output_tokens
-                        sess.cache_read_tokens += event.cache_read_tokens
-                        sess.cache_write_tokens += event.cache_write_tokens
-                        sess.requests += event.requests
-                    elif isinstance(event, RunError):
-                        turn_had_error = True
-                        sess.input_tokens += event.input_tokens
-                        sess.output_tokens += event.output_tokens
-                        sess.cache_read_tokens += event.cache_read_tokens
-                        sess.cache_write_tokens += event.cache_write_tokens
-                        sess.requests += event.requests
-                    event_ts = (
-                        event.decided_at
-                        if isinstance(event, PermissionDecision) and event.decided_at
-                        else _utc_now()
-                    )
-                    record = {
-                        "ts": event_ts,
-                        "event_type": type(event).__name__,
-                        **event.model_dump(),
-                    }
-                    if isinstance(event, (AssistantReply, RunError, BudgetWarning)):
-                        record["context_tokens"] = sess.current_context_tokens()
-                        record["context_window"] = sess.current_context_window()
-                        record["budget"] = sess.runner.budget_tracker.snapshot()
-                    if isinstance(event, RunError):
-                        returned_steers = sess.runner.drain_undelivered_steers()
-                        if returned_steers:
-                            record["returned_messages"] = returned_steers
-                            if sess.tracer is not None:
-                                for s_txt in returned_steers:
-                                    sess.tracer.log_event(
-                                        SteerReturned(text=s_txt, reason="error")
-                                    )
-                    redacted_record = _record_and_persist_event(sess, record)
-                    sess.publish_event(redacted_record)
-                    if isinstance(event, ToolCallFinished):
-                        snapshot = list(
-                            sess.runner.live_messages
-                            or sess.runner.agent.message_history
+                async with aclosing(sess.runner.run_turn(prompt_text)) as turn_events:
+                    async for event in turn_events:
+                        if sess.tracer is not None:
+                            sess.tracer.log_event(event)
+                        if isinstance(event, (ProvenanceRecorded, ModelRequestStats)):
+                            continue
+                        if isinstance(event, ContextCompacted):
+                            sess.compactions += 1
+                        elif isinstance(event, PlanModeChanged):
+                            _persist_session(sess)
+                        elif isinstance(event, ToolCallFinished):
+                            ran_tool = True
+                        elif isinstance(event, AssistantReply):
+                            sess.turns += 1
+                            sess.input_tokens += event.input_tokens
+                            sess.output_tokens += event.output_tokens
+                            sess.cache_read_tokens += event.cache_read_tokens
+                            sess.cache_write_tokens += event.cache_write_tokens
+                            sess.requests += event.requests
+                        elif isinstance(event, RunError):
+                            turn_had_error = True
+                            sess.input_tokens += event.input_tokens
+                            sess.output_tokens += event.output_tokens
+                            sess.cache_read_tokens += event.cache_read_tokens
+                            sess.cache_write_tokens += event.cache_write_tokens
+                            sess.requests += event.requests
+                        event_ts = (
+                            event.decided_at
+                            if isinstance(event, PermissionDecision)
+                            and event.decided_at
+                            else _utc_now()
                         )
-                        if len(snapshot) != sess.last_saved_len:
-                            sess.last_saved_len = len(snapshot)
-                            await asyncio.to_thread(
-                                _persist_session, sess, conversation_override=snapshot
+                        record = {
+                            "ts": event_ts,
+                            "event_type": type(event).__name__,
+                            **event.model_dump(),
+                        }
+                        if isinstance(event, (AssistantReply, RunError, BudgetWarning)):
+                            record["context_tokens"] = sess.current_context_tokens()
+                            record["context_window"] = sess.current_context_window()
+                            record["budget"] = sess.runner.budget_tracker.snapshot()
+                        if isinstance(event, RunError):
+                            returned_steers = sess.runner.drain_undelivered_steers()
+                            if returned_steers:
+                                record["returned_messages"] = returned_steers
+                                if sess.tracer is not None:
+                                    for s_txt in returned_steers:
+                                        sess.tracer.log_event(
+                                            SteerReturned(text=s_txt, reason="error")
+                                        )
+                        redacted_record = _record_and_persist_event(sess, record)
+                        sess.publish_event(redacted_record)
+                        if isinstance(event, ToolCallFinished):
+                            snapshot = list(
+                                sess.runner.live_messages
+                                or sess.runner.agent.message_history
                             )
+                            if len(snapshot) != sess.last_saved_len:
+                                sess.last_saved_len = len(snapshot)
+                                await asyncio.to_thread(
+                                    _persist_session,
+                                    sess,
+                                    conversation_override=snapshot,
+                                )
             finally:
                 sess.finalizing_turn = True
                 try:

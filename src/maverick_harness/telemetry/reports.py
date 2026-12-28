@@ -76,7 +76,9 @@ def parse_since(since: str | None, *, now: datetime | None = None) -> str | None
 
     if _ISO_DATE_RE.match(raw):
         try:
-            dt = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=UTC)
+            # F186: treat a plain date as local midnight (DST-aware for that date),
+            # then convert to UTC for comparing against stored UTC timestamps.
+            dt = datetime.strptime(raw, "%Y-%m-%d").astimezone().astimezone(UTC)
         except ValueError as exc:
             raise ValueError(f"Invalid 'since' date '{raw}'.") from exc
         if dt > ref_now + timedelta(days=1):
@@ -87,12 +89,14 @@ def parse_since(since: str | None, *, now: datetime | None = None) -> str | None
         iso_raw = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
         dt = datetime.fromisoformat(iso_raw)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
-        if dt > ref_now + timedelta(days=1):
+            # F186: treat a timestamp without a zone as local time.
+            dt = dt.astimezone()
+        dt_utc = dt.astimezone(UTC)
+        if dt_utc > ref_now + timedelta(days=1):
             raise ValueError(
                 f"Invalid 'since' timestamp '{raw}': timestamp is in the future."
             )
-        return dt.astimezone(UTC).isoformat()
+        return dt_utc.isoformat()
     except ValueError as exc:
         raise ValueError(
             f"Invalid 'since' range '{raw}'. Use e.g. '7d', '30d', '24h', 'YYYY-MM-DD', or 'all'."

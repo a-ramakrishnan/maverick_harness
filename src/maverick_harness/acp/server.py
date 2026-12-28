@@ -7,7 +7,7 @@ import shlex
 import sys
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError
@@ -1967,394 +1967,411 @@ class MelAcpAgent:
             sess.title = prompt_text.strip().splitlines()[0][:60]
 
         try:
-            async for event in sess.runner.run_turn(prompt_text):
-                if sess.tracer is not None and not isinstance(
-                    event, AssistantTextDelta
-                ):
-                    sess.tracer.log_event(event)
-                if isinstance(event, HelperProgress):
-                    await self._send_update(
-                        sess.session_id,
-                        s.AgentThoughtChunk(
-                            session_update="agent_thought_chunk",
-                            content=s.TextContentBlock(
-                                type="text",
-                                text=f"[{event.helper_name}] {event.summary}\n",
-                            ),
-                        ),
-                    )
-                    continue
-                if isinstance(event, ToolCallStarted):
-                    streamed = False
-                    call_counter += 1
-                    call_id = (
-                        event.tool_call_id or f"{sess.session_id}-tc-{call_counter}"
-                    )
-                    sess.pending_call_ids.setdefault(event.tool_name, []).append(
-                        call_id
-                    )
-                    parsed_args = _parse_args_json(event.args)
-                    sess.pending_args[call_id] = parsed_args
-                    kind = _tool_kind(event.tool_name, sess.runner.agent.policy)
-                    diff = _build_edit_diff(
-                        event.tool_name, parsed_args, sess.workspace_root
-                    )
-                    content_blocks: list[Any] | None = None
-                    if diff is not None:
-                        sess.pending_diffs[call_id] = diff
-                        content_blocks = [diff]
-                    await self._send_update(
-                        sess.session_id,
-                        s.ToolCallStart(
-                            tool_call_id=call_id,
-                            title=_tool_title(event.tool_name, parsed_args),
-                            name=event.tool_name,
-                            kind=kind,
-                            status="in_progress",
-                            raw_input=parsed_args,
-                            content=content_blocks,
-                        ),
-                    )
-                elif isinstance(event, ToolCallFinished):
-                    queue = sess.pending_call_ids.get(event.tool_name)
-                    if event.tool_call_id:
-                        call_id = event.tool_call_id
-                        if queue and call_id in queue:
-                            queue.remove(call_id)
-                    elif queue:
-                        call_id = queue.pop(0)
-                    else:
-                        call_counter += 1
-                        call_id = f"{sess.session_id}-tc-{call_counter}"
-
-                    output_text = event.full_output or event.output_preview
-                    if event.output_ref and (
-                        event.output_ref.get("truncated")
-                        or "recall_output(" in output_text
-                        or "omitted from middle" in output_text
-                        or int(event.output_ref.get("size_bytes", 0)) > 15_000
+            async with aclosing(sess.runner.run_turn(prompt_text)) as turn_events:
+                async for event in turn_events:
+                    if sess.tracer is not None and not isinstance(
+                        event, AssistantTextDelta
                     ):
-                        saved_path = event.output_ref.get("path", "")
-                        if saved_path:
-                            output_text = (
-                                f"{output_text}\n[saved: {saved_path}]"
-                                if output_text
-                                else f"[saved: {saved_path}]"
-                            )
-                    is_err = event.is_error or output_text.startswith(
-                        ("Error:", "Permission denied", "Denied:")
-                    )
-                    status: s.ToolCallStatus = "failed" if is_err else "completed"
-                    content_list: list[Any] = []
-                    sess.pending_args.pop(call_id, None)
-                    sess.claimed_perm_ids.discard(call_id)
-                    diff = sess.pending_diffs.pop(call_id, None)
-                    if diff is not None:
-                        content_list.append(diff)
-                    if output_text:
-                        content_list.append(
-                            s.ContentToolCallContent(
+                        sess.tracer.log_event(event)
+                    if isinstance(event, HelperProgress):
+                        await self._send_update(
+                            sess.session_id,
+                            s.AgentThoughtChunk(
+                                session_update="agent_thought_chunk",
                                 content=s.TextContentBlock(
-                                    type="text", text=output_text
+                                    type="text",
+                                    text=f"[{event.helper_name}] {event.summary}\n",
+                                ),
+                            ),
+                        )
+                        continue
+                    if isinstance(event, ToolCallStarted):
+                        streamed = False
+                        call_counter += 1
+                        call_id = (
+                            event.tool_call_id or f"{sess.session_id}-tc-{call_counter}"
+                        )
+                        sess.pending_call_ids.setdefault(event.tool_name, []).append(
+                            call_id
+                        )
+                        parsed_args = _parse_args_json(event.args)
+                        sess.pending_args[call_id] = parsed_args
+                        kind = _tool_kind(event.tool_name, sess.runner.agent.policy)
+                        diff = _build_edit_diff(
+                            event.tool_name, parsed_args, sess.workspace_root
+                        )
+                        content_blocks: list[Any] | None = None
+                        if diff is not None:
+                            sess.pending_diffs[call_id] = diff
+                            content_blocks = [diff]
+                        await self._send_update(
+                            sess.session_id,
+                            s.ToolCallStart(
+                                tool_call_id=call_id,
+                                title=_tool_title(event.tool_name, parsed_args),
+                                name=event.tool_name,
+                                kind=kind,
+                                status="in_progress",
+                                raw_input=parsed_args,
+                                content=content_blocks,
+                            ),
+                        )
+                    elif isinstance(event, ToolCallFinished):
+                        queue = sess.pending_call_ids.get(event.tool_name)
+                        if event.tool_call_id:
+                            call_id = event.tool_call_id
+                            if queue and call_id in queue:
+                                queue.remove(call_id)
+                        elif queue:
+                            call_id = queue.pop(0)
+                        else:
+                            call_counter += 1
+                            call_id = f"{sess.session_id}-tc-{call_counter}"
+
+                        output_text = event.full_output or event.output_preview
+                        if event.output_ref and (
+                            event.output_ref.get("truncated")
+                            or "recall_output(" in output_text
+                            or "omitted from middle" in output_text
+                            or int(event.output_ref.get("size_bytes", 0)) > 15_000
+                        ):
+                            saved_path = event.output_ref.get("path", "")
+                            if saved_path:
+                                output_text = (
+                                    f"{output_text}\n[saved: {saved_path}]"
+                                    if output_text
+                                    else f"[saved: {saved_path}]"
+                                )
+                        is_err = event.is_error or output_text.startswith(
+                            ("Error:", "Permission denied", "Denied:")
+                        )
+                        status: s.ToolCallStatus = "failed" if is_err else "completed"
+                        content_list: list[Any] = []
+                        sess.pending_args.pop(call_id, None)
+                        sess.claimed_perm_ids.discard(call_id)
+                        diff = sess.pending_diffs.pop(call_id, None)
+                        if diff is not None:
+                            content_list.append(diff)
+                        if output_text:
+                            content_list.append(
+                                s.ContentToolCallContent(
+                                    content=s.TextContentBlock(
+                                        type="text", text=output_text
+                                    )
                                 )
                             )
+                        await self._send_update(
+                            sess.session_id,
+                            s.ToolCallProgress(
+                                tool_call_id=call_id,
+                                kind=_tool_kind(
+                                    event.tool_name, sess.runner.agent.policy
+                                ),
+                                status=status,
+                                content=content_list or None,
+                                raw_output=output_text,
+                            ),
                         )
-                    await self._send_update(
-                        sess.session_id,
-                        s.ToolCallProgress(
-                            tool_call_id=call_id,
-                            kind=_tool_kind(event.tool_name, sess.runner.agent.policy),
-                            status=status,
-                            content=content_list or None,
-                            raw_output=output_text,
-                        ),
-                    )
-                elif isinstance(event, ContextCompacted):
-                    desc = (
-                        f"{event.before_messages} -> {event.after_messages} msgs "
-                        f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens)"
-                    )
-                    if event.note:
-                        desc = f"{desc} — {event.note}"
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="info",
-                            title="Context compacted",
-                            description=desc,
-                        ),
-                    )
-                elif isinstance(event, RulePinned):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="info",
-                            title="Rule pinned",
-                            description="; ".join(event.rules),
-                        ),
-                    )
-                elif isinstance(event, RepeatedCall):
-                    who = f"[{event.agent_name}] " if event.agent_name else ""
-                    preview = f" {event.args_preview}" if event.args_preview else ""
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="warning",
-                            title="Repeated tool call",
-                            description=(
-                                f"{who}{event.tool_name} repeated ×{event.count} "
-                                f"({event.action}){preview}"
-                            ),
-                        ),
-                    )
-                elif isinstance(event, SleepStarted):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="info",
-                            title=f"waiting {round(event.seconds)}s",
-                            description=event.reason or "Waiting before next check",
-                        ),
-                    )
-                elif isinstance(event, SteerQueued):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="info",
-                            title="Steer queued",
-                            description=f"Waiting for next step: {event.text}",
-                        ),
-                    )
-                elif isinstance(event, SteerDelivered):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="info",
-                            title="Steer delivered",
-                            description=event.text,
-                        ),
-                    )
-                elif isinstance(event, TodoUpdated):
-                    await self._send_plan_update(sess)
-                elif isinstance(event, PlanModeChanged):
-                    await self._send_update(
-                        sess.session_id,
-                        s.ConfigOptionUpdate(
-                            config_options=list(self._session_config_options(sess))
-                        ),
-                    )
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="info",
-                            title="Plan mode ON" if event.active else "Plan mode OFF",
-                            description=(
-                                "File edits disabled until plan is approved."
-                                if event.active
-                                else f"Permission mode: {event.permission_mode}"
-                            ),
-                        ),
-                    )
-                elif isinstance(event, VerifyStarted):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="info",
-                            title=f"Running verify (attempt {event.attempt})",
-                            description=event.command,
-                        ),
-                    )
-                elif isinstance(event, VerifyFinished):
-                    if event.status == "passed":
-                        sev = "info"
-                        title = f"Verify passed (attempt {event.attempt})"
-                    elif event.status in {
-                        "timeout",
-                        "not_approved",
-                        "skipped_no_changes",
-                        "skipped_missing_tool",
-                    }:
-                        sev = "warning"
-                        title = f"Verify {event.status}"
-                    else:
-                        sev = "warning"
-                        title = f"Verify failed (attempt {event.attempt}, exit {event.exit_code})"
-                    desc = event.output_preview or event.command
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity=sev,
-                            title=title,
-                            description=desc[:400],
-                        ),
-                    )
-                elif isinstance(event, BudgetWarning):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="warning",
-                            title="Budget warning",
-                            description=event.message,
-                        ),
-                    )
-                elif isinstance(event, ProviderUnavailable):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="warning",
-                            title=f"Provider {event.provider} {event.action}",
-                            description=event.reason,
-                        ),
-                    )
-                elif isinstance(event, ModelSwitch):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="warning",
-                            title=f"Model switched: {event.from_model} \u2192 {event.to_model}",
-                            description=event.detail or event.reason,
-                        ),
-                    )
-                elif isinstance(event, CacheBreak):
-                    if event.reason == "unknown" and is_local_model(event.model_spec):
+                    elif isinstance(event, ContextCompacted):
+                        desc = (
+                            f"{event.before_messages} -> {event.after_messages} msgs "
+                            f"(~{event.tokens_before:,} -> ~{event.tokens_after:,} tokens)"
+                        )
+                        if event.note:
+                            desc = f"{desc} — {event.note}"
                         await self._send_update(
                             sess.session_id,
                             s.SessionUpdateNotice(
                                 severity="info",
-                                title="Local model reread",
-                                description=event.detail,
+                                title="Context compacted",
+                                description=desc,
                             ),
                         )
-                    else:
+                    elif isinstance(event, RulePinned):
                         await self._send_update(
                             sess.session_id,
                             s.SessionUpdateNotice(
-                                severity="warning"
-                                if event.reason == "unknown"
-                                else "info",
-                                title=f"Cache break ({event.reason})",
-                                description=event.detail,
+                                severity="info",
+                                title="Rule pinned",
+                                description="; ".join(event.rules),
                             ),
                         )
-                elif isinstance(event, AssistantTextDelta):
-                    if event.text:
-                        streamed = True
-                        await self._send_update(
-                            sess.session_id,
-                            s.AgentMessageChunk(
-                                content=s.TextContentBlock(type="text", text=event.text)
-                            ),
-                        )
-                elif isinstance(event, AssistantReply):
-                    sess.turns += 1
-                    if event.text and not streamed:
-                        await self._send_update(
-                            sess.session_id,
-                            s.AgentMessageChunk(
-                                content=s.TextContentBlock(type="text", text=event.text)
-                            ),
-                        )
-                    if event.input_tokens or event.output_tokens or usage is None:
-                        usage = s.Usage(
-                            total_tokens=event.input_tokens + event.output_tokens,
-                            input_tokens=event.input_tokens,
-                            output_tokens=event.output_tokens,
-                            cached_read_tokens=event.cache_read_tokens,
-                        )
-                    if event.verify_status in {"verify_failed", "timeout"}:
+                    elif isinstance(event, RepeatedCall):
+                        who = f"[{event.agent_name}] " if event.agent_name else ""
+                        preview = f" {event.args_preview}" if event.args_preview else ""
                         await self._send_update(
                             sess.session_id,
                             s.SessionUpdateNotice(
                                 severity="warning",
-                                title="Verify failed",
-                                description=f"Turn finished with status '{event.verify_status}'.",
+                                title="Repeated tool call",
+                                description=(
+                                    f"{who}{event.tool_name} repeated ×{event.count} "
+                                    f"({event.action}){preview}"
+                                ),
                             ),
                         )
-                    usage_parts: list[str] = []
-                    if event.cost_usd is not None:
-                        sess_c = (
-                            event.session_cost_usd
-                            if event.session_cost_usd is not None
-                            else sess.runner.budget_tracker.session_cost_usd_or_none
-                        )
-                        usage_parts.append(
-                            f"turn {format_usd(event.cost_usd)}"
-                            + (
-                                f" · session {format_usd(sess_c)}"
-                                if sess_c is not None
-                                else ""
-                            )
-                        )
-                    elif (
-                        sess.runner.budget_tracker.session_cost_usd_or_none is not None
-                    ):
-                        usage_parts.append(
-                            f"session {format_usd(sess.runner.budget_tracker.session_cost_usd_or_none)}"
-                        )
-                    if event.input_tokens or event.output_tokens:
-                        cache_pct = format_cache_hit_pct(
-                            event.input_tokens,
-                            event.cache_read_tokens,
-                            cache_write_tokens=event.cache_write_tokens,
-                            model_spec=event.model_spec or sess.runner.agent.model_spec,
-                        )
-                        usage_parts.append(
-                            f"{event.input_tokens:,} in / {event.output_tokens:,} out · cache {cache_pct}"
-                        )
-                    sess_toks = (
-                        event.session_tokens
-                        or sess.runner.budget_tracker.session_tokens
-                    )
-                    if sess_toks > 0:
-                        usage_parts.append(f"session {format_tokens(sess_toks)} tok")
-                    if sess.runner.budget_tracker.limits.has_any_limit():
-                        usage_parts.append(
-                            f"budget: {sess.runner.budget_tracker.limits.summary()}"
-                        )
-                    if usage_parts:
+                    elif isinstance(event, SleepStarted):
                         await self._send_update(
                             sess.session_id,
                             s.SessionUpdateNotice(
                                 severity="info",
-                                title="Usage",
-                                description=" · ".join(usage_parts),
+                                title=f"waiting {round(event.seconds)}s",
+                                description=event.reason or "Waiting before next check",
                             ),
                         )
-                    stop_reason = "end_turn"
-                elif isinstance(event, RunError):
-                    unused_on_err = sess.runner.drain_undelivered_steers()
-                    if unused_on_err and sess.tracer is not None:
-                        for s_txt in unused_on_err:
-                            sess.tracer.log_event(
-                                SteerReturned(text=s_txt, reason="error")
-                            )
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="error",
-                            title="Run error",
-                            description=event.message,
-                        ),
-                    )
-                    if unused_on_err:
-                        await self._send_unused_messages(
+                    elif isinstance(event, SteerQueued):
+                        await self._send_update(
                             sess.session_id,
-                            unused_on_err,
-                            reason="Turn ended with an error",
+                            s.SessionUpdateNotice(
+                                severity="info",
+                                title="Steer queued",
+                                description=f"Waiting for next step: {event.text}",
+                            ),
                         )
-                    if event.input_tokens or event.output_tokens or usage is None:
-                        usage = s.Usage(
-                            total_tokens=event.input_tokens + event.output_tokens,
-                            input_tokens=event.input_tokens,
-                            output_tokens=event.output_tokens,
-                            cached_read_tokens=event.cache_read_tokens,
+                    elif isinstance(event, SteerDelivered):
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="info",
+                                title="Steer delivered",
+                                description=event.text,
+                            ),
                         )
-                    mapped_reason = _stop_reason_for_error(event.message, event.kind)
-                    if mapped_reason is None:
-                        raise acp.RequestError.internal_error(
-                            {"message": event.message}
+                    elif isinstance(event, TodoUpdated):
+                        await self._send_plan_update(sess)
+                    elif isinstance(event, PlanModeChanged):
+                        await self._send_update(
+                            sess.session_id,
+                            s.ConfigOptionUpdate(
+                                config_options=list(self._session_config_options(sess))
+                            ),
                         )
-                    stop_reason = mapped_reason
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="info",
+                                title="Plan mode ON"
+                                if event.active
+                                else "Plan mode OFF",
+                                description=(
+                                    "File edits disabled until plan is approved."
+                                    if event.active
+                                    else f"Permission mode: {event.permission_mode}"
+                                ),
+                            ),
+                        )
+                    elif isinstance(event, VerifyStarted):
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="info",
+                                title=f"Running verify (attempt {event.attempt})",
+                                description=event.command,
+                            ),
+                        )
+                    elif isinstance(event, VerifyFinished):
+                        if event.status == "passed":
+                            sev = "info"
+                            title = f"Verify passed (attempt {event.attempt})"
+                        elif event.status in {
+                            "timeout",
+                            "not_approved",
+                            "skipped_no_changes",
+                            "skipped_missing_tool",
+                        }:
+                            sev = "warning"
+                            title = f"Verify {event.status}"
+                        else:
+                            sev = "warning"
+                            title = f"Verify failed (attempt {event.attempt}, exit {event.exit_code})"
+                        desc = event.output_preview or event.command
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity=sev,
+                                title=title,
+                                description=desc[:400],
+                            ),
+                        )
+                    elif isinstance(event, BudgetWarning):
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="warning",
+                                title="Budget warning",
+                                description=event.message,
+                            ),
+                        )
+                    elif isinstance(event, ProviderUnavailable):
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="warning",
+                                title=f"Provider {event.provider} {event.action}",
+                                description=event.reason,
+                            ),
+                        )
+                    elif isinstance(event, ModelSwitch):
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="warning",
+                                title=f"Model switched: {event.from_model} \u2192 {event.to_model}",
+                                description=event.detail or event.reason,
+                            ),
+                        )
+                    elif isinstance(event, CacheBreak):
+                        if event.reason == "unknown" and is_local_model(
+                            event.model_spec
+                        ):
+                            await self._send_update(
+                                sess.session_id,
+                                s.SessionUpdateNotice(
+                                    severity="info",
+                                    title="Local model reread",
+                                    description=event.detail,
+                                ),
+                            )
+                        else:
+                            await self._send_update(
+                                sess.session_id,
+                                s.SessionUpdateNotice(
+                                    severity="warning"
+                                    if event.reason == "unknown"
+                                    else "info",
+                                    title=f"Cache break ({event.reason})",
+                                    description=event.detail,
+                                ),
+                            )
+                    elif isinstance(event, AssistantTextDelta):
+                        if event.text:
+                            streamed = True
+                            await self._send_update(
+                                sess.session_id,
+                                s.AgentMessageChunk(
+                                    content=s.TextContentBlock(
+                                        type="text", text=event.text
+                                    )
+                                ),
+                            )
+                    elif isinstance(event, AssistantReply):
+                        sess.turns += 1
+                        if event.text and not streamed:
+                            await self._send_update(
+                                sess.session_id,
+                                s.AgentMessageChunk(
+                                    content=s.TextContentBlock(
+                                        type="text", text=event.text
+                                    )
+                                ),
+                            )
+                        if event.input_tokens or event.output_tokens or usage is None:
+                            usage = s.Usage(
+                                total_tokens=event.input_tokens + event.output_tokens,
+                                input_tokens=event.input_tokens,
+                                output_tokens=event.output_tokens,
+                                cached_read_tokens=event.cache_read_tokens,
+                            )
+                        if event.verify_status in {"verify_failed", "timeout"}:
+                            await self._send_update(
+                                sess.session_id,
+                                s.SessionUpdateNotice(
+                                    severity="warning",
+                                    title="Verify failed",
+                                    description=f"Turn finished with status '{event.verify_status}'.",
+                                ),
+                            )
+                        usage_parts: list[str] = []
+                        if event.cost_usd is not None:
+                            sess_c = (
+                                event.session_cost_usd
+                                if event.session_cost_usd is not None
+                                else sess.runner.budget_tracker.session_cost_usd_or_none
+                            )
+                            usage_parts.append(
+                                f"turn {format_usd(event.cost_usd)}"
+                                + (
+                                    f" · session {format_usd(sess_c)}"
+                                    if sess_c is not None
+                                    else ""
+                                )
+                            )
+                        elif (
+                            sess.runner.budget_tracker.session_cost_usd_or_none
+                            is not None
+                        ):
+                            usage_parts.append(
+                                f"session {format_usd(sess.runner.budget_tracker.session_cost_usd_or_none)}"
+                            )
+                        if event.input_tokens or event.output_tokens:
+                            cache_pct = format_cache_hit_pct(
+                                event.input_tokens,
+                                event.cache_read_tokens,
+                                cache_write_tokens=event.cache_write_tokens,
+                                model_spec=event.model_spec
+                                or sess.runner.agent.model_spec,
+                            )
+                            usage_parts.append(
+                                f"{event.input_tokens:,} in / {event.output_tokens:,} out · cache {cache_pct}"
+                            )
+                        sess_toks = (
+                            event.session_tokens
+                            or sess.runner.budget_tracker.session_tokens
+                        )
+                        if sess_toks > 0:
+                            usage_parts.append(
+                                f"session {format_tokens(sess_toks)} tok"
+                            )
+                        if sess.runner.budget_tracker.limits.has_any_limit():
+                            usage_parts.append(
+                                f"budget: {sess.runner.budget_tracker.limits.summary()}"
+                            )
+                        if usage_parts:
+                            await self._send_update(
+                                sess.session_id,
+                                s.SessionUpdateNotice(
+                                    severity="info",
+                                    title="Usage",
+                                    description=" · ".join(usage_parts),
+                                ),
+                            )
+                        stop_reason = "end_turn"
+                    elif isinstance(event, RunError):
+                        unused_on_err = sess.runner.drain_undelivered_steers()
+                        if unused_on_err and sess.tracer is not None:
+                            for s_txt in unused_on_err:
+                                sess.tracer.log_event(
+                                    SteerReturned(text=s_txt, reason="error")
+                                )
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="error",
+                                title="Run error",
+                                description=event.message,
+                            ),
+                        )
+                        if unused_on_err:
+                            await self._send_unused_messages(
+                                sess.session_id,
+                                unused_on_err,
+                                reason="Turn ended with an error",
+                            )
+                        if event.input_tokens or event.output_tokens or usage is None:
+                            usage = s.Usage(
+                                total_tokens=event.input_tokens + event.output_tokens,
+                                input_tokens=event.input_tokens,
+                                output_tokens=event.output_tokens,
+                                cached_read_tokens=event.cache_read_tokens,
+                            )
+                        mapped_reason = _stop_reason_for_error(
+                            event.message, event.kind
+                        )
+                        if mapped_reason is None:
+                            raise acp.RequestError.internal_error(
+                                {"message": event.message}
+                            )
+                        stop_reason = mapped_reason
 
             if sess.tracer is not None:
                 trace_indexed = True

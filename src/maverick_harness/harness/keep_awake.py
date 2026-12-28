@@ -239,8 +239,9 @@ class KeepAwakeManager:
         try:
             yield lease_id
         finally:
-            ACTIVE_KEEP_AWAKE_LEASE.reset(token)
             self.release(lease_id)
+            with suppress(ValueError):
+                ACTIVE_KEEP_AWAKE_LEASE.reset(token)
 
     @contextmanager
     def pause_active(self) -> Iterator[None]:

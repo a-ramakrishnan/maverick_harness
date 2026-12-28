@@ -5,13 +5,15 @@ Chat list ordering (F144), and Local time / local-day grouping (F153).
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import signal
 import subprocess
 import sys
 import time
-from datetime import datetime
+from contextlib import aclosing
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -32,7 +34,13 @@ from maverick_harness.agents.delegate import (
     build_agent_from_spec,
     summarize_helper_tool_call,
 )
-from maverick_harness.harness.events import AssistantReply, ToolCallStarted, TurnStarted
+from maverick_harness.harness.events import (
+    AssistantReply,
+    HelperProgress,
+    ToolCallFinished,
+    ToolCallStarted,
+    TurnStarted,
+)
 from maverick_harness.harness.keep_awake import (
     KeepAwakeManager,
     get_keep_awake_manager,
@@ -48,7 +56,7 @@ from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.server.app import create_app
 from maverick_harness.store.sessions import SessionStore
-from maverick_harness.telemetry.reports import generate_report
+from maverick_harness.telemetry.reports import generate_report, parse_since
 from maverick_harness.telemetry.store import index_trace_file
 from maverick_harness.vcs.checkpoints import create_checkpoint as real_create_checkpoint
 
@@ -821,3 +829,427 @@ def test_f153_local_time_india_dst_broken_and_daily_totals(
             monkeypatch.setenv("TZ", old_tz)
         if hasattr(time, "tzset"):
             time.tzset()
+
+
+# ---------------------------------------------------------------------------
+# PR #135 review fixes — F179, F183, F184, F185, F186
+# ---------------------------------------------------------------------------
+
+
+def test_f179_cancel_consumer_busy_after_tool_call_finished_releases_lease_and_caffeinate(
+    tmp_path: Path,
+) -> None:
+    """F179: cancelling a consumer busy after ToolCallFinished (even when closed in another context)
+    must release the keep-awake lease and caffeinate, and the next turn must work normally."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("hi\n", encoding="utf-8")
+
+    mgr = get_keep_awake_manager()
+    mgr.release_all()
+    mgr.set_enabled_override(True)
+
+    try:
+        # 1. KeepAwakeManager.hold entered in one Context and exited in another (ContextVar.reset ValueError)
+        cm = mgr.hold("cross-ctx")
+        ctx1 = contextvars.copy_context()
+        ctx2 = contextvars.copy_context()
+        ctx1.run(cm.__enter__)
+        assert mgr.active_lease_count == 1
+        ctx2.run(cm.__exit__, None, None, None)
+        assert mgr.active_lease_count == 0
+        assert mgr.is_holding_assertion is False
+
+        # 2. Real run_turn: consumer is cancelled while busy after ToolCallFinished
+        async def _scenario() -> None:
+            step = {"n": 0}
+
+            def _fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+                step["n"] += 1
+                if step["n"] == 1:
+                    return ModelResponse(
+                        parts=[ToolCallPart("read_file", {"path": "hello.txt"}, "c1")]
+                    )
+                return ModelResponse(parts=[TextPart(content="done")])
+
+            with patch(
+                "maverick_harness.agent.loop.create_model",
+                return_value=FunctionModel(_fn),
+            ):
+                agent = CodingAgent(
+                    model_spec="openai:gpt-4o",
+                    policy=PermissionPolicy(mode="full_access", workspace_root=ws),
+                    sandbox=LocalSandbox(workspace_root=ws),
+                    workspace_root=ws,
+                    include_lsp=False,
+                )
+            runner = HarnessRunner(agent)
+
+            consumer_busy = asyncio.Event()
+
+            async def _consumer() -> None:
+                async with aclosing(runner.run_turn("read hello.txt")) as turn_events:
+                    async for ev in turn_events:
+                        if isinstance(ev, ToolCallFinished):
+                            consumer_busy.set()
+                            # Simulate caller busy saving chat or sending ACP update
+                            await asyncio.sleep(10)
+
+            task = asyncio.create_task(_consumer())
+            await asyncio.wait_for(consumer_busy.wait(), timeout=5.0)
+            assert mgr.active_lease_count == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            # No lease and no caffeinate remain!
+            assert mgr.active_lease_count == 0
+            assert mgr.paused_lease_count == 0
+            assert mgr.is_holding_assertion is False
+            assert mgr.caffeinate_pid is None
+
+            # Also verify cross-context aclose() directly on run_turn() generator
+            # (simulating an unclosed generator finalized from another task/context).
+            step["n"] = 0
+            abandoned_gen: list[Any] = []
+
+            async def _abandoned_consumer() -> None:
+                gen = runner.run_turn("read hello.txt again")
+                abandoned_gen.append(gen)
+                async for ev in gen:
+                    if isinstance(ev, ToolCallFinished):
+                        break
+
+            await asyncio.create_task(_abandoned_consumer())
+            assert mgr.active_lease_count == 1
+            other_ctx = contextvars.copy_context()
+            close_task = asyncio.create_task(
+                abandoned_gen[0].aclose(), context=other_ctx
+            )
+            await close_task
+            assert mgr.active_lease_count == 0
+            assert mgr.is_holding_assertion is False
+
+            # Next turn holds and releases normally!
+            step["n"] = 10  # jump straight to text reply
+            saw_active_during_next = False
+
+            async def _next_turn() -> None:
+                nonlocal saw_active_during_next
+                async with aclosing(runner.run_turn("next turn")) as next_events:
+                    async for _ in next_events:
+                        if mgr.active_lease_count > 0:
+                            saw_active_during_next = True
+
+            await asyncio.create_task(_next_turn())
+            assert saw_active_during_next is True
+            assert mgr.active_lease_count == 0
+            assert mgr.is_holding_assertion is False
+
+        asyncio.run(_scenario())
+    finally:
+        mgr.release_all()
+        mgr.set_enabled_override(None)
+
+
+def test_f183_per_date_dst_offset_with_new_york_tz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F183: TZ=America/New_York + time.tzset() in winter must use EDT for July dates, not winter EST."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset() not available on this platform")
+    old_tz = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        # 2026-07-15 03:30 GMT = 2026-07-14 23:30 EDT (NOT 22:30 EST)
+        assert (
+            format_local_datetime("2026-07-15T03:30:00Z") == "2026-07-14 23:30:00 EDT"
+        )
+        assert utc_iso_to_local_day("2026-07-15T03:30:00Z") == "2026-07-14"
+        # 2026-07-15 04:30 GMT = 2026-07-15 00:30 EDT (July 15, NOT July 14)
+        assert utc_iso_to_local_day("2026-07-15T04:30:00Z") == "2026-07-15"
+        # Winter date still uses EST
+        assert (
+            format_local_datetime("2026-01-15T12:00:00Z") == "2026-01-15 07:00:00 EST"
+        )
+        # format_local_time on same July day omits date and shows 23:30:00
+        ref_july14 = datetime(
+            2026, 7, 14, 18, 0, 0, tzinfo=ZoneInfo("America/New_York")
+        )
+        assert format_local_time("2026-07-15T03:30:00Z", now=ref_july14) == "23:30:00"
+    finally:
+        if old_tz is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", old_tz)
+        time.tzset()
+
+
+def test_f184_two_concurrent_helpers_one_waiting_keeps_awake_until_other_finishes(
+    tmp_path: Path,
+) -> None:
+    """F184: each helper gets its own keep-awake lease while parent's pauses; when helper A waits
+    for approval, Mac stays awake while helper B works, then sleeps once B finishes."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    mgr = get_keep_awake_manager()
+    mgr.release_all()
+    mgr.set_enabled_override(True)
+
+    try:
+        helper_a_waiting_approval = asyncio.Event()
+        helper_b_running = asyncio.Event()
+        release_helper_b = asyncio.Event()
+        release_helper_a_approval = asyncio.Event()
+        observed: dict[str, Any] = {}
+
+        async def _approver(tool_name: str, args: dict[str, Any]) -> str:
+            if tool_name == "delegate_task" and args.get("task") == "HELPER_A_WAIT":
+                helper_a_waiting_approval.set()
+                await release_helper_a_approval.wait()
+                return "allow_once"
+            return "allow_once"
+
+        async def _scenario() -> None:
+            parent_step = {"n": 0}
+
+            def _parent_fn(
+                _msgs: list[ModelMessage], _info: AgentInfo
+            ) -> ModelResponse:
+                parent_step["n"] += 1
+                if parent_step["n"] == 1:
+                    return ModelResponse(
+                        parts=[
+                            ToolCallPart(
+                                "delegate_task",
+                                {"agent_name": "explore", "task": "HELPER_A_WAIT"},
+                                "del_a",
+                            ),
+                            ToolCallPart(
+                                "delegate_task",
+                                {"agent_name": "explore", "task": "HELPER_B_WORK"},
+                                "del_b",
+                            ),
+                        ]
+                    )
+                return ModelResponse(parts=[TextPart(content="both done")])
+
+            async def _sub_fn(
+                msgs: list[ModelMessage], _info: AgentInfo
+            ) -> ModelResponse:
+                prompt_txt = " ".join(
+                    str(getattr(p, "content", ""))
+                    for m in msgs
+                    for p in getattr(m, "parts", ())
+                )
+                if "HELPER_B_WORK" in prompt_txt:
+                    helper_b_running.set()
+                    await release_helper_b.wait()
+                    return ModelResponse(parts=[TextPart(content="B done")])
+                return ModelResponse(parts=[TextPart(content="A done")])
+
+            calls = {"n": 0}
+
+            def _fake_create_model(_model_spec: str, **_kw: Any) -> Any:
+                calls["n"] += 1
+                return FunctionModel(_parent_fn if calls["n"] == 1 else _sub_fn)
+
+            with patch(
+                "maverick_harness.agent.loop.create_model",
+                side_effect=_fake_create_model,
+            ):
+                parent = build_agent_from_spec(
+                    "build",
+                    model_spec="openai:gpt-4o",
+                    policy=PermissionPolicy(mode="supervised", workspace_root=ws),
+                    approver=_approver,
+                    sandbox=LocalSandbox(workspace_root=ws),
+                    workspace_root=ws,
+                    model_override_explicit=True,
+                )
+                runner = HarnessRunner(parent)
+
+                async def _consume() -> None:
+                    async with aclosing(runner.run_turn("run two helpers")) as evs:
+                        async for _ in evs:
+                            pass
+
+                turn_task = asyncio.create_task(_consume())
+                await asyncio.wait_for(helper_a_waiting_approval.wait(), timeout=5.0)
+                await asyncio.wait_for(helper_b_running.wait(), timeout=5.0)
+                await asyncio.sleep(0.05)
+
+                # Helper A is waiting for approval (parent lease paused), while Helper B
+                # has its own active lease -> active_lease_count MUST be 1!
+                observed["while_b_works_active"] = mgr.active_lease_count
+                observed["while_b_works_paused"] = mgr.paused_lease_count
+
+                # Let Helper B finish while Helper A is STILL waiting for approval!
+                release_helper_b.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and mgr.active_lease_count > 0:
+                    await asyncio.sleep(0.02)
+                observed["after_b_done_active"] = mgr.active_lease_count
+                observed["after_b_done_holding"] = mgr.is_holding_assertion
+
+                # Now approve Helper A and let everything finish cleanly
+                release_helper_a_approval.set()
+                await asyncio.wait_for(turn_task, timeout=5.0)
+
+        asyncio.run(_scenario())
+        assert observed["while_b_works_active"] == 1
+        assert observed["while_b_works_paused"] >= 1
+        assert observed["after_b_done_active"] == 0
+        assert observed["after_b_done_holding"] is False
+        assert mgr.active_lease_count == 0
+        assert mgr.paused_lease_count == 0
+    finally:
+        mgr.release_all()
+        mgr.set_enabled_override(None)
+
+
+def test_f185_helper_failed_step_matched_by_tool_call_id(tmp_path: Path) -> None:
+    """F185: when a helper issues two tool calls at once and the first fails, only the first
+    step is marked failed with its own summary and step number."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "other.txt").write_text("hello world\n", encoding="utf-8")
+    # missing.txt deliberately does not exist!
+
+    async def _scenario() -> list[HelperProgress]:
+        parent_step = {"n": 0}
+        sub_step = {"n": 0}
+
+        def _parent_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            parent_step["n"] += 1
+            if parent_step["n"] == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "delegate_task",
+                            {"agent_name": "explore", "task": "read both files"},
+                            "del_1",
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content="done")])
+
+        def _sub_fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            sub_step["n"] += 1
+            if sub_step["n"] == 1:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "read_file", {"path": "missing.txt"}, "sub_call_missing"
+                        ),
+                        ToolCallPart(
+                            "read_file", {"path": "other.txt"}, "sub_call_other"
+                        ),
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content="checked both")])
+
+        calls = {"n": 0}
+
+        def _fake_create_model(_model_spec: str, **_kw: Any) -> Any:
+            calls["n"] += 1
+            return FunctionModel(_parent_fn if calls["n"] == 1 else _sub_fn)
+
+        progress: list[HelperProgress] = []
+        with patch(
+            "maverick_harness.agent.loop.create_model",
+            side_effect=_fake_create_model,
+        ):
+            parent = build_agent_from_spec(
+                "build",
+                model_spec="openai:gpt-4o",
+                policy=PermissionPolicy(mode="full_access", workspace_root=ws),
+                sandbox=LocalSandbox(workspace_root=ws),
+                workspace_root=ws,
+                model_override_explicit=True,
+            )
+            runner = HarnessRunner(parent)
+            async with aclosing(runner.run_turn("check files")) as evs:
+                async for ev in evs:
+                    if isinstance(ev, HelperProgress):
+                        progress.append(ev)
+        return progress
+
+    progress_events = asyncio.run(_scenario())
+    error_events = [e for e in progress_events if e.status == "error"]
+    assert len(error_events) == 1, f"Expected 1 error event, got {progress_events}"
+    assert error_events[0].summary == "Read missing.txt (failed)"
+    assert error_events[0].step == 1
+    assert not any("other.txt (failed)" in e.summary for e in progress_events)
+
+
+def test_f186_parse_since_uses_local_midnight_and_local_naive_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F186: plain YYYY-MM-DD in parse_since means local midnight; naive timestamp means local time;
+    1 AM IST work on 2026-12-28 is included by --since 2026-12-28."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset() not available on this platform")
+    old_tz = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    try:
+        ref_now = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
+        # Plain date -> 2026-12-28 00:00:00 IST = 2026-12-27T18:30:00+00:00
+        assert parse_since("2026-12-28", now=ref_now) == "2026-12-27T18:30:00+00:00"
+        # Naive timestamp without zone -> local time (00:30 IST = 19:00 UTC prev day)
+        assert (
+            parse_since("2026-12-28T00:30:00", now=ref_now)
+            == "2026-12-27T19:00:00+00:00"
+        )
+        # Explicit UTC timestamp stays UTC
+        assert (
+            parse_since("2026-12-28T00:00:00Z", now=ref_now)
+            == "2026-12-28T00:00:00+00:00"
+        )
+
+        # End-to-end telemetry report with since="2026-12-28" includes 1 AM IST work
+        traces_dir = tmp_path / "traces"
+        traces_dir.mkdir()
+        trace_file = traces_dir / "f186_ist_1am.jsonl"
+        ts_utc = "2026-12-27T19:30:00+00:00"  # 2026-12-28 01:00:00 IST
+        records = [
+            {
+                "ts": ts_utc,
+                "event_type": "TurnStarted",
+                **TurnStarted(
+                    prompt="1am IST task",
+                    agent_name="build",
+                    model_spec="openai:gpt-4o",
+                ).model_dump(),
+            },
+            {
+                "ts": ts_utc,
+                "event_type": "AssistantReply",
+                **AssistantReply(
+                    text="done",
+                    model_spec="openai:gpt-4o",
+                    input_tokens=50,
+                    output_tokens=10,
+                    requests=1,
+                ).model_dump(),
+            },
+        ]
+        trace_file.write_text(
+            "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+        )
+        db_path = tmp_path / "telemetry.db"
+        index_trace_file(trace_file, db_path=db_path, traces_root=traces_dir)
+
+        report = generate_report("overview", db_path=db_path, since="2026-12-28")
+        assert report["summary"]["turns"] == 1
+        by_day = {row["day"]: row for row in report["by_day"]}
+        assert by_day.get("2026-12-28", {}).get("turns") == 1
+    finally:
+        if old_tz is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", old_tz)
+        time.tzset()
