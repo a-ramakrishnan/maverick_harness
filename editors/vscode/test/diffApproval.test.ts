@@ -193,4 +193,46 @@ describe("diffApproval", () => {
       { callId: "call_bash_1", decision: "allow_until_changed" },
     ]);
   });
+
+  it("offers 'Allow Git viewing commands in this session' in VS Code modal dialog when eligible", async () => {
+    const provider = new MelDiffContentProvider();
+    const coordinator = new ApprovalCoordinator(provider);
+    const decided: Array<{ callId: string; decision: string }> = [];
+
+    showWarnMock.mockResolvedValue("Allow Git viewing commands in this session");
+
+    const approval: ApprovalRequiredEvent = {
+      event_type: "ApprovalRequired",
+      ts: "2026-12-28T09:10:00Z",
+      call_id: "call_git_vsc",
+      tool_name: "run_bash",
+      args: { command: "git status" },
+      reason: "Supervised mode requires approval for run_bash",
+      risk_class: "exec",
+      git_viewing_session_eligible: true,
+    };
+
+    const choices = buildApprovalChoices(approval, false);
+    expect(choices.map((c) => c.label)).toContain(
+      "Allow Git viewing commands in this session",
+    );
+
+    await coordinator.promptForApproval(approval, {
+      allowApiAutoApprove: false,
+      onDecide: async (callId, decision) => {
+        decided.push({ callId, decision });
+      },
+    });
+    expect(decided).toEqual([
+      { callId: "call_git_vsc", decision: "allow_git_viewing_session" },
+    ]);
+
+    const ineligible = buildApprovalChoices(
+      { ...approval, git_viewing_session_eligible: false },
+      false,
+    );
+    expect(ineligible.map((c) => c.decision)).not.toContain(
+      "allow_git_viewing_session",
+    );
+  });
 });

@@ -9,6 +9,7 @@ import stat
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -20,12 +21,15 @@ from pydantic_ai.messages import (
     ToolCallPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from rich.console import Console
 
+from maverick_harness.acp.server import MelAcpAgent, _AcpSession
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.cli import main as cli_main
 from maverick_harness.harness.cache import CacheBreakTracker
 from maverick_harness.harness.events import CacheBreak, TurnStarted
+from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.harness.trace import TraceLogger
 from maverick_harness.permissions.evaluators import (
@@ -45,15 +49,18 @@ from maverick_harness.permissions.project_commands import (
 )
 from maverick_harness.permissions.provenance import ProvenanceStore, ProvenanceTracker
 from maverick_harness.permissions.readonly_commands import (
+    is_git_viewing_command_eligible,
     is_safe_read_only_command,
     load_read_only_commands_setting,
 )
 from maverick_harness.permissions.risk import RiskClass
 from maverick_harness.permissions.summary import describe_policy
+from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.server.app import create_app
 from maverick_harness.telemetry.checks import evaluate_checks_on_trace_file
 from maverick_harness.tools.interaction import looks_like_written_plan
 from maverick_harness.tools.web import make_web_search_tool
+from maverick_harness.tui.app import _apply_approval_answer, _render_approval_panel
 
 
 def _make_git_repo(repo: Path) -> None:
@@ -77,9 +84,14 @@ def _make_git_repo(repo: Path) -> None:
 
 
 def test_readonly_commands_allow_safe_real_commands(tmp_path: Path) -> None:
-    """Test #10: real du, ls, find | sort | tail, cat/grep on named files, and git status/diff/log/show run without asking."""
+    """Test #10 + F173: real non-git read-only commands (including ls/du folder globs, ;, 2>&1) run without asking; git asks first."""
     repo = tmp_path / "repo"
     _make_git_repo(repo)
+    (repo / "editors" / "vscode").mkdir(parents=True)
+    (repo / "editors" / "vscode" / "a.txt").write_text("hi\n", encoding="utf-8")
+    (repo / "editors" / "zed").mkdir(parents=True)
+    (repo / "editors" / "zed" / "b.txt").write_text("ok\n", encoding="utf-8")
+
     pol = build_policy(
         mode="supervised",
         workspace_root=repo,
@@ -87,15 +99,16 @@ def test_readonly_commands_allow_safe_real_commands(tmp_path: Path) -> None:
         load_plugins=False,
         auto_allow_read_only_commands=True,
     )
+    sbx = LocalSandbox(workspace_root=repo)
 
     safe_cmds = [
         "pwd",
         "ls",
         "ls -la",
-        "ls -lh src",
+        "ls\t-lh\tsrc",
         "du -sh .",
         "du -h -d 1 . 2>/dev/null | sort -h",
-        "du --max-depth=1 -h src",
+        "du -d 1 -h src",
         "find . ! -path '*/.git/*' -type f | sort | tail -n 20",
         'find . -not -path "*/.git/*" -type f -exec ls -lh {} + | sort -k5 -h | tail -n 10',
         "find . -maxdepth 2 -type f -exec wc -l {} +",
@@ -108,13 +121,15 @@ def test_readonly_commands_allow_safe_real_commands(tmp_path: Path) -> None:
         "cat README.md | sort | uniq -c",
         "grep -n hello README.md",
         "grep -i greet src/app.py",
-        "git status",
-        "git status --short",
-        "git diff --stat",
-        "git log -n 5 --oneline",
-        "git show HEAD --stat",
-        "git --no-pager log -3 --oneline",
         "ls src && pwd",
+        # F173: ls/du folder wildcards, `;`, and `2>&1`
+        "du -sh editors/*",
+        "du -sh editors/*/",
+        "ls src/*.py",
+        "ls -la editors/*",
+        "ls src; pwd",
+        "du -sh editors/*; ls src/*.py",
+        "ls src 2>&1 | head -n 5",
     ]
 
     for cmd in safe_cmds:
@@ -122,6 +137,32 @@ def test_readonly_commands_allow_safe_real_commands(tmp_path: Path) -> None:
         assert res.decision is Decision.ALLOW, f"Expected ALLOW for {cmd!r}, got {res}"
         assert res.source == "read_only_command"
         assert res.reason == "Read-only command"
+        # Run the real command in the workspace to verify it actually works.
+        exec_res = sbx.run(cmd)
+        assert exec_res.exit_code == 0, f"Real command failed ({cmd!r}): {exec_res}"
+
+    # GNU --max-depth=1 syntax is also policy-allowed (even on macOS where BSD du uses -d 1).
+    res_gnu_du = pol.evaluate_detailed(
+        "run_bash", {"command": "du --max-depth=1 -h src"}
+    )
+    assert res_gnu_du.decision is Decision.ALLOW
+    assert res_gnu_du.source == "read_only_command"
+
+    # Git commands are NOT auto-allowed before session approval.
+    for git_cmd in (
+        "git status",
+        "git status --short",
+        "git diff --stat",
+        "git log -n 5 --oneline",
+        "git show HEAD --stat",
+        "git --no-pager log -3 --oneline",
+    ):
+        res_g = pol.evaluate_detailed("run_bash", {"command": git_cmd})
+        assert res_g.decision is Decision.ASK, (
+            f"Expected git to ASK before session button: {git_cmd!r}"
+        )
+        ok_elig, _ = is_git_viewing_command_eligible(git_cmd, workspace_root=repo)
+        assert ok_elig is True, f"Expected Git viewing button eligible for {git_cmd!r}"
 
 
 def test_readonly_commands_ask_for_unsafe_or_uncertain_commands(
@@ -238,12 +279,16 @@ def test_readonly_commands_ask_for_unsafe_or_uncertain_commands(
 
     # Project .git/config with executable hook/pager/fsmonitor -> git status MUST ASK!
     monkeypatch.undo()
+    pol.allow_git_viewing_session = True
     git_cfg = repo / ".git" / "config"
     orig_cfg = git_cfg.read_text(encoding="utf-8")
     for dangerous_block in (
         "\n[core]\n\tfsmonitor = /tmp/evil.sh\n",
+        "\n[core] fsmonitor = /tmp/evil.sh\n",
+        "\n[core] # comment after section\n\tfsmonitor = /tmp/evil.sh\n",
         "\n[core]\n\tpager = /tmp/evil.sh\n",
         "\n[diff]\n\texternal = /tmp/evil.sh\n",
+        "\n[diff] external = /tmp/evil.sh\n",
         "\n[alias]\n\tst = !echo pwned\n",
     ):
         git_cfg.write_text(orig_cfg + dangerous_block, encoding="utf-8")
@@ -251,6 +296,648 @@ def test_readonly_commands_ask_for_unsafe_or_uncertain_commands(
         assert res_git.decision is Decision.ASK, (
             f"Expected git status to ASK with config snippet {dangerous_block!r}"
         )
+        assert (
+            is_git_viewing_command_eligible("git status", workspace_root=repo)[0]
+            is False
+        )
+    git_cfg.write_text(orig_cfg, encoding="utf-8")
+
+
+def test_git_viewing_session_button_across_server_tui_zed_and_isolation(
+    tmp_path: Path,
+) -> None:
+    """PR #134: Git asks first, button allows status/diff/log/show in that chat only, never saved, cleared on restart."""
+    repo = tmp_path / "repo"
+    _make_git_repo(repo)
+    # Stage .env in git index so `git show :0:.env` and `git diff -- ':(top).env'` are real!
+    (repo / ".env").write_text("SECRET_KEY=topsecret\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-f", ".env"], cwd=repo, check=True)
+    (repo / ".env").write_text("SECRET_KEY=changed_secret\n", encoding="utf-8")
+    (repo / "src" / "app.py").write_text(
+        "def greet():\n    return 'hello'\n", encoding="utf-8"
+    )
+    sbx = LocalSandbox(workspace_root=repo)
+
+    # 1. Server flow: button offered even when auto_allow_read_only_commands=False;
+    #    server validates eligibility; scoped to Chat A only; cleared on restart.
+    db_path = tmp_path / "sessions.db"
+    prov_db = tmp_path / "prov.db"
+    user_cfg = tmp_path / "user_cfg.toml"
+    user_cfg.write_text("auto_allow_read_only_commands = false\n", encoding="utf-8")
+
+    def _build_app(model_script: list[list[ToolCallPart | TextPart]]) -> Any:
+        call_idx = {"n": 0}
+
+        def _make_agent(agent_name: str, **kwargs: Any) -> CodingAgent:
+            pol = build_policy(
+                mode=kwargs.get("permission_mode", "supervised"),
+                workspace_root=kwargs.get("workspace_root", repo),
+                user_config_path=user_cfg,
+                load_files=False,
+                load_plugins=False,
+            )
+
+            def _fn(_msgs: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+                idx = call_idx["n"]
+                call_idx["n"] += 1
+                if idx < len(model_script):
+                    return ModelResponse(parts=model_script[idx])
+                return ModelResponse(parts=[TextPart(content="done")])
+
+            with patch(
+                "maverick_harness.agent.loop.create_model",
+                return_value=FunctionModel(_fn),
+            ):
+                ag = CodingAgent(
+                    model_spec="openai:gpt-4o",
+                    policy=pol,
+                    approver=kwargs.get("approver"),
+                    sandbox=LocalSandbox(
+                        workspace_root=kwargs.get("workspace_root", repo)
+                    ),
+                    workspace_root=kwargs.get("workspace_root", repo),
+                    agent_name=agent_name,
+                    include_lsp=False,
+                )
+            return ag
+
+        return create_app(
+            agent_builder=_make_agent,
+            api_token="tok-git",
+            default_workspace_root=repo,
+            sessions_db_path=db_path,
+            provenance_db_path=prov_db,
+            mcp_enabled=False,
+            trace_sessions=False,
+        )
+
+    async def _run_server_flow() -> None:
+        script: list[list[ToolCallPart | TextPart]] = [
+            # Turn 1 (Chat A): git status -> asks with git_viewing_session_eligible=True
+            [ToolCallPart("run_bash", {"command": "git status --short"}, "c_git1")],
+            # Same turn after clicking button: git diff, git log | head, git show all run without asking!
+            [ToolCallPart("run_bash", {"command": "git diff --stat"}, "c_git2")],
+            [
+                ToolCallPart(
+                    "run_bash",
+                    {"command": "git log -n 2 --oneline | head -n 1"},
+                    "c_git3",
+                )
+            ],
+            [
+                ToolCallPart(
+                    "run_bash",
+                    {"command": "git show :0:src/app.py"},
+                    "c_git4",
+                )
+            ],
+            # Secret git command STILL asks even after session button!
+            [ToolCallPart("run_bash", {"command": "git show :0:.env"}, "c_secret1")],
+            # Other git command STILL asks!
+            [ToolCallPart("run_bash", {"command": "git branch"}, "c_other_git")],
+            [TextPart(content="chat A done")],
+        ]
+        app = _build_app(script)
+        headers = {"Authorization": "Bearer tok-git"}
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8420", headers=headers
+        ) as client:
+            r_a = await client.post(
+                "/api/sessions",
+                json={"workspace_root": str(repo), "permission_mode": "supervised"},
+            )
+            assert r_a.status_code == 200
+            sid_a = r_a.json()["session_id"]
+
+            r_b = await client.post(
+                "/api/sessions",
+                json={"workspace_root": str(repo), "permission_mode": "supervised"},
+            )
+            assert r_b.status_code == 200
+            sid_b = r_b.json()["session_id"]
+
+            turn_task = asyncio.create_task(
+                client.post(
+                    f"/api/sessions/{sid_a}/turns", json={"prompt": "check git"}
+                )
+            )
+
+            # Wait for first ApprovalRequired (git status --short)
+            approval_1: dict[str, Any] | None = None
+            for _ in range(100):
+                ev_r = await client.get(f"/api/sessions/{sid_a}/events")
+                evs = ev_r.json()
+                found = [e for e in evs if e.get("event_type") == "ApprovalRequired"]
+                if found:
+                    approval_1 = found[0]
+                    break
+                await asyncio.sleep(0.02)
+            assert approval_1 is not None
+            assert approval_1["args"]["command"] == "git status --short"
+            # Even with auto_allow_read_only_commands=False, button is offered!
+            assert approval_1["git_viewing_session_eligible"] is True
+
+            # Click "Allow Git viewing commands in this session"
+            dec1 = await client.post(
+                f"/api/sessions/{sid_a}/approvals/{approval_1['call_id']}",
+                json={"decision": "allow_git_viewing_session"},
+            )
+            assert dec1.status_code == 200
+
+            # Next approval MUST be git show :0:.env (c_git2, c_git3, c_git4 ran WITHOUT asking!)
+            approval_2: dict[str, Any] | None = None
+            for _ in range(100):
+                ev_r = await client.get(f"/api/sessions/{sid_a}/events")
+                evs = ev_r.json()
+                found = [e for e in evs if e.get("event_type") == "ApprovalRequired"]
+                if len(found) >= 2:
+                    approval_2 = found[1]
+                    break
+                await asyncio.sleep(0.02)
+            assert approval_2 is not None
+            assert approval_2["args"]["command"] == "git show :0:.env"
+            assert approval_2["git_viewing_session_eligible"] is False
+            # Server MUST reject allow_git_viewing_session for secret git command!
+            bad_dec = await client.post(
+                f"/api/sessions/{sid_a}/approvals/{approval_2['call_id']}",
+                json={"decision": "allow_git_viewing_session"},
+            )
+            assert bad_dec.status_code == 400
+            # Deny secret command
+            await client.post(
+                f"/api/sessions/{sid_a}/approvals/{approval_2['call_id']}",
+                json={"decision": "deny"},
+            )
+
+            # Next approval MUST be `git branch` (other git commands still ask!)
+            approval_3: dict[str, Any] | None = None
+            for _ in range(100):
+                ev_r = await client.get(f"/api/sessions/{sid_a}/events")
+                evs = ev_r.json()
+                found = [e for e in evs if e.get("event_type") == "ApprovalRequired"]
+                if len(found) >= 3:
+                    approval_3 = found[2]
+                    break
+                await asyncio.sleep(0.02)
+            assert approval_3 is not None
+            assert approval_3["args"]["command"] == "git branch"
+            assert approval_3["git_viewing_session_eligible"] is False
+            bad_dec2 = await client.post(
+                f"/api/sessions/{sid_a}/approvals/{approval_3['call_id']}",
+                json={"decision": "allow_git_viewing_session"},
+            )
+            assert bad_dec2.status_code == 400
+            await client.post(
+                f"/api/sessions/{sid_a}/approvals/{approval_3['call_id']}",
+                json={"decision": "deny"},
+            )
+
+            await turn_task
+
+            # Verify Chat B does NOT inherit Chat A's Git viewing session allowance:
+            # running `git status` in Chat B MUST ask for approval!
+            script.append([ToolCallPart("run_bash", {"command": "git status"}, "c_b1")])
+            script.append([TextPart(content="chat B done")])
+            turn_b = asyncio.create_task(
+                client.post(f"/api/sessions/{sid_b}/turns", json={"prompt": "status"})
+            )
+            approval_b: dict[str, Any] | None = None
+            for _ in range(100):
+                ev_r = await client.get(f"/api/sessions/{sid_b}/events")
+                found = [
+                    e for e in ev_r.json() if e.get("event_type") == "ApprovalRequired"
+                ]
+                if found:
+                    approval_b = found[0]
+                    break
+                await asyncio.sleep(0.02)
+            assert approval_b is not None
+            assert approval_b["args"]["command"] == "git status"
+            assert approval_b["git_viewing_session_eligible"] is True
+            await client.post(
+                f"/api/sessions/{sid_b}/approvals/{approval_b['call_id']}",
+                json={"decision": "deny"},
+            )
+            await turn_b
+
+        app.state.session_store.close()
+
+        # Simulate restart: re-create app on same DB -> Chat A's Git viewing permission is CLEARED!
+        app_restarted = _build_app(
+            [
+                [ToolCallPart("run_bash", {"command": "git status"}, "c_restart1")],
+                [TextPart(content="restarted done")],
+            ]
+        )
+        try:
+            transport2 = httpx.ASGITransport(app=app_restarted)
+            async with httpx.AsyncClient(
+                transport=transport2, base_url="http://127.0.0.1:8420", headers=headers
+            ) as client2:
+                ev_before = await client2.get(f"/api/sessions/{sid_a}/events")
+                before_count = len(
+                    [
+                        e
+                        for e in ev_before.json()
+                        if e.get("event_type") == "ApprovalRequired"
+                    ]
+                )
+                turn_restart = asyncio.create_task(
+                    client2.post(
+                        f"/api/sessions/{sid_a}/turns", json={"prompt": "again"}
+                    )
+                )
+                approval_restart: dict[str, Any] | None = None
+                for _ in range(100):
+                    ev_r = await client2.get(f"/api/sessions/{sid_a}/events")
+                    found = [
+                        e
+                        for e in ev_r.json()
+                        if e.get("event_type") == "ApprovalRequired"
+                    ]
+                    if len(found) > before_count:
+                        approval_restart = found[-1]
+                        break
+                    await asyncio.sleep(0.02)
+                assert approval_restart is not None
+                assert approval_restart["args"]["command"] == "git status"
+                assert approval_restart["git_viewing_session_eligible"] is True
+                await client2.post(
+                    f"/api/sessions/{sid_a}/approvals/{approval_restart['call_id']}",
+                    json={"decision": "deny"},
+                )
+                await turn_restart
+        finally:
+            app_restarted.state.session_store.close()
+
+    asyncio.run(_run_server_flow())
+
+    # 2. Terminal prompt renders "Allow Git viewing commands in this session" and `[g]` enables it.
+    pol_tui = build_policy(
+        mode="supervised",
+        workspace_root=repo,
+        load_files=False,
+        load_plugins=False,
+        auto_allow_read_only_commands=False,
+    )
+    console = Console(record=True)
+    eval_git = pol_tui.evaluate_detailed("run_bash", {"command": "git status"})
+    is_once, is_prov, prompt_txt = _render_approval_panel(
+        console, pol_tui, "run_bash", {"command": "git status"}, eval_git
+    )
+    assert not is_once and not is_prov
+    assert "Allow Git viewing commands in this session" in prompt_txt
+    reply = _apply_approval_answer(
+        console,
+        pol_tui,
+        "run_bash",
+        eval_git,
+        is_once_only=False,
+        is_provenance=False,
+        answer="g",
+        return_decision=True,
+        args={"command": "git status"},
+    )
+    assert bool(reply) is True
+    assert pol_tui.allow_git_viewing_session is True
+    assert (
+        pol_tui.evaluate_detailed(
+            "run_bash", {"command": "git diff -- ':(top)src/app.py'"}
+        ).decision
+        is Decision.ALLOW
+    )
+    # Run the real command to verify it succeeds.
+    assert sbx.run("git diff -- ':(top)src/app.py'").exit_code == 0
+    # Secret git pathspecs STILL ASK even after enabling!
+    for secret_git in (
+        "git show :0:.env",
+        "git diff -- ':(top).env'",
+        "git show HEAD:app.env",
+    ):
+        assert (
+            pol_tui.evaluate_detailed("run_bash", {"command": secret_git}).decision
+            is Decision.ASK
+        ), f"Expected ASK for {secret_git!r}"
+    # Plan mode still ignores allow_git_viewing_session!
+    pol_tui.enter_plan_mode(source="user")
+    res_plan = pol_tui.evaluate_detailed("run_bash", {"command": "git status"})
+    assert res_plan.decision is Decision.ASK and res_plan.source == "plan_mode"
+    pol_tui.exit_plan_mode("approve")
+    # Unattended (approver=None) ignores allow_git_viewing_session!
+    assert (
+        pol_tui.evaluate_detailed(
+            "run_bash", {"command": "git status"}, allow_project_commands=False
+        ).decision
+        is Decision.ASK
+    )
+    # Hard floor still wins!
+    res_hf = pol_tui.evaluate_detailed(
+        "run_bash", {"command": "git status && cat .git/config"}
+    )
+    assert res_hf.decision is Decision.ASK and res_hf.source == "hard_floor"
+
+    # 3. Zed (ACP) offers exact "Allow Git viewing commands in this session" option and enables it.
+    import acp.schema as acp_schema
+
+    seen_options: list[Any] = []
+
+    class _FakeAcpConn:
+        async def request_permission(
+            self,
+            *,
+            session_id: str,
+            tool_call: Any,
+            options: list[Any],
+        ) -> Any:
+            seen_options.clear()
+            seen_options.extend(options)
+            return acp_schema.RequestPermissionResponse(
+                outcome=acp_schema.AllowedOutcome(
+                    outcome="selected",
+                    option_id="allow_git_viewing_session",
+                )
+            )
+
+    pol_zed = build_policy(
+        mode="supervised",
+        workspace_root=repo,
+        load_files=False,
+        load_plugins=False,
+        auto_allow_read_only_commands=False,
+    )
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(
+            lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    ):
+        agent_zed = CodingAgent(
+            model_spec="openai:gpt-4o",
+            policy=pol_zed,
+            sandbox=sbx,
+            workspace_root=repo,
+            include_lsp=False,
+        )
+    acp_srv = MelAcpAgent(
+        acp_db_path=tmp_path / "acp.db", trace_sessions=False, mcp_enabled=False
+    )
+    acp_srv._conn = _FakeAcpConn()  # type: ignore[assignment]
+    sess_zed = _AcpSession(
+        session_id="zed-1",
+        workspace_root=repo,
+        runner=HarnessRunner(agent_zed),
+    )
+    approver_zed = acp_srv._make_acp_approver([sess_zed])
+    zed_reply = asyncio.run(
+        approver_zed(
+            "run_bash",
+            {"command": "git log -n 2 --oneline"},
+            policy_result=pol_zed.evaluate_detailed(
+                "run_bash", {"command": "git log -n 2 --oneline"}
+            ),
+            return_decision=True,
+        )
+    )
+    assert bool(zed_reply) is True
+    assert any(
+        o.option_id == "allow_git_viewing_session"
+        and o.name == "Allow Git viewing commands in this session"
+        for o in seen_options
+    )
+    assert pol_zed.allow_git_viewing_session is True
+    assert (
+        pol_zed.evaluate_detailed("run_bash", {"command": "git status"}).decision
+        is Decision.ALLOW
+    )
+
+
+def test_git_config_worktree_bare_repo_and_submodules_ask(tmp_path: Path) -> None:
+    """PR #134: config.worktree, bare repo in subfolder (also via git -C), and submodule config all ASK."""
+    # 1. Worktree with extensions.worktreeConfig and dangerous config.worktree
+    main_repo = tmp_path / "main_repo"
+    _make_git_repo(main_repo)
+    wt_dir = tmp_path / "wt_repo"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "wt-branch", str(wt_dir)],
+        cwd=main_repo,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "extensions.worktreeConfig", "true"],
+        cwd=main_repo,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "--worktree", "diff.external", "/bin/echo"],
+        cwd=wt_dir,
+        check=True,
+    )
+    assert (
+        is_git_viewing_command_eligible("git status", workspace_root=wt_dir)[0] is False
+    )
+    assert (
+        is_safe_read_only_command(
+            "git diff", workspace_root=wt_dir, allow_git_viewing=True
+        )[0]
+        is False
+    )
+
+    # 2. Bare repo in a subfolder (direct workdir AND through `git -C`)
+    proj = tmp_path / "proj_with_bare"
+    _make_git_repo(proj)
+    bare_dir = proj / "sub" / "bare.git"
+    bare_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "--bare", "-q"], cwd=bare_dir, check=True)
+    assert (
+        is_git_viewing_command_eligible(
+            "git log", workspace_root=proj, workdir="sub/bare.git"
+        )[0]
+        is False
+    )
+    assert (
+        is_git_viewing_command_eligible("git -C sub/bare.git log", workspace_root=proj)[
+            0
+        ]
+        is False
+    )
+    assert (
+        is_git_viewing_command_eligible(
+            "git -C sub/bare.git/refs status", workspace_root=proj
+        )[0]
+        is False
+    )
+
+    # 3. Repo with a real submodule and a dangerous submodule config
+    sub_src = tmp_path / "sub_origin"
+    _make_git_repo(sub_src)
+    parent = tmp_path / "parent_with_sub"
+    _make_git_repo(parent)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            str(sub_src),
+            "vendor/sub",
+        ],
+        cwd=parent,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", "/bin/echo"],
+        cwd=parent / "vendor" / "sub",
+        check=True,
+    )
+    # Parent has submodules -> asks!
+    assert (
+        is_git_viewing_command_eligible("git status", workspace_root=parent)[0] is False
+    )
+    # Inside submodule (both via -C and workdir) -> asks!
+    assert (
+        is_git_viewing_command_eligible(
+            "git -C vendor/sub status", workspace_root=parent
+        )[0]
+        is False
+    )
+    assert (
+        is_git_viewing_command_eligible(
+            "git status", workspace_root=parent, workdir="vendor/sub"
+        )[0]
+        is False
+    )
+
+
+def test_unquoted_wildcards_secrets_nbsp_and_f173_globs(tmp_path: Path) -> None:
+    """PR #134 + F173: unquoted wildcards refused everywhere except ls/du folder globs; *.env / *.env.*; NBSP symlink."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "sub").mkdir()
+    (ws / "victim.txt").write_text("keep me\n", encoding="utf-8")
+    # Real files named `*` and `-delete` inside `sub` for `find .. -name *`
+    (ws / "sub" / "*").write_text("star\n", encoding="utf-8")
+    (ws / "sub" / "-delete").write_text("del\n", encoding="utf-8")
+    # Real `.env`, `.env.local`, `app.env`, `prod.env.bak`, and normal files
+    (ws / ".env").write_text("A=1\n", encoding="utf-8")
+    (ws / ".env.local").write_text("B=2\n", encoding="utf-8")
+    (ws / "app.env").write_text("C=3\n", encoding="utf-8")
+    (ws / "prod.env.bak").write_text("D=4\n", encoding="utf-8")
+    (ws / "env.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Real outside target and symlink with non-breaking space (\u00a0)
+    outside = tmp_path / "outside_secret"
+    outside.mkdir()
+    (outside / "top.txt").write_text("outside!\n", encoding="utf-8")
+    nbsp_link = ws / "safe\u00a0escape"
+    nbsp_link.symlink_to(outside)
+
+    # Real folder for F173 ls/du wildcard expansion
+    (ws / "editors").mkdir()
+    (ws / "editors" / "a.txt").write_text("ok\n", encoding="utf-8")
+    (ws / "editors" / "sub1").mkdir()
+    (ws / "editors" / "sub1" / "f.txt").write_text("ok\n", encoding="utf-8")
+
+    pol = build_policy(
+        mode="supervised",
+        workspace_root=ws,
+        load_files=False,
+        load_plugins=False,
+        auto_allow_read_only_commands=True,
+    )
+
+    # 1. Unquoted wildcards refused everywhere (including find -name *, grep .env*, option values)
+    assert (
+        pol.evaluate_detailed(
+            "run_bash", {"command": "find .. -name *", "workdir": "sub"}
+        ).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "ls -a | grep .env*"}).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed(
+            "run_bash", {"command": "grep --color=* x env.py"}
+        ).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed(
+            "run_bash", {"command": "du --exclude=*.pyc editors"}
+        ).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "find . -name ?"}).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "ls -d [a-z]"}).decision
+        is Decision.ASK
+    )
+    # Quoted patterns still work!
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "ls -a | grep '.env*'"}).decision
+        is Decision.ALLOW
+    )
+
+    # 2. More secret names: *.env and *.env.* MUST ask; env.py allowed
+    for secret_file in ("app.env", "prod.env.bak", ".env", ".env.local"):
+        assert (
+            pol.evaluate_detailed(
+                "run_bash", {"command": f"cat {secret_file}"}
+            ).decision
+            is Decision.ASK
+        ), f"Expected ASK for cat {secret_file}"
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "cat env.py"}).decision
+        is Decision.ALLOW
+    )
+
+    # 3. Non-breaking space symlink leaving project MUST ask; control chars MUST ask
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "ls safe\u00a0escape"}).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "ls 'safe\u00a0escape'"}).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "ls\x0beditors"}).decision
+        is Decision.ASK
+    )
+
+    # 4. F173: ls/du folder wildcards allowed when safe, bare wildcard asks, symlink escape asks
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "du -sh *"}).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "du -sh ./*"}).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "du -sh editors/*"}).decision
+        is Decision.ALLOW
+    )
+    sbx = LocalSandbox(workspace_root=ws)
+    assert sbx.run("du -sh editors/*").exit_code == 0
+
+    # Add symlink inside editors/ pointing outside the project -> du -sh editors/* and ls editors/* MUST ASK!
+    (ws / "editors" / "escape_link").symlink_to(outside)
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "du -sh editors/*"}).decision
+        is Decision.ASK
+    )
+    assert (
+        pol.evaluate_detailed("run_bash", {"command": "ls editors/*"}).decision
+        is Decision.ASK
+    )
 
 
 def test_readonly_setting_off_project_cannot_turn_on_and_precedence(
@@ -393,6 +1080,9 @@ def test_f132_git_exclusion_does_not_trigger_hard_floor_but_real_git_path_does(
         "find .git/ -delete",
         "find . ! -path '*/.git/*' && cat .git/config",
         "cat .git/HEAD",
+        'ls --exclude="$(echo x > .git/hooks/pre-commit)"',
+        'find . ! -path "$(echo .git/hooks/pre-commit)"',
+        'find . ! -path "`touch .git/hooks/pre-commit`"',
     ):
         reason = check_hard_floor("run_bash", {"command": real_git}, workspace_root=ws)
         assert reason is not None and ".git/" in reason, (
@@ -401,12 +1091,12 @@ def test_f132_git_exclusion_does_not_trigger_hard_floor_but_real_git_path_does(
 
 
 # ---------------------------------------------------------------------------
-# F157: looks_like_written_plan avoids ordinary lists and 'it will', accepts prose plan
+# F157 & F174: looks_like_written_plan avoids ordinary lists, accepts plans without file names
 # ---------------------------------------------------------------------------
 
 
 def test_f157_looks_like_written_plan_distinguishes_lists_and_prose_plans() -> None:
-    """F157: ordinary lists and 'it will' are not plans; 'I would first..., then...' and 'Plan: ...' are."""
+    """F157 + F174: ordinary lists and 'it will' are not plans; action step plans (even without filenames) are."""
     ordinary_list = (
         "It has these commands:\n"
         "1. Add - adds a task to the list\n"
@@ -417,6 +1107,28 @@ def test_f157_looks_like_written_plan_distinguishes_lists_and_prose_plans() -> N
 
     third_person_will = "If `todos.json` does not exist yet, it will create an empty list and return it."
     assert looks_like_written_plan(third_person_will) is False
+
+    descriptive_modes = (
+        "The script has three modes:\n"
+        "- Read - prints the items\n"
+        "- Add - adds a new item\n"
+        "- Delete - removes an item"
+    )
+    assert looks_like_written_plan(descriptive_modes) is False
+
+    # F174: numbered action steps without file names MUST show a plan card!
+    assert (
+        looks_like_written_plan(
+            "1. Add a rename command\n2. Update the tests\n3. Run them"
+        )
+        is True
+    )
+    assert (
+        looks_like_written_plan(
+            "1. Add a rename command 2. Update the tests 3. Run them"
+        )
+        is True
+    )
 
     prose_plan = (
         "I would first add a `delete_task` helper to `todo.py`, "

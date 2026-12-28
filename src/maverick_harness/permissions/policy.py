@@ -31,7 +31,7 @@ from maverick_harness.permissions.provenance import (
     normalize_provenance_check,
 )
 from maverick_harness.permissions.readonly_commands import (
-    is_safe_read_only_command,
+    classify_read_only_command,
     load_read_only_commands_setting,
 )
 from maverick_harness.permissions.risk import (
@@ -250,15 +250,27 @@ _GIT_EXCL_PATH_PREDICATES: frozenset[str] = frozenset(
     {"-path", "-ipath", "-wholename", "-iwholename"}
 )
 
+_GIT_EXCL_UNSAFE_SHELL_CHARS: frozenset[str] = frozenset(
+    {"$", "`", ";", "|", "&", ">", "<", "(", ")", "{", "}", "\n", "\r", "\0", "\\"}
+)
+
+
+def _is_safe_git_exclusion_value(val: str) -> bool:
+    """Return True only when an exclusion value contains no shell syntax (F132)."""
+    if not val:
+        return False
+    return not any(ch in _GIT_EXCL_UNSAFE_SHELL_CHARS for ch in val)
+
 
 def _strip_git_exclusions_from_command(command: str) -> str:
-    """Remove ``.git/`` ONLY where it appears as an exclusion pattern (F132).
+    """Remove ``.git/`` ONLY where it appears as a safe exclusion pattern (F132).
 
     Ignores:
     - ``! -path <pat>`` / ``-not -path <pat>`` (and ``-ipath``, ``-wholename``, ``-iwholename``)
     - ``--exclude=<pat>`` / ``--exclude <pat>`` / ``--exclude-dir=<pat>`` / ``--exclude-dir <pat>``
 
-    If the command cannot be tokenized cleanly, returns it unchanged (fail closed).
+    If the exclusion value contains ``$``, backticks, or other shell syntax, or the
+    command cannot be tokenized cleanly, it is NOT stripped (fail closed -> hard floor).
     """
     try:
         tokens = shlex.split(command)
@@ -274,15 +286,22 @@ def _strip_git_exclusions_from_command(command: str) -> str:
             tok in {"!", "-not"}
             and i + 2 < n
             and tokens[i + 1] in _GIT_EXCL_PATH_PREDICATES
+            and _is_safe_git_exclusion_value(tokens[i + 2])
         ):
             i += 3
             continue
         # `--exclude=.git/*`, `--exclude-dir=.git`
         if tok.startswith(("--exclude=", "--exclude-dir=")):
-            i += 1
-            continue
+            val = tok.split("=", 1)[1]
+            if _is_safe_git_exclusion_value(val):
+                i += 1
+                continue
         # `--exclude .git/*`, `--exclude-dir .git`
-        if tok in {"--exclude", "--exclude-dir"} and i + 1 < n:
+        if (
+            tok in {"--exclude", "--exclude-dir"}
+            and i + 1 < n
+            and _is_safe_git_exclusion_value(tokens[i + 1])
+        ):
             i += 2
             continue
         kept.append(tok)
@@ -501,6 +520,9 @@ class PermissionPolicy:
         self.project_command_store: ProjectCommandStore | None = project_command_store
         self.allow_project_commands: bool = allow_project_commands
         self.auto_allow_read_only_commands: bool = auto_allow_read_only_commands
+        # In-memory only (never saved, cleared on restart): allows safe git status/diff/log/show
+        # in this chat only once the user clicks "Allow Git viewing commands in this session".
+        self.allow_git_viewing_session: bool = False
         self.plan_mode: bool = plan_mode
         self.plan_mode_source: Literal["model", "user"] | None = (
             "user" if plan_mode else None
@@ -770,31 +792,42 @@ class PermissionPolicy:
                         once_only=False,
                     )
 
-        # 4c. Strict read-only shell command rule (M49 Phase 4 / F134):
+        # 4c. Strict read-only shell command rule (M49 Phase 4 / F134) and
+        # session-scoped Git viewing allowance (PR #134 review):
         # Runs after hard denies, hard floors, provenance, plan mode, and project allowlist,
         # and before the default mode table. Ignored for unattended runs, evals, swarm, and
         # read-only helpers (when use_project_cmds is False). Policy evaluators still tighten.
         if (
             tool_name == "run_bash"
             and use_project_cmds
-            and self.auto_allow_read_only_commands
             and self.workspace_root is not None
+            and (self.auto_allow_read_only_commands or self.allow_git_viewing_session)
         ):
             command = str(args.get("command", ""))
             workdir = str(args.get("workdir", "."))
-            ro_ok, _ro_reason = is_safe_read_only_command(
+            ro_cls = classify_read_only_command(
                 command,
                 workspace_root=self.workspace_root,
                 workdir=workdir,
             )
-            if ro_ok:
-                return PolicyResult(
-                    decision=Decision.ALLOW,
-                    reason="Read-only command",
-                    risk_class=risk,
-                    source="read_only_command",
-                    once_only=False,
-                )
+            if ro_cls.allowed:
+                if ro_cls.has_git:
+                    if self.allow_git_viewing_session:
+                        return PolicyResult(
+                            decision=Decision.ALLOW,
+                            reason="Allowed Git viewing command for this session",
+                            risk_class=risk,
+                            source="git_viewing_session",
+                            once_only=False,
+                        )
+                elif self.auto_allow_read_only_commands:
+                    return PolicyResult(
+                        decision=Decision.ALLOW,
+                        reason="Read-only command",
+                        risk_class=risk,
+                        source="read_only_command",
+                        once_only=False,
+                    )
 
         # 5. Mode table by risk class
         if self.mode == "full_access":

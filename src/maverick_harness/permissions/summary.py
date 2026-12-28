@@ -82,6 +82,8 @@ def format_policy_why(source: str, mode: PermissionMode | None = None) -> str:
         return "allowed for this project"
     if source == "read_only_command":
         return "read-only command"
+    if source == "git_viewing_session":
+        return "Git viewing (session)"
     if source.startswith("evaluator:"):
         rest = source[len("evaluator:") :]
         if rest.startswith("broken:"):

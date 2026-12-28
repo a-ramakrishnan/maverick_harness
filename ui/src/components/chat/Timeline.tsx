@@ -453,6 +453,11 @@ function formatOutcomeLabel(
   if (source === "read_only_command") {
     return { label: "read-only command", tone: "success" };
   }
+  if (source === "git_viewing_session") {
+    return outcome === "allowed_auto"
+      ? { label: "Git viewing (session)", tone: "success" }
+      : { label: "approved (Git viewing)", tone: "info" };
+  }
   switch (outcome) {
     case "allowed_auto":
       return { label: "allowed", tone: "success" };
@@ -498,7 +503,9 @@ function DecisionLine({ item }: { item: Extract<TimelineItem, { kind: "decision"
       ? "allowed for this project"
       : item.source === "read_only_command"
         ? "read-only command"
-        : item.source || item.reason;
+        : item.source === "git_viewing_session"
+          ? "Git viewing (session)"
+          : item.source || item.reason;
   return (
     <div
       aria-label={`Permission decision for ${item.tool_name}`}

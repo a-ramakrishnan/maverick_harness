@@ -112,6 +112,9 @@ from maverick_harness.permissions.provenance import (
     ProvenanceTracker,
     format_file_size,
 )
+from maverick_harness.permissions.readonly_commands import (
+    is_git_viewing_command_eligible,
+)
 from maverick_harness.permissions.summary import (
     format_decision_counts,
     format_permissions_block,
@@ -760,7 +763,9 @@ def _render_approval_panel(
         f"[bold red]{rich_escape(eval_res.reason)}[/bold red]\n" if is_once_only else ""
     )
     can_always_project = False
+    can_git_viewing = False
     project_note = ""
+    git_note = ""
     if (
         tool_name == "run_bash"
         and not is_once_only
@@ -780,15 +785,30 @@ def _render_approval_panel(
                 f"\n[dim]Project allow (\\[p]): exact command in project "
                 f"'{rich_escape(proj_name)}' (folder: {rich_escape(cwd_rel)}, {sbx})[/dim]"
             )
+        if (
+            not policy.allow_git_viewing_session
+            and is_git_viewing_command_eligible(
+                cmd_text, workspace_root=policy.workspace_root, workdir=wd_text
+            )[0]
+        ):
+            can_git_viewing = True
+            git_note = (
+                "\n[dim]Git viewing (\\[g]): Allow Git viewing commands in this session "
+                "(git status/diff/log/show)[/dim]"
+            )
     console.print(
         Panel(
-            f"{reason_line}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}{project_note}",
+            f"{reason_line}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}{git_note}{project_note}",
             title="[bold yellow]Approval Required[/bold yellow]",
             border_style="red" if is_once_only else "yellow",
         )
     )
     if is_once_only:
         prompt_text = "[bold yellow]Allow once? \\[y/N] (once-only policy prompt — cannot always allow): [/bold yellow]"
+    elif can_git_viewing and can_always_project:
+        prompt_text = "[bold yellow]Allow? \\[y (once) / g (Allow Git viewing commands in this session) / p (always in this project) / a (session) / N (deny)]: [/bold yellow]"
+    elif can_git_viewing:
+        prompt_text = "[bold yellow]Allow? \\[y (once) / g (Allow Git viewing commands in this session) / a (session) / N (deny)]: [/bold yellow]"
     elif can_always_project:
         prompt_text = "[bold yellow]Allow? \\[y (once) / p (always in this project) / a (session) / N (deny)]: [/bold yellow]"
     else:
@@ -828,6 +848,36 @@ def _apply_approval_answer(
             return reply if return_decision else True
         reply = ApprovalReply(decision="deny", decided_by="user_terminal")
         return reply if return_decision else False
+
+    if answer in {"g", "git"}:
+        call_args = args or {}
+        cmd_text = str(call_args.get("command", ""))
+        wd_text = str(call_args.get("workdir", "."))
+        if (
+            tool_name == "run_bash"
+            and not is_once_only
+            and policy.workspace_root is not None
+            and policy.allow_project_commands
+            and is_git_viewing_command_eligible(
+                cmd_text, workspace_root=policy.workspace_root, workdir=wd_text
+            )[0]
+        ):
+            policy.allow_git_viewing_session = True
+            console.print(
+                "[dim]Allowed Git viewing commands (git status/diff/log/show) for this session.[/dim]"
+            )
+            reply = ApprovalReply(
+                decision="allow_git_viewing_session",
+                decided_by="user_terminal",
+                source_override="git_viewing_session",
+                reason_override="Allowed Git viewing commands in this session",
+            )
+            return reply if return_decision else True
+        console.print(
+            "[dim]This command does not qualify for Git viewing commands in this session; approving once only.[/dim]"
+        )
+        reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
+        return reply if return_decision else True
 
     if answer in {"p", "project"}:
         call_args = args or {}
@@ -2153,6 +2203,7 @@ async def run_tui(
                 restored_mode = safe_restore_mode(prev_mode, explicit_permission_mode)
                 runner.agent.policy.mode = restored_mode
                 runner.agent.policy.allowed_tools.clear()
+                runner.agent.policy.allow_git_viewing_session = False
 
                 resumed_prompt = resolve_resumed_system_prompt(
                     target.system_prompt,
@@ -2336,6 +2387,7 @@ async def run_tui(
                 if active_lock is not None:
                     active_lock.release()
                 runner.reset()
+                runner.agent.policy.allow_git_viewing_session = False
                 active_session_id = manager.generate_session_id()
                 runner.session_id = active_session_id
                 if runner.agent.policy.provenance_tracker is not None:

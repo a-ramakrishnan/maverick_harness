@@ -1002,12 +1002,16 @@ export class HarnessStore {
         decision: effectiveDecision,
       });
       if (Array.isArray(res?.released_call_ids)) {
+        const releasedDecision: ApprovalDecision =
+          effectiveDecision === "allow_git_viewing_session"
+            ? "allow_git_viewing_session"
+            : "allow_project";
         for (const releasedId of res.released_call_ids) {
           this.append(id, {
             event_type: "ApprovalResolved",
             ts: now(),
             call_id: releasedId,
-            decision: "allow_project",
+            decision: releasedDecision,
           });
         }
       }

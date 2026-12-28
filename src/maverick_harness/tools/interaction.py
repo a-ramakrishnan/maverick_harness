@@ -367,10 +367,22 @@ _PLAN_FILE_OR_CODE_REF_RE = re.compile(
     r"|\b(?:in|to|from)\s+(?:the\s+)?(?:cli|server|ui|database|config|tests?|module|function|class|endpoint|route|component|file)\b)",
     re.IGNORECASE,
 )
-_DESCRIPTIVE_LIST_ITEM_RE = re.compile(
-    r"^(?:\*{1,2}|`)?[A-Za-z0-9_/-]+(?:\*{1,2}|`)?\s*(?:-|—|–|:)\s*(?:adds|creates|lists|shows|prints|deletes|removes|updates|marks|toggles|edits|returns|displays|runs|handles|stores|saves|loads)\b",
+_PLAN_CHANGE_ACTION_STEP_RE = re.compile(
+    r"^(?:\*{1,2}|`)?(?:add|create|update|edit|modify|change|replace|remove|delete|fix|"
+    r"implement|refactor|extract|rename|move|write|configure|wire|register|integrate|"
+    r"migrate|expose|handle|switch|convert|introduce|adjust|simplify|guard|validate|"
+    r"rewrite|wrap|publish|persist|restore|split|drop|clean|build|install)\b\s+\S+",
     re.IGNORECASE,
 )
+_DESCRIPTIVE_LIST_ITEM_RE = re.compile(
+    r"^(?:\*{1,2}|`)?[A-Za-z0-9_/-]+(?:\*{1,2}|`)?\s*(?:-|—|–|:)\s*"
+    r"(?:adds|creates|lists|shows|prints|deletes|removes|updates|marks|toggles|edits|"
+    r"returns|displays|runs|handles|stores|saves|loads|checks|parses|reads|writes|"
+    r"finds|opens|closes|starts|stops|sets|gets|uses|takes|accepts|supports|allows|"
+    r"lets|exits|quits)\b",
+    re.IGNORECASE,
+)
+_INLINE_NUMBERED_SPLIT_RE = re.compile(r"(?=(?:^|\s)\d+[.)]\s+)")
 _DESCRIPTIVE_LEADIN_RE = re.compile(
     r"^(?:it\s+has\s+these|here\s+are\s+the\s+(?:available|existing|current)|available\s+(?:commands|options|features)|the\s+(?:file|script|app|tool|program)\s+(?:has|supports|provides|contains))\b",
     re.IGNORECASE,
@@ -462,12 +474,26 @@ def looks_like_written_plan(text: str) -> bool:
     has_approval_cue = bool(_PLAN_APPROVAL_CUE_RE.search(stripped))
     has_descriptive_leadin = bool(_DESCRIPTIVE_LEADIN_RE.search(lines[0]))
 
+    # Expand inline numbered steps like "1. Add a rename command 2. Update the tests 3. Run them"
+    # so single-line and multi-line numbered step lists are handled identically (F174).
+    step_lines: list[str] = []
+    for ln in lines:
+        if len(re.findall(r"(?:^|\s)\d+[.)]\s+", ln)) >= 2:
+            for part in _INLINE_NUMBERED_SPLIT_RE.split(ln):
+                cleaned_part = part.strip()
+                if cleaned_part:
+                    step_lines.append(cleaned_part)
+        else:
+            step_lines.append(ln)
+
     numbered_items = 0
     numbered_imperatives = 0
     numbered_concrete_steps = 0
+    numbered_action_steps = 0
     bullet_imperatives = 0
     bullet_concrete_steps = 0
-    for ln in lines:
+    bullet_action_steps = 0
+    for ln in step_lines:
         m_num = _NUMBERED_STEP_RE.match(ln)
         if m_num:
             body = m_num.group(1).strip()
@@ -478,6 +504,8 @@ def looks_like_written_plan(text: str) -> bool:
                 numbered_imperatives += 1
                 if _PLAN_FILE_OR_CODE_REF_RE.search(body):
                     numbered_concrete_steps += 1
+                if _PLAN_CHANGE_ACTION_STEP_RE.match(body):
+                    numbered_action_steps += 1
             continue
         m_bul = _BULLET_STEP_RE.match(ln)
         if m_bul:
@@ -488,6 +516,8 @@ def looks_like_written_plan(text: str) -> bool:
                 bullet_imperatives += 1
                 if _PLAN_FILE_OR_CODE_REF_RE.search(body):
                     bullet_concrete_steps += 1
+                if _PLAN_CHANGE_ACTION_STEP_RE.match(body):
+                    bullet_action_steps += 1
 
     # 1. Explicit plan heading/lead-in with steps, future intent, or non-trivial body
     if has_plan_heading and (
@@ -508,10 +538,15 @@ def looks_like_written_plan(text: str) -> bool:
     if has_descriptive_leadin:
         return False
 
-    # 4. Numbered/bulleted imperative steps that explicitly name files or concrete code changes
-    if numbered_items >= 2 and numbered_concrete_steps >= 1:
+    # 4. Numbered/bulleted action steps that name files or things to change (F157, F174)
+    if numbered_items >= 2 and (
+        numbered_concrete_steps >= 1
+        or (numbered_imperatives >= 2 and numbered_action_steps >= 2)
+    ):
         return True
-    return bullet_imperatives >= 2 and bullet_concrete_steps >= 2
+    return bullet_imperatives >= 2 and (
+        bullet_concrete_steps >= 2 or bullet_action_steps >= 2
+    )
 
 
 def resolve_plan_decision(resp: Any) -> PlanApprovalDecision:

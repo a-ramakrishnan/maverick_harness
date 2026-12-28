@@ -153,6 +153,9 @@ from maverick_harness.permissions.provenance import (
     ProvenanceStore,
     ProvenanceTracker,
 )
+from maverick_harness.permissions.readonly_commands import (
+    is_git_viewing_command_eligible,
+)
 from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 from maverick_harness.permissions.summary import describe_policy
 from maverick_harness.sandbox.base import SandboxBackend
@@ -360,7 +363,12 @@ class TurnRequest(BaseModel):
 
 class ApprovalDecisionRequest(BaseModel):
     decision: Literal[
-        "allow", "allow_session", "allow_project", "allow_until_changed", "deny"
+        "allow",
+        "allow_session",
+        "allow_project",
+        "allow_git_viewing_session",
+        "allow_until_changed",
+        "deny",
     ]
 
 
@@ -1399,6 +1407,16 @@ def create_app(
                 proj_root = resolve_project_root(sess.workspace_root)
                 record["always_allow_eligible"] = bool(
                     cmd_eligible and cwd_rel is not None
+                )
+                git_view_ok, _git_view_reason = is_git_viewing_command_eligible(
+                    raw_cmd,
+                    workspace_root=sess.workspace_root,
+                    workdir=raw_wd,
+                )
+                record["git_viewing_session_eligible"] = bool(
+                    git_view_ok
+                    and policy.allow_project_commands
+                    and not policy.allow_git_viewing_session
                 )
                 record["project_root"] = str(proj_root)
                 record["project_name"] = proj_root.name or str(proj_root)
@@ -3426,6 +3444,7 @@ def create_app(
         ):
             await _stop_and_await_session_turn(sess)
         sess.runner.reset()
+        sess.runner.agent.policy.allow_git_viewing_session = False
         sess.events.clear()
         sess.next_seq = 1
         store.clear_events(session_id)
@@ -3698,7 +3717,41 @@ def create_app(
         added_command_entry: dict[str, Any] | None = None
         released_call_ids: list[str] = []
 
-        if req.decision == "allow_project":
+        git_viewing_enabled = False
+
+        if req.decision == "allow_git_viewing_session":
+            if tool != "run_bash":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Allow Git viewing commands in this session is only supported for shell commands (run_bash).",
+                )
+            if is_once_only:
+                raise HTTPException(
+                    status_code=400,
+                    detail="This prompt is once-only and cannot enable session Git viewing commands.",
+                )
+            if not policy.allow_project_commands:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Session Git viewing allowance is not available in this session.",
+                )
+            cmd_text = str(approval_args.get("command", ""))
+            workdir_text = str(approval_args.get("workdir", "."))
+            git_ok, git_reason = is_git_viewing_command_eligible(
+                cmd_text,
+                workspace_root=sess.workspace_root,
+                workdir=workdir_text,
+            )
+            if not git_ok:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"This command does not qualify for Git viewing commands in this session ({git_reason}).",
+                )
+            # In-memory only (never saved, cleared on restart, scoped to this chat only).
+            policy.allow_git_viewing_session = True
+            git_viewing_enabled = True
+            reason_override = "Allowed Git viewing commands in this session"
+        elif req.decision == "allow_project":
             if tool != "run_bash":
                 raise HTTPException(
                     status_code=400,
@@ -3760,9 +3813,18 @@ def create_app(
             "allow",
             "allow_session",
             "allow_project",
+            "allow_git_viewing_session",
             "allow_until_changed",
         }
-        if effective_decision == "allow_project":
+        if effective_decision == "allow_git_viewing_session":
+            reply = ApprovalReply(
+                decision="allow_git_viewing_session",
+                decided_by="user_web",
+                source_override="git_viewing_session",
+                reason_override=reason_override
+                or "Allowed Git viewing commands in this session",
+            )
+        elif effective_decision == "allow_project":
             reply = ApprovalReply(
                 decision="allow_project",
                 decided_by="user_web",
@@ -3790,6 +3852,54 @@ def create_app(
             },
         )
         sess.publish_event(resolved_rec)
+
+        # When Git viewing commands are allowed for this session, release any sibling
+        # pending Git viewing approvals in THIS session only.
+        if git_viewing_enabled:
+            for other_cid, other_fut in list(sess.pending_approvals.items()):
+                if other_cid == call_id or other_fut.done():
+                    continue
+                other_ev = next(
+                    (
+                        e
+                        for e in reversed(sess.events)
+                        if e.get("event_type") == "ApprovalRequired"
+                        and e.get("call_id") == other_cid
+                    ),
+                    None,
+                )
+                if other_ev is None or other_ev.get("tool_name") != "run_bash":
+                    continue
+                if other_ev.get("once_only") or other_ev.get("hard_floor"):
+                    continue
+                other_args = other_ev.get("args")
+                if not isinstance(other_args, dict):
+                    continue
+                recheck = policy.evaluate_detailed("run_bash", other_args)
+                if (
+                    recheck.decision is not Decision.ALLOW
+                    or recheck.source != "git_viewing_session"
+                ):
+                    continue
+                other_fut.set_result(
+                    ApprovalReply(
+                        decision="allow_git_viewing_session",
+                        decided_by="user_web",
+                        source_override="git_viewing_session",
+                        reason_override="Allowed Git viewing commands in this session",
+                    )
+                )
+                other_resolved = _record_and_persist_event(
+                    sess,
+                    {
+                        "ts": _utc_now(),
+                        "event_type": "ApprovalResolved",
+                        "call_id": other_cid,
+                        "decision": "allow_git_viewing_session",
+                    },
+                )
+                sess.publish_event(other_resolved)
+                released_call_ids.append(other_cid)
 
         # Phase 2 #3: when a command becomes allowed for the project, release any other
         # waiting approval requests for the exact same command, folder, project, and sandbox.

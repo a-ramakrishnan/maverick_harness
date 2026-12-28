@@ -12,10 +12,12 @@ returns ``(False, reason)`` so Mel asks the user as usual.**
 
 from __future__ import annotations
 
+import fnmatch
 import logging
 import os
 import re
 import shutil
+import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +27,7 @@ from maverick_harness.permissions.project_commands import resolve_project_root
 
 logger = logging.getLogger(__name__)
 
-READ_ONLY_COMMAND_NAMES: frozenset[str] = frozenset(
+READ_ONLY_NON_GIT_COMMAND_NAMES: frozenset[str] = frozenset(
     {
         "ls",
         "du",
@@ -40,10 +42,14 @@ READ_ONLY_COMMAND_NAMES: frozenset[str] = frozenset(
         "tail",
         "cat",
         "grep",
-        "git",
     }
 )
 
+READ_ONLY_COMMAND_NAMES: frozenset[str] = READ_ONLY_NON_GIT_COMMAND_NAMES
+
+GIT_VIEWING_SUBCOMMANDS: frozenset[str] = frozenset({"status", "diff", "log", "show"})
+
+_UNQUOTED_GLOB_CHARS: frozenset[str] = frozenset({"*", "?", "["})
 _GLOB_CHARS: frozenset[str] = frozenset({"*", "?", "[", "]"})
 
 _SECRET_DIR_NAMES: frozenset[str] = frozenset(
@@ -88,7 +94,7 @@ _SECRET_SUFFIXES: tuple[str, ...] = (
     ".keystore",
 )
 
-# Git config keys in a project's .git/config that can invoke an external program or include another file.
+# Git config keys in a project's local/worktree config that can invoke an external program or include another file.
 _DANGEROUS_GIT_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "core.fsmonitor",
@@ -96,13 +102,22 @@ _DANGEROUS_GIT_CONFIG_KEYS: frozenset[str] = frozenset(
         "core.sshcommand",
         "core.askpass",
         "core.editor",
+        "core.alternateeditor",
         "core.hookspath",
         "core.gitproxy",
         "core.attributesfile",
         "diff.external",
         "gpg.program",
+        "gpg.x509.program",
+        "gpg.openpgp.program",
+        "gpg.ssh.program",
+        "gpg.ssh.defaultkeycommand",
         "sequence.editor",
         "include.path",
+        "web.browser",
+        "help.browser",
+        "sendemail.sendmailcmd",
+        "uploadpack.packobjectshook",
     }
 )
 
@@ -113,6 +128,12 @@ _DANGEROUS_GIT_CONFIG_SECTIONS: frozenset[str] = frozenset(
         "credential",
         "include",
         "includeif",
+        "submodule",
+        "difftool",
+        "mergetool",
+        "guitool",
+        "man",
+        "fsmonitor",
     }
 )
 
@@ -188,10 +209,29 @@ def load_read_only_commands_setting(
 class _Tok:
     text: str
     quoted: bool
+    has_unquoted_glob: bool = False
 
 
 class _UnsafeSyntaxError(Exception):
     """Raised whenever the command contains syntax the strict parser refuses."""
+
+
+def _is_word_sep(ch: str) -> bool:
+    """Bash word splitting uses ONLY ASCII space and tab; all other whitespace asks."""
+    return ch in {" ", "\t"}
+
+
+def _contains_forbidden_chars(text: str) -> str | None:
+    """Return a reason if ``text`` contains variables, backticks, control chars, or non-ASCII whitespace."""
+    for ch in text:
+        if ch in {"$", "`"}:
+            return f"forbidden character {ch!r}"
+        code = ord(ch)
+        if (code < 0x20 and ch != "\t") or code == 0x7F or (0x80 <= code <= 0x9F):
+            return f"control character {ch!r} not allowed"
+        if ch.isspace() and ch not in {" ", "\t"}:
+            return f"unsupported whitespace {ch!r} not allowed"
+    return None
 
 
 def _tokenize_segment(segment: str) -> list[_Tok]:
@@ -200,7 +240,7 @@ def _tokenize_segment(segment: str) -> list[_Tok]:
     i = 0
     n = len(segment)
     while i < n:
-        while i < n and segment[i].isspace():
+        while i < n and _is_word_sep(segment[i]):
             i += 1
         if i >= n:
             break
@@ -232,14 +272,15 @@ def _tokenize_segment(segment: str) -> list[_Tok]:
             if not closed:
                 raise _UnsafeSyntaxError("unclosed quote")
             # Reject adjacent mixed quoting (e.g. 'ls'"foo" or 'a'b)
-            if i < n and not segment[i].isspace():
+            if i < n and not _is_word_sep(segment[i]):
                 raise _UnsafeSyntaxError("unusual adjacent quoting")
-            tokens.append(_Tok(text="".join(buf), quoted=True))
+            tokens.append(_Tok(text="".join(buf), quoted=True, has_unquoted_glob=False))
             continue
 
         # Unquoted token
         buf = []
-        while i < n and not segment[i].isspace():
+        has_unquoted_glob = False
+        while i < n and not _is_word_sep(segment[i]):
             c = segment[i]
             if c in {"'", '"'}:
                 # Reject mid-token quotes except safe `--flag="val"` / `--flag='val'`
@@ -259,12 +300,19 @@ def _tokenize_segment(segment: str) -> list[_Tok]:
                         i += 1
                     if not closed:
                         raise _UnsafeSyntaxError("unclosed quote in flag value")
-                    if i < n and not segment[i].isspace():
+                    if i < n and not _is_word_sep(segment[i]):
                         raise _UnsafeSyntaxError(
                             "trailing text after quoted flag value"
                         )
-                    tokens.append(_Tok(text="".join(buf), quoted=True))
+                    tokens.append(
+                        _Tok(
+                            text="".join(buf),
+                            quoted=True,
+                            has_unquoted_glob=has_unquoted_glob,
+                        )
+                    )
                     buf = []
+                    has_unquoted_glob = False
                     break
                 raise _UnsafeSyntaxError("unusual mid-token quoting")
             if c == "\\":
@@ -273,35 +321,43 @@ def _tokenize_segment(segment: str) -> list[_Tok]:
                     not buf
                     and i + 1 < n
                     and segment[i + 1] == ";"
-                    and (i + 2 >= n or segment[i + 2].isspace())
+                    and (i + 2 >= n or _is_word_sep(segment[i + 2]))
                 ):
-                    tokens.append(_Tok(text=";", quoted=False))
+                    tokens.append(_Tok(text=";", quoted=False, has_unquoted_glob=False))
                     i += 2
                     buf = []
+                    has_unquoted_glob = False
                     break
                 raise _UnsafeSyntaxError("unquoted backslash escape")
+            if c in _UNQUOTED_GLOB_CHARS:
+                has_unquoted_glob = True
             buf.append(c)
             i += 1
         if buf:
-            tokens.append(_Tok(text="".join(buf), quoted=False))
+            tokens.append(
+                _Tok(
+                    text="".join(buf),
+                    quoted=False,
+                    has_unquoted_glob=has_unquoted_glob,
+                )
+            )
     return tokens
 
 
 def _split_clauses_and_pipes(command: str) -> list[list[list[_Tok]]]:
-    """Split ``command`` on unquoted ``&&`` and ``|`` only, rejecting all other shell syntax."""
-    if not command or not command.strip():
+    """Split ``command`` on unquoted ``&&``, ``;``, and ``|`` only, rejecting all other shell syntax."""
+    if not command or not command.strip(" \t"):
         raise _UnsafeSyntaxError("empty command")
-    # Reject control chars, variables, command substitutions, backticks everywhere.
-    for forbidden in ("$", "`", "\n", "\r", "\0"):
-        if forbidden in command:
-            raise _UnsafeSyntaxError(f"forbidden character {forbidden!r}")
+    bad = _contains_forbidden_chars(command)
+    if bad is not None:
+        raise _UnsafeSyntaxError(bad)
 
     clauses: list[list[str]] = []
     current_clause: list[str] = []
     buf: list[str] = []
 
     def flush_seg() -> None:
-        seg = "".join(buf).strip()
+        seg = "".join(buf).strip(" \t")
         buf.clear()
         if not seg:
             raise _UnsafeSyntaxError("empty pipeline segment")
@@ -357,20 +413,26 @@ def _split_clauses_and_pipes(command: str) -> list[list[list[_Tok]]]:
                 i += 2
                 continue
             raise _UnsafeSyntaxError("unquoted backslash")
-        if ch in {";", "<", "(", ")", "`"}:
+        if ch == ";":
+            if i + 1 < n and command[i + 1] == ";":
+                raise _UnsafeSyntaxError("unsupported ;; operator")
+            flush_clause()
+            i += 1
+            continue
+        if ch in {"<", "(", ")", "`"}:
             raise _UnsafeSyntaxError(f"unsupported shell operator {ch!r}")
         if ch in {"{", "}"}:
             # Allow `{}` ONLY as exact two-char token (for `find -exec ls {} +`)
             if ch == "{" and i + 1 < n and command[i + 1] == "}":
-                prev_ok = i == 0 or command[i - 1].isspace()
-                next_ok = i + 2 >= n or command[i + 2].isspace()
+                prev_ok = i == 0 or _is_word_sep(command[i - 1])
+                next_ok = i + 2 >= n or _is_word_sep(command[i + 2])
                 if prev_ok and next_ok:
                     buf.append("{}")
                     i += 2
                     continue
             raise _UnsafeSyntaxError(f"unsupported brace operator {ch!r}")
         if ch == "#":
-            if not buf or buf[-1].isspace():
+            if not buf or _is_word_sep(buf[-1]):
                 raise _UnsafeSyntaxError("shell comments not auto-allowed")
             buf.append(ch)
             i += 1
@@ -382,7 +444,24 @@ def _split_clauses_and_pipes(command: str) -> list[list[list[_Tok]]]:
                 flush_clause()
                 i += 2
                 continue
-            # Allow `&>/dev/null` only; reject standalone `&` and `>&` / `<&`
+            # Allow exact `2>&1` redirection (F173)
+            if (
+                len(buf) >= 2
+                and buf[-1] == ">"
+                and buf[-2] == "2"
+                and (len(buf) == 2 or _is_word_sep(buf[-3]))
+                and i + 1 < n
+                and command[i + 1] == "1"
+                and (
+                    i + 2 >= n
+                    or _is_word_sep(command[i + 2])
+                    or command[i + 2] in {"|", ";", "&"}
+                )
+            ):
+                buf.append("&")
+                i += 1
+                continue
+            # Allow `&>/dev/null` only; reject standalone `&` and all other `>&` / `<&`
             if i + 1 < n and command[i + 1] == ">":
                 buf.append(ch)
                 i += 1
@@ -415,14 +494,20 @@ def _split_clauses_and_pipes(command: str) -> list[list[list[_Tok]]]:
 
 
 def _strip_devnull_redirects(tokens: list[_Tok]) -> list[_Tok]:
-    """Allow ONLY output redirection to ``/dev/null``; reject every other ``>``."""
+    """Allow ONLY output redirection to ``/dev/null`` and ``2>&1``; reject every other ``>``."""
     out: list[_Tok] = []
     i = 0
     n = len(tokens)
     while i < n:
         tok = tokens[i]
         if not tok.quoted and ">" in tok.text:
-            if tok.text in {">/dev/null", "1>/dev/null", "2>/dev/null", "&>/dev/null"}:
+            if tok.text in {
+                ">/dev/null",
+                "1>/dev/null",
+                "2>/dev/null",
+                "&>/dev/null",
+                "2>&1",
+            }:
                 i += 1
                 continue
             if (
@@ -444,7 +529,7 @@ def _is_trusted_system_binary(
     """Ensure ``prog`` resolves to a system binary and NOT a program inside the project."""
     if not prog or "/" in prog or "\\" in prog:
         return False
-    if prog not in READ_ONLY_COMMAND_NAMES:
+    if prog not in READ_ONLY_NON_GIT_COMMAND_NAMES and prog != "git":
         return False
 
     ws_real = Path(os.path.realpath(str(workspace_root)))
@@ -500,7 +585,7 @@ def _is_secret_path(raw_path: str, real_path: Path, ws_real: Path) -> bool:
             base = parts[-1].lower()
             if base in _SECRET_EXACT_NAMES:
                 return True
-            if base.startswith(".env"):
+            if base.startswith(".env") or base.endswith(".env") or ".env." in base:
                 return True
             if base.startswith("service-account") and base.endswith(".json"):
                 return True
@@ -596,6 +681,135 @@ def _validate_pwd(args: list[_Tok]) -> bool:
     return True
 
 
+def _validate_ls_du_glob_arg(
+    tok: _Tok,
+    *,
+    base_dir: Path,
+    ws_real: Path,
+) -> bool:
+    """F173: expand a wildcard argument for ``ls``/``du`` after a folder name and check every result.
+
+    Only allowed when:
+    - a real named folder precedes the first wildcard char (e.g. ``editors/*``, ``src/*.py``;
+      bare ``*`` or ``./*`` without a folder name asks),
+    - there is no ``**`` or ``..`` or ``~``,
+    - the folder itself resolves inside ``ws_real``, and
+    - EVERY expanded match stays inside ``ws_real`` after following symlinks.
+    """
+    raw = tok.text
+    if not raw or not tok.has_unquoted_glob or raw.startswith(("-", "~")):
+        return False
+    if "**" in raw:
+        return False
+    if ".." in raw.split("/"):
+        return False
+
+    glob_positions = [raw.index(c) for c in _UNQUOTED_GLOB_CHARS if c in raw]
+    if not glob_positions:
+        return False
+    first_glob = min(glob_positions)
+    slash_idx = raw.rfind("/", 0, first_glob)
+    if slash_idx == -1:
+        return False
+
+    dir_part = raw[:slash_idx]
+    pattern_part = raw[slash_idx + 1 :]
+    if not dir_part or not pattern_part:
+        return False
+
+    # Require a named folder component (not just `.` or `./` or `/`).
+    if raw.startswith("/"):
+        dir_cand = Path(dir_part)
+        full_dir = dir_cand
+    else:
+        named_parts = [p for p in dir_part.split("/") if p and p != "."]
+        if not named_parts:
+            return False
+        full_dir = base_dir / Path(dir_part)
+
+    try:
+        real_dir = Path(os.path.realpath(str(full_dir)))
+        resolved_dir = full_dir.resolve(strict=False)
+    except OSError:
+        return False
+    if not real_dir.is_relative_to(ws_real) or not resolved_dir.is_relative_to(ws_real):
+        return False
+    if raw.startswith("/") and real_dir == ws_real:
+        return False
+    if not real_dir.is_dir():
+        return False
+
+    dir_only = pattern_part.endswith("/")
+    if pattern_part.endswith("//"):
+        return False
+    trimmed_pat = pattern_part[:-1] if dir_only else pattern_part
+    if not trimmed_pat:
+        return False
+    segments = trimmed_pat.split("/")
+    if any(not seg or seg in {".", ".."} for seg in segments):
+        return False
+
+    current_paths: list[Path] = [real_dir]
+    total_checked = 0
+    max_entries = 2000
+
+    for seg_idx, seg in enumerate(segments):
+        is_last = seg_idx == len(segments) - 1
+        next_paths: list[Path] = []
+        seg_has_glob = any(c in _UNQUOTED_GLOB_CHARS for c in seg)
+        if "[" in seg and (
+            "[^" in seg or "]" not in seg or seg.index("]") < seg.index("[")
+        ):
+            return False
+        for parent in current_paths:
+            if not parent.is_dir():
+                continue
+            if seg_has_glob:
+                try:
+                    with os.scandir(parent) as it:
+                        for entry in it:
+                            name = entry.name
+                            if name.startswith(".") and not seg.startswith("."):
+                                continue
+                            if not fnmatch.fnmatchcase(name, seg):
+                                continue
+                            if is_last and dir_only:
+                                try:
+                                    if not os.path.isdir(entry.path):
+                                        continue
+                                except OSError:
+                                    return False
+                            if _contains_forbidden_chars(name) is not None:
+                                return False
+                            try:
+                                real_entry = Path(os.path.realpath(entry.path))
+                            except OSError:
+                                return False
+                            if not real_entry.is_relative_to(ws_real):
+                                return False
+                            total_checked += 1
+                            if total_checked > max_entries:
+                                return False
+                            next_paths.append(Path(entry.path))
+                except OSError:
+                    return False
+            else:
+                child = parent / seg
+                if child.exists() or child.is_symlink():
+                    try:
+                        real_child = Path(os.path.realpath(str(child)))
+                    except OSError:
+                        return False
+                    if not real_child.is_relative_to(ws_real):
+                        return False
+                    if is_last and dir_only and not real_child.is_dir():
+                        continue
+                    next_paths.append(child)
+        current_paths = next_paths
+
+    return True
+
+
 def _validate_ls(
     args: list[_Tok],
     *,
@@ -630,6 +844,8 @@ def _validate_ls(
             end_opts = True
             continue
         if not end_opts and tok.text.startswith("-") and tok.text != "-":
+            if tok.has_unquoted_glob:
+                return False
             if tok.text.startswith("--"):
                 if tok.text not in allowed_long:
                     return False
@@ -639,6 +855,12 @@ def _validate_ls(
                 return False
             continue
         if allow_find_placeholder and tok.text == "{}":
+            continue
+        if tok.has_unquoted_glob:
+            if allow_find_placeholder:
+                return False
+            if not _validate_ls_du_glob_arg(tok, base_dir=base_dir, ws_real=ws_real):
+                return False
             continue
         if _validate_path_arg(tok, base_dir=base_dir, ws_real=ws_real) is None:
             return False
@@ -668,12 +890,18 @@ def _validate_du(args: list[_Tok], *, base_dir: Path, ws_real: Path) -> bool:
             i += 1
             continue
         if not end_opts and tok.text.startswith("-") and tok.text != "-":
+            if tok.has_unquoted_glob:
+                return False
             if tok.text.startswith("--"):
                 if tok.text in allowed_long:
                     i += 1
                     continue
                 if tok.text == "--max-depth":
-                    if i + 1 >= len(args) or not _is_int_arg(args[i + 1].text):
+                    if (
+                        i + 1 >= len(args)
+                        or args[i + 1].has_unquoted_glob
+                        or not _is_int_arg(args[i + 1].text)
+                    ):
                         return False
                     i += 2
                     continue
@@ -683,7 +911,7 @@ def _validate_du(args: list[_Tok], *, base_dir: Path, ws_real: Path) -> bool:
                     i += 1
                     continue
                 if tok.text == "--exclude":
-                    if i + 1 >= len(args):
+                    if i + 1 >= len(args) or args[i + 1].has_unquoted_glob:
                         return False
                     i += 2
                     continue
@@ -699,7 +927,7 @@ def _validate_du(args: list[_Tok], *, base_dir: Path, ws_real: Path) -> bool:
             if not ok:
                 return False
             if pending is not None:
-                if i + 1 >= len(args):
+                if i + 1 >= len(args) or args[i + 1].has_unquoted_glob:
                     return False
                 if pending == "d" and not _is_int_arg(args[i + 1].text):
                     return False
@@ -710,6 +938,11 @@ def _validate_du(args: list[_Tok], *, base_dir: Path, ws_real: Path) -> bool:
                 d_idx = tok.text.index("d")
                 if not _is_int_arg(tok.text[d_idx + 1 :]):
                     return False
+            i += 1
+            continue
+        if tok.has_unquoted_glob:
+            if not _validate_ls_du_glob_arg(tok, base_dir=base_dir, ws_real=ws_real):
+                return False
             i += 1
             continue
         if _validate_path_arg(tok, base_dir=base_dir, ws_real=ws_real) is None:
@@ -1361,164 +1594,257 @@ def _validate_find(
     return True
 
 
-def _git_config_files_for_repo(target_dir: Path, ws_real: Path) -> list[Path] | None:
-    """Locate project git config files for ``target_dir``. Returns None if unreadable."""
-    del ws_real
-    cur = target_dir
-    git_entry: Path | None = None
-    while True:
-        candidate = cur / ".git"
-        if candidate.exists():
-            git_entry = candidate
-            break
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    if git_entry is None:
-        return []
-
-    config_files: list[Path] = []
-    if git_entry.is_dir():
-        cfg = git_entry / "config"
-        if cfg.exists():
-            config_files.append(cfg)
-        return config_files
-
-    if git_entry.is_file():
-        try:
-            text = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
-        except OSError:
-            return None
-        if not text.lower().startswith("gitdir:"):
-            return None
-        raw_gd = text.split(":", 1)[1].strip()
-        gd = Path(raw_gd)
-        if not gd.is_absolute():
-            gd = (git_entry.parent / gd).resolve()
-        else:
-            gd = gd.resolve()
-        if not gd.is_dir():
-            return None
-        for name in ("config", "config.worktree"):
-            p = gd / name
-            if p.exists():
-                config_files.append(p)
-        # Also check commondir config (e.g. <main_repo>/.git/config for worktrees)
-        common_file = gd / "commondir"
-        if common_file.is_file():
-            try:
-                raw_common = common_file.read_text(
-                    encoding="utf-8", errors="ignore"
-                ).strip()
-            except OSError:
-                return None
-            common_dir = Path(raw_common)
-            if not common_dir.is_absolute():
-                common_dir = (gd / common_dir).resolve()
-            else:
-                common_dir = common_dir.resolve()
-            common_cfg = common_dir / "config"
-            if common_cfg.exists() and common_cfg not in config_files:
-                config_files.append(common_cfg)
-        return config_files
-
-    return None
+def _is_dangerous_git_config_entry(key: str, val: str) -> bool:
+    """Return True if a local/worktree git config key can run a program, include config, or indicate bare/submodules."""
+    full = key.strip().lower()
+    if not full:
+        return True
+    segments = full.split(".")
+    section = segments[0]
+    leaf = segments[-1]
+    if full == "core.bare" and val.strip().lower() in {"true", "1", "yes", "on"}:
+        return True
+    if full in _DANGEROUS_GIT_CONFIG_KEYS:
+        return True
+    if section in _DANGEROUS_GIT_CONFIG_SECTIONS:
+        return True
+    if section == "diff" and leaf in {
+        "external",
+        "textconv",
+        "command",
+        "cachetextconv",
+    }:
+        return True
+    if section == "filter" and leaf in {"clean", "smudge", "process"}:
+        return True
+    if section == "merge" and leaf in {"driver", "tool"}:
+        return True
+    if section == "remote" and leaf in {"uploadpack", "receivepack", "proxy"}:
+        return True
+    if section == "gpg" and leaf in {"program", "defaultkeycommand"}:
+        return True
+    return section == "browser" and leaf in {"cmd", "path"}
 
 
 def _is_safe_git_repo_config(target_dir: Path, ws_real: Path) -> bool:
-    """Return False if the repo's .git/config could start another program or cannot be read."""
-    cfg_files = _git_config_files_for_repo(target_dir, ws_real)
-    if cfg_files is None:
+    """Verify via ``git config --list --show-scope --includes`` that Git won't run external programs.
+
+    Fails closed (returns False) if:
+    - ``target_dir`` is not a valid non-bare Git worktree (including bare repos or ``.git/``),
+    - the project has submodules or ``target_dir`` is inside a submodule,
+    - any ``local`` or ``worktree`` config entry can launch an external program or include files, or
+    - invoking ``git`` fails or times out.
+    """
+    del ws_real
+    if not target_dir.is_dir():
+        return False
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return False
+    env = {
+        **os.environ,
+        "GIT_PAGER": "cat",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+    # 1. Inspect repo layout (bare repo, inside .git/, worktree root, common dir).
+    try:
+        rp = subprocess.run(
+            [
+                git_bin,
+                "--no-pager",
+                "rev-parse",
+                "--is-bare-repository",
+                "--is-inside-git-dir",
+                "--show-toplevel",
+                "--git-common-dir",
+            ],
+            cwd=str(target_dir),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if rp.returncode != 0:
+        return False
+    rp_lines = [ln.strip() for ln in rp.stdout.splitlines()]
+    if len(rp_lines) < 4:
+        return False
+    if rp_lines[0].lower() != "false" or rp_lines[1].lower() != "false":
         return False
 
-    section_re = re.compile(r'^\[\s*([A-Za-z0-9-]+)(?:\s+"([^"]*)")?\s*\]$')
-    for cfg in cfg_files:
-        try:
-            text = cfg.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+    try:
+        toplevel = Path(os.path.realpath(rp_lines[2]))
+        raw_common = Path(rp_lines[3])
+        common_dir = Path(
+            os.path.realpath(
+                str(
+                    raw_common
+                    if raw_common.is_absolute()
+                    else (target_dir / raw_common)
+                )
+            )
+        )
+    except OSError:
+        return False
+
+    # 2. Refuse projects with submodules or running inside a submodule.
+    if (toplevel / ".gitmodules").exists():
+        return False
+    modules_dir = common_dir / "modules"
+    try:
+        if modules_dir.is_dir() and any(modules_dir.iterdir()):
             return False
-        current_section = ""
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith(("#", ";")):
-                continue
-            m_sec = section_re.match(line)
-            if m_sec:
-                current_section = m_sec.group(1).lower()
-                if current_section in _DANGEROUS_GIT_CONFIG_SECTIONS:
-                    return False
-                continue
-            if "=" in line:
-                key = line.split("=", 1)[0].strip().lower()
-            else:
-                key = line.strip().lower()
-            if not current_section:
-                return False
-            full_key = f"{current_section}.{key}"
-            if full_key in _DANGEROUS_GIT_CONFIG_KEYS:
-                return False
-            if current_section == "diff" and key in {
-                "external",
-                "textconv",
-                "command",
-                "cachetextconv",
-            }:
-                return False
-            if current_section == "filter" and key in {"clean", "smudge", "process"}:
-                return False
-            if current_section == "merge" and key == "driver":
-                return False
+    except OSError:
+        return False
+    try:
+        sp = subprocess.run(
+            [
+                git_bin,
+                "--no-pager",
+                "rev-parse",
+                "--show-superproject-working-tree",
+            ],
+            cwd=str(target_dir),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if sp.returncode != 0 or sp.stdout.strip():
+        return False
+
+    # 3. Inspect local and worktree config entries using Git's own parser.
+    try:
+        cfg_res = subprocess.run(
+            [
+                git_bin,
+                "--no-pager",
+                "config",
+                "--list",
+                "--show-scope",
+                "--includes",
+                "-z",
+            ],
+            cwd=str(target_dir),
+            check=False,
+            capture_output=True,
+            timeout=5.0,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if cfg_res.returncode != 0:
+        return False
+
+    raw_parts = cfg_res.stdout.split(b"\x00")
+    if raw_parts and raw_parts[-1] == b"":
+        raw_parts = raw_parts[:-1]
+    if len(raw_parts) % 2 != 0:
+        return False
+    for idx in range(0, len(raw_parts), 2):
+        scope = raw_parts[idx].decode("utf-8", errors="replace").strip().lower()
+        if scope not in {"local", "worktree"}:
+            continue
+        kv = raw_parts[idx + 1].decode("utf-8", errors="replace")
+        if "\n" in kv:
+            key, val = kv.split("\n", 1)
+        else:
+            key, val = kv, ""
+        if _is_dangerous_git_config_entry(key, val):
+            return False
+
     return True
+
+
+def _check_git_path_component(
+    path_str: str, *, git_dir: Path, ws_real: Path, check_secret: bool
+) -> bool:
+    """Validate a file path component extracted from a git argument or pathspec."""
+    if not path_str or path_str.startswith("~"):
+        return False
+    if check_secret and any(ch in _GLOB_CHARS for ch in path_str):
+        return False
+    if ".." in path_str.split("/"):
+        return False
+    cand = Path(path_str)
+    full = cand if cand.is_absolute() else (git_dir / cand)
+    try:
+        real_full = Path(os.path.realpath(str(full)))
+    except OSError:
+        return False
+    if not real_full.is_relative_to(ws_real):
+        return False
+    return not (check_secret and _is_secret_path(path_str, real_full, ws_real))
 
 
 def _is_safe_git_spec(
     tok: _Tok, *, git_dir: Path, ws_real: Path, check_secret: bool
 ) -> bool:
-    """Validate a git ref/pathspec argument (rejects secret files or paths escaping project)."""
+    """Validate a git ref/pathspec argument (rejects secret files, magic globs, or escapes)."""
     raw = tok.text
     if not raw or raw.startswith("~"):
         return False
-    # Check revision:path syntax (e.g. HEAD:.env, :.env, main:config/secrets.json)
+
     if ":" in raw:
-        path_part = raw.split(":", 1)[1]
-        if path_part:
-            fake_tok = _Tok(text=path_part, quoted=tok.quoted)
-            if (
-                _validate_path_arg(
-                    fake_tok,
-                    base_dir=git_dir,
-                    ws_real=ws_real,
-                    must_not_be_secret=check_secret,
-                )
-                is None
-            ):
+        # 1. Pathspec magic `:(top).env`, `:(icase,top)app.env`, `:(glob)*.env`
+        if raw.startswith(":("):
+            close_idx = raw.find(")")
+            if close_idx == -1:
                 return False
+            rest = raw[close_idx + 1 :]
+            if not rest:
+                return False
+            return _check_git_path_component(
+                rest, git_dir=git_dir, ws_real=ws_real, check_secret=check_secret
+            )
+        # 2. Index stage syntax `:0:.env`, `:1:path`, `:2:path`, `:3:path`
+        stage_m = re.match(r"^:[0-3]:(.*)$", raw)
+        if stage_m is not None:
+            path_part = stage_m.group(1)
+            if not path_part:
+                return False
+            return _check_git_path_component(
+                path_part, git_dir=git_dir, ws_real=ws_real, check_secret=check_secret
+            )
+        # 3. Short-form pathspec magic or shorthand `:.env`, `:/sub/.env`, `:!.env`, `:^.env`
+        if raw.startswith(":"):
+            rest = raw[1:].lstrip("/!^")
+            if not rest:
+                return False
+            return _check_git_path_component(
+                rest, git_dir=git_dir, ws_real=ws_real, check_secret=check_secret
+            )
+        # 4. Revision:path or range `rev1:p1..rev2:p2`
+        pieces = re.split(r"\.\.\.|\.\.", raw) if ".." in raw else [raw]
+        for piece in pieces:
+            if ":" in piece:
+                path_part = piece.split(":", 1)[1]
+                if path_part and not _check_git_path_component(
+                    path_part,
+                    git_dir=git_dir,
+                    ws_real=ws_real,
+                    check_secret=check_secret,
+                ):
+                    return False
         return True
-    # Check if it looks like a path traversal or secret file
-    if ".." in raw.split("/") and (
-        raw.startswith("..") or "/../" in raw or raw.endswith("/..")
-    ):
+
+    if ".." in raw.split("/"):
         return False
     if raw.startswith("/"):
-        return (
-            _validate_path_arg(
-                tok,
-                base_dir=git_dir,
-                ws_real=ws_real,
-                must_not_be_secret=check_secret,
-            )
-            is not None
+        return _check_git_path_component(
+            raw, git_dir=git_dir, ws_real=ws_real, check_secret=check_secret
         )
     if check_secret:
-        full = git_dir / raw
-        try:
-            real_full = Path(os.path.realpath(str(full)))
-        except OSError:
-            return False
-        if not real_full.is_relative_to(ws_real):
-            return False
-        if _is_secret_path(raw, real_full, ws_real):
-            return False
+        return _check_git_path_component(
+            raw, git_dir=git_dir, ws_real=ws_real, check_secret=True
+        )
     return True
 
 
@@ -1598,7 +1924,9 @@ def _validate_git(args: list[_Tok], *, base_dir: Path, ws_real: Path) -> bool:
                 if tok.text not in allowed:
                     return False
                 continue
-            if _validate_path_arg(tok, base_dir=git_dir, ws_real=ws_real) is None:
+            if not _is_safe_git_spec(
+                tok, git_dir=git_dir, ws_real=ws_real, check_secret=True
+            ):
                 return False
         return True
 
@@ -1818,6 +2146,15 @@ def _validate_git(args: list[_Tok], *, base_dir: Path, ws_real: Path) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class ReadOnlyCommandClassification:
+    """Result of classifying a shell command under the strict read-only / Git-viewing rules."""
+
+    allowed: bool
+    has_git: bool
+    reason: str
+
+
 def _validate_segment(
     tokens: list[_Tok],
     *,
@@ -1826,27 +2163,38 @@ def _validate_segment(
     workspace_root: Path,
     project_root: Path,
     has_stdin: bool,
-) -> tuple[bool, str]:
+) -> tuple[bool, bool, str]:
+    """Validate one pipeline segment. Returns ``(ok, is_git, reason)``."""
     try:
         clean = _strip_devnull_redirects(tokens)
     except _UnsafeSyntaxError as exc:
-        return False, str(exc)
+        return False, False, str(exc)
     if not clean:
-        return False, "empty command after redirection"
+        return False, False, "empty command after redirection"
 
     prog_tok = clean[0]
-    if prog_tok.quoted:
-        return False, "quoted command name"
+    if prog_tok.quoted or prog_tok.has_unquoted_glob:
+        return False, False, "quoted or globbed command name"
     prog = prog_tok.text
-    if prog not in READ_ONLY_COMMAND_NAMES:
-        return False, f"command '{prog}' is not on the read-only list"
+    is_git = prog == "git"
+    if not is_git and prog not in READ_ONLY_NON_GIT_COMMAND_NAMES:
+        return False, False, f"command '{prog}' is not on the read-only list"
+
+    # Refuse unquoted wildcards (*, ?, [) everywhere EXCEPT F173 ls/du folder globs.
+    if prog not in {"ls", "du"} and any(t.has_unquoted_glob for t in clean):
+        return False, is_git, "unquoted wildcard not allowed"
+
     if not _is_trusted_system_binary(
         prog,
         workspace_root=workspace_root,
         project_root=project_root,
         base_dir=base_dir,
     ):
-        return False, f"command '{prog}' did not resolve to a trusted system binary"
+        return (
+            False,
+            is_git,
+            f"command '{prog}' did not resolve to a trusted system binary",
+        )
 
     args = clean[1:]
     ok = False
@@ -1894,43 +2242,59 @@ def _validate_segment(
         ok = _validate_git(args, base_dir=base_dir, ws_real=ws_real)
 
     if not ok:
-        return False, f"arguments for '{prog}' are not on the read-only allowlist"
-    return True, "ok"
+        return (
+            False,
+            is_git,
+            f"arguments for '{prog}' are not on the read-only allowlist",
+        )
+    return True, is_git, "ok"
 
 
-def is_safe_read_only_command(
+def classify_read_only_command(
     command: str,
     *,
     workspace_root: Path,
     workdir: str = ".",
-) -> tuple[bool, str]:
-    """Return ``(True, 'Read-only command')`` iff ``command`` is strictly verified read-only.
+) -> ReadOnlyCommandClassification:
+    """Strictly classify ``command`` into non-git read-only, git-viewing, or disallowed.
 
-    Fails closed (returns ``(False, reason)``) on any unknown option, shell construct,
-    secret path, wildcard, symlink escape, unsafe git config, or project-local binary.
+    Fails closed (``allowed=False``) on any unknown option, shell construct, unquoted
+    wildcard (outside F173 ``ls``/``du`` folder globs), secret path, symlink escape,
+    unsafe git config / bare repo / submodules, or project-local binary.
     """
     ws_resolved = workspace_root.expanduser().resolve()
     ws_real = Path(os.path.realpath(str(ws_resolved)))
     project_root = resolve_project_root(ws_resolved)
 
     raw_wd = (workdir or ".").strip() or "."
+    if _contains_forbidden_chars(raw_wd) is not None:
+        return ReadOnlyCommandClassification(
+            allowed=False, has_git=False, reason="invalid working directory"
+        )
     wd_path = Path(raw_wd).expanduser()
     full_wd = wd_path if wd_path.is_absolute() else (ws_resolved / wd_path)
     try:
         base_real = Path(os.path.realpath(str(full_wd)))
     except OSError:
-        return False, "unresolvable working directory"
+        return ReadOnlyCommandClassification(
+            allowed=False, has_git=False, reason="unresolvable working directory"
+        )
     if not base_real.is_relative_to(ws_real):
-        return False, "working directory outside workspace"
+        return ReadOnlyCommandClassification(
+            allowed=False, has_git=False, reason="working directory outside workspace"
+        )
 
     try:
         clauses = _split_clauses_and_pipes(command)
     except _UnsafeSyntaxError as exc:
-        return False, str(exc)
+        return ReadOnlyCommandClassification(
+            allowed=False, has_git=False, reason=str(exc)
+        )
 
+    any_git = False
     for clause in clauses:
         for seg_idx, tokens in enumerate(clause):
-            ok, reason = _validate_segment(
+            ok, is_git, reason = _validate_segment(
                 tokens,
                 base_dir=base_real,
                 ws_real=ws_real,
@@ -1938,7 +2302,52 @@ def is_safe_read_only_command(
                 project_root=project_root,
                 has_stdin=(seg_idx > 0),
             )
+            if is_git:
+                any_git = True
             if not ok:
-                return False, reason
+                return ReadOnlyCommandClassification(
+                    allowed=False, has_git=any_git, reason=reason
+                )
 
-    return True, "Read-only command"
+    return ReadOnlyCommandClassification(
+        allowed=True,
+        has_git=any_git,
+        reason="Git viewing command" if any_git else "Read-only command",
+    )
+
+
+def is_safe_read_only_command(
+    command: str,
+    *,
+    workspace_root: Path,
+    workdir: str = ".",
+    allow_git_viewing: bool = False,
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` iff ``command`` is strictly verified read-only.
+
+    By default ``git`` commands return ``(False, ...)`` unless ``allow_git_viewing=True``
+    (set only after the user clicks "Allow Git viewing commands in this session").
+    """
+    res = classify_read_only_command(
+        command, workspace_root=workspace_root, workdir=workdir
+    )
+    if not res.allowed:
+        return False, res.reason
+    if res.has_git and not allow_git_viewing:
+        return False, "git viewing commands require session approval"
+    return True, res.reason
+
+
+def is_git_viewing_command_eligible(
+    command: str,
+    *,
+    workspace_root: Path,
+    workdir: str = ".",
+) -> tuple[bool, str]:
+    """Return ``(True, 'Git viewing command')`` iff ``command`` qualifies for the Git viewing session button."""
+    res = classify_read_only_command(
+        command, workspace_root=workspace_root, workdir=workdir
+    )
+    if res.allowed and res.has_git:
+        return True, "Git viewing command"
+    return False, res.reason if not res.allowed else "not a git viewing command"

@@ -1,8 +1,9 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
 import type { HarnessEvent, SessionPolicySummary } from "@/api/client";
+import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 import { Inspector } from "@/components/chat/Inspector";
 import { TimelineCard } from "@/components/chat/Timeline";
 import { buildTimeline } from "@/lib/harness/timeline";
@@ -167,5 +168,50 @@ describe("M49 PR 2 UI: read-only command label, failed web_search badge (F163), 
     expect(localNote.textContent).not.toContain("Cache break (unknown)");
     // Cloud Claude still renders the Cache break (unknown) warning!
     expect(screen.getByText(/Cache break \(unknown\): Cache read dropped/)).toBeTruthy();
+  });
+
+  it("offers 'Allow Git viewing commands in this session' on Web UI, Mac desktop, and VS Code surfaces", () => {
+    const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
+      event_type: "ApprovalRequired",
+      ts: "2026-12-28T09:10:00Z",
+      call_id: "call_git_1",
+      tool_name: "run_bash",
+      args: { command: "git status --short" },
+      reason: "Risk class 'exec': tool 'run_bash' requires approval in 'supervised' mode.",
+      risk_class: "exec",
+      always_allow_eligible: true,
+      git_viewing_session_eligible: true,
+    };
+
+    for (const surface of ["browser", "desktop", "vscode"] as const) {
+      const onDecide = vi.fn();
+      render(
+        <ApprovalBanner
+          approval={approval}
+          surface={surface}
+          permissionMode="supervised"
+          onDecide={onDecide}
+        />,
+      );
+      const btn = screen.getByRole("button", {
+        name: "Allow Git viewing commands in this session",
+      });
+      fireEvent.click(btn);
+      expect(onDecide).toHaveBeenCalledWith("allow_git_viewing_session");
+      cleanup();
+    }
+
+    // Hidden when once_only or not eligible
+    render(
+      <ApprovalBanner
+        approval={{ ...approval, git_viewing_session_eligible: false }}
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", {
+        name: "Allow Git viewing commands in this session",
+      }),
+    ).toBeNull();
   });
 });
