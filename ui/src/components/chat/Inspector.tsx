@@ -15,8 +15,10 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 
 import {
+  clearAllowedCommands,
   getSessionPolicy,
   getWorkspaceContext,
+  removeAllowedCommand,
   workspaceContext as fallbackWorkspaceContext,
   type McpServerStatus,
   type PermissionMode,
@@ -629,6 +631,54 @@ export function Inspector({
                     );
                   })}
                 </dl>
+                {policy.allowed_commands && policy.allowed_commands.length > 0 && (
+                  <div className="space-y-1.5" aria-label="Allowed commands in this project">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] text-muted-foreground">
+                        Allowed commands ({policy.allowed_commands.length})
+                      </p>
+                      <button
+                        type="button"
+                        className="text-[10.5px] text-destructive hover:underline"
+                        onClick={() => {
+                          void clearAllowedCommands(sessionId).then(() =>
+                            getSessionPolicy(sessionId).then((res) => setPolicy(res)),
+                          );
+                        }}
+                      >
+                        Remove all
+                      </button>
+                    </div>
+                    <ul className="space-y-1">
+                      {policy.allowed_commands.map((entry) => (
+                        <li
+                          key={entry.id}
+                          className="flex items-start justify-between gap-1.5 rounded border border-border/60 bg-card/50 px-2 py-1.5 text-[10.5px]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="break-all font-mono text-foreground">{entry.command}</p>
+                            <p className="mt-0.5 text-[10px] text-muted-foreground">
+                              {entry.cwd_rel !== "." ? `${entry.cwd_rel} · ` : ""}
+                              {entry.sandbox_type}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label={`Remove allowed command ${entry.command}`}
+                            className="shrink-0 text-[10px] text-muted-foreground hover:text-destructive"
+                            onClick={() => {
+                              void removeAllowedCommand(entry.id).then(() =>
+                                getSessionPolicy(sessionId).then((res) => setPolicy(res)),
+                              );
+                            }}
+                          >
+                            Remove
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 {policy.allowed_tools.length > 0 && (
                   <div className="space-y-1">
                     <p className="text-[11px] text-muted-foreground">Allow always</p>

@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -124,6 +125,7 @@ class PermissionDecision(BaseModel):
     reason: str = ""
     decided_by: PermissionDecider = "policy"
     agent_name: str = ""
+    decided_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class ProvenanceRecorded(BaseModel):

@@ -24,7 +24,7 @@ from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.policy import Decision, PermissionPolicy
 from maverick_harness.tools.files import preflight_edit_file
 
-ApprovalString = Literal["allow_once", "allow_session", "deny"]
+ApprovalString = Literal["allow_once", "allow_session", "allow_project", "deny"]
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,12 @@ class ApprovalReply:
     """Rich approval outcome returned by built-in UI/ACP approvers when requested."""
 
     decision: Literal[
-        "allow_once", "allow_session", "deny", "session_allow", "unattended"
+        "allow_once",
+        "allow_session",
+        "allow_project",
+        "deny",
+        "session_allow",
+        "unattended",
     ]
     decided_by: PermissionDecider = "user"
     source_override: str | None = None
@@ -112,6 +117,14 @@ def _normalize_approver_result(
                 raw.source_override or "session_allow_zed",
                 raw.reason_override,
             )
+        if raw.decision == "allow_project":
+            return (
+                True,
+                "approved_session",
+                raw.decided_by,
+                raw.source_override or "project_allowlist",
+                raw.reason_override or "Allowed for this project",
+            )
         if raw.decision == "allow_session":
             return (
                 True,
@@ -145,6 +158,14 @@ def _normalize_approver_result(
         )
     if isinstance(raw, str):
         norm = raw.strip().lower()
+        if norm == "allow_project":
+            return (
+                True,
+                "approved_session",
+                "user",
+                "project_allowlist",
+                "Allowed for this project",
+            )
         if norm == "allow_session":
             return True, "approved_session", "user", None, None
         if norm == "allow_once":
@@ -259,7 +280,9 @@ def _check_permission_sync_result(
             source="exclusive_interaction_step",
             reason=reason,
         )
-    result = policy.evaluate_detailed(tool_name, kwargs)
+    result = policy.evaluate_detailed(
+        tool_name, kwargs, allow_project_commands=(approver is not None)
+    )
 
     if result.decision is Decision.DENY:
         _emit_decision(
@@ -318,7 +341,9 @@ def _check_permission_sync_result(
                 before_entry=pending_write,
             )
             if waited:
-                result = policy.evaluate_detailed(tool_name, kwargs)
+                result = policy.evaluate_detailed(
+                    tool_name, kwargs, allow_project_commands=(approver is not None)
+                )
                 if result.decision is Decision.DENY:
                     _emit_decision(
                         tool_name=tool_name,
@@ -596,7 +621,9 @@ async def check_permission_async(
                 before_entry=pending_write,
             )
             if waited and precomputed is None:
-                result = policy.evaluate_detailed(tool_name, kwargs)
+                result = policy.evaluate_detailed(
+                    tool_name, kwargs, allow_project_commands=(approver is not None)
+                )
                 if result.decision is Decision.DENY:
                     _emit_decision(
                         tool_name=tool_name,
@@ -761,6 +788,24 @@ async def _check_permission_async(
     return res.denial_message
 
 
+def _format_denied_write_reason(denied_by: str) -> str:
+    if denied_by == "rule":
+        return "blocked by Mel's permission rules"
+    if denied_by == "unattended":
+        return "denied because this run is unattended and cannot ask for approval"
+    return "denied by the user"
+
+
+def _denied_by_from_outcome(
+    outcome: PermissionOutcome,
+) -> Literal["user", "rule", "unattended"]:
+    if outcome == "denied_rule":
+        return "rule"
+    if outcome == "denied_unattended":
+        return "unattended"
+    return "user"
+
+
 def _check_denied_pending_writes_for_bash(
     kwargs: dict[str, Any],
     policy: PermissionPolicy,
@@ -769,27 +814,42 @@ def _check_denied_pending_writes_for_bash(
     on_decision: DecisionCallback | None = None,
     agent_name: str = "",
 ) -> str | None:
-    """Block a same-step ``run_bash`` if a file write it references was denied by the user (F143)."""
+    """Block a same-step ``run_bash`` if a file write it references was denied (F143/F147)."""
     tracker = policy.provenance_tracker
     if tracker is None:
         return None
     command = str(kwargs.get("command", ""))
     workdir = str(kwargs.get("workdir", "."))
-    denied_refs = tracker.denied_pending_writes_for_command(command, workdir=workdir)
+    denied_refs = tracker.denied_pending_writes_detailed_for_command(
+        command, workdir=workdir
+    )
     if not denied_refs:
         return None
     if len(denied_refs) == 1:
-        display_path, _origin = denied_refs[0]
+        display_path, _origin, denied_by = denied_refs[0]
+        why = _format_denied_write_reason(denied_by)
         msg = (
-            f"Command not run: the write to '{display_path}' was denied by the user, "
+            f"Command not run: the write to '{display_path}' was {why}, "
             "so the file was not written."
         )
     else:
-        names = ", ".join(f"'{p}'" for p, _ in denied_refs)
-        msg = (
-            f"Command not run: the writes to {names} were denied by the user, "
-            "so those files were not written."
-        )
+        reasons = {who for _, _, who in denied_refs}
+        if len(reasons) == 1:
+            why = _format_denied_write_reason(next(iter(reasons)))
+            names = ", ".join(f"'{p}'" for p, _, _ in denied_refs)
+            msg = (
+                f"Command not run: the writes to {names} were {why}, "
+                "so those files were not written."
+            )
+        else:
+            parts = ", ".join(
+                f"'{p}' ({_format_denied_write_reason(who)})"
+                for p, _, who in denied_refs
+            )
+            msg = (
+                f"Command not run: required file writes did not happen ({parts}), "
+                "so those files were not written."
+            )
     blocked_result = PolicyResult(
         decision=Decision.DENY,
         risk_class=policy.classify("run_bash"),
@@ -931,6 +991,7 @@ def wrap_tool_with_permission(
                     else None
                 )
                 write_denied = False
+                write_denied_by: Literal["user", "rule", "unattended"] = "user"
                 try:
                     if tracker is not None and tool_fn.__name__ == "run_bash":
                         await tracker.wait_for_pending_writes()
@@ -958,6 +1019,7 @@ def wrap_tool_with_permission(
                     if not perm.allowed:
                         if perm.source != "edit_preflight":
                             write_denied = True
+                            write_denied_by = _denied_by_from_outcome(perm.outcome)
                         return perm.denial_message
                     pre_snap = (
                         tracker.snapshot_for_bash()
@@ -1019,7 +1081,11 @@ def wrap_tool_with_permission(
                         ACTIVE_TOOL_CALL_ID.reset(call_tok)
                 finally:
                     if pending_write is not None and tracker is not None:
-                        tracker.end_pending_write(pending_write, denied=write_denied)
+                        tracker.end_pending_write(
+                            pending_write,
+                            denied=write_denied,
+                            denied_by=write_denied_by,
+                        )
 
             _attach_ctx_signature(gated_async_ctx_tool, tool_fn)
             return gated_async_ctx_tool
@@ -1036,6 +1102,7 @@ def wrap_tool_with_permission(
                 else None
             )
             write_denied = False
+            write_denied_by: Literal["user", "rule", "unattended"] = "user"
             try:
                 if tracker is not None and tool_fn.__name__ == "run_bash":
                     await tracker.wait_for_pending_writes()
@@ -1061,6 +1128,7 @@ def wrap_tool_with_permission(
                 if not perm.allowed:
                     if perm.source != "edit_preflight":
                         write_denied = True
+                        write_denied_by = _denied_by_from_outcome(perm.outcome)
                     return perm.denial_message
                 pre_snap = (
                     tracker.snapshot_for_bash()
@@ -1111,7 +1179,11 @@ def wrap_tool_with_permission(
                     raise
             finally:
                 if pending_write is not None and tracker is not None:
-                    tracker.end_pending_write(pending_write, denied=write_denied)
+                    tracker.end_pending_write(
+                        pending_write,
+                        denied=write_denied,
+                        denied_by=write_denied_by,
+                    )
 
         return gated_async_tool
 
@@ -1134,6 +1206,7 @@ def wrap_tool_with_permission(
                 else None
             )
             write_denied = False
+            write_denied_by: Literal["user", "rule", "unattended"] = "user"
             try:
                 if tracker is not None and tool_fn.__name__ == "run_bash":
                     tracker.wait_for_pending_writes_sync()
@@ -1161,6 +1234,7 @@ def wrap_tool_with_permission(
                 if not perm.allowed:
                     if perm.source != "edit_preflight":
                         write_denied = True
+                        write_denied_by = _denied_by_from_outcome(perm.outcome)
                     return perm.denial_message
                 pre_snap = (
                     tracker.snapshot_for_bash()
@@ -1185,7 +1259,11 @@ def wrap_tool_with_permission(
                     ACTIVE_TOOL_CALL_ID.reset(call_tok)
             finally:
                 if pending_write is not None and tracker is not None:
-                    tracker.end_pending_write(pending_write, denied=write_denied)
+                    tracker.end_pending_write(
+                        pending_write,
+                        denied=write_denied,
+                        denied_by=write_denied_by,
+                    )
 
         _attach_ctx_signature(gated_ctx_tool, tool_fn)
         return gated_ctx_tool
@@ -1199,6 +1277,7 @@ def wrap_tool_with_permission(
             else None
         )
         write_denied = False
+        write_denied_by: Literal["user", "rule", "unattended"] = "user"
         try:
             if tracker is not None and tool_fn.__name__ == "run_bash":
                 tracker.wait_for_pending_writes_sync()
@@ -1224,6 +1303,7 @@ def wrap_tool_with_permission(
             if not perm.allowed:
                 if perm.source != "edit_preflight":
                     write_denied = True
+                    write_denied_by = _denied_by_from_outcome(perm.outcome)
                 return perm.denial_message
             pre_snap = (
                 tracker.snapshot_for_bash()
@@ -1243,6 +1323,10 @@ def wrap_tool_with_permission(
             return res
         finally:
             if pending_write is not None and tracker is not None:
-                tracker.end_pending_write(pending_write, denied=write_denied)
+                tracker.end_pending_write(
+                    pending_write,
+                    denied=write_denied,
+                    denied_by=write_denied_by,
+                )
 
     return gated_tool

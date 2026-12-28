@@ -115,6 +115,13 @@ from maverick_harness.mcp.session import McpSession, format_mcp_status
 from maverick_harness.permissions.evaluators import PolicyResult
 from maverick_harness.permissions.gate import ApprovalReply
 from maverick_harness.permissions.policy import PermissionPolicy, build_policy
+from maverick_harness.permissions.project_commands import (
+    ProjectCommandStore,
+    SandboxKind,
+    is_always_allow_eligible,
+    normalize_cwd_rel,
+    resolve_project_root,
+)
 from maverick_harness.permissions.provenance import (
     ProvenanceCheckSetting,
     ProvenanceStore,
@@ -170,6 +177,7 @@ ACP_COMMAND_NAMES: tuple[str, ...] = (
     "mcp",
     "model",
     "agent",
+    "permissions",
     "plan",
     "verify",
     "todos",
@@ -177,6 +185,7 @@ ACP_COMMAND_NAMES: tuple[str, ...] = (
 _COMMAND_INPUT_HINTS: dict[str, str] = {
     "model": "<provider:model>",
     "agent": "<build|plan|explore|reviewer>",
+    "permissions": "[remove <number|id> | clear]",
     "plan": "[on|off|status]",
 }
 _SHELL_OPERATORS = (";", "&", "|", "<", ">", "$", "`", "\n")
@@ -580,9 +589,24 @@ class MelAcpAgent:
             is_provenance = eval_res.source == "provenance" and bool(
                 eval_res.provenance_matches
             )
+            bash_cmd = str(args.get("command", "")) if tool_name == "run_bash" else ""
+            bash_workdir = (
+                str(args.get("workdir", ".")) if tool_name == "run_bash" else "."
+            )
+            bash_cwd_rel = (
+                normalize_cwd_rel(sess.workspace_root, bash_workdir)
+                if tool_name == "run_bash"
+                else None
+            )
+            bash_project_eligible = (
+                tool_name == "run_bash"
+                and not is_once_only
+                and bash_cwd_rel is not None
+                and is_always_allow_eligible(bash_cmd)[0]
+            )
             key = (
                 None
-                if is_once_only
+                if (is_once_only or tool_name == "run_bash")
                 else _always_allow_key(tool_name, args, sess.workspace_root)
             )
             if (
@@ -667,12 +691,20 @@ class MelAcpAgent:
                         kind="allow_once",
                     )
                 )
-            elif key is not None:
-                always_name = (
-                    f"Allow always: '{key.split(':', 1)[1]}' commands (this session)"
-                    if tool_name == "run_bash"
-                    else "Allow always (this session)"
+            elif bash_project_eligible:
+                proj_name = resolve_project_root(sess.workspace_root).name or str(
+                    sess.workspace_root
                 )
+                short_cmd = bash_cmd if len(bash_cmd) <= 60 else f"{bash_cmd[:57]}..."
+                options.append(
+                    s.PermissionOption(
+                        option_id="allow_always",
+                        name=f"Always allow '{short_cmd}' in {proj_name}",
+                        kind="allow_always",
+                    )
+                )
+            elif key is not None:
+                always_name = "Allow always (this session)"
                 options.append(
                     s.PermissionOption(
                         option_id="allow_always",
@@ -716,6 +748,26 @@ class MelAcpAgent:
                     )
                     return reply if return_decision else True
                 if outcome.option_id == "allow_always":
+                    if bash_project_eligible and bash_cwd_rel is not None:
+                        store = policy.project_command_store or ProjectCommandStore()
+                        policy.project_command_store = store
+                        sandbox_kind: SandboxKind = (
+                            "docker" if policy.container_mode else "local"
+                        )
+                        store.add(
+                            project_root=sess.workspace_root,
+                            command=bash_cmd,
+                            cwd_rel=bash_cwd_rel,
+                            sandbox_type=sandbox_kind,
+                            session_id=sess.session_id,
+                        )
+                        reply = ApprovalReply(
+                            decision="allow_project",
+                            decided_by="user_zed",
+                            source_override="project_allowlist",
+                            reason_override="Allowed for this project",
+                        )
+                        return reply if return_decision else True
                     if key is not None:
                         sess.always_allowed_tools.add(key)
                     reply = ApprovalReply(
@@ -2365,6 +2417,47 @@ class MelAcpAgent:
             waiting_steers = sess.runner.pending_steers()
             if waiting_steers:
                 reply += f"\nWaiting steers: {len(waiting_steers)}"
+        elif cmd == "/permissions":
+            pol = sess.runner.agent.policy
+            store = pol.project_command_store or ProjectCommandStore()
+            sub_parts = arg.strip().split(maxsplit=1)
+            sub_cmd = sub_parts[0].lower() if sub_parts else ""
+            sub_val = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+            if sub_cmd == "clear":
+                removed = store.clear(project_root=sess.workspace_root)
+                reply = f"Removed {removed} allowed command(s) for this project."
+            elif sub_cmd == "remove" and sub_val:
+                entries, _warn = store.list_entries(project_root=sess.workspace_root)
+                target_id = sub_val
+                if sub_val.isdigit():
+                    idx = int(sub_val) - 1
+                    if 0 <= idx < len(entries):
+                        target_id = entries[idx].id
+                if store.remove(target_id):
+                    reply = f"Removed allowed command `{target_id}`."
+                else:
+                    reply = f"Allowed command `{sub_val}` not found."
+            else:
+                entries, warn = store.list_entries(project_root=sess.workspace_root)
+                proj_root = resolve_project_root(sess.workspace_root)
+                lines = [
+                    f"Permissions mode: {pol.mode}",
+                    f"Project: {proj_root}",
+                ]
+                if warn:
+                    lines.append(f"Warning: {warn}")
+                if entries:
+                    lines.append("Always-allowed commands in this project:")
+                    for i, e in enumerate(entries, start=1):
+                        lines.append(
+                            f"  {i}. `{e.command}` (folder: {e.cwd_rel}, {e.sandbox_type}, id: {e.id})"
+                        )
+                    lines.append(
+                        "Use `/permissions remove <number|id>` or `/permissions clear`."
+                    )
+                else:
+                    lines.append("No always-allowed commands saved for this project.")
+                reply = "\n".join(lines)
         elif cmd == "/plan":
             sub = arg.strip().lower()
             if sub == "status":

@@ -72,6 +72,8 @@ def _clone_policy_with_mode(
         warnings=list(policy.warnings),
         provenance_check=policy.provenance_check,
         provenance_tracker=policy.provenance_tracker,
+        project_command_store=policy.project_command_store,
+        allow_project_commands=policy.allow_project_commands,
         plan_mode=policy.plan_mode,
         pre_plan_mode=policy.pre_plan_mode,
     )
@@ -195,6 +197,15 @@ def make_delegate_tool(
                     warnings=list(resolved_parent_policy.warnings),
                     provenance_check=resolved_parent_policy.provenance_check,
                     provenance_tracker=resolved_parent_policy.provenance_tracker,
+                    project_command_store=(
+                        resolved_parent_policy.project_command_store
+                        if not spec.read_only
+                        else None
+                    ),
+                    allow_project_commands=(
+                        resolved_parent_policy.allow_project_commands
+                        and not spec.read_only
+                    ),
                     plan_mode=resolved_parent_policy.plan_mode,
                 )
             else:
@@ -215,6 +226,15 @@ def make_delegate_tool(
                     warnings=list(resolved_parent_policy.warnings),
                     provenance_check=resolved_parent_policy.provenance_check,
                     provenance_tracker=resolved_parent_policy.provenance_tracker,
+                    project_command_store=(
+                        resolved_parent_policy.project_command_store
+                        if not spec.read_only
+                        else None
+                    ),
+                    allow_project_commands=(
+                        resolved_parent_policy.allow_project_commands
+                        and not spec.read_only
+                    ),
                 )
         else:
             sub_policy = build_policy(

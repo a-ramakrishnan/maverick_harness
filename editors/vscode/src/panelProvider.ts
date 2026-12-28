@@ -722,21 +722,26 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     if (!client || !sid) return;
     try {
       const res = await client.resolveApproval(sid, callId, decision);
-      this.approvalCoordinator.markResolved(callId);
-      this.pendingApprovals = this.pendingApprovals.filter((a) => a.call_id !== callId);
-      const alreadyRecorded = this.events.some(
-        (ev) => ev.event_type === "ApprovalResolved" && ev["call_id"] === callId,
-      );
-      if (!alreadyRecorded) {
-        this.events = [
-          ...this.events,
-          {
-            event_type: "ApprovalResolved",
-            ts: new Date().toISOString(),
-            call_id: callId,
-            decision,
-          },
-        ];
+      const resolvedIds = new Set<string>([callId, ...(res.released_call_ids ?? [])]);
+      for (const rid of resolvedIds) {
+        this.approvalCoordinator.markResolved(rid);
+      }
+      this.pendingApprovals = this.pendingApprovals.filter((a) => !resolvedIds.has(a.call_id));
+      for (const rid of resolvedIds) {
+        const alreadyRecorded = this.events.some(
+          (ev) => ev.event_type === "ApprovalResolved" && ev["call_id"] === rid,
+        );
+        if (!alreadyRecorded) {
+          this.events = [
+            ...this.events,
+            {
+              event_type: "ApprovalResolved",
+              ts: new Date().toISOString(),
+              call_id: rid,
+              decision,
+            },
+          ];
+        }
       }
       if (this.activeSession) {
         this.activeSession = {

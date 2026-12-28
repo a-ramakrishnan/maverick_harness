@@ -19,6 +19,11 @@ TUI_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ),
     ("/mode", "Switch permission mode", "/mode auto_edits"),
     (
+        "/permissions",
+        "View or remove always-allowed commands for this project",
+        "/permissions",
+    ),
+    (
         "/plan",
         "Toggle plan mode lock on or off between turns",
         "/plan on",

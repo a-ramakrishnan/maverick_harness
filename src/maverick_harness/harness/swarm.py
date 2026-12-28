@@ -296,6 +296,7 @@ class SwarmRunner:
                 load_plugins=self.load_policy_plugins,
                 provenance_check=task.provenance_check,
                 provenance_tracker=tracker,
+                allow_project_commands=False,
             )
         effective_auto = (
             task.auto_approve if task.auto_approve is not None else self.auto_approve
@@ -308,6 +309,7 @@ class SwarmRunner:
             load_plugins=self.load_policy_plugins,
             provenance_check=task.provenance_check,
             provenance_tracker=tracker,
+            allow_project_commands=False,
         )
 
     def _default_agent_factory(

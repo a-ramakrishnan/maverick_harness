@@ -7,7 +7,7 @@ from typing import Literal
 
 from maverick_harness.agent.factory import default_traces_dir
 from maverick_harness.context.compaction import redact_structure
-from maverick_harness.harness.events import HarnessEvent
+from maverick_harness.harness.events import HarnessEvent, PermissionDecision
 
 
 def default_trace_path(agent_name: str = "build") -> Path:
@@ -154,8 +154,13 @@ class TraceLogger:
     def log_event(self, event: HarnessEvent) -> None:
         """Append one timestamped, secret-redacted event record as a JSON line."""
         self._ensure_parent()
+        event_ts = (
+            event.decided_at
+            if isinstance(event, PermissionDecision) and event.decided_at
+            else datetime.now(UTC).isoformat()
+        )
         record = {
-            "ts": datetime.now(UTC).isoformat(),
+            "ts": event_ts,
             "event_type": type(event).__name__,
             **redact_structure(event.model_dump()),
         }

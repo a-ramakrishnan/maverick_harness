@@ -656,6 +656,50 @@ class ProvenanceStore:
             ).fetchone()
         return row is not None and str(row["approved_sha256"]) == sha256
 
+    def get_project_records(self, project_root: Path) -> dict[str, ProvenanceRecord]:
+        """Return the latest provenance record per path across ALL chats in ``project_root`` (M49)."""
+        root_resolved = project_root.expanduser().resolve()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT surface, session_id, path, display_path, sha256, origin,
+                       tool_call_id, agent_name, size_bytes, created_at, updated_at
+                FROM provenance_files
+                ORDER BY updated_at ASC, created_at ASC
+                """
+            ).fetchall()
+        latest: dict[str, ProvenanceRecord] = {}
+        for r in rows:
+            raw_path = str(r["path"])
+            try:
+                p = Path(raw_path).resolve()
+                if not p.is_relative_to(root_resolved):
+                    continue
+            except OSError:
+                continue
+            latest[raw_path] = ProvenanceRecord(
+                surface=str(r["surface"]),
+                session_id=str(r["session_id"]),
+                path=raw_path,
+                display_path=str(r["display_path"]),
+                sha256=str(r["sha256"]),
+                origin=str(r["origin"]),
+                tool_call_id=str(r["tool_call_id"]),
+                agent_name=str(r["agent_name"]),
+                size_bytes=int(r["size_bytes"]),
+                created_at=str(r["created_at"]),
+            )
+        return latest
+
+    def is_approved_anywhere(self, path: str, sha256: str) -> bool:
+        """Return True if ANY chat/surface approved ``path`` at exact hash ``sha256`` (M49)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM provenance_approvals WHERE path = ? AND approved_sha256 = ? LIMIT 1",
+                (path, sha256),
+            ).fetchone()
+        return row is not None
+
     def copy_session(
         self,
         src_session_id: str,
@@ -2642,6 +2686,7 @@ class _PendingWriteEntry:
     state_event: asyncio.Event | None = None
     awaiting_approval: bool = False
     denied: bool = False
+    denied_by: Literal["user", "rule", "unattended"] = "user"
 
 
 class ProvenanceTracker:
@@ -2670,7 +2715,7 @@ class ProvenanceTracker:
         self._pending_lock = threading.RLock()
         self._pending_cond = threading.Condition(self._pending_lock)
         self._pending_writes: list[_PendingWriteEntry] = []
-        self._denied_pending_writes: list[tuple[str, str]] = []
+        self._denied_pending_writes: list[tuple[str, str, str]] = []
         self.warnings: list[str] = []
         self._records: dict[str, ProvenanceRecord] = {}
         self._approvals: dict[str, str] = {}
@@ -2815,24 +2860,33 @@ class ProvenanceTracker:
             self._pending_cond.notify_all()
 
     def end_pending_write(
-        self, entry: _PendingWriteEntry, *, denied: bool = False
+        self,
+        entry: _PendingWriteEntry,
+        *,
+        denied: bool = False,
+        denied_by: Literal["user", "rule", "unattended"] = "user",
     ) -> None:
         """Mark an in-flight write/edit complete and wake any waiting ``run_bash`` calls."""
         with self._pending_cond:
             entry.awaiting_approval = False
             if denied:
                 entry.denied = True
+                entry.denied_by = denied_by
                 if entry.path:
-                    pair = (entry.path, entry.origin)
-                    if pair not in self._denied_pending_writes:
-                        self._denied_pending_writes.append(pair)
+                    triple = (entry.path, entry.origin, denied_by)
+                    if triple not in self._denied_pending_writes:
+                        self._denied_pending_writes.append(triple)
             if entry in self._pending_writes:
                 self._pending_writes.remove(entry)
             self._signal_pending_entry(entry)
             self._pending_cond.notify_all()
 
     def end_pending_write_by_id(
-        self, tool_call_id: str, *, denied: bool = False
+        self,
+        tool_call_id: str,
+        *,
+        denied: bool = False,
+        denied_by: Literal["user", "rule", "unattended"] = "user",
     ) -> None:
         """Release any pending write entry matching ``tool_call_id`` (e.g. on validation failure)."""
         if not tool_call_id:
@@ -2845,10 +2899,11 @@ class ProvenanceTracker:
                     entry.awaiting_approval = False
                     if denied:
                         entry.denied = True
+                        entry.denied_by = denied_by
                         if entry.path:
-                            pair = (entry.path, entry.origin)
-                            if pair not in self._denied_pending_writes:
-                                self._denied_pending_writes.append(pair)
+                            triple = (entry.path, entry.origin, denied_by)
+                            if triple not in self._denied_pending_writes:
+                                self._denied_pending_writes.append(triple)
                     removed.append(entry)
                 else:
                     remaining.append(entry)
@@ -2869,19 +2924,21 @@ class ProvenanceTracker:
                 self._signal_pending_entry(entry)
             self._pending_cond.notify_all()
 
-    def denied_pending_writes_for_command(
+    def denied_pending_writes_detailed_for_command(
         self,
         command: str,
         *,
         workdir: str = ".",
-    ) -> list[tuple[str, str]]:
-        """Return ``[(display_path, origin), ...]`` for same-step denied writes referenced by ``command`` (F143)."""
+    ) -> list[tuple[str, str, str]]:
+        """Return ``[(display_path, origin, denied_by), ...]`` for same-step denied writes (F143/F147)."""
         with self._pending_lock:
             denied = list(self._denied_pending_writes)
         if not denied or not command.strip():
             return []
 
-        denied_by_path: dict[str, str] = {p: orig for p, orig in denied if p}
+        denied_by_path: dict[str, tuple[str, str]] = {
+            p: (orig, who) for p, orig, who in denied if p
+        }
         if not denied_by_path:
             return []
 
@@ -2950,11 +3007,26 @@ class ProvenanceTracker:
                     _add(canon)
                     break
 
-        out: list[tuple[str, str]] = []
+        out: list[tuple[str, str, str]] = []
         for canon in matched_paths:
             display, _, _ = _display_path_for(Path(canon), self.workspace_root)
-            out.append((display, denied_by_path[canon]))
+            orig, who = denied_by_path[canon]
+            out.append((display, orig, who))
         return out
+
+    def denied_pending_writes_for_command(
+        self,
+        command: str,
+        *,
+        workdir: str = ".",
+    ) -> list[tuple[str, str]]:
+        """Return ``[(display_path, origin), ...]`` for same-step denied writes referenced by ``command`` (F143)."""
+        return [
+            (display, orig)
+            for display, orig, _who in self.denied_pending_writes_detailed_for_command(
+                command, workdir=workdir
+            )
+        ]
 
     def _first_earlier_pending_write_for_path(
         self,
@@ -3536,3 +3608,178 @@ class ProvenanceTracker:
                 )
             )
         return unreviewed, approved_names, is_single_simple
+
+    def check_bash_command_project_wide(
+        self,
+        command: str,
+        *,
+        workdir: str = ".",
+        project_root: Path | None = None,
+        now: datetime | None = None,
+    ) -> list[ProvenanceMatch]:
+        """Check whether ``command`` runs an unreviewed agent-written file from ANY chat in the project (M49).
+
+        - Inspects the latest provenance records across all sessions in the project.
+        - Also matches Python test/source files for ``pytest`` / ``uv run pytest`` and JS/TS test/source files
+          for ``vitest`` / ``jest`` / ``npm test`` so changing a test in chat B triggers a prompt when
+          an allowed test command runs in chat A.
+        - Files edited by the user (disk SHA-256 differs from recorded SHA-256) are skipped.
+        - An approval of the exact SHA-256 in any chat counts across all chats in the project.
+        """
+        eff_root = (project_root or self.workspace_root).expanduser().resolve()
+        records: dict[str, ProvenanceRecord] = {}
+        if self.store is not None:
+            try:
+                records.update(self.store.get_project_records(eff_root))
+                if self.workspace_root != eff_root:
+                    records.update(self.store.get_project_records(self.workspace_root))
+            except sqlite3.Error as exc:
+                logger.warning("Failed to query project-wide provenance: %s", exc)
+        # Overlay current session's in-memory records (covers in-memory trackers without SQLite).
+        records.update(self._records)
+        pending_by_path: dict[str, _PendingWriteEntry] = {
+            e.path: e for e in self._pending_writes if e.path
+        }
+        if not records and not pending_by_path:
+            return []
+
+        all_tracked_keys = set(records.keys()) | set(pending_by_path.keys())
+        candidates, _ = detect_executed_candidates(
+            command,
+            workspace_root=self.workspace_root,
+            workdir=workdir,
+            tracked_paths=all_tracked_keys,
+        )
+        seen_cands: set[Path] = {p for p, _ in candidates}
+
+        # For test runners (pytest / vitest / jest / npm test / go test / cargo test),
+        # also include tracked code/test files inside the target folder/workspace.
+        runner_suffixes: tuple[str, ...] = ()
+        runner_tool = ""
+        low_cmd = command.strip().lower()
+        if re.search(r"(?:^|[\s/;|&])(?:py\.?test)\b", low_cmd):
+            runner_suffixes = (".py",)
+            runner_tool = "pytest"
+        elif re.search(
+            r"(?:^|[\s/;|&])(?:vitest|jest)\b|\b(?:npm|pnpm|yarn|bun)\s+test\b",
+            low_cmd,
+        ):
+            runner_suffixes = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+            runner_tool = "test"
+        elif re.search(r"\bgo\s+test\b", low_cmd):
+            runner_suffixes = (".go",)
+            runner_tool = "go test"
+        elif re.search(r"\bcargo\s+test\b", low_cmd):
+            runner_suffixes = (".rs",)
+            runner_tool = "cargo test"
+
+        if runner_suffixes:
+            base_dir = Path(workdir).expanduser()
+            if not base_dir.is_absolute():
+                base_dir = (self.workspace_root / base_dir).resolve()
+            else:
+                base_dir = base_dir.resolve()
+            for raw_key in sorted(all_tracked_keys):
+                p = Path(raw_key)
+                if p in seen_cands:
+                    continue
+                if p.suffix.lower() not in runner_suffixes:
+                    continue
+                try:
+                    if (
+                        p.is_relative_to(base_dir)
+                        or p.is_relative_to(self.workspace_root)
+                        or p.is_relative_to(eff_root)
+                    ):
+                        seen_cands.add(p)
+                        candidates.append((p, runner_tool))
+                except ValueError:
+                    continue
+
+        if not candidates:
+            return []
+
+        unreviewed: list[ProvenanceMatch] = []
+        for cand_path, via_tool in candidates:
+            key = str(cand_path)
+            pending = pending_by_path.get(key)
+            record = records.get(key)
+            if record is None and pending is None:
+                continue
+            if pending is not None and record is None:
+                display, in_ws, rel_path = _display_path_for(
+                    cand_path, self.workspace_root
+                )
+                now_iso = (now or datetime.now(UTC)).isoformat()
+                pend_rec = ProvenanceRecord(
+                    surface=self.surface,
+                    session_id=self.session_id,
+                    path=key,
+                    display_path=display,
+                    sha256="",
+                    origin=pending.origin,
+                    created_at=now_iso,
+                )
+                note = format_provenance_note(
+                    display, pending.origin, now_iso, via_tool=via_tool, now=now
+                )
+                unreviewed.append(
+                    ProvenanceMatch(
+                        record=pend_rec,
+                        current_sha256="",
+                        size_bytes=0,
+                        is_binary=False,
+                        preview_lines=(),
+                        total_lines=0,
+                        truncated=False,
+                        reason_note=note,
+                        in_workspace=in_ws,
+                        rel_path=rel_path,
+                        via_tool=via_tool,
+                    )
+                )
+                continue
+            assert record is not None
+            hashed = hash_file_sha256(cand_path)
+            if hashed is None:
+                continue
+            current_sha, size_bytes = hashed
+            # User edited the file themselves -> does not ask.
+            if current_sha != record.sha256:
+                continue
+            # Approval of this exact version in ANY chat counts.
+            if self._approvals.get(key) == current_sha:
+                continue
+            if self.store is not None:
+                try:
+                    if self.store.is_approved_anywhere(key, current_sha):
+                        continue
+                except sqlite3.Error:
+                    pass
+            p_size, is_binary, preview_lines, total_lines, truncated = (
+                build_file_preview(cand_path)
+            )
+            display, in_ws, rel_path = _display_path_for(cand_path, self.workspace_root)
+            note = format_provenance_note(
+                display,
+                record.origin,
+                record.created_at,
+                via_tool=via_tool,
+                now=now,
+            )
+            unreviewed.append(
+                ProvenanceMatch(
+                    record=record,
+                    current_sha256=current_sha,
+                    size_bytes=p_size or size_bytes,
+                    is_binary=is_binary,
+                    preview_lines=preview_lines,
+                    total_lines=total_lines,
+                    truncated=truncated,
+                    reason_note=note,
+                    in_workspace=in_ws,
+                    rel_path=rel_path,
+                    via_tool=via_tool,
+                )
+            )
+        return unreviewed
