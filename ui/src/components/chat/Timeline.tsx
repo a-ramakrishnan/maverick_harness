@@ -437,10 +437,18 @@ export function RunningTurnTimer({
   );
 }
 
-function formatOutcomeLabel(outcome: string): {
+function formatOutcomeLabel(
+  outcome: string,
+  source?: string,
+): {
   label: string;
   tone: "success" | "info" | "warning" | "danger" | "neutral";
 } {
+  if (source === "project_allowlist") {
+    return outcome === "allowed_auto"
+      ? { label: "allowed for this project", tone: "success" }
+      : { label: "approved (project)", tone: "info" };
+  }
   switch (outcome) {
     case "allowed_auto":
       return { label: "allowed", tone: "success" };
@@ -479,9 +487,10 @@ function formatDeciderLabel(who: string): string {
 }
 
 function DecisionLine({ item }: { item: Extract<TimelineItem, { kind: "decision" }> }) {
-  const { label, tone } = formatOutcomeLabel(item.outcome);
+  const { label, tone } = formatOutcomeLabel(item.outcome, item.source);
   const who = formatDeciderLabel(item.decided_by);
-  const why = item.source || item.reason;
+  const why =
+    item.source === "project_allowlist" ? "allowed for this project" : item.source || item.reason;
   return (
     <div
       aria-label={`Permission decision for ${item.tool_name}`}

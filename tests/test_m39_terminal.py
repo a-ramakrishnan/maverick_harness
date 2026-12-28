@@ -512,7 +512,7 @@ finally:
 
         # 3. Single Ctrl-C at a tool approval prompt, then verify next message gets a reply
         _send(b"do-approval\r")
-        pos = _read_until("Allow? [y/N/a", start_pos=pos)
+        pos = _read_until("Allow? [y", start_pos=pos)
         _send(b"\x03")
         pos = _read_until("Interrupted.", start_pos=pos)
         pos = _read_until("you >", start_pos=pos)

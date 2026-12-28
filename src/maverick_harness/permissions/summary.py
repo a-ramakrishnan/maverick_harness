@@ -10,6 +10,10 @@ from maverick_harness.permissions.evaluators import (
     PermissionMode,
     format_policy_status,
 )
+from maverick_harness.permissions.project_commands import (
+    AllowedCommandEntry,
+    resolve_project_root,
+)
 from maverick_harness.permissions.provenance import ProvenanceCheckSetting
 from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 
@@ -74,6 +78,8 @@ def format_policy_why(source: str, mode: PermissionMode | None = None) -> str:
         return "read-only"
     if source == "allowed_tools":
         return "allowed for session"
+    if source == "project_allowlist":
+        return "allowed for this project"
     if source.startswith("evaluator:"):
         rest = source[len("evaluator:") :]
         if rest.startswith("broken:"):
@@ -131,6 +137,8 @@ class PolicySummary:
     evaluators: list[PolicyEvaluatorEntry] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     provenance_check: ProvenanceCheckSetting = "default"
+    project_root: str = ""
+    allowed_commands: list[AllowedCommandEntry] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,6 +150,8 @@ class PolicySummary:
             "evaluators": [e.to_dict() for e in self.evaluators],
             "warnings": list(self.warnings),
             "provenance_check": self.provenance_check,
+            "project_root": self.project_root,
+            "allowed_commands": [c.to_dict() for c in self.allowed_commands],
         }
 
 
@@ -186,6 +196,19 @@ def describe_policy(
         for ev in policy.evaluators
     ]
 
+    warnings = list(policy.warnings)
+    project_root_str = ""
+    allowed_commands: list[AllowedCommandEntry] = []
+    if policy.workspace_root is not None:
+        project_root_str = str(resolve_project_root(policy.workspace_root))
+        if policy.allow_project_commands and policy.project_command_store is not None:
+            cmds, store_warn = policy.project_command_store.list_entries(
+                project_root=policy.workspace_root
+            )
+            allowed_commands = cmds
+            if store_warn and store_warn not in warnings:
+                warnings.append(store_warn)
+
     return PolicySummary(
         mode=policy.mode,
         class_actions=class_actions_for_mode(policy.mode),
@@ -193,8 +216,10 @@ def describe_policy(
         always_ask=sorted(policy.risk_registry.always_ask_tools),
         tools=tools,
         evaluators=evaluators,
-        warnings=list(policy.warnings),
+        warnings=warnings,
         provenance_check=policy.provenance_check,
+        project_root=project_root_str,
+        allowed_commands=allowed_commands,
     )
 
 

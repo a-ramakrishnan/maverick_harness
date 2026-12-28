@@ -66,12 +66,15 @@ def _clone_policy_with_mode(
     return PermissionPolicy(
         mode=mode,
         container_mode=policy.container_mode,
+        sandbox_type=policy.sandbox_type,
         workspace_root=policy.workspace_root,
         risk_registry=policy.risk_registry.clone(),
         evaluators=list(policy.evaluators),
         warnings=list(policy.warnings),
         provenance_check=policy.provenance_check,
         provenance_tracker=policy.provenance_tracker,
+        project_command_store=policy.project_command_store,
+        allow_project_commands=policy.allow_project_commands,
         plan_mode=policy.plan_mode,
         pre_plan_mode=policy.pre_plan_mode,
     )
@@ -189,12 +192,22 @@ def make_delegate_tool(
                 sub_policy = PermissionPolicy(
                     mode=sub_mode,
                     container_mode=container_mode,
+                    sandbox_type=resolved_parent_policy.sandbox_type,
                     workspace_root=effective_root,
                     risk_registry=resolved_parent_policy.risk_registry.clone(),
                     evaluators=list(resolved_parent_policy.evaluators),
                     warnings=list(resolved_parent_policy.warnings),
                     provenance_check=resolved_parent_policy.provenance_check,
                     provenance_tracker=resolved_parent_policy.provenance_tracker,
+                    project_command_store=(
+                        resolved_parent_policy.project_command_store
+                        if not spec.read_only
+                        else None
+                    ),
+                    allow_project_commands=(
+                        resolved_parent_policy.allow_project_commands
+                        and not spec.read_only
+                    ),
                     plan_mode=resolved_parent_policy.plan_mode,
                 )
             else:
@@ -209,17 +222,30 @@ def make_delegate_tool(
                 sub_policy = PermissionPolicy(
                     mode=sub_mode,
                     container_mode=container_mode,
+                    sandbox_type=resolved_parent_policy.sandbox_type,
                     workspace_root=effective_root,
                     risk_registry=resolved_parent_policy.risk_registry.clone(),
                     evaluators=list(resolved_parent_policy.evaluators),
                     warnings=list(resolved_parent_policy.warnings),
                     provenance_check=resolved_parent_policy.provenance_check,
                     provenance_tracker=resolved_parent_policy.provenance_tracker,
+                    project_command_store=(
+                        resolved_parent_policy.project_command_store
+                        if not spec.read_only
+                        else None
+                    ),
+                    allow_project_commands=(
+                        resolved_parent_policy.allow_project_commands
+                        and not spec.read_only
+                    ),
                 )
         else:
             sub_policy = build_policy(
                 auto_approve=not spec.read_only and allow_mutating_subagents,
                 container_mode=container_mode,
+                sandbox_type=(
+                    "docker" if getattr(sandbox, "name", "") == "docker" else "local"
+                ),
                 workspace_root=effective_root,
             )
             sub_mode, mode_warn = tighten_permission_mode(
@@ -478,7 +504,11 @@ def build_agent_from_spec(
         else:
             effective_model = model_spec
     effective_policy = policy or build_policy(
-        auto_approve=False, workspace_root=effective_root
+        auto_approve=False,
+        sandbox_type=(
+            "docker" if getattr(sandbox, "name", "") == "docker" else "local"
+        ),
+        workspace_root=effective_root,
     )
     effective_mode, mode_warn = tighten_permission_mode(
         effective_policy.mode, spec.permission_mode, worker_name=spec.name

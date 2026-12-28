@@ -2185,6 +2185,7 @@ class EvalRunner:
             workspace_root=self._swarm.workspace_root,
             load_user_file=self.include_user_policy,
             load_plugins=self.include_user_policy,
+            allow_project_commands=False,
         )
         policy_rules = [
             f"{ev.name} [{ev.origin}]: {ev.detail}"

@@ -97,6 +97,7 @@ from maverick_harness.harness.events import (
     BudgetWarning,
     ContextCompacted,
     ModelRequestStats,
+    PermissionDecision,
     PlanModeChanged,
     ProvenanceRecorded,
     RunError,
@@ -138,9 +139,15 @@ from maverick_harness.mcp.config import (
 )
 from maverick_harness.mcp.session import McpSession
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES, extract_toolset_schemas
-from maverick_harness.permissions.evaluators import PolicyResult
+from maverick_harness.permissions.evaluators import Decision, PolicyResult
 from maverick_harness.permissions.gate import ApprovalReply
 from maverick_harness.permissions.policy import PermissionMode, build_policy
+from maverick_harness.permissions.project_commands import (
+    ProjectCommandStore,
+    is_always_allow_eligible,
+    normalize_cwd_rel,
+    resolve_project_root,
+)
 from maverick_harness.permissions.provenance import (
     ProvenanceCheckSetting,
     ProvenanceStore,
@@ -352,7 +359,9 @@ class TurnRequest(BaseModel):
 
 
 class ApprovalDecisionRequest(BaseModel):
-    decision: Literal["allow", "allow_session", "allow_until_changed", "deny"]
+    decision: Literal[
+        "allow", "allow_session", "allow_project", "allow_until_changed", "deny"
+    ]
 
 
 class HumanInputDecisionRequest(BaseModel):
@@ -753,6 +762,7 @@ def create_app(
     telemetry_db_path: Path | None = None,
     provenance_db_path: Path | None = None,
     provenance_check: ProvenanceCheckSetting | None = None,
+    project_command_store: ProjectCommandStore | None = None,
     acquire_db_lock: bool = True,
     session_locks: bool = False,
     mcp_config_path: Path | None = None,
@@ -777,6 +787,11 @@ def create_app(
     hydrating_locks: dict[str, asyncio.Lock] = {}
     workspace_pick_lock = asyncio.Lock()
     mcp_warnings_shown: set[str] = set()
+    cmd_store: ProjectCommandStore = (
+        project_command_store
+        if project_command_store is not None
+        else ProjectCommandStore()
+    )
     provenance_store: ProvenanceStore | None = None
     try:
         provenance_store = ProvenanceStore(provenance_db_path)
@@ -1376,6 +1391,19 @@ def create_app(
                 "once_only": eval_res.once_only,
                 "policy_source": eval_res.source,
             }
+            if tool_name == "run_bash" and not eval_res.once_only:
+                raw_cmd = str(args.get("command", ""))
+                raw_wd = str(args.get("workdir", "."))
+                cmd_eligible, _elig_reason = is_always_allow_eligible(raw_cmd)
+                cwd_rel = normalize_cwd_rel(sess.workspace_root, raw_wd)
+                proj_root = resolve_project_root(sess.workspace_root)
+                record["always_allow_eligible"] = bool(
+                    cmd_eligible and cwd_rel is not None
+                )
+                record["project_root"] = str(proj_root)
+                record["project_name"] = proj_root.name or str(proj_root)
+                if cwd_rel is not None:
+                    record["command_cwd"] = cwd_rel
             if eval_res.provenance_matches:
                 record["provenance"] = [
                     m.to_dict() for m in eval_res.provenance_matches
@@ -1479,11 +1507,13 @@ def create_app(
         effective_mode = _effective_stored_mode(stored)
         policy = build_policy(
             mode=effective_mode,
+            sandbox_type="docker" if stored.sandbox_type == "docker" else "local",
             workspace_root=session_root,
             provenance_check=provenance_check,
             provenance_tracker=_make_provenance_tracker(
                 stored.session_id, session_root
             ),
+            project_command_store=cmd_store,
         )
         if stored.plan_mode:
             policy.plan_mode = True
@@ -2268,9 +2298,11 @@ def create_app(
                 )
         policy = build_policy(
             mode=requested_mode,
+            sandbox_type="docker" if req.sandbox == "docker" else "local",
             workspace_root=session_root,
             provenance_check=provenance_check,
             provenance_tracker=_make_provenance_tracker(session_id, session_root),
+            project_command_store=cmd_store,
         )
         sandbox = _make_sandbox(req.sandbox, session_root)
         approver_cb = _make_async_approver(session_ref)
@@ -2505,9 +2537,11 @@ def create_app(
                 )
         policy = build_policy(
             mode=restored_mode,
+            sandbox_type=sandbox_type,
             workspace_root=session_root,
             provenance_check=provenance_check,
             provenance_tracker=_make_provenance_tracker(new_session_id, session_root),
+            project_command_store=cmd_store,
         )
         try:
             sandbox = _make_sandbox(sandbox_type, session_root)
@@ -2755,6 +2789,59 @@ def create_app(
         return describe_policy(
             sess.runner.agent.policy, _session_tool_names(sess)
         ).to_dict()
+
+    @app.get("/api/permissions/allowed-commands")
+    async def list_allowed_commands(
+        workspace_root: str | None = None,
+        session_id: str | None = None,
+        all_projects: bool = False,
+    ) -> dict[str, Any]:
+        target_root: Path | None = None
+        if not all_projects:
+            if session_id:
+                sess = await _get_session(session_id)
+                target_root = sess.workspace_root
+            elif workspace_root:
+                target_root = _resolve_workspace_root(workspace_root)
+            else:
+                target_root = server_workspace_root
+        entries, warning = cmd_store.list_entries(project_root=target_root)
+        return {
+            "project_root": (
+                str(resolve_project_root(target_root))
+                if target_root is not None
+                else None
+            ),
+            "entries": [e.to_dict() for e in entries],
+            "warning": warning,
+        }
+
+    @app.delete("/api/permissions/allowed-commands/{entry_id}")
+    async def remove_allowed_command(entry_id: str) -> dict[str, Any]:
+        removed = cmd_store.remove(entry_id)
+        if not removed:
+            raise HTTPException(
+                status_code=404, detail=f"Allowed command '{entry_id}' not found."
+            )
+        return {"removed": True, "id": entry_id}
+
+    @app.delete("/api/permissions/allowed-commands")
+    async def clear_allowed_commands(
+        workspace_root: str | None = None,
+        session_id: str | None = None,
+        all_projects: bool = False,
+    ) -> dict[str, Any]:
+        target_root: Path | None = None
+        if not all_projects:
+            if session_id:
+                sess = await _get_session(session_id)
+                target_root = sess.workspace_root
+            elif workspace_root:
+                target_root = _resolve_workspace_root(workspace_root)
+            else:
+                target_root = server_workspace_root
+        removed = cmd_store.clear(project_root=target_root)
+        return {"removed": removed}
 
     @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
     async def update_session(session_id: str, req: UpdateSessionRequest) -> SessionInfo:
@@ -3557,11 +3644,6 @@ def create_app(
         session_id: str, call_id: str, req: ApprovalDecisionRequest
     ) -> dict[str, Any]:
         sess = await _get_session(session_id)
-        if req.decision == "allow_session" and not allow_api_auto_approve:
-            raise HTTPException(
-                status_code=403,
-                detail="Session-wide allow_session is disabled unless --allow-api-auto-approve is enabled.",
-            )
         fut = sess.pending_approvals.get(call_id)
         if fut is None or fut.done():
             raise HTTPException(
@@ -3580,6 +3662,26 @@ def create_app(
         tool = str(approval_ev.get("tool_name", "")) if approval_ev else ""
         raw_args = approval_ev.get("args") if approval_ev else None
         approval_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+
+        # F130: edit tools and single web tools can use allow_session without
+        # --allow-api-auto-approve; session-wide "allow everything" (run_bash / MCP)
+        # still requires --allow-api-auto-approve.
+        allow_session_safe_tools = {
+            "write_file",
+            "edit_file",
+            "web_fetch",
+            "web_search",
+        }
+        if (
+            req.decision == "allow_session"
+            and not allow_api_auto_approve
+            and tool not in allow_session_safe_tools
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Session-wide allow_session is disabled unless --allow-api-auto-approve is enabled.",
+            )
+
         if approval_ev is not None and (
             "once_only" in approval_ev or "hard_floor" in approval_ev
         ):
@@ -3593,7 +3695,44 @@ def create_app(
         pending_eval = sess.pending_approval_results.get(call_id)
         effective_decision = req.decision
         reason_override: str | None = None
-        if req.decision == "allow_until_changed":
+        added_command_entry: dict[str, Any] | None = None
+        released_call_ids: list[str] = []
+
+        if req.decision == "allow_project":
+            if tool != "run_bash":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Project-level always-allow is only supported for shell commands (run_bash).",
+                )
+            if is_once_only:
+                raise HTTPException(
+                    status_code=400,
+                    detail="This prompt is once-only and cannot be added to the project always-allow list.",
+                )
+            cmd_text = str(approval_args.get("command", ""))
+            workdir_text = str(approval_args.get("workdir", "."))
+            eligible, elig_reason = is_always_allow_eligible(cmd_text)
+            if not eligible:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cannot always-allow this command ({elig_reason or 'not eligible'}).",
+                )
+            cwd_rel = normalize_cwd_rel(sess.workspace_root, workdir_text)
+            if cwd_rel is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Cannot always-allow a command whose working directory is outside the project.",
+                )
+            saved_entry = cmd_store.add(
+                project_root=sess.workspace_root,
+                command=cmd_text,
+                cwd_rel=cwd_rel,
+                sandbox_type=sess.sandbox_type,
+                session_id=sess.session_id,
+            )
+            added_command_entry = saved_entry.to_dict()
+            reason_override = "Allowed for this project"
+        elif req.decision == "allow_until_changed":
             if (
                 pending_eval is not None
                 and pending_eval.provenance_matches
@@ -3617,8 +3756,20 @@ def create_app(
                 else:
                     policy.mode = "full_access"
                 _persist_session(sess)
-        allowed = req.decision in {"allow", "allow_session", "allow_until_changed"}
-        if effective_decision == "allow_session":
+        allowed = req.decision in {
+            "allow",
+            "allow_session",
+            "allow_project",
+            "allow_until_changed",
+        }
+        if effective_decision == "allow_project":
+            reply = ApprovalReply(
+                decision="allow_project",
+                decided_by="user_web",
+                source_override="project_allowlist",
+                reason_override=reason_override or "Allowed for this project",
+            )
+        elif effective_decision == "allow_session":
             reply = ApprovalReply(decision="allow_session", decided_by="user_web")
         elif allowed:
             reply = ApprovalReply(
@@ -3639,6 +3790,69 @@ def create_app(
             },
         )
         sess.publish_event(resolved_rec)
+
+        # Phase 2 #3: when a command becomes allowed for the project, release any other
+        # waiting approval requests for the exact same command, folder, project, and sandbox.
+        if added_command_entry is not None:
+            target_proj = added_command_entry["project_root"]
+            target_cmd = added_command_entry["command"]
+            target_cwd = added_command_entry["cwd_rel"]
+            target_sbx = added_command_entry["sandbox_type"]
+            for other_sess in list(sessions.values()):
+                if (
+                    str(resolve_project_root(other_sess.workspace_root)) != target_proj
+                    or other_sess.sandbox_type != target_sbx
+                ):
+                    continue
+                for other_cid, other_fut in list(other_sess.pending_approvals.items()):
+                    if other_cid == call_id or other_fut.done():
+                        continue
+                    other_ev = next(
+                        (
+                            e
+                            for e in reversed(other_sess.events)
+                            if e.get("event_type") == "ApprovalRequired"
+                            and e.get("call_id") == other_cid
+                        ),
+                        None,
+                    )
+                    if other_ev is None or other_ev.get("tool_name") != "run_bash":
+                        continue
+                    if other_ev.get("once_only") or other_ev.get("hard_floor"):
+                        continue
+                    other_args = other_ev.get("args")
+                    if not isinstance(other_args, dict):
+                        continue
+                    other_cmd = str(other_args.get("command", ""))
+                    other_cwd = normalize_cwd_rel(
+                        other_sess.workspace_root, str(other_args.get("workdir", "."))
+                    )
+                    if other_cmd == target_cmd and other_cwd == target_cwd:
+                        recheck = other_sess.runner.agent.policy.evaluate_detailed(
+                            "run_bash", other_args
+                        )
+                        if recheck.decision is not Decision.ALLOW:
+                            continue
+                        other_fut.set_result(
+                            ApprovalReply(
+                                decision="allow_project",
+                                decided_by="user_web",
+                                source_override="project_allowlist",
+                                reason_override="Allowed for this project",
+                            )
+                        )
+                        other_resolved = _record_and_persist_event(
+                            other_sess,
+                            {
+                                "ts": _utc_now(),
+                                "event_type": "ApprovalResolved",
+                                "call_id": other_cid,
+                                "decision": "allow_project",
+                            },
+                        )
+                        other_sess.publish_event(other_resolved)
+                        released_call_ids.append(other_cid)
+
         return {
             "call_id": call_id,
             "approved": allowed,
@@ -3647,6 +3861,12 @@ def create_app(
             "permission_mode": policy.mode,
             "auto_approve": policy.auto_approve,
             "allowed_tools": sorted(policy.allowed_tools),
+            **(
+                {"allowed_command": added_command_entry}
+                if added_command_entry is not None
+                else {}
+            ),
+            **({"released_call_ids": released_call_ids} if released_call_ids else {}),
         }
 
     @app.post("/api/sessions/{session_id}/input/{request_id}")
@@ -3966,8 +4186,13 @@ def create_app(
                 async for event in sess.runner.run_verify_now():
                     if sess.tracer is not None:
                         sess.tracer.log_event(event)
+                    event_ts = (
+                        event.decided_at
+                        if isinstance(event, PermissionDecision) and event.decided_at
+                        else _utc_now()
+                    )
                     record = {
-                        "ts": _utc_now(),
+                        "ts": event_ts,
                         "event_type": type(event).__name__,
                         **event.model_dump(),
                     }
@@ -4292,8 +4517,13 @@ def create_app(
                         sess.cache_read_tokens += event.cache_read_tokens
                         sess.cache_write_tokens += event.cache_write_tokens
                         sess.requests += event.requests
+                    event_ts = (
+                        event.decided_at
+                        if isinstance(event, PermissionDecision) and event.decided_at
+                        else _utc_now()
+                    )
                     record = {
-                        "ts": _utc_now(),
+                        "ts": event_ts,
                         "event_type": type(event).__name__,
                         **event.model_dump(),
                     }

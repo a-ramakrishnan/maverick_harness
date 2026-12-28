@@ -50,6 +50,7 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
   if (source === "mode") return mode ? `mode (${mode})` : "mode";
   if (source === "read") return "read-only";
   if (source === "allowed_tools") return "allowed for session";
+  if (source === "project_allowlist") return "allowed for this project";
   if (source.startsWith("evaluator:")) {
     const rest = source.slice("evaluator:".length);
     if (rest.startsWith("broken:")) {
@@ -64,6 +65,15 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
   return source;
 }
 
+export type ApprovalBannerSurface = "browser" | "desktop" | "vscode";
+
+function detectApprovalSurface(): ApprovalBannerSurface {
+  if (typeof navigator !== "undefined" && /\bElectron\b/i.test(navigator.userAgent)) {
+    return "desktop";
+  }
+  return "browser";
+}
+
 export function ApprovalBanner({
   approval,
   pendingCount,
@@ -72,6 +82,7 @@ export function ApprovalBanner({
   onOpenPreviewDiff,
   allowSession = true,
   permissionMode,
+  surface,
 }: {
   approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
   pendingCount?: number | undefined;
@@ -80,15 +91,23 @@ export function ApprovalBanner({
   onOpenPreviewDiff?: (() => void) | undefined;
   allowSession?: boolean;
   permissionMode?: PermissionMode | undefined;
+  surface?: ApprovalBannerSurface | undefined;
 }) {
+  const effectiveSurface = surface ?? detectApprovalSurface();
   const provenanceFiles = approval.provenance ?? [];
   const isProvenance = approval.policy_source === "provenance" || provenanceFiles.length > 0;
   const isOnceOnly = Boolean(approval.once_only || approval.hard_floor || isProvenance);
   const isEditTool = approval.tool_name === "write_file" || approval.tool_name === "edit_file";
-  const isPerToolAllow =
-    approval.tool_name === "web_fetch" ||
-    approval.tool_name === "web_search" ||
-    !BUILTIN_TOOL_NAMES.has(approval.tool_name);
+  const isWebTool = approval.tool_name === "web_fetch" || approval.tool_name === "web_search";
+  const isPerToolAllow = isWebTool || !BUILTIN_TOOL_NAMES.has(approval.tool_name);
+  const canAllowSessionWithoutFlag = isEditTool || isWebTool;
+  const allowSessionDisabled = !allowSession && !canAllowSessionWithoutFlag;
+  const canAlwaysAllowProject =
+    !isOnceOnly && approval.tool_name === "run_bash" && Boolean(approval.always_allow_eligible);
+  const commandText =
+    approval.tool_name === "run_bash" && typeof approval.args["command"] === "string"
+      ? approval.args["command"]
+      : "";
   const allowSessionLabel = isEditTool
     ? "Allow edits for this session"
     : isPerToolAllow
@@ -185,10 +204,33 @@ export function ApprovalBanner({
       {provenanceFiles.length === 0 && (
         <p className="mt-2 text-xs text-muted-foreground">{approval.reason}</p>
       )}
+      {canAlwaysAllowProject && (
+        <p className="mt-1.5 text-[11px] text-muted-foreground">
+          Always allow runs exact command{" "}
+          <span className="font-mono text-foreground">{commandText}</span> in{" "}
+          <span className="font-medium text-foreground">
+            {approval.project_name || approval.project_root || "this project"}
+          </span>
+          {approval.command_cwd && approval.command_cwd !== "."
+            ? ` (folder: ${approval.command_cwd})`
+            : ""}
+          .
+        </p>
+      )}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button size="sm" className="h-8 text-xs" onClick={() => onDecide("allow")}>
           {isProvenance ? "Allow once" : isOnceOnly ? "Allow once only" : "Allow Once"}
         </Button>
+        {canAlwaysAllowProject && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs"
+            onClick={() => onDecide("allow_project")}
+          >
+            Always allow in this project
+          </Button>
+        )}
         {isProvenance && (
           <Button
             size="sm"
@@ -204,9 +246,11 @@ export function ApprovalBanner({
             size="sm"
             variant="outline"
             className="h-8 text-xs"
-            disabled={!allowSession}
+            disabled={allowSessionDisabled}
             title={
-              allowSession ? "" : "Disabled unless the server starts with --allow-api-auto-approve"
+              allowSessionDisabled
+                ? "Disabled unless the server starts with --allow-api-auto-approve"
+                : ""
             }
             onClick={() => onDecide("allow_session")}
           >
@@ -232,6 +276,39 @@ export function ApprovalBanner({
           </Button>
         )}
       </div>
+      {!isOnceOnly && allowSessionDisabled && (
+        <p className="mt-2 text-[11px] text-muted-foreground">
+          {effectiveSurface === "vscode" ? (
+            <>
+              Enable{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+                mel.allowApiAutoApprove
+              </code>{" "}
+              in VS Code settings to enable &ldquo;{allowSessionLabel}&rdquo;.
+            </>
+          ) : effectiveSurface === "desktop" ? (
+            <>
+              &ldquo;{allowSessionLabel}&rdquo; is off in Mel Desktop (enable{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+                allowApiAutoApprove
+              </code>{" "}
+              in{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+                settings.json
+              </code>{" "}
+              to turn it on).
+            </>
+          ) : (
+            <>
+              Restart with{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+                mel --serve --allow-api-auto-approve
+              </code>{" "}
+              to enable &ldquo;{allowSessionLabel}&rdquo;.
+            </>
+          )}
+        </p>
+      )}
     </section>
   );
 }

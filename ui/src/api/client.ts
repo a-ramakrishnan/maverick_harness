@@ -118,6 +118,16 @@ export interface ProvenanceMatchInfo {
   via_tool?: string;
 }
 
+export interface AllowedCommandEntry {
+  id: string;
+  project_root: string;
+  command: string;
+  cwd_rel: string;
+  sandbox_type: "local" | "docker";
+  created_at: string;
+  session_id: string;
+}
+
 export interface SessionPolicySummary {
   mode: PermissionMode;
   class_actions: Record<RiskClass, "allow" | "ask">;
@@ -127,6 +137,8 @@ export interface SessionPolicySummary {
   evaluators: PolicyEvaluatorEntry[];
   warnings: string[];
   provenance_check?: ProvenanceCheckSetting;
+  project_root?: string;
+  allowed_commands?: AllowedCommandEntry[];
 }
 
 export interface ApprovalSubmitResult {
@@ -137,6 +149,8 @@ export interface ApprovalSubmitResult {
   permission_mode?: PermissionMode;
   auto_approve?: boolean;
   allowed_tools?: string[];
+  allowed_command?: AllowedCommandEntry;
+  released_call_ids?: string[];
 }
 
 export interface RoleSkippedCandidate {
@@ -586,6 +600,10 @@ export type HarnessEvent =
       hard_floor?: boolean;
       once_only?: boolean;
       policy_source?: string;
+      always_allow_eligible?: boolean;
+      project_root?: string;
+      project_name?: string;
+      command_cwd?: string;
       provenance?: ProvenanceMatchInfo[];
       preview?: FileEditPreview | null;
     }
@@ -831,7 +849,8 @@ export type HarnessEvent =
     };
 
 export type Sandbox = SessionInfo["sandbox"];
-export type ApprovalDecision = "allow" | "allow_session" | "allow_until_changed" | "deny";
+export type ApprovalDecision =
+  "allow" | "allow_session" | "allow_project" | "allow_until_changed" | "deny";
 export type PlanApprovalDecision = "approve" | "approve_auto_edits" | "reject";
 
 export interface HumanInputSubmitRequest {
@@ -1783,6 +1802,23 @@ export const submitHumanInput = (
 
 export const getSessionPolicy = (id: string): Promise<SessionPolicySummary> =>
   USE_MOCK_DATA ? mock.getSessionPolicy(id) : http(`/api/sessions/${id}/policy`);
+
+export const removeAllowedCommand = (entryId: string): Promise<{ removed: boolean; id: string }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ removed: true, id: entryId })
+    : http(`/api/permissions/allowed-commands/${encodeURIComponent(entryId)}`, {
+        method: "DELETE",
+      });
+
+export const clearAllowedCommands = (sessionId?: string): Promise<{ removed: number }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ removed: 0 })
+    : http(
+        sessionId
+          ? `/api/permissions/allowed-commands?session_id=${encodeURIComponent(sessionId)}`
+          : "/api/permissions/allowed-commands",
+        { method: "DELETE" },
+      );
 
 export const getWorkspaceContext = (sessionId?: string): Promise<WorkspaceContext> =>
   USE_MOCK_DATA

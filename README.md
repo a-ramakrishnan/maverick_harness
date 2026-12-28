@@ -217,7 +217,7 @@ Optional flags (pass in `"args"`):
 Notes:
 - **API keys:** Editors start `mel acp` without your shell's environment and in the project folder, so put your keys in `~/.maverick/.env`.
 - **Permissions:** In ACP mode, Mel always delegates approval (`ASK`) decisions to the editor so the thread's permission mode controls approvals, while Mel's hard-deny rules stay enforced unconditionally.
-- **Slash commands:** `/compact`, `/clear`, `/status`, `/mcp`, `/model`, and `/agent` are advertised over ACP (`available_commands_update`) and handled directly inside ACP sessions.
+- **Slash commands:** `/compact`, `/clear`, `/status`, `/mcp`, `/model`, `/agent`, `/permissions`, `/plan`, `/verify`, and `/todos` are advertised over ACP (`available_commands_update`) and handled directly inside ACP sessions.
 - **Saved threads & workspace isolation:** Each ACP session uses the editor's `cwd` as its isolated `workspace_root`, persists threads to `~/.maverick/acp_sessions.db` (separate from the Web UI's `sessions.db`), and supports `session/list`, `session/load` (with tool-call replay), and `session/delete`.
 
 ### 4. Swarm, Evals & Trace Analysis
@@ -406,6 +406,23 @@ Every approval prompt and status view reports the tool's **risk class** (`read`,
 - **Web UI:** The approval banner displays a risk-class badge and `why:` label (plus the target URL or query for `web_fetch`/`web_search`). On once-only prompts (hard floors, `always_ask`, or rules), the session button is hidden and the primary action reads **Allow once only**. For normal prompts, the session button matches what the server actually changes (`Allow edits for this session` for file edits, `Allow <tool> for this session` for `web_fetch`/`web_search` and MCP tools, or `Allow everything for this session` for shell/subagents), and the displayed permission mode always reflects the server's response. The Inspector includes a **Permissions** panel backed by `GET /api/sessions/{id}/policy`.
 - **Zed (`mel acp`):** Permission prompt titles include `[<risk_class>]`, tool icons map from the tool's risk class (`read` → `read`, `write_local` → `edit`, `exec` → `execute`, `egress` → `fetch`, `external` → `other`), and `/status` includes the same **Permissions** block.
 - **`/mcp` across all three UIs:** Lists each connected MCP tool with its resolved risk class and marks `always_ask` tools (for example, `github_search_issues (read)`, `github_merge_pull_request (external, always_ask)`).
+
+#### Always allow a command in this project
+
+When Mel asks to run a shell command (`run_bash`), you can choose **Always allow in this project** (or **`[p]`** in the Terminal UI, or exact-command **Allow always** in Zed) so that exact command runs automatically in every chat for that project (including verified git worktrees) without turning on full access:
+
+- **Exact scope:** Each entry matches the exact command text, the folder inside the project, and the sandbox type (`local` and `docker` are stored separately). Any change to the command, folder, project, or sandbox asks again.
+- **Safety rules still win:** The button is never offered (and refused by the server) for commands that delete files, publish/push, stop programs, escalate privileges, or download and execute code. Hard denies, protected files, `policy.toml` rules, plan mode, and agent-written file checks (across all chats in the project) always still apply. Unattended runs (`--prompt`), evals, swarm, and read-only helpers ignore the list.
+- **Where it is stored:** Entries are saved exclusively in your private user file **`~/.maverick/allowed_commands.json`** (mode `0600`), never inside a project repository. If the file is damaged or unreadable, Mel fails closed (asks as usual) and saves a private backup copy before overwriting.
+- **View and remove allowed commands:**
+  - **Web UI / Mac app:** Open the **Permissions** panel in the side inspector to view entries and click **Remove** or **Remove all**.
+  - **Terminal UI & Zed:** Run `/permissions`, `/permissions remove <number|id>`, or `/permissions clear`.
+  - **CLI:**
+    ```bash
+    mel permissions list              # list allowed commands for the current project (--all, --json)
+    mel permissions remove <id|n>     # remove one allowed command (takes effect immediately)
+    mel permissions clear             # remove all allowed commands for this project (--all)
+    ```
 
 #### What Mel asks before running (agent-written & downloaded files)
 

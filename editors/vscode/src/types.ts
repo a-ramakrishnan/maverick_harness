@@ -1,7 +1,12 @@
 export const SUPPORTED_API_VERSION = 1;
 
 export type PermissionMode = "supervised" | "auto_edits" | "full_access";
-export type ApprovalDecision = "allow" | "allow_session" | "allow_until_changed" | "deny";
+export type ApprovalDecision =
+  | "allow"
+  | "allow_session"
+  | "allow_project"
+  | "allow_until_changed"
+  | "deny";
 export type PlanApprovalDecision = "approve" | "approve_auto_edits" | "reject";
 export type RiskClass = "read" | "write_local" | "exec" | "egress" | "external";
 export type DiffScope = "turn" | "uncommitted" | "branch";
@@ -221,6 +226,10 @@ export interface ApprovalRequiredEvent {
   hard_floor?: boolean;
   once_only?: boolean;
   policy_source?: string;
+  always_allow_eligible?: boolean;
+  project_root?: string;
+  project_name?: string;
+  command_cwd?: string;
   provenance?: ProvenanceMatchInfo[];
   preview?: FileEditPreview | null;
 }
@@ -255,6 +264,7 @@ export interface ApprovalSubmitResult {
   permission_mode?: PermissionMode;
   auto_approve?: boolean;
   allowed_tools?: string[];
+  released_call_ids?: string[];
 }
 
 export interface CheckpointRecord {

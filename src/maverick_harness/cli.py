@@ -3006,9 +3006,11 @@ def main(
     policy = build_policy(
         mode=resolved_permission_mode,
         container_mode=container_mode,
+        sandbox_type="docker" if sandbox_type == "docker" else "local",
         workspace_root=cwd_resolved,
         provenance_check=provenance_check,
         provenance_tracker=prov_tracker,
+        allow_project_commands=(prompt is None),
     )
     for policy_warn in policy.warnings:
         click.echo(f"[warning] {policy_warn}", err=True)
@@ -6049,6 +6051,124 @@ def workers_show_cmd(name: str, workspace: Path | None, as_json: bool) -> None:
     )
     console.print("\n[bold]System prompt:[/bold]")
     console.print(rich_escape(spec.role_instructions))
+
+
+@main.group("permissions", invoke_without_command=True)
+@click.option(
+    "--all",
+    "all_projects",
+    is_flag=True,
+    default=False,
+    help="Show allowed commands across all projects.",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+@click.pass_context
+def permissions_group(ctx: click.Context, all_projects: bool, as_json: bool) -> None:
+    """View and manage always-allowed shell commands for this project (M49)."""
+    if ctx.invoked_subcommand is None:
+        _print_allowed_commands(all_projects=all_projects, as_json=as_json)
+
+
+def _print_allowed_commands(*, all_projects: bool, as_json: bool) -> None:
+    from maverick_harness.permissions.project_commands import (
+        ProjectCommandStore,
+        resolve_project_root,
+    )
+
+    store = ProjectCommandStore()
+    cwd = Path.cwd().resolve()
+    project_root = None if all_projects else resolve_project_root(cwd)
+    entries, warning = store.list_entries(project_root=project_root)
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "project_root": str(project_root) if project_root else None,
+                    "entries": [e.to_dict() for e in entries],
+                    "warning": warning,
+                },
+                indent=2,
+            )
+        )
+        return
+    console = Console()
+    if warning:
+        console.print(f"[yellow]Warning:[/yellow] {rich_escape(warning)}")
+    scope = "all projects" if all_projects else str(project_root)
+    if not entries:
+        console.print(
+            f"[dim]No always-allowed commands saved for {rich_escape(scope)}.[/dim]"
+        )
+        return
+    console.print(f"[bold cyan]Allowed commands ({rich_escape(scope)}):[/bold cyan]")
+    for idx, entry in enumerate(entries, start=1):
+        proj_part = f" | {entry.project_root}" if all_projects else ""
+        console.print(
+            f"  [bold]{idx}.[/bold] [green]{rich_escape(entry.command)}[/green]  "
+            f"[dim](folder: {rich_escape(entry.cwd_rel)}, {entry.sandbox_type}, "
+            f"id: {entry.id}{rich_escape(proj_part)})[/dim]"
+        )
+
+
+@permissions_group.command("list")
+@click.option(
+    "--all",
+    "all_projects",
+    is_flag=True,
+    default=False,
+    help="Show allowed commands across all projects.",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+def permissions_list(all_projects: bool, as_json: bool) -> None:
+    """List always-allowed shell commands."""
+    _print_allowed_commands(all_projects=all_projects, as_json=as_json)
+
+
+@permissions_group.command("remove")
+@click.argument("entry_id")
+def permissions_remove(entry_id: str) -> None:
+    """Remove a single always-allowed command by ID or 1-based list index."""
+    from maverick_harness.permissions.project_commands import (
+        ProjectCommandStore,
+        resolve_project_root,
+    )
+
+    store = ProjectCommandStore()
+    target_id = entry_id.strip()
+    if target_id.isdigit():
+        entries, _warn = store.list_entries(
+            project_root=resolve_project_root(Path.cwd().resolve())
+        )
+        idx = int(target_id) - 1
+        if 0 <= idx < len(entries):
+            target_id = entries[idx].id
+    if store.remove(target_id):
+        click.echo(f"Removed allowed command {target_id}.")
+    else:
+        click.echo(f"Allowed command '{entry_id}' not found.", err=True)
+        sys.exit(1)
+
+
+@permissions_group.command("clear")
+@click.option(
+    "--all",
+    "all_projects",
+    is_flag=True,
+    default=False,
+    help="Clear allowed commands across all projects.",
+)
+def permissions_clear(all_projects: bool) -> None:
+    """Remove all always-allowed commands for this project (or all projects with --all)."""
+    from maverick_harness.permissions.project_commands import (
+        ProjectCommandStore,
+        resolve_project_root,
+    )
+
+    store = ProjectCommandStore()
+    project_root = None if all_projects else resolve_project_root(Path.cwd().resolve())
+    removed = store.clear(project_root=project_root)
+    scope = "all projects" if all_projects else str(project_root)
+    click.echo(f"Removed {removed} allowed command(s) for {scope}.")
 
 
 if __name__ == "__main__":

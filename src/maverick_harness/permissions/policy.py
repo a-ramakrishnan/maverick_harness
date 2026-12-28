@@ -17,6 +17,13 @@ from maverick_harness.permissions.evaluators import (
     load_entry_point_evaluators,
     load_policy_files,
 )
+from maverick_harness.permissions.project_commands import (
+    ProjectCommandStore,
+    SandboxKind,
+    is_always_allow_eligible,
+    normalize_cwd_rel,
+    resolve_project_root,
+)
 from maverick_harness.permissions.provenance import (
     ProvenanceCheckSetting,
     ProvenanceTracker,
@@ -384,6 +391,7 @@ class PermissionPolicy:
         mode: PermissionMode | None = None,
         auto_approve: bool = False,
         container_mode: bool = False,
+        sandbox_type: SandboxKind = "local",
         read_only_tools: set[str] | None = None,
         edit_tools: set[str] | None = None,
         allowed_tools: set[str] | None = None,
@@ -394,6 +402,8 @@ class PermissionPolicy:
         warnings: Sequence[str] | None = None,
         provenance_check: ProvenanceCheckSetting | str | None = "default",
         provenance_tracker: ProvenanceTracker | None = None,
+        project_command_store: ProjectCommandStore | None = None,
+        allow_project_commands: bool = True,
         plan_mode: bool = False,
         pre_plan_mode: PermissionMode | None = None,
     ) -> None:
@@ -402,6 +412,9 @@ class PermissionPolicy:
         else:
             self.mode = "full_access" if auto_approve else "supervised"
         self.container_mode = container_mode
+        self.sandbox_type: SandboxKind = (
+            "docker" if sandbox_type == "docker" else "local"
+        )
         self._has_custom_read_only_tools = read_only_tools is not None
         self._has_custom_edit_tools = edit_tools is not None
         self.read_only_tools = (
@@ -434,6 +447,8 @@ class PermissionPolicy:
             provenance_check
         )
         self.provenance_tracker: ProvenanceTracker | None = provenance_tracker
+        self.project_command_store: ProjectCommandStore | None = project_command_store
+        self.allow_project_commands: bool = allow_project_commands
         self.plan_mode: bool = plan_mode
         self.plan_mode_source: Literal["model", "user"] | None = (
             "user" if plan_mode else None
@@ -517,7 +532,13 @@ class PermissionPolicy:
             return True
         return self.mode in {"supervised", "auto_edits"}
 
-    def _evaluate_builtin(self, tool_name: str, args: dict[str, Any]) -> PolicyResult:
+    def _evaluate_builtin(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        allow_project_commands: bool | None = None,
+    ) -> PolicyResult:
         risk = self.classify(tool_name)
 
         # 1. Hard deny checks run FIRST (defense-in-depth, even in full_access mode)
@@ -638,6 +659,65 @@ class PermissionPolicy:
                 once_only=False,
             )
 
+        # 4b. Per-project allowed shell commands (M49 PR 1):
+        # Runs after hard denies, hard floors, provenance, and plan mode, and before
+        # the normal mode table. Policy evaluators still run afterwards and can tighten.
+        use_project_cmds = (
+            self.allow_project_commands
+            if allow_project_commands is None
+            else (self.allow_project_commands and allow_project_commands)
+        )
+        if (
+            tool_name == "run_bash"
+            and use_project_cmds
+            and self.project_command_store is not None
+            and self.workspace_root is not None
+        ):
+            command = str(args.get("command", ""))
+            workdir = str(args.get("workdir", "."))
+            cwd_rel = normalize_cwd_rel(self.workspace_root, workdir)
+            sandbox_kind: SandboxKind = self.sandbox_type
+            if cwd_rel is not None and is_always_allow_eligible(command)[0]:
+                matched_entry, store_warn = self.project_command_store.find_match(
+                    project_root=self.workspace_root,
+                    command=command,
+                    cwd_rel=cwd_rel,
+                    sandbox_type=sandbox_kind,
+                )
+                if store_warn and store_warn not in self.warnings:
+                    self.warnings.append(store_warn)
+                if matched_entry is not None:
+                    # Cross-chat provenance check: if ANY chat in this project modified a file
+                    # this command runs (and that exact hash isn't approved anywhere), ask once.
+                    if (
+                        self.provenance_tracker is not None
+                        and self.is_provenance_active()
+                    ):
+                        project_root = resolve_project_root(self.workspace_root)
+                        cross_matches = (
+                            self.provenance_tracker.check_bash_command_project_wide(
+                                command,
+                                workdir=workdir,
+                                project_root=project_root,
+                            )
+                        )
+                        if cross_matches:
+                            return PolicyResult(
+                                decision=Decision.ASK,
+                                reason=format_provenance_reason(cross_matches),
+                                risk_class=risk,
+                                source="provenance",
+                                once_only=True,
+                                provenance_matches=tuple(cross_matches),
+                            )
+                    return PolicyResult(
+                        decision=Decision.ALLOW,
+                        reason="Allowed for this project",
+                        risk_class=risk,
+                        source="project_allowlist",
+                        once_only=False,
+                    )
+
         # 5. Mode table by risk class
         if self.mode == "full_access":
             return PolicyResult(
@@ -663,9 +743,17 @@ class PermissionPolicy:
             once_only=False,
         )
 
-    def evaluate_detailed(self, tool_name: str, args: dict[str, Any]) -> PolicyResult:
+    def evaluate_detailed(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        *,
+        allow_project_commands: bool | None = None,
+    ) -> PolicyResult:
         """Evaluate a tool call and return a full :class:`PolicyResult`."""
-        base = self._evaluate_builtin(tool_name, args)
+        base = self._evaluate_builtin(
+            tool_name, args, allow_project_commands=allow_project_commands
+        )
         if not self._evaluators or base.decision is Decision.DENY:
             return base
         ctx = PolicyContext(
@@ -691,6 +779,7 @@ def build_policy(
     mode: PermissionMode | None = None,
     auto_approve: bool = False,
     container_mode: bool = False,
+    sandbox_type: SandboxKind = "local",
     workspace_root: Path | None = None,
     read_only_tools: set[str] | None = None,
     edit_tools: set[str] | None = None,
@@ -705,6 +794,8 @@ def build_policy(
     user_policy_path: Path | None = None,
     provenance_check: ProvenanceCheckSetting | str | None = None,
     provenance_tracker: ProvenanceTracker | None = None,
+    project_command_store: ProjectCommandStore | None = None,
+    allow_project_commands: bool = True,
 ) -> PermissionPolicy:
     """Build a PermissionPolicy with TOML rules files, entry-point plugins, and Python evaluators."""
     loaded_evaluators: list[NamedPolicyEvaluator | tuple[str, PolicyEvaluatorFn]] = []
@@ -737,10 +828,21 @@ def build_policy(
         provenance_check if provenance_check is not None else file_provenance
     )
 
+    effective_cmd_store = (
+        project_command_store
+        if project_command_store is not None
+        else (
+            ProjectCommandStore()
+            if (allow_project_commands and workspace_root is not None)
+            else None
+        )
+    )
+
     return PermissionPolicy(
         mode=mode,
         auto_approve=auto_approve,
         container_mode=container_mode,
+        sandbox_type=sandbox_type,
         read_only_tools=read_only_tools,
         edit_tools=edit_tools,
         allowed_tools=allowed_tools,
@@ -750,4 +852,6 @@ def build_policy(
         warnings=loaded_warnings,
         provenance_check=resolved_provenance,
         provenance_tracker=provenance_tracker,
+        project_command_store=effective_cmd_store,
+        allow_project_commands=allow_project_commands,
     )

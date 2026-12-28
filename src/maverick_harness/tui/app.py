@@ -99,6 +99,13 @@ from maverick_harness.permissions.policy import (
     PermissionMode,
     PermissionPolicy,
 )
+from maverick_harness.permissions.project_commands import (
+    ProjectCommandStore,
+    SandboxKind,
+    is_always_allow_eligible,
+    normalize_cwd_rel,
+    resolve_project_root,
+)
 from maverick_harness.permissions.provenance import (
     ProvenanceStore,
     ProvenanceTracker,
@@ -751,18 +758,40 @@ def _render_approval_panel(
     reason_line = (
         f"[bold red]{rich_escape(eval_res.reason)}[/bold red]\n" if is_once_only else ""
     )
+    can_always_project = False
+    project_note = ""
+    if (
+        tool_name == "run_bash"
+        and not is_once_only
+        and policy.workspace_root is not None
+        and policy.allow_project_commands
+    ):
+        cmd_text = str(args.get("command", ""))
+        wd_text = str(args.get("workdir", "."))
+        cwd_rel = normalize_cwd_rel(policy.workspace_root, wd_text)
+        if cwd_rel is not None and is_always_allow_eligible(cmd_text)[0]:
+            can_always_project = True
+            proj_name = resolve_project_root(policy.workspace_root).name or str(
+                policy.workspace_root
+            )
+            sbx = policy.sandbox_type
+            project_note = (
+                f"\n[dim]Project allow (\\[p]): exact command in project "
+                f"'{rich_escape(proj_name)}' (folder: {rich_escape(cwd_rel)}, {sbx})[/dim]"
+            )
     console.print(
         Panel(
-            f"{reason_line}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}",
+            f"{reason_line}{risk_line}[bold yellow]Tool:[/bold yellow] {tool_name}\n{details}{project_note}",
             title="[bold yellow]Approval Required[/bold yellow]",
             border_style="red" if is_once_only else "yellow",
         )
     )
-    prompt_text = (
-        "[bold yellow]Allow once? \\[y/N] (once-only policy prompt — cannot always allow): [/bold yellow]"
-        if is_once_only
-        else "[bold yellow]Allow? \\[y/N/a (always)]: [/bold yellow]"
-    )
+    if is_once_only:
+        prompt_text = "[bold yellow]Allow once? \\[y/N] (once-only policy prompt — cannot always allow): [/bold yellow]"
+    elif can_always_project:
+        prompt_text = "[bold yellow]Allow? \\[y (once) / p (always in this project) / a (session) / N (deny)]: [/bold yellow]"
+    else:
+        prompt_text = "[bold yellow]Allow? \\[y/N/a (always)]: [/bold yellow]"
     return is_once_only, False, prompt_text
 
 
@@ -776,6 +805,8 @@ def _apply_approval_answer(
     is_provenance: bool,
     answer: str,
     return_decision: bool,
+    args: dict[str, Any] | None = None,
+    session_id: str = "",
 ) -> bool | ApprovalReply:
     if is_provenance:
         if answer in {"u", "until"}:
@@ -796,6 +827,52 @@ def _apply_approval_answer(
             return reply if return_decision else True
         reply = ApprovalReply(decision="deny", decided_by="user_terminal")
         return reply if return_decision else False
+
+    if answer in {"p", "project"}:
+        call_args = args or {}
+        cmd_text = str(call_args.get("command", ""))
+        wd_text = str(call_args.get("workdir", "."))
+        cwd_rel = (
+            normalize_cwd_rel(policy.workspace_root, wd_text)
+            if policy.workspace_root is not None
+            else None
+        )
+        if (
+            tool_name == "run_bash"
+            and not is_once_only
+            and policy.workspace_root is not None
+            and cwd_rel is not None
+            and is_always_allow_eligible(cmd_text)[0]
+        ):
+            store = policy.project_command_store or ProjectCommandStore()
+            policy.project_command_store = store
+            sbx: SandboxKind = policy.sandbox_type
+            store.add(
+                project_root=policy.workspace_root,
+                command=cmd_text,
+                cwd_rel=cwd_rel,
+                sandbox_type=sbx,
+                session_id=session_id,
+            )
+            proj_name = resolve_project_root(policy.workspace_root).name or str(
+                policy.workspace_root
+            )
+            console.print(
+                f"[dim]Always allowing '{rich_escape(cmd_text)}' in project "
+                f"'{rich_escape(proj_name)}' (folder: {rich_escape(cwd_rel)}, {sbx}).[/dim]"
+            )
+            reply = ApprovalReply(
+                decision="allow_project",
+                decided_by="user_terminal",
+                source_override="project_allowlist",
+                reason_override="Allowed for this project",
+            )
+            return reply if return_decision else True
+        console.print(
+            "[dim]This command cannot be always-allowed for the project; approving once only.[/dim]"
+        )
+        reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
+        return reply if return_decision else True
 
     if answer == "a":
         if is_once_only:
@@ -904,6 +981,7 @@ def make_terminal_approver(
                         is_provenance=is_provenance,
                         answer=answer,
                         return_decision=return_decision,
+                        args=args,
                     )
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     state.cancelled = True
@@ -944,6 +1022,7 @@ def make_terminal_approver(
             is_provenance=is_provenance,
             answer=answer,
             return_decision=return_decision,
+            args=args,
         )
 
     approve_sync._set_before_prompt = (  # type: ignore[attr-defined]
@@ -1020,7 +1099,20 @@ async def _execute_tui_turn(
         async for event in runner.run_turn(user_input):
             if tracer:
                 tracer.log_event(event)
-            if isinstance(event, (TurnStarted, PermissionDecision, ModelRequestStats)):
+            if isinstance(event, PermissionDecision):
+                if (
+                    event.source == "project_allowlist"
+                    and event.outcome == "allowed_auto"
+                ):
+                    _maybe_stop_spinner()
+                    cmd_preview = str(event.args.get("command", "")).strip()
+                    suffix = f": {rich_escape(cmd_preview)}" if cmd_preview else ""
+                    console.print(
+                        f"  [dim green]✓ Allowed for this project{suffix}[/dim green]"
+                    )
+                    _maybe_start_spinner()
+                continue
+            if isinstance(event, (TurnStarted, ModelRequestStats)):
                 continue
             _maybe_stop_spinner()
             if isinstance(event, SteerQueued):
@@ -2408,6 +2500,59 @@ async def run_tui(
                 runner.agent.policy.mode = new_mode  # type: ignore[assignment]
                 _save_current_session()
                 console.print(f"[cyan]Switched permission mode to '{new_mode}'.[/cyan]")
+                continue
+            if user_input == "/permissions" or user_input.startswith("/permissions "):
+                pol = runner.agent.policy
+                store = pol.project_command_store or ProjectCommandStore()
+                ws_root = pol.workspace_root or Path.cwd().resolve()
+                perm_parts = user_input.split(maxsplit=2)
+                sub_cmd = perm_parts[1].lower() if len(perm_parts) > 1 else ""
+                sub_val = perm_parts[2].strip() if len(perm_parts) > 2 else ""
+                if sub_cmd == "clear":
+                    removed = store.clear(project_root=ws_root)
+                    console.print(
+                        f"[cyan]Removed {removed} allowed command(s) for this project.[/cyan]"
+                    )
+                    continue
+                if sub_cmd == "remove" and sub_val:
+                    entries, _warn = store.list_entries(project_root=ws_root)
+                    target_id = sub_val
+                    if sub_val.isdigit():
+                        idx = int(sub_val) - 1
+                        if 0 <= idx < len(entries):
+                            target_id = entries[idx].id
+                    if store.remove(target_id):
+                        console.print(
+                            f"[cyan]Removed allowed command {rich_escape(target_id)}.[/cyan]"
+                        )
+                    else:
+                        console.print(
+                            f"[yellow]Allowed command '{rich_escape(sub_val)}' not found.[/yellow]"
+                        )
+                    continue
+                entries, warn = store.list_entries(project_root=ws_root)
+                proj_root = resolve_project_root(ws_root)
+                console.print(
+                    f"[bold cyan]Permissions[/bold cyan]  mode={pol.mode}  "
+                    f"project={rich_escape(str(proj_root))}"
+                )
+                if warn:
+                    console.print(f"  [yellow]Warning:[/yellow] {rich_escape(warn)}")
+                if entries:
+                    console.print("[dim]Always-allowed commands in this project:[/dim]")
+                    for idx, entry in enumerate(entries, start=1):
+                        console.print(
+                            f"  [bold]{idx}.[/bold] [green]{rich_escape(entry.command)}[/green]  "
+                            f"[dim](folder: {rich_escape(entry.cwd_rel)}, "
+                            f"{entry.sandbox_type}, id: {entry.id})[/dim]"
+                        )
+                    console.print(
+                        "[dim]Use /permissions remove <number|id> or /permissions clear.[/dim]"
+                    )
+                else:
+                    console.print(
+                        "[dim]No always-allowed commands saved for this project.[/dim]"
+                    )
                 continue
             if user_input == "/plan" or user_input.startswith("/plan "):
                 pparts = user_input.split(maxsplit=1)

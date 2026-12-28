@@ -1001,6 +1001,16 @@ export class HarnessStore {
         call_id: targetCallId,
         decision: effectiveDecision,
       });
+      if (Array.isArray(res?.released_call_ids)) {
+        for (const releasedId of res.released_call_ids) {
+          this.append(id, {
+            event_type: "ApprovalResolved",
+            ts: now(),
+            call_id: releasedId,
+            decision: "allow_project",
+          });
+        }
+      }
       // Keep status awaiting_approval while earlier/sibling approvals are still unanswered (F142).
       const remaining = pendingApprovals(this.state.events[id] ?? [], "running");
       if (remaining.length > 0) {

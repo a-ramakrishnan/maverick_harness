@@ -899,6 +899,7 @@ export function VscodePanelApp({
             pendingCount={approvals.length}
             allowSession={snapshot.allowApiAutoApprove}
             permissionMode={currentPermMode}
+            surface="vscode"
             onDecide={(decision) =>
               api.postMessage({ type: "resolveApproval", callId: approval.call_id, decision })
             }

@@ -622,7 +622,8 @@ def test_45_permission_label_includes_relative_script_path(
 
     asyncio.run(_run())
     always_opt = next(o for o in seen_options if o.option_id == "allow_always")
-    assert "'./run_tests.sh' commands" in always_opt.name
+    assert "'./run_tests.sh'" in always_opt.name
+    assert "ws_label" in always_opt.name
 
 
 # ---------------------------------------------------------------------------

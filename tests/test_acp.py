@@ -968,6 +968,7 @@ def test_acp_reports_available_models_and_commands_and_handles_slash_commands(
         "mcp",
         "model",
         "agent",
+        "permissions",
         "plan",
         "verify",
         "todos",
@@ -1142,6 +1143,10 @@ def test_acp_streams_blank_line_between_separate_model_steps(
 def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
     ws = tmp_path / "ws_allow_always"
     ws.mkdir()
 
@@ -1156,6 +1161,13 @@ def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
         [
             ToolCallPart(
                 tool_name="run_bash",
+                args={"command": "echo first"},
+                tool_call_id="tc_echo_1_repeat",
+            )
+        ],
+        [
+            ToolCallPart(
+                tool_name="run_bash",
                 args={"command": "echo second"},
                 tool_call_id="tc_echo_2",
             )
@@ -1163,29 +1175,15 @@ def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
         [
             ToolCallPart(
                 tool_name="run_bash",
-                args={"command": "printf hello"},
-                tool_call_id="tc_printf_1",
+                args={"command": "rm -f nonexistent.tmp"},
+                tool_call_id="tc_rm_1",
             )
         ],
         [
             ToolCallPart(
                 tool_name="run_bash",
-                args={"command": "echo a && printf b"},
-                tool_call_id="tc_chained_1",
-            )
-        ],
-        [
-            ToolCallPart(
-                tool_name="run_bash",
-                args={"command": "sh -c 'x'"},
-                tool_call_id="tc_sh_1",
-            )
-        ],
-        [
-            ToolCallPart(
-                tool_name="run_bash",
-                args={"command": "env curl x"},
-                tool_call_id="tc_env_1",
+                args={"command": "git push origin main"},
+                tool_call_id="tc_push_1",
             )
         ],
         [
@@ -1198,8 +1196,8 @@ def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
         [
             ToolCallPart(
                 tool_name="run_bash",
-                args={"command": "/bin/sh -c x"},
-                tool_call_id="tc_bin_sh_1",
+                args={"command": "sh -c 'rm -f x'"},
+                tool_call_id="tc_sh_rm_1",
             )
         ],
         [
@@ -1252,10 +1250,10 @@ def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
             self.requests.append((tool_call.tool_call_id, list(options)))
             opt_ids = {o.option_id for o in options}
             if tool_call.tool_call_id in {
-                "tc_sh_1",
-                "tc_env_1",
+                "tc_rm_1",
+                "tc_push_1",
                 "tc_xargs_1",
-                "tc_bin_sh_1",
+                "tc_sh_rm_1",
             }:
                 return s.RequestPermissionResponse(
                     outcome=s.AllowedOutcome(option_id="reject_once")
@@ -1298,29 +1296,28 @@ def test_acp_allow_always_scopes_bash_by_command_and_blocks_shell_operators(
     ):
         assert _always_allow_key("run_bash", {"command": blocked_cmd}, ws) is None
 
-    # tc_echo_2 skipped (allowed by 'run_bash:echo'); tc_w2 skipped (allowed by 'write_file').
-    # tc_printf_1, chained commands, and command runners MUST still be asked!
+    # M49: Zed 'allow_always' for run_bash saves the exact command in ProjectCommandStore.
+    # tc_echo_1_repeat (exact same 'echo first') is skipped; tc_echo_2 ('echo second') is still asked!
+    # tc_w2 is skipped (allowed by session 'write_file').
     assert asked_ids == [
         "tc_echo_1",
-        "tc_printf_1",
-        "tc_chained_1",
-        "tc_sh_1",
-        "tc_env_1",
+        "tc_echo_2",
+        "tc_rm_1",
+        "tc_push_1",
         "tc_xargs_1",
-        "tc_bin_sh_1",
+        "tc_sh_rm_1",
         "tc_w1",
     ]
 
     by_id = dict(client.requests)
     echo_always = next(o for o in by_id["tc_echo_1"] if o.option_id == "allow_always")
-    assert "'echo' commands" in echo_always.name
-    # Chained commands and command runners MUST NOT offer allow_always
+    assert "echo first" in echo_always.name
+    # Ineligible destructive/publishing commands MUST NOT offer allow_always
     for no_always_id in (
-        "tc_chained_1",
-        "tc_sh_1",
-        "tc_env_1",
+        "tc_rm_1",
+        "tc_push_1",
         "tc_xargs_1",
-        "tc_bin_sh_1",
+        "tc_sh_rm_1",
     ):
         assert "allow_always" not in {o.option_id for o in by_id[no_always_id]}, (
             f"Expected no allow_always for {no_always_id}"
