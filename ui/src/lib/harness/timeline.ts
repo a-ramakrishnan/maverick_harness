@@ -157,6 +157,7 @@ export type TimelineItem =
       ts: string;
       reason: string;
       detail: string;
+      model_spec?: string;
       prev_cache_read_tokens: number;
       cache_read_tokens: number;
     }
@@ -466,6 +467,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           ts: ev.ts,
           reason: ev.reason,
           detail: ev.detail,
+          ...(ev.model_spec ? { model_spec: ev.model_spec } : {}),
           prev_cache_read_tokens: ev.prev_cache_read_tokens,
           cache_read_tokens: ev.cache_read_tokens,
         });

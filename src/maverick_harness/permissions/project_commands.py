@@ -40,13 +40,34 @@ _OTHER_SCRIPT_INTERPRETERS: frozenset[str] = frozenset(
 )
 _DOWNLOAD_PROGS: frozenset[str] = frozenset({"curl", "wget"})
 _TRANSPARENT_WRAPPERS: frozenset[str] = frozenset(
-    {"env", "command", "nohup", "time", "nice", "timeout", "gtimeout"}
+    {
+        "env",
+        "command",
+        "nohup",
+        "time",
+        "nice",
+        "timeout",
+        "gtimeout",
+        "xcrun",
+        "caffeinate",
+        "stdbuf",
+        "setsid",
+        "busybox",
+        "builtin",
+        "npx",
+        "bunx",
+    }
 )
 _WRAPPERS_WITH_ARG: dict[str, frozenset[str]] = {
     "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
     "nice": frozenset({"-n", "--adjustment"}),
     "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
     "gtimeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "xcrun": frozenset({"--sdk", "--toolchain"}),
+    "caffeinate": frozenset({"-t", "-w"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "npx": frozenset({"-p", "--package", "-c", "--call", "--prefix"}),
+    "bunx": frozenset({"-p", "--package", "-c", "--call"}),
 }
 _SHELL_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -71,6 +92,11 @@ _INELIGIBLE_BINARIES: dict[str, str] = {
     "unlink": "deletes files",
     "shred": "deletes files",
     "truncate": "truncates files",
+    "rimraf": "deletes files",
+    "del-cli": "deletes files",
+    "trash": "deletes files",
+    "trash-cli": "deletes files",
+    "srm": "deletes files",
     "kill": "stops other programs",
     "killall": "stops other programs",
     "pkill": "stops other programs",
@@ -458,14 +484,29 @@ def _parse_shell_clauses(
     return clauses, nested
 
 
-def _extract_redirection_targets(tokens: list[str]) -> tuple[list[str], list[str]]:
-    """Strip shell redirections from ``tokens``, returning ``(clean_tokens, write_targets)``."""
+def _extract_redirection_targets(
+    tokens: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Strip shell redirections from ``tokens``, returning ``(clean_tokens, write_targets, here_strings)``."""
     clean: list[str] = []
     targets: list[str] = []
+    here_strings: list[str] = []
     i = 0
     n = len(tokens)
     while i < n:
         tok = tokens[i]
+        # Here-string `<<< payload` or `<<<payload` (F172: e.g. `bash <<< 'rm ...'`)
+        if tok == "<<<":
+            if i + 1 < n:
+                here_strings.append(tokens[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("<<<") and len(tok) > 3:
+            here_strings.append(tok[3:])
+            i += 1
+            continue
         # Pure redirection operators: >, >>, 1>, 1>>, &>, &>>, 2>
         m_op = re.match(r"^(?:\d*|&)(>>?|<>)$", tok)
         if m_op:
@@ -485,17 +526,19 @@ def _extract_redirection_targets(tokens: list[str]) -> tuple[list[str], list[str
             continue
         clean.append(tok)
         i += 1
-    return clean, targets
+    return clean, targets, here_strings
 
 
 def _extract_command_and_args(
     segment: str,
-) -> tuple[str, list[str], list[str]] | None:
-    """Return ``(basename, args, redir_write_targets)`` for a single shell segment.
+) -> tuple[str, list[str], list[str], list[str]] | None:
+    """Return ``(basename, args, redir_write_targets, here_strings)`` for a single shell segment.
 
     Skips leading shell keywords (``if``, ``then``, ``!``, ...), env assignments,
     and transparent wrappers (``env``, ``command``, ``nohup``, ``time``, ``nice``,
-    ``timeout``, ``gtimeout``). Raises :class:`_ShellParseError` on unbalanced quotes.
+    ``timeout``, ``gtimeout``, ``xcrun``, ``caffeinate``, ``stdbuf``, ``setsid``,
+    ``busybox``, ``builtin``, ``npx``, ``bunx``). Raises :class:`_ShellParseError`
+    on unbalanced quotes.
     """
     try:
         raw_tokens = shlex.split(segment)
@@ -503,7 +546,7 @@ def _extract_command_and_args(
         raise _ShellParseError(str(exc)) from exc
     if not raw_tokens:
         return None
-    tokens, redir_targets = _extract_redirection_targets(raw_tokens)
+    tokens, redir_targets, here_strings = _extract_redirection_targets(raw_tokens)
     if not tokens:
         return None
 
@@ -533,7 +576,7 @@ def _extract_command_and_args(
             if low in {"timeout", "gtimeout"} and idx < len(tokens):
                 idx += 1
             continue
-        return base, tokens[idx + 1 :], redir_targets
+        return base, tokens[idx + 1 :], redir_targets, here_strings
     return None
 
 
@@ -847,6 +890,15 @@ def _check_segment_eligibility(prog: str, args: list[str]) -> str | None:
         first_sub = next((a.lower() for a in args if not a.startswith("-")), "")
         if first_sub in {"unload", "bootout", "remove", "kill"}:
             return f"not offered for 'launchctl {first_sub}' (stops services)"
+    if low == "rsync":
+        for a in args:
+            al = a.lower()
+            if (
+                al == "--remove-source-files"
+                or al == "--delete"
+                or al.startswith("--delete-")
+            ):
+                return f"not offered for 'rsync {a}' (deletes files)"
 
     # Shell -c / -lc / -ec / --command inner command inspection
     if low in _SHELL_INTERPRETERS:
@@ -921,8 +973,15 @@ def is_always_allow_eligible(command: str) -> tuple[bool, str | None]:
                 return False, "cannot parse shell command safely"
             if parsed is None:
                 continue
-            prog, args, redir_targets = parsed
+            prog, args, redir_targets, here_strings = parsed
             low = prog.lower()
+
+            # Check here-strings fed into shell interpreters (F172: e.g. `bash <<< 'rm ...'`)
+            if low in _SHELL_INTERPRETERS and here_strings:
+                for hs in here_strings:
+                    hs_ok, hs_reason = is_always_allow_eligible(hs)
+                    if not hs_ok:
+                        return False, hs_reason
 
             # Check piped download-and-execute (e.g. `curl ... | sh` or `wget ... | python3.12`)
             if saw_download and _is_script_interpreter(low):

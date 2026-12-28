@@ -369,4 +369,6 @@ SELECT
     input_tokens
 FROM cache_breaks
 WHERE reason = 'unknown'
+  AND LOWER(COALESCE(model_spec, '')) NOT LIKE 'ollama:%'
+  AND LOWER(COALESCE(model_spec, '')) NOT LIKE 'lmstudio:%'
 """

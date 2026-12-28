@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import re
@@ -436,6 +437,7 @@ def make_web_search_tool(
     backend_override: WebSearchBackendName | None = None,
     max_results_cap: int = MAX_WEB_SEARCH_RESULTS,
     timeout: float = DEFAULT_WEB_SEARCH_TIMEOUT,
+    retry_delay: float = 0.25,
 ) -> Callable[..., Awaitable[str]] | None:
     """Build the ``web_search`` tool, or return ``None`` if no search backend is available."""
     if search_fn is not None:
@@ -447,6 +449,34 @@ def make_web_search_tool(
         backend_name = info.backend
 
     cap = max(1, min(max_results_cap, MAX_WEB_SEARCH_RESULTS))
+
+    async def _invoke_search(cleaned: str, clamped: int) -> list[dict[str, str]]:
+        if search_fn is not None:
+            return await search_fn(cleaned, clamped)
+        if backend_name == "tavily":
+            api_key = os.getenv("TAVILY_API_KEY", "").strip()
+            return await _search_tavily(
+                cleaned, clamped, api_key=api_key, timeout=timeout
+            )
+        return await _search_duckduckgo(cleaned, clamped)
+
+    def _format_search_error(cleaned: str, exc: Exception) -> str:
+        ddg_hint = (
+            " Try web_fetch on a known URL or add TAVILY_API_KEY (via `mel init`) for more reliable search."
+            if backend_name == "duckduckgo"
+            else ""
+        )
+        if isinstance(exc, (TimeoutError, httpx2.TimeoutException)):
+            return f"Error: web search timed out for query '{cleaned}'.{ddg_hint}"
+        if isinstance(exc, httpx2.HTTPStatusError):
+            code = exc.response.status_code if exc.response is not None else "unknown"
+            return f"Error: web search HTTP {code} ({backend_name}).{ddg_hint}"
+        # Never echo secrets (e.g. TAVILY_API_KEY) in error text
+        msg = str(exc).splitlines()[0].strip() if str(exc) else type(exc).__name__
+        api_key = os.getenv("TAVILY_API_KEY", "").strip()
+        if api_key and api_key in msg:
+            msg = msg.replace(api_key, "<redacted>")
+        return f"Error: web search failed ({backend_name}): {msg}.{ddg_hint}"
 
     async def web_search(
         query: str, max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
@@ -460,28 +490,22 @@ def make_web_search_tool(
             return "Error: query must be a non-empty search string."
 
         clamped = max(1, min(int(max_results), cap))
-        try:
-            if search_fn is not None:
-                items = await search_fn(cleaned, clamped)
-            elif backend_name == "tavily":
-                api_key = os.getenv("TAVILY_API_KEY", "").strip()
-                items = await _search_tavily(
-                    cleaned, clamped, api_key=api_key, timeout=timeout
-                )
-            else:
-                items = await _search_duckduckgo(cleaned, clamped)
-        except (TimeoutError, httpx2.TimeoutException):
-            return f"Error: web search timed out for query '{cleaned}'."
-        except httpx2.HTTPStatusError as exc:
-            code = exc.response.status_code if exc.response is not None else "unknown"
-            return f"Error: web search HTTP {code} ({backend_name})."
-        except Exception as exc:  # noqa: BLE001
-            # Never echo secrets (e.g. TAVILY_API_KEY) in error text
-            msg = str(exc)
-            api_key = os.getenv("TAVILY_API_KEY", "").strip()
-            if api_key and api_key in msg:
-                msg = msg.replace(api_key, "<redacted>")
-            return f"Error: web search failed ({backend_name}): {msg}"
+        max_attempts = 2 if backend_name == "duckduckgo" else 1
+        last_exc: Exception | None = None
+        items: list[dict[str, str]] = []
+        for attempt in range(max_attempts):
+            try:
+                items = await _invoke_search(cleaned, clamped)
+                last_exc = None
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    if retry_delay > 0:
+                        await asyncio.sleep(retry_delay)
+                    continue
+        if last_exc is not None:
+            return _format_search_error(cleaned, last_exc)
 
         capped_items = items[:clamped]
         lines = [

@@ -154,6 +154,7 @@ function ToolCard({ item }: { item: Extract<TimelineItem, { kind: "tool" }> }) {
           <span className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground">
             {summarizeArgs(item.args)}
           </span>
+          {item.status === "error" && <Tag tone="danger">failed</Tag>}
           {hasDiagnostics && <Tag tone="warning">diagnostics</Tag>}
         </>
       }
@@ -449,6 +450,9 @@ function formatOutcomeLabel(
       ? { label: "allowed for this project", tone: "success" }
       : { label: "approved (project)", tone: "info" };
   }
+  if (source === "read_only_command") {
+    return { label: "read-only command", tone: "success" };
+  }
   switch (outcome) {
     case "allowed_auto":
       return { label: "allowed", tone: "success" };
@@ -490,7 +494,11 @@ function DecisionLine({ item }: { item: Extract<TimelineItem, { kind: "decision"
   const { label, tone } = formatOutcomeLabel(item.outcome, item.source);
   const who = formatDeciderLabel(item.decided_by);
   const why =
-    item.source === "project_allowlist" ? "allowed for this project" : item.source || item.reason;
+    item.source === "project_allowlist"
+      ? "allowed for this project"
+      : item.source === "read_only_command"
+        ? "read-only command"
+        : item.source || item.reason;
   return (
     <div
       aria-label={`Permission decision for ${item.tool_name}`}
@@ -709,7 +717,17 @@ export function TimelineCard({
           <span>{item.message}</span>
         </Pill>
       );
-    case "cache_break":
+    case "cache_break": {
+      const isLocalModel =
+        typeof item.model_spec === "string" &&
+        /^(?:ollama|lmstudio):/i.test(item.model_spec.trim());
+      if (item.reason === "unknown" && isLocalModel) {
+        return (
+          <Pill className="border-border bg-card text-muted-foreground">
+            <span>{item.detail}</span>
+          </Pill>
+        );
+      }
       return (
         <Pill
           className={
@@ -723,6 +741,7 @@ export function TimelineCard({
           </span>
         </Pill>
       );
+    }
     case "mel_note":
       return (
         <Pill className="border-border bg-card text-muted-foreground">

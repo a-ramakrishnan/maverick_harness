@@ -51,6 +51,7 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
   if (source === "read") return "read-only";
   if (source === "allowed_tools") return "allowed for session";
   if (source === "project_allowlist") return "allowed for this project";
+  if (source === "read_only_command") return "read-only command";
   if (source.startsWith("evaluator:")) {
     const rest = source.slice("evaluator:".length);
     if (rest.startsWith("broken:")) {

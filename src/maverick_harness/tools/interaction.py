@@ -354,7 +354,25 @@ _PLAN_IMPERATIVE_VERB_RE = re.compile(
 )
 _PLAN_FUTURE_INTENT_RE = re.compile(
     r"\b(?:i\s+will|i'll|we\s+will|we'll|i\s+plan\s+to|i'm\s+going\s+to|"
-    r"will\s+(?:add|create|update|edit|modify|change|replace|remove|delete|fix|implement|refactor|write|rename|move|migrate|switch|configure|run|verify|test))\b",
+    r"i\s+(?:would|'d)\s+(?:first\s+)?(?:add|create|update|edit|modify|change|replace|remove|delete|fix|implement|refactor|write|rename|move|migrate|switch|configure|wire|extract|split|rewrite|run|verify|test)|"
+    r"first,\s+i\s+(?:would|will|'d|'ll))\b",
+    re.IGNORECASE,
+)
+_PLAN_PROSE_SEQUENCE_RE = re.compile(
+    r"\b(?:i\s+would|i'd|i\s+will|i'll|we\s+would|we\s+will)\s+(?:start\s+by|first)\b.{3,240}\b(?:then|next|after\s+that|finally)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_PLAN_FILE_OR_CODE_REF_RE = re.compile(
+    r"(?:`[^`\n]+`|\b[\w./-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|json|toml|yaml|yml|md|rs|go|sh|css|html|sql)\b"
+    r"|\b(?:in|to|from)\s+(?:the\s+)?(?:cli|server|ui|database|config|tests?|module|function|class|endpoint|route|component|file)\b)",
+    re.IGNORECASE,
+)
+_DESCRIPTIVE_LIST_ITEM_RE = re.compile(
+    r"^(?:\*{1,2}|`)?[A-Za-z0-9_/-]+(?:\*{1,2}|`)?\s*(?:-|—|–|:)\s*(?:adds|creates|lists|shows|prints|deletes|removes|updates|marks|toggles|edits|returns|displays|runs|handles|stores|saves|loads)\b",
+    re.IGNORECASE,
+)
+_DESCRIPTIVE_LEADIN_RE = re.compile(
+    r"^(?:it\s+has\s+these|here\s+are\s+the\s+(?:available|existing|current)|available\s+(?:commands|options|features)|the\s+(?:file|script|app|tool|program)\s+(?:has|supports|provides|contains))\b",
     re.IGNORECASE,
 )
 _PLAN_APPROVAL_CUE_RE = re.compile(
@@ -417,11 +435,13 @@ def is_question_only_reply(text: str) -> bool:
 
 
 def looks_like_written_plan(text: str) -> bool:
-    """Return True only when ``text`` is a written implementation plan (F152).
+    """Return True only when ``text`` is a written implementation plan (F152, F157).
 
-    Distinguishes real written plans (explicit plan headings/lead-ins, numbered
-    imperative steps, or future-intent edit proposals) from ordinary explanatory
-    answers (e.g. "what does todo.py do") and clarifying questions.
+    Distinguishes real written plans (explicit plan headings/lead-ins, steps that
+    name files or changes to make, or first-person implementation proposals like
+    ``I would first ..., then ...``) from ordinary explanatory answers (such as
+    ``It has these commands: 1. Add - adds a task`` or ``it will create an empty list``)
+    and clarifying questions.
     """
     cleaned = (text or "").strip()
     if not cleaned or is_question_only_reply(cleaned):
@@ -435,22 +455,39 @@ def looks_like_written_plan(text: str) -> bool:
         return False
 
     has_plan_heading = any(_PLAN_HEADING_OR_LEADIN_RE.search(ln) for ln in lines[:8])
-    has_future_intent = bool(_PLAN_FUTURE_INTENT_RE.search(stripped))
+    has_future_intent = bool(
+        _PLAN_FUTURE_INTENT_RE.search(stripped)
+        or _PLAN_PROSE_SEQUENCE_RE.search(stripped)
+    )
     has_approval_cue = bool(_PLAN_APPROVAL_CUE_RE.search(stripped))
+    has_descriptive_leadin = bool(_DESCRIPTIVE_LEADIN_RE.search(lines[0]))
 
     numbered_items = 0
     numbered_imperatives = 0
+    numbered_concrete_steps = 0
     bullet_imperatives = 0
+    bullet_concrete_steps = 0
     for ln in lines:
         m_num = _NUMBERED_STEP_RE.match(ln)
         if m_num:
+            body = m_num.group(1).strip()
             numbered_items += 1
-            if _PLAN_IMPERATIVE_VERB_RE.match(m_num.group(1).strip()):
+            if not _DESCRIPTIVE_LIST_ITEM_RE.match(
+                body
+            ) and _PLAN_IMPERATIVE_VERB_RE.match(body):
                 numbered_imperatives += 1
+                if _PLAN_FILE_OR_CODE_REF_RE.search(body):
+                    numbered_concrete_steps += 1
             continue
         m_bul = _BULLET_STEP_RE.match(ln)
-        if m_bul and _PLAN_IMPERATIVE_VERB_RE.match(m_bul.group(1).strip()):
-            bullet_imperatives += 1
+        if m_bul:
+            body = m_bul.group(1).strip()
+            if not _DESCRIPTIVE_LIST_ITEM_RE.match(
+                body
+            ) and _PLAN_IMPERATIVE_VERB_RE.match(body):
+                bullet_imperatives += 1
+                if _PLAN_FILE_OR_CODE_REF_RE.search(body):
+                    bullet_concrete_steps += 1
 
     # 1. Explicit plan heading/lead-in with steps, future intent, or non-trivial body
     if has_plan_heading and (
@@ -462,18 +499,19 @@ def looks_like_written_plan(text: str) -> bool:
     ):
         return True
 
-    # 2. Numbered imperative steps (e.g. "1. Update app.py\n2. Run pytest")
-    if numbered_items >= 2 and numbered_imperatives >= 1:
-        return True
-    if numbered_imperatives >= 1 and (has_future_intent or has_approval_cue):
+    # 2. Prose or step plan with explicit approval cue or first-person implementation intent
+    if has_approval_cue or has_future_intent:
         return True
 
-    # 3. Bulleted imperative steps paired with future-intent or approval cue
-    if bullet_imperatives >= 2 and (has_future_intent or has_approval_cue):
-        return True
+    # 3. Without a plan heading or first-person intent, ordinary descriptive lists
+    # ("It has these commands: 1. Add - adds a task...") are NOT plans.
+    if has_descriptive_leadin:
+        return False
 
-    # 4. Prose plan with explicit approval/proceed cue or concrete future implementation intent
-    return has_approval_cue or has_future_intent
+    # 4. Numbered/bulleted imperative steps that explicitly name files or concrete code changes
+    if numbered_items >= 2 and numbered_concrete_steps >= 1:
+        return True
+    return bullet_imperatives >= 2 and bullet_concrete_steps >= 2
 
 
 def resolve_plan_decision(resp: Any) -> PlanApprovalDecision:

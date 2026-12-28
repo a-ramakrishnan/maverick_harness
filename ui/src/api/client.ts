@@ -139,6 +139,7 @@ export interface SessionPolicySummary {
   provenance_check?: ProvenanceCheckSetting;
   project_root?: string;
   allowed_commands?: AllowedCommandEntry[];
+  auto_allow_read_only_commands?: boolean;
 }
 
 export interface ApprovalSubmitResult {

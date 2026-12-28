@@ -181,13 +181,19 @@ npm run dev
 You can also run the Web UI in a standalone macOS desktop app (`desktop/`) that starts and stops your installed `mel` automatically without a terminal:
 
 ```bash
+# 1. Update your installed `mel` first (older releases such as v0.12.0 cannot open
+#    chats saved by newer database formats):
+uv tool install --force git+https://github.com/a-ramakrishnan/maverick_harness
+
+# 2. Build and open Mel.app (`build:app` downloads Electron automatically if missing;
+#    you can also run `npx install-electron` directly):
 cd desktop
-npm install
+npm ci
 npm run build:app        # Builds desktop/out/Mel.app
 open out/Mel.app         # Or run directly in dev with `npm start`
 ```
 
-- Uses your installed `mel` by default (set `MEL_EXECUTABLE=/path/to/mel` or `executablePath` in `~/Library/Application Support/mel-desktop/settings.json` to test another build).
+- Uses your installed `mel` by default (set `MEL_EXECUTABLE=/path/to/mel` or `executablePath` in `~/Library/Application Support/Mel/settings.json` to test another build).
 - Remembers your last project folder (and asks you to pick one on first launch; never starts in `/` or your home folder).
 - Keeps running tasks alive when you close the window, warns on `Cmd-Q` while a task is active, and stops `mel` cleanly when you quit. `"Allow everything"` stays off by default.
 
@@ -414,6 +420,7 @@ When Mel asks to run a shell command (`run_bash`), you can choose **Always allow
 - **Exact scope:** Each entry matches the exact command text, the folder inside the project, and the sandbox type (`local` and `docker` are stored separately). Any change to the command, folder, project, or sandbox asks again.
 - **Safety rules still win:** The button is never offered (and refused by the server) for commands that delete files, publish/push, stop programs, escalate privileges, or download and execute code. Hard denies, protected files, `policy.toml` rules, plan mode, and agent-written file checks (across all chats in the project) always still apply. Unattended runs (`--prompt`), evals, swarm, and read-only helpers ignore the list.
 - **Where it is stored:** Entries are saved exclusively in your private user file **`~/.maverick/allowed_commands.json`** (mode `0600`), never inside a project repository. If the file is damaged or unreadable, Mel fails closed (asks as usual) and saves a private backup copy before overwriting.
+- **Simple read-only commands inside the project:** By default, Mel automatically allows a strict read-only inspection subset (`ls`, `du`, `wc`, `find`, `stat`, `file`, `pwd`, `sort`, `uniq`, `head`, `tail`, `cat`, `grep`, and `git status` / `diff` / `log` / `show`) with known-safe options, inside the project workspace only (after following symlinks), with pipes/`&&` and `/dev/null` redirections only, no `$…`/backticks/wildcards/secret files/recursive `grep`, no unsafe `.git/config` hooks/pagers, and no project-local fake binaries. Anything uncertain asks as usual. Automatic runs are logged as **`read-only command`**. To turn this off, set `auto_allow_read_only_commands = false` in `~/.maverick/config.toml` (a project's `.maverick/config.toml` can only turn it off, never on). Evals, swarm, unattended runs, plan mode, and read-only helpers never use this rule.
 - **View and remove allowed commands:**
   - **Web UI / Mac app:** Open the **Permissions** panel in the side inspector to view entries and click **Remove** or **Remove all**.
   - **Terminal UI & Zed:** Run `/permissions`, `/permissions remove <number|id>`, or `/permissions clear`.

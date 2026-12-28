@@ -52,6 +52,7 @@ from maverick_harness.harness.budget import (
 )
 from maverick_harness.harness.cache import (
     format_cache_hit_pct,
+    is_local_model,
     resolve_resumed_system_prompt,
 )
 from maverick_harness.harness.events import (
@@ -1101,15 +1102,18 @@ async def _execute_tui_turn(
                 tracer.log_event(event)
             if isinstance(event, PermissionDecision):
                 if (
-                    event.source == "project_allowlist"
+                    event.source in {"project_allowlist", "read_only_command"}
                     and event.outcome == "allowed_auto"
                 ):
                     _maybe_stop_spinner()
                     cmd_preview = str(event.args.get("command", "")).strip()
                     suffix = f": {rich_escape(cmd_preview)}" if cmd_preview else ""
-                    console.print(
-                        f"  [dim green]✓ Allowed for this project{suffix}[/dim green]"
+                    label = (
+                        "Read-only command"
+                        if event.source == "read_only_command"
+                        else "Allowed for this project"
                     )
+                    console.print(f"  [dim green]✓ {label}{suffix}[/dim green]")
                     _maybe_start_spinner()
                 continue
             if isinstance(event, (TurnStarted, ModelRequestStats)):
@@ -1189,11 +1193,14 @@ async def _execute_tui_turn(
                 )
                 _maybe_start_spinner()
             elif isinstance(event, CacheBreak):
-                cb_style = "bold yellow" if event.reason == "unknown" else "dim"
-                console.print(
-                    f"  [{cb_style}]⚡ Cache break ({event.reason}): "
-                    f"{rich_escape(event.detail)}[/{cb_style}]"
-                )
+                if event.reason == "unknown" and is_local_model(event.model_spec):
+                    console.print(f"  [dim]ℹ {rich_escape(event.detail)}[/dim]")
+                else:
+                    cb_style = "bold yellow" if event.reason == "unknown" else "dim"
+                    console.print(
+                        f"  [{cb_style}]⚡ Cache break ({event.reason}): "
+                        f"{rich_escape(event.detail)}[/{cb_style}]"
+                    )
                 _maybe_start_spinner()
             elif isinstance(event, AssistantReply):
                 totals.turns += 1
@@ -2532,8 +2539,16 @@ async def run_tui(
                     continue
                 entries, warn = store.list_entries(project_root=ws_root)
                 proj_root = resolve_project_root(ws_root)
+                ro_state = (
+                    "on"
+                    if (
+                        pol.allow_project_commands and pol.auto_allow_read_only_commands
+                    )
+                    else "off"
+                )
                 console.print(
                     f"[bold cyan]Permissions[/bold cyan]  mode={pol.mode}  "
+                    f"read-only commands={ro_state}  "
                     f"project={rich_escape(str(proj_root))}"
                 )
                 if warn:

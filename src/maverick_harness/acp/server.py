@@ -59,6 +59,7 @@ from maverick_harness.harness.budget import (
 )
 from maverick_harness.harness.cache import (
     format_cache_hit_pct,
+    is_local_model,
     resolve_cache_ttl,
     resolve_resumed_system_prompt,
 )
@@ -2164,14 +2165,26 @@ class MelAcpAgent:
                         ),
                     )
                 elif isinstance(event, CacheBreak):
-                    await self._send_update(
-                        sess.session_id,
-                        s.SessionUpdateNotice(
-                            severity="warning" if event.reason == "unknown" else "info",
-                            title=f"Cache break ({event.reason})",
-                            description=event.detail,
-                        ),
-                    )
+                    if event.reason == "unknown" and is_local_model(event.model_spec):
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="info",
+                                title="Local model reread",
+                                description=event.detail,
+                            ),
+                        )
+                    else:
+                        await self._send_update(
+                            sess.session_id,
+                            s.SessionUpdateNotice(
+                                severity="warning"
+                                if event.reason == "unknown"
+                                else "info",
+                                title=f"Cache break ({event.reason})",
+                                description=event.detail,
+                            ),
+                        )
                 elif isinstance(event, AssistantTextDelta):
                     if event.text:
                         streamed = True
@@ -2444,8 +2457,16 @@ class MelAcpAgent:
             else:
                 entries, warn = store.list_entries(project_root=sess.workspace_root)
                 proj_root = resolve_project_root(sess.workspace_root)
+                ro_state = (
+                    "on"
+                    if (
+                        pol.allow_project_commands and pol.auto_allow_read_only_commands
+                    )
+                    else "off"
+                )
                 lines = [
                     f"Permissions mode: {pol.mode}",
+                    f"Read-only commands: {ro_state}",
                     f"Project: {proj_root}",
                 ]
                 if warn:

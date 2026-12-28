@@ -13,13 +13,36 @@ if (process.platform !== "darwin") {
   process.exit(1);
 }
 
-const electronApp = path.join(desktopDir, "node_modules", "electron", "dist", "Electron.app");
+const electronPkgDir = path.join(desktopDir, "node_modules", "electron");
+const electronInstallScript = path.join(electronPkgDir, "install.js");
+const electronApp = path.join(electronPkgDir, "dist", "Electron.app");
 const distMain = path.join(desktopDir, "dist", "main.js");
 const iconIcns = path.join(desktopDir, "assets", "icon.icns");
 
 if (!fs.existsSync(electronApp)) {
+  if (!fs.existsSync(electronInstallScript)) {
+    console.error(
+      `Electron package not found at ${electronPkgDir}. Run \`npm ci\` (or \`npm install\`) and \`npx install-electron\` inside desktop/ first.`,
+    );
+    process.exit(1);
+  }
+  console.log("Electron.app not found; downloading Electron via install-electron...");
+  try {
+    execFileSync(process.execPath, [electronInstallScript], {
+      cwd: desktopDir,
+      stdio: "inherit",
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error(
+      `Failed to download Electron.app (${detail}). Connect to the internet and run \`npx install-electron\` inside desktop/, then re-run \`npm run build:app\`.`,
+    );
+    process.exit(1);
+  }
+}
+if (!fs.existsSync(electronApp)) {
   console.error(
-    `Electron.app not found at ${electronApp}. Run \`npm install\` inside desktop/ first.`,
+    `Electron.app is still missing at ${electronApp}. Run \`npx install-electron\` inside desktop/, then re-run \`npm run build:app\`.`,
   );
   process.exit(1);
 }

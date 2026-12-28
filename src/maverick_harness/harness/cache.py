@@ -159,6 +159,38 @@ def compute_prefix_fingerprint(
     return prefix_hash, prompt_hash, tools_hash
 
 
+LOCAL_CACHE_PROVIDERS: frozenset[str] = frozenset({"ollama", "lmstudio"})
+
+
+def is_local_model(model_spec: str) -> bool:
+    """Return True when ``model_spec`` uses a local inference server (Ollama or LM Studio)."""
+    lower = (model_spec or "").strip().lower()
+    if ":" not in lower:
+        return False
+    provider = lower.split(":", 1)[0].strip()
+    return provider in LOCAL_CACHE_PROVIDERS
+
+
+def format_local_cache_reread_note(
+    model_spec: str, elapsed_seconds: float | None = None
+) -> str:
+    """Format a quiet, plain-English note when a local model rereads the chat (F166)."""
+    raw = (model_spec or "").strip()
+    provider, _, model_name = raw.partition(":")
+    prov_low = provider.strip().lower()
+    short_name = model_name.strip() or raw or "The local model"
+    backend_label = "LM Studio" if prov_low == "lmstudio" else "Ollama"
+    if elapsed_seconds is not None and elapsed_seconds >= 1.0:
+        secs = round(elapsed_seconds)
+        return (
+            f"{short_name} had to reread this chat (after {secs}s pause). "
+            f"{backend_label} had freed its memory."
+        )
+    return (
+        f"{short_name} had to reread this chat. {backend_label} had freed its memory."
+    )
+
+
 def provider_reports_caching(model_spec: str) -> bool:
     """Return True when the model's provider reports prompt-cache token counts."""
     lower = (model_spec or "").strip().lower()
@@ -434,10 +466,13 @@ class CacheBreakTracker:
                     detail = f"Tool definitions hash changed ({self.last_tools_hash} -> {tools_hash})"
                 else:
                     reason = "unknown"
-                    detail = (
-                        f"Cache read dropped ({self.last_cache_read_tokens:,} -> {cr_t:,} tokens) "
-                        "with identical prompt, tools, model, and active TTL"
-                    )
+                    if is_local_model(model_spec):
+                        detail = format_local_cache_reread_note(model_spec, elapsed)
+                    else:
+                        detail = (
+                            f"Cache read dropped ({self.last_cache_read_tokens:,} -> {cr_t:,} tokens) "
+                            "with identical prompt, tools, model, and active TTL"
+                        )
                 detection = CacheBreakDetection(
                     reason=reason,
                     prev_prefix_hash=self.last_prefix_hash,
