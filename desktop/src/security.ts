@@ -102,14 +102,40 @@ export function isAllowedNetworkRequest(
 }
 
 /**
- * Build the local Web UI entry URL with the bearer token in the URL hash fragment.
+ * Build the local Web UI entry URL with an optional `?session=<id>` query parameter
+ * and the bearer token in the URL hash fragment.
  * The Web UI (`ui/src/api/client.ts`) reads `#token=...` into sessionStorage and
- * immediately strips it from the URL via `history.replaceState`.
+ * immediately strips it from the URL via `history.replaceState` while preserving `?session=`.
  *
  * NEVER log the returned URL.
  */
-export function buildWebUiUrl(baseUrl: string, token: string): string {
+export function buildWebUiUrl(
+  baseUrl: string,
+  token: string,
+  sessionId?: string | null,
+): string {
   const origin = new URL(baseUrl).origin;
-  if (!token) return `${origin}/`;
-  return `${origin}/#token=${encodeURIComponent(token)}`;
+  const query = sessionId?.trim() ? `?session=${encodeURIComponent(sessionId.trim())}` : "";
+  if (!token) return `${origin}/${query}`;
+  return `${origin}/${query}#token=${encodeURIComponent(token)}`;
+}
+
+/**
+ * Extract the active `?session=<id>` query parameter from a local Web UI URL.
+ * Returns `null` if the URL does not belong to `allowedOrigin` or has no session param.
+ */
+export function extractSessionIdFromUrl(
+  rawUrl: string,
+  allowedOrigin: string | null,
+): string | null {
+  if (!rawUrl || !allowedOrigin || !isAllowedLocalOrigin(rawUrl, allowedOrigin)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    const sid = parsed.searchParams.get("session")?.trim();
+    return sid ? sid : null;
+  } catch {
+    return null;
+  }
 }

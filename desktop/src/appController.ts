@@ -7,6 +7,7 @@ import {
   type ServerStateSnapshot,
   type SimpleHealthClient,
 } from "../../shared/mel-launcher";
+import { saveDesktopSettingsPatch } from "./config";
 import {
   detectOllamaNotRunning,
   formatDesktopError,
@@ -14,8 +15,14 @@ import {
 } from "./errors";
 import type { DesktopLogger } from "./logger";
 import {
+  DesktopNotificationWatcher,
+  type DesktopNotificationPayload,
+  type ServerSessionBrief,
+} from "./notifications";
+import {
   buildWebUiUrl,
   classifyNavigation,
+  extractSessionIdFromUrl,
   isAllowedNetworkRequest,
   isAllowedPermissionRequest,
   MEL_ACTION_PREFIX,
@@ -26,9 +33,16 @@ import { buildStartingPageDataUrl } from "./startingPage";
 import {
   loadDesktopState,
   sanitizePageStorage,
+  sanitizeWindowBounds,
   saveDesktopState,
   type DesktopPersistedState,
+  type WindowBounds,
 } from "./state";
+import {
+  resolveRestoredWindowBounds,
+  type DisplayWorkArea,
+  type ResolvedWindowBounds,
+} from "./windowBounds";
 import { resolveInitialWorkspace, validateProjectFolder } from "./workspacePicker";
 
 /**
@@ -43,6 +57,11 @@ export interface ManagedWindow {
   isMinimized(): boolean;
   restore(): void;
   isDestroyed(): boolean;
+  isFocused?(): boolean;
+  getBounds?(): WindowBounds | null;
+  onFocus?(cb: () => void): void;
+  onBoundsChanged?(cb: (bounds: WindowBounds) => void): void;
+  onUrlChanged?(cb: (url: string) => void): void;
   onClose(cb: () => void): void;
   onClosed(cb: () => void): void;
   onDidFinishLoad(cb: () => void): void;
@@ -60,6 +79,20 @@ export interface DesktopAppControllerOptions {
   homeDir?: string;
   /** Optional explicit workspace override from CLI/env/settings. */
   configuredWorkspace?: string | null;
+  /** Whether macOS notifications are enabled (default true). */
+  notificationsEnabled?: boolean;
+  /** Poll interval in ms for the main-process notification watcher (default 2000; 0 disables timer). */
+  notificationPollIntervalMs?: number;
+  /** Deliver a notification; clicking it invokes `onClick`. */
+  showNotification?: (payload: DesktopNotificationPayload, onClick: () => void) => void;
+  /** Clear any fallback Dock badge when the window regains focus. */
+  clearDockBadge?: () => void;
+  /** Open the app logs directory in Finder (Phase 5 / F164). */
+  openLogsFolder?: (logDir: string | null, currentLogPath: string | null) => Promise<void> | void;
+  /** Show a short native warning dialog (e.g. when a dropped folder/file is refused). */
+  showWarningMessage?: (title: string, detail: string) => Promise<void> | void;
+  /** Connected display work areas for safe window bounds restoration (Phase 7). */
+  getDisplays?: () => DisplayWorkArea[];
   /** Skip interactive folder picker when running headless/unit tests with explicit workspace. */
   pickFolder?: (message: string) => Promise<string | null>;
   /** Native Cmd-Q confirmation dialog when tasks are running; returns true to quit, false to cancel. */
@@ -70,22 +103,21 @@ export interface DesktopAppControllerOptions {
   onPreferredPortChange?: (port: number | null) => void;
   fetchImpl?: FetchLike;
   requestSingleInstanceLock: () => boolean;
-  createWindow: () => ManagedWindow;
+  createWindow: (initialBounds?: ResolvedWindowBounds) => ManagedWindow;
   openExternal: (url: string) => Promise<void> | void;
   quitApp: () => void;
   onAllowedOriginChange?: (origin: string | null) => void;
 }
 
 /**
- * Coordinates the Mel macOS desktop app lifecycle (M46 Phases 3–5):
+ * Coordinates the Mel macOS desktop app lifecycle (M46 Phases 3–8):
  * - Single-instance lock; second launch reveals/recreates the window.
- * - Remembers last project folder; prompts with native folder picker on first run; never `/` or home.
- * - Reuses last loopback port and snapshots/restores non-secret `localStorage` so settings (e.g. Dark mode)
- *   persist across restarts even if the old port is taken.
- * - Shows "Starting Mel…", then the Web UI, or clear actionable error screens with Retry / Choose folder.
- * - Restricts navigation, network requests, and permissions (`clipboard-sanitized-write` only) to Mel's own origin.
- * - Connects `isTurnActive` and Cmd-Q quit warning to the server's real running state (even with window closed).
- * - Closing the window keeps Mel in the Dock and running tasks alive; quitting stops `mel` cleanly.
+ * - Remembers last project folder, last open chat, and window bounds (clamped/reset if a screen disconnects).
+ * - Reuses last loopback port and snapshots/restores non-secret `localStorage` across restarts.
+ * - Records startup step timings to the rotating user-only app log (F164) and supports "Show Logs".
+ * - Watches the local server from the main process for notifications even when the window is closed.
+ * - Accepts folders dropped onto the Dock icon whether open, starting, or closed, without stopping active tasks.
+ * - Enforces strict local-origin navigation, network filtering, and clipboard-sanitized-write only.
  */
 export class DesktopAppController {
   private readonly launcher: MelServerLauncher<SimpleHealthClient>;
@@ -93,17 +125,30 @@ export class DesktopAppController {
   private readonly userDataDir: string;
   private readonly homeDir?: string;
   private readonly configuredWorkspace: string | null;
+  private readonly showNotificationImpl?: (
+    payload: DesktopNotificationPayload,
+    onClick: () => void,
+  ) => void;
+  private readonly clearDockBadge?: () => void;
+  private readonly openLogsFolderImpl?: (
+    logDir: string | null,
+    currentLogPath: string | null,
+  ) => Promise<void> | void;
+  private readonly showWarningMessageImpl?: (title: string, detail: string) => Promise<void> | void;
+  private readonly getDisplays: () => DisplayWorkArea[];
   private readonly pickFolder: (message: string) => Promise<string | null>;
   private readonly confirmQuitWithActiveTasks: (activeCount: number) => Promise<boolean>;
   private readonly onWorkspaceSelected?: (workspaceRoot: string) => void;
   private readonly onPreferredPortChange?: (port: number | null) => void;
   private readonly fetchImpl: FetchLike;
   private readonly requestSingleInstanceLock: () => boolean;
-  private readonly createWindow: () => ManagedWindow;
+  private readonly createWindow: (initialBounds?: ResolvedWindowBounds) => ManagedWindow;
   private readonly openExternal: (url: string) => Promise<void> | void;
   private readonly quitApp: () => void;
   private readonly onAllowedOriginChange?: (origin: string | null) => void;
 
+  private readonly notificationWatcher: DesktopNotificationWatcher;
+  private notificationsEnabled: boolean;
   private state: DesktopPersistedState;
   private window: ManagedWindow | null = null;
   private allowedOrigin: string | null = null;
@@ -116,6 +161,9 @@ export class DesktopAppController {
   private restoredOrigins = new Set<string>();
   private currentScreenError: { kind: DesktopErrorKind | null; message: string } | null = null;
   private ollamaWarningDismissed = false;
+  private pendingDroppedFolders: string[] = [];
+  private processingDropQueue = false;
+  private initialUiResolved = false;
 
   constructor(options: DesktopAppControllerOptions) {
     this.launcher = options.launcher;
@@ -123,6 +171,12 @@ export class DesktopAppController {
     this.userDataDir = options.userDataDir;
     this.homeDir = options.homeDir;
     this.configuredWorkspace = options.configuredWorkspace ?? null;
+    this.notificationsEnabled = options.notificationsEnabled ?? true;
+    this.showNotificationImpl = options.showNotification;
+    this.clearDockBadge = options.clearDockBadge;
+    this.openLogsFolderImpl = options.openLogsFolder;
+    this.showWarningMessageImpl = options.showWarningMessage;
+    this.getDisplays = options.getDisplays ?? (() => []);
     this.pickFolder = options.pickFolder ?? (async () => null);
     this.confirmQuitWithActiveTasks = options.confirmQuitWithActiveTasks ?? (async () => true);
     this.onWorkspaceSelected = options.onWorkspaceSelected;
@@ -138,6 +192,23 @@ export class DesktopAppController {
     if (this.state.lastPort !== null) {
       this.onPreferredPortChange?.(this.state.lastPort);
     }
+
+    this.notificationWatcher = new DesktopNotificationWatcher({
+      fetchImpl: this.fetchImpl,
+      logger: this.logger,
+      isEnabled: () => this.notificationsEnabled,
+      isWindowFocused: () => {
+        const win = this.getWindow();
+        if (!win) return false;
+        return Boolean(win.isFocused?.());
+      },
+      onNotify: (payload) => {
+        this.showNotificationImpl?.(payload, () => {
+          void this.openSessionInWindow(payload.sessionId);
+        });
+      },
+      pollIntervalMs: options.notificationPollIntervalMs ?? 2_000,
+    });
 
     this.launcher.setTurnActiveChecker(async () => (await this.getActiveTaskCount()) > 0);
   }
@@ -164,8 +235,38 @@ export class DesktopAppController {
     return {
       lastPort: this.state.lastPort,
       lastWorkspace: this.state.lastWorkspace,
+      lastSessionId: this.state.lastSessionId,
+      windowBounds: this.state.windowBounds ? { ...this.state.windowBounds } : null,
       pageStorage: { ...this.state.pageStorage },
     };
+  }
+
+  getNotificationWatcher(): DesktopNotificationWatcher {
+    return this.notificationWatcher;
+  }
+
+  isNotificationsEnabled(): boolean {
+    return this.notificationsEnabled;
+  }
+
+  setNotificationsEnabled(enabled: boolean): void {
+    this.notificationsEnabled = enabled;
+    try {
+      saveDesktopSettingsPatch(this.userDataDir, { notifications: enabled });
+    } catch (err) {
+      this.logger.error(
+        `Failed to save notification setting: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    this.logger.info(`Desktop notifications ${enabled ? "enabled" : "disabled"}.`);
+  }
+
+  async showLogs(): Promise<void> {
+    await this.openLogsFolderImpl?.(this.logger.getLogDir(), this.logger.getCurrentLogPath());
+  }
+
+  async pollNotificationsOnce(): Promise<void> {
+    await this.notificationWatcher.pollOnce();
   }
 
   getWindow(): ManagedWindow | null {
@@ -218,6 +319,7 @@ export class DesktopAppController {
   }
 
   async onAppReady(): Promise<void> {
+    this.logger.recordStartupStep("app_ready");
     this.unsubscribeLauncher = this.launcher.onStateChange((snap) => {
       this.handleServerStateChange(snap);
     });
@@ -227,13 +329,20 @@ export class DesktopAppController {
   }
 
   /**
-   * Resolve a valid project folder (saved last project or first-time picker; never `/` or home)
-   * and start the managed `mel --serve` process.
+   * Resolve a valid project folder (pending Dock drop, saved last project, or first-time picker;
+   * never `/` or home) and start the managed `mel --serve` process.
    */
   async ensureWorkspaceAndStart(options?: { forcePickFolder?: boolean }): Promise<void> {
     this.currentScreenError = null;
+    const droppedStartingFolder =
+      !options?.forcePickFolder && this.pendingDroppedFolders.length > 0
+        ? (this.pendingDroppedFolders[this.pendingDroppedFolders.length - 1] ?? null)
+        : null;
+
     const outcome = await resolveInitialWorkspace({
-      configuredWorkspace: options?.forcePickFolder ? null : this.configuredWorkspace,
+      configuredWorkspace: options?.forcePickFolder
+        ? null
+        : (droppedStartingFolder ?? this.configuredWorkspace),
       savedLastWorkspace: options?.forcePickFolder ? null : this.state.lastWorkspace,
       homeDir: this.homeDir,
       pickFolder: this.pickFolder,
@@ -244,6 +353,7 @@ export class DesktopAppController {
       return;
     }
 
+    this.logger.recordStartupStep("folder_chosen");
     this.activeWorkspace = outcome.workspaceRoot;
     this.onWorkspaceSelected?.(outcome.workspaceRoot);
     if (this.state.lastWorkspace !== outcome.workspaceRoot) {
@@ -284,6 +394,7 @@ export class DesktopAppController {
     this.logger.info("Retrying Mel startup.");
     this.currentScreenError = null;
     this.loadedUiOrigin = null;
+    this.initialUiResolved = false;
     const win = this.getWindow();
     if (win) {
       void win.loadURL(buildStartingPageDataUrl());
@@ -312,30 +423,202 @@ export class DesktopAppController {
   }
 
   /**
-   * Snapshot non-secret `localStorage` entries from the open window into `state.json`
-   * so settings (like Dark mode) persist even if the next launch binds a different port.
+   * Handle a folder or file dropped onto the Dock icon (M46 Phase 8).
+   * - Validates via `validateProjectFolder` (refuses `/`, home folder, files, and symlinks to them).
+   * - Queues valid folders if Mel is still starting or closed before ready.
+   * - Creates a new idle chat in that folder when the server is ready, without stopping any running task.
    */
-  async snapshotWindowStorage(): Promise<void> {
-    const win = this.getWindow();
-    if (!win || !this.allowedOrigin) return;
-    const currentUrl = win.getURL();
-    if (!currentUrl || !currentUrl.startsWith(this.allowedOrigin)) return;
-    try {
-      const captured = await win.captureLocalStorage();
-      const clean = sanitizePageStorage(captured);
-      if (Object.keys(clean).length > 0) {
-        this.state = {
-          ...this.state,
-          pageStorage: { ...this.state.pageStorage, ...clean },
-        };
-        this.persistStateSafe();
+  async handleDroppedPath(rawPath: string): Promise<boolean> {
+    const check = validateProjectFolder(rawPath, this.homeDir);
+    if (!check.ok) {
+      this.logger.info(`Refused dropped path: ${check.reason}`);
+      await this.showWarningMessageImpl?.("Cannot open folder in Mel", check.reason);
+      return false;
+    }
+
+    const snap = this.launcher.getState();
+    if (snap.state === "ready" && snap.baseUrl) {
+      return this.openNewChatInFolder(check.path);
+    }
+
+    // Queue until server finishes starting (may arrive before `app.whenReady()`).
+    if (!this.pendingDroppedFolders.includes(check.path)) {
+      this.pendingDroppedFolders.push(check.path);
+    }
+    this.logger.info(`Queued dropped folder until Mel server is ready: ${check.path}`);
+
+    // If startup previously stalled on `no_folder`, immediately resume with this folder!
+    if (this.currentScreenError?.kind === "no_folder") {
+      void this.ensureWorkspaceAndStart();
+    }
+    return true;
+  }
+
+  /**
+   * Create a new idle chat in `folderPath` via `POST /api/sessions` and open it in Mel's window.
+   * Nothing runs until the user sends a message, and any running tasks in other chats continue.
+   */
+  async openNewChatInFolder(folderPath: string): Promise<boolean> {
+    const snap = this.launcher.getState();
+    if (snap.state !== "ready" || !snap.baseUrl) {
+      if (!this.pendingDroppedFolders.includes(folderPath)) {
+        this.pendingDroppedFolders.push(folderPath);
       }
-    } catch {
-      // Ignore if renderer is already unloading.
+      return false;
+    }
+    const token = this.launcher.getToken() ?? "";
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    try {
+      const resp = await this.fetchImpl(`${snap.baseUrl.replace(/\/+$/, "")}/api/sessions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          workspace_root: folderPath,
+          agent_name: "build",
+          sandbox: "local",
+          permission_mode: "supervised",
+          auto_approve: false,
+        }),
+      });
+      if (!resp.ok) {
+        let detail = `Server returned HTTP ${resp.status}`;
+        try {
+          const errBody = (await resp.json()) as { detail?: unknown };
+          if (typeof errBody?.detail === "string" && errBody.detail.trim()) {
+            detail = errBody.detail.trim();
+          }
+        } catch {
+          // ignore
+        }
+        await this.showWarningMessageImpl?.("Cannot open folder in Mel", detail);
+        return false;
+      }
+      const created = (await resp.json()) as { session_id?: unknown };
+      const sessionId =
+        typeof created?.session_id === "string" && created.session_id.trim()
+          ? created.session_id.trim()
+          : null;
+      if (!sessionId) return false;
+
+      this.state = {
+        ...this.state,
+        lastWorkspace: folderPath,
+        lastSessionId: sessionId,
+      };
+      this.persistStateSafe();
+
+      await this.openSessionInWindow(sessionId);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`Failed to open dropped folder chat: ${msg}`);
+      await this.showWarningMessageImpl?.("Cannot open folder in Mel", msg);
+      return false;
     }
   }
 
-  showOrCreateWindow(): ManagedWindow {
+  /**
+   * Open a specific chat session in the Mel window, reopening and focusing the window if closed.
+   */
+  async openSessionInWindow(sessionId: string): Promise<void> {
+    const cleanId = sessionId.trim();
+    if (!cleanId) return;
+    if (this.state.lastSessionId !== cleanId) {
+      this.state = { ...this.state, lastSessionId: cleanId };
+      this.persistStateSafe();
+    }
+    const win = this.showOrCreateWindow({ skipInitialLoad: true });
+    const snap = this.launcher.getState();
+    const token = this.launcher.getToken() ?? "";
+    if (snap.state === "ready" && snap.baseUrl) {
+      const origin = new URL(snap.baseUrl).origin;
+      this.setAllowedOrigin(origin);
+      this.loadedUiOrigin = origin;
+      await win.loadURL(buildWebUiUrl(snap.baseUrl, token, cleanId));
+    }
+  }
+
+  /**
+   * Snapshot non-secret `localStorage` entries, active session URL, and window bounds
+   * into `state.json` so settings, chat, and window layout persist across restarts.
+   */
+  async snapshotWindowStorage(): Promise<void> {
+    const win = this.getWindow();
+    if (!win) return;
+
+    let stateChanged = false;
+    const bounds = sanitizeWindowBounds(win.getBounds?.());
+    if (
+      bounds &&
+      (!this.state.windowBounds ||
+        this.state.windowBounds.x !== bounds.x ||
+        this.state.windowBounds.y !== bounds.y ||
+        this.state.windowBounds.width !== bounds.width ||
+        this.state.windowBounds.height !== bounds.height)
+    ) {
+      this.state = { ...this.state, windowBounds: bounds };
+      stateChanged = true;
+    }
+
+    const currentUrl = win.getURL();
+    const urlSessionId = extractSessionIdFromUrl(currentUrl, this.allowedOrigin);
+    if (urlSessionId && this.state.lastSessionId !== urlSessionId) {
+      this.state = { ...this.state, lastSessionId: urlSessionId };
+      stateChanged = true;
+    }
+
+    if (this.allowedOrigin && currentUrl && currentUrl.startsWith(this.allowedOrigin)) {
+      try {
+        const captured = await win.captureLocalStorage();
+        const clean = sanitizePageStorage(captured);
+        if (Object.keys(clean).length > 0) {
+          this.state = {
+            ...this.state,
+            pageStorage: { ...this.state.pageStorage, ...clean },
+          };
+          stateChanged = true;
+        }
+      } catch {
+        // Ignore if renderer is already unloading.
+      }
+    }
+
+    if (stateChanged) {
+      this.persistStateSafe();
+    }
+  }
+
+  private recordUrlIfSession(url: string): void {
+    const sid = extractSessionIdFromUrl(url, this.allowedOrigin);
+    if (sid && this.state.lastSessionId !== sid) {
+      this.state = { ...this.state, lastSessionId: sid };
+      this.persistStateSafe();
+    }
+  }
+
+  private recordBounds(bounds: WindowBounds): void {
+    const clean = sanitizeWindowBounds(bounds);
+    if (!clean) return;
+    if (
+      this.state.windowBounds &&
+      this.state.windowBounds.x === clean.x &&
+      this.state.windowBounds.y === clean.y &&
+      this.state.windowBounds.width === clean.width &&
+      this.state.windowBounds.height === clean.height
+    ) {
+      return;
+    }
+    this.state = { ...this.state, windowBounds: clean };
+    this.persistStateSafe();
+  }
+
+  showOrCreateWindow(options?: { skipInitialLoad?: boolean }): ManagedWindow {
     if (this.window && !this.window.isDestroyed()) {
       if (this.window.isMinimized()) {
         this.window.restore();
@@ -345,9 +628,25 @@ export class DesktopAppController {
       return this.window;
     }
 
-    const win = this.createWindow();
+    const initialBounds = resolveRestoredWindowBounds(
+      this.state.windowBounds,
+      this.getDisplays(),
+    );
+    const win = this.createWindow(initialBounds);
     this.window = win;
     this.loadedUiOrigin = null;
+
+    win.onFocus?.(() => {
+      this.clearDockBadge?.();
+    });
+
+    win.onBoundsChanged?.((bounds) => {
+      this.recordBounds(bounds);
+    });
+
+    win.onUrlChanged?.((url) => {
+      this.recordUrlIfSession(url);
+    });
 
     win.onClose(() => {
       void this.snapshotWindowStorage();
@@ -358,8 +657,8 @@ export class DesktopAppController {
         this.window = null;
         this.loadedUiOrigin = null;
       }
-      // Deliberately keep `this.launcher` running so Mel stays in the Dock and
-      // running tasks continue uninterrupted (M46 Phase 3).
+      // Deliberately keep `this.launcher` and notification watcher running so Mel stays
+      // in the Dock and running tasks continue uninterrupted (M46 Phases 3 & 6).
       this.logger.info("Window closed; Mel remains active in the Dock.");
     });
 
@@ -391,18 +690,20 @@ export class DesktopAppController {
 
     const snap = this.launcher.getState();
     const token = this.launcher.getToken();
-    if (this.currentScreenError) {
-      this.renderErrorPage(win, this.currentScreenError.kind, this.currentScreenError.message);
-    } else if (snap.state === "ready" && snap.baseUrl) {
-      this.logger.registerSecret(token);
-      const origin = new URL(snap.baseUrl).origin;
-      this.setAllowedOrigin(origin);
-      this.loadedUiOrigin = origin;
-      void win.loadURL(buildWebUiUrl(snap.baseUrl, token ?? ""));
-    } else if (snap.state === "error" && snap.error) {
-      this.renderErrorPage(win, snap.errorKind ?? null, snap.error);
-    } else {
-      void win.loadURL(buildStartingPageDataUrl());
+    if (!options?.skipInitialLoad) {
+      if (this.currentScreenError) {
+        this.renderErrorPage(win, this.currentScreenError.kind, this.currentScreenError.message);
+      } else if (snap.state === "ready" && snap.baseUrl) {
+        this.logger.registerSecret(token);
+        const origin = new URL(snap.baseUrl).origin;
+        this.setAllowedOrigin(origin);
+        this.loadedUiOrigin = origin;
+        void win.loadURL(buildWebUiUrl(snap.baseUrl, token ?? "", this.state.lastSessionId));
+      } else if (snap.state === "error" && snap.error) {
+        this.renderErrorPage(win, snap.errorKind ?? null, snap.error);
+      } else {
+        void win.loadURL(buildStartingPageDataUrl());
+      }
     }
 
     win.show();
@@ -410,8 +711,12 @@ export class DesktopAppController {
     return win;
   }
 
-  handleSecondInstance(): void {
+  handleSecondInstance(droppedPath?: string | null): void {
     this.logger.info("Second launch detected; showing existing Mel window.");
+    if (droppedPath) {
+      void this.handleDroppedPath(droppedPath);
+      return;
+    }
     this.showOrCreateWindow();
   }
 
@@ -425,9 +730,9 @@ export class DesktopAppController {
 
   /**
    * Called on `before-quit` (e.g. Cmd-Q).
-   * - Captures page `localStorage` settings before quitting.
+   * - Captures page `localStorage` settings, last chat, and window bounds before quitting.
    * - Warns via native dialog if a task is running; returns `false` if the user cancels.
-   * - Stops `mel --serve` cleanly and returns `true` when quitting proceeds.
+   * - Stops notification watcher and `mel --serve` cleanly and returns `true` when quitting proceeds.
    */
   async handleBeforeQuit(): Promise<boolean> {
     if (this.quitting) return true;
@@ -443,6 +748,7 @@ export class DesktopAppController {
     }
 
     this.quitting = true;
+    this.notificationWatcher.stop();
     this.unsubscribeLauncher?.();
     this.unsubscribeLauncher = null;
     this.logger.info("Quitting Mel desktop app; stopping managed server.");
@@ -455,7 +761,11 @@ export class DesktopAppController {
     const currentUrl = win.getURL();
     if (!currentUrl || !currentUrl.startsWith(this.allowedOrigin)) return;
 
-    // Restore saved localStorage entries if this origin is missing them (e.g. port fallback).
+    this.recordUrlIfSession(currentUrl);
+    this.logger.recordStartupStep("page_loaded");
+
+    // On first load of each start, overwrite page localStorage with saved settings
+    // so an older choice on a reused port never wins (F158).
     if (
       !this.restoredOrigins.has(this.allowedOrigin) &&
       Object.keys(this.state.pageStorage).length > 0
@@ -504,15 +814,97 @@ export class DesktopAppController {
     this.currentScreenError = null;
     const snap = this.launcher.getState();
     const token = this.launcher.getToken() ?? "";
-    const win = this.getWindow();
     if (snap.state === "ready" && snap.baseUrl) {
-      const origin = new URL(snap.baseUrl).origin;
-      this.setAllowedOrigin(origin);
-      if (win) {
-        this.loadedUiOrigin = origin;
-        this.logger.info(`Opening Mel Web UI anyway at ${origin}`);
-        void win.loadURL(buildWebUiUrl(snap.baseUrl, token));
+      void this.loadInitialWebUiForReadyServer(snap.baseUrl, token);
+    }
+  }
+
+  private async resolveRestorableSessionId(
+    baseUrl: string,
+    token: string,
+    candidateSessionId: string | null,
+  ): Promise<string | null> {
+    if (!candidateSessionId) return null;
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+    try {
+      const resp = await this.fetchImpl(`${baseUrl.replace(/\/+$/, "")}/api/sessions`, {
+        method: "GET",
+        headers,
+      });
+      if (!resp.ok) return null;
+      const list = (await resp.json()) as ServerSessionBrief[];
+      if (!Array.isArray(list)) return null;
+      const found = list.find((item) => item?.session_id === candidateSessionId);
+      if (!found) {
+        this.state = { ...this.state, lastSessionId: null };
+        this.persistStateSafe();
+        return null;
       }
+      if (typeof found.workspace_root === "string" && found.workspace_root.trim()) {
+        const wsCheck = validateProjectFolder(found.workspace_root, this.homeDir);
+        if (!wsCheck.ok) {
+          this.state = { ...this.state, lastSessionId: null };
+          this.persistStateSafe();
+          return null;
+        }
+      }
+      return candidateSessionId;
+    } catch {
+      return null;
+    }
+  }
+
+  private async loadInitialWebUiForReadyServer(baseUrl: string, token: string): Promise<void> {
+    const origin = new URL(baseUrl).origin;
+    this.setAllowedOrigin(origin);
+
+    // Phase 8: if folders were dropped onto the Dock icon while starting, open them now.
+    if (this.pendingDroppedFolders.length > 0 && !this.processingDropQueue) {
+      this.processingDropQueue = true;
+      let openedAny = false;
+      try {
+        const queued = this.pendingDroppedFolders.splice(0);
+        for (const folder of queued) {
+          if (await this.openNewChatInFolder(folder)) {
+            openedAny = true;
+          }
+        }
+        if (openedAny) {
+          this.initialUiResolved = true;
+          return;
+        }
+      } finally {
+        this.processingDropQueue = false;
+      }
+    }
+
+    // Fast path: no saved lastSessionId, load synchronously without extra round-trip.
+    if (!this.state.lastSessionId) {
+      this.initialUiResolved = true;
+      const win = this.getWindow();
+      if (win && this.loadedUiOrigin !== origin) {
+        this.loadedUiOrigin = origin;
+        this.logger.info(`Loading Mel Web UI at ${origin}`);
+        void win.loadURL(buildWebUiUrl(baseUrl, token));
+      }
+      return;
+    }
+
+    // Phase 7: restore the last chat if it and its folder still exist; otherwise open normally.
+    const restorableSessionId = await this.resolveRestorableSessionId(
+      baseUrl,
+      token,
+      this.state.lastSessionId,
+    );
+    this.initialUiResolved = true;
+    const win = this.getWindow();
+    if (win && this.loadedUiOrigin !== origin) {
+      this.loadedUiOrigin = origin;
+      this.logger.info(`Loading Mel Web UI at ${origin}`);
+      void win.loadURL(buildWebUiUrl(baseUrl, token, restorableSessionId));
     }
   }
 
@@ -548,7 +940,13 @@ export class DesktopAppController {
       this.logger.registerSecret(token);
     }
 
+    if (snap.state === "starting") {
+      this.logger.recordStartupStep("mel_found");
+      return;
+    }
+
     if (snap.state === "ready" && snap.baseUrl) {
+      this.logger.recordStartupStep("server_healthy");
       const parsed = new URL(snap.baseUrl);
       const origin = parsed.origin;
       const port = Number(parsed.port);
@@ -561,6 +959,8 @@ export class DesktopAppController {
       }
 
       this.setAllowedOrigin(origin);
+      this.notificationWatcher.start(snap.baseUrl, token ?? "");
+
       const health = this.launcher.getLastHealth();
       if (typeof health?.active_turns === "number") {
         this.lastKnownHealthActiveTasks = health.active_turns;
@@ -572,17 +972,16 @@ export class DesktopAppController {
       }
 
       this.currentScreenError = null;
-      const win = this.getWindow();
-      if (win && this.loadedUiOrigin !== origin) {
-        this.loadedUiOrigin = origin;
-        this.logger.info(`Loading Mel Web UI at ${origin}`);
-        void win.loadURL(buildWebUiUrl(snap.baseUrl, token ?? ""));
+      if (!this.initialUiResolved || this.loadedUiOrigin !== origin || this.pendingDroppedFolders.length > 0) {
+        void this.loadInitialWebUiForReadyServer(snap.baseUrl, token ?? "");
       }
       return;
     }
 
     if (snap.state === "restarting") {
       this.loadedUiOrigin = null;
+      this.initialUiResolved = false;
+      this.notificationWatcher.resetBaseline();
       const win = this.getWindow();
       if (win) {
         void win.loadURL(
@@ -597,8 +996,17 @@ export class DesktopAppController {
 
     if (snap.state === "error" && snap.error) {
       this.loadedUiOrigin = null;
+      this.initialUiResolved = false;
+      this.notificationWatcher.resetBaseline();
       this.showErrorInWindow(snap.errorKind ?? null, snap.error);
     }
+  }
+
+  private showErrorInWindow(kind: DesktopErrorKind | null, message: string): void {
+    this.currentScreenError = { kind, message };
+    const win = this.getWindow();
+    if (!win) return;
+    this.renderErrorPage(win, kind, message);
   }
 
   private renderErrorPage(
@@ -619,12 +1027,5 @@ export class DesktopAppController {
         secondaryActionHref: formatted.secondaryActionHref,
       }),
     );
-  }
-
-  private showErrorInWindow(kind: DesktopErrorKind | null, message: string): void {
-    this.currentScreenError = { kind, message };
-    const win = this.getWindow();
-    if (!win) return;
-    this.renderErrorPage(win, kind, message);
   }
 }

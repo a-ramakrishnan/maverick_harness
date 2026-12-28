@@ -1,9 +1,20 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+export interface WindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface DesktopPersistedState {
   lastPort: number | null;
   lastWorkspace: string | null;
+  /** Last open chat session ID (M46 Phase 7). */
+  lastSessionId: string | null;
+  /** Last window bounds (M46 Phase 7). */
+  windowBounds: WindowBounds | null;
   /** Non-secret Web UI localStorage snapshot (e.g. `maverick-theme`), restored if port changes. */
   pageStorage: Record<string, string>;
 }
@@ -11,11 +22,47 @@ export interface DesktopPersistedState {
 export const EMPTY_DESKTOP_STATE: DesktopPersistedState = {
   lastPort: null,
   lastWorkspace: null,
+  lastSessionId: null,
+  windowBounds: null,
   pageStorage: {},
 };
 
 export function stateFilePath(userDataDir: string): string {
   return path.join(userDataDir, "state.json");
+}
+
+export function sanitizeWindowBounds(raw: unknown): WindowBounds | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const x = obj["x"];
+  const y = obj["y"];
+  const width = obj["width"];
+  const height = obj["height"];
+  if (
+    typeof x !== "number" ||
+    typeof y !== "number" ||
+    typeof width !== "number" ||
+    typeof height !== "number"
+  ) {
+    return null;
+  }
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height)
+  ) {
+    return null;
+  }
+  if (width < 400 || height < 300 || width > 10_000 || height > 10_000) {
+    return null;
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(width),
+    height: Math.round(height),
+  };
 }
 
 /**
@@ -35,6 +82,10 @@ export function sanitizePageStorage(
   return clean;
 }
 
+/**
+ * Load persisted desktop state from `state.json`.
+ * Older `state.json` files without `lastSessionId` or `windowBounds` load cleanly.
+ */
 export function loadDesktopState(userDataDir: string): DesktopPersistedState {
   const filePath = stateFilePath(userDataDir);
   try {
@@ -53,10 +104,15 @@ export function loadDesktopState(userDataDir: string): DesktopPersistedState {
       typeof parsed["lastWorkspace"] === "string" && parsed["lastWorkspace"].trim()
         ? parsed["lastWorkspace"].trim()
         : null;
+    const lastSessionId =
+      typeof parsed["lastSessionId"] === "string" && parsed["lastSessionId"].trim()
+        ? parsed["lastSessionId"].trim()
+        : null;
+    const windowBounds = sanitizeWindowBounds(parsed["windowBounds"]);
     const pageStorage = sanitizePageStorage(
       parsed["pageStorage"] as Record<string, unknown> | undefined,
     );
-    return { lastPort, lastWorkspace, pageStorage };
+    return { lastPort, lastWorkspace, lastSessionId, windowBounds, pageStorage };
   } catch {
     return { ...EMPTY_DESKTOP_STATE, pageStorage: {} };
   }
@@ -68,6 +124,8 @@ export function saveDesktopState(userDataDir: string, state: DesktopPersistedSta
   const payload: DesktopPersistedState = {
     lastPort: state.lastPort,
     lastWorkspace: state.lastWorkspace,
+    lastSessionId: state.lastSessionId?.trim() || null,
+    windowBounds: sanitizeWindowBounds(state.windowBounds),
     pageStorage: sanitizePageStorage(state.pageStorage),
   };
   const tmpPath = `${filePath}.tmp`;

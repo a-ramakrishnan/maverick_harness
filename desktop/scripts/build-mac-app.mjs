@@ -119,6 +119,27 @@ setPlistKey("CFBundleShortVersionString", version);
 setPlistKey("CFBundleVersion", version);
 setPlistKey("CFBundleIconFile", "icon.icns");
 
+// M46 Phase 8: declare folder support in Info.plist before signing so macOS
+// Finder and the Dock allow dropping folders onto Mel.app.
+function runPlistBuddy(cmd) {
+  execFileSync("/usr/libexec/PlistBuddy", ["-c", cmd, infoPlist], {
+    stdio: "pipe",
+  });
+}
+
+try {
+  runPlistBuddy("Delete :CFBundleDocumentTypes");
+} catch {
+  // Key didn't exist yet.
+}
+runPlistBuddy("Add :CFBundleDocumentTypes array");
+runPlistBuddy("Add :CFBundleDocumentTypes:0 dict");
+runPlistBuddy("Add :CFBundleDocumentTypes:0:CFBundleTypeName string Folder");
+runPlistBuddy("Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer");
+runPlistBuddy("Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate");
+runPlistBuddy("Add :CFBundleDocumentTypes:0:LSItemContentTypes array");
+runPlistBuddy("Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string public.folder");
+
 // Ad-hoc sign so macOS launches the modified bundle cleanly from the Dock / Finder.
 execFileSync("codesign", ["--force", "--deep", "--sign", "-", appBundle], {
   stdio: "inherit",
