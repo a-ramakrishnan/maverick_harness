@@ -240,12 +240,17 @@ describe("M46 Phase 5 (F164): DesktopLogger file logging, permissions, rotation,
     let combined = "";
     for (const name of files) {
       const full = path.join(logDir, name);
-      const st = fs.statSync(full);
-      if (process.platform !== "win32") {
-        expect(st.mode & 0o777).toBe(0o600);
+      const fd = fs.openSync(full, "r");
+      try {
+        const st = fs.fstatSync(fd);
+        if (process.platform !== "win32") {
+          expect(st.mode & 0o777).toBe(0o600);
+        }
+        totalBytes += st.size;
+        combined += fs.readFileSync(fd, "utf-8");
+      } finally {
+        fs.closeSync(fd);
       }
-      totalBytes += st.size;
-      combined += fs.readFileSync(full, "utf-8");
     }
 
     // Total log size stays bounded (oldest archives deleted).

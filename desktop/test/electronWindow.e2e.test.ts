@@ -812,10 +812,16 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
 
         // Phase 5 log check: ~/Library/Logs/Mel/mel.log under fakeHome, 0600 mode, start timings, no token.
         expect(r1.logPath).toBe(path.join(fakeHome, "Library", "Logs", "Mel", "mel.log"));
-        expect(fs.existsSync(r1.logPath!)).toBe(true);
-        const logMode = fs.statSync(r1.logPath!).mode & 0o777;
+        const logFd = fs.openSync(r1.logPath!, "r");
+        let logMode = 0;
+        let logContent = "";
+        try {
+          logMode = fs.fstatSync(logFd).mode & 0o777;
+          logContent = fs.readFileSync(logFd, "utf-8");
+        } finally {
+          fs.closeSync(logFd);
+        }
         expect(logMode).toBe(0o600);
-        const logContent = fs.readFileSync(r1.logPath!, "utf-8");
         expect(logContent).toContain("Startup step [app_ready]:");
         expect(logContent).toContain("Startup step [folder_chosen]:");
         expect(logContent).toContain("Startup step [mel_found]:");
