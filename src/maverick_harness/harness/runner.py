@@ -3258,6 +3258,7 @@ class HarnessRunner:
                                     yield delta_ev
                 except GeneratorExit:
                     closing_gen = True
+                    self.agent.sandbox.cancel_running()
                     raise
                 self._sync_delivered_steers(run, repeat_tracker=repeat_tracker)
                 self._active_run = None
@@ -3339,6 +3340,96 @@ class HarnessRunner:
                     run_usage=run_usage,
                 )
             )
+        return out
+
+    def _finalize_terminal_error_events(
+        self,
+        exc: Exception,
+        *,
+        recorded_provider_error_exc: Exception | None,
+        pending_compactions: list[ContextCompacted],
+        pending_repeated_calls: list[RepeatedCall],
+        run_usage: RunUsage,
+        sync_budget_usage: Any,
+        elapsed_ms: Any,
+    ) -> list[HarnessEvent]:
+        """Build final events for terminal turn errors (context/step limits, refusal, generic)."""
+        out: list[HarnessEvent] = []
+        if isinstance(exc, _ContextLimitExceeded):
+            out.extend(
+                self._drain_pending_events(
+                    pending_compactions=pending_compactions,
+                    pending_repeated_calls=pending_repeated_calls,
+                    include_budget=False,
+                )
+            )
+            sync_budget_usage()
+            if not self.is_subagent:
+                self.budget_tracker.finish_turn()
+            out.append(
+                self._build_turn_error(
+                    message=str(exc),
+                    kind="max_tokens",
+                    duration_ms=elapsed_ms(),
+                    run_usage=run_usage,
+                )
+            )
+            return out
+        if isinstance(exc, UsageLimitExceeded):
+            out.extend(
+                self._drain_pending_events(
+                    pending_repeated_calls=pending_repeated_calls,
+                    include_compactions=False,
+                    include_budget=False,
+                )
+            )
+            sync_budget_usage()
+            if not self.is_subagent:
+                self.budget_tracker.finish_turn()
+            out.append(
+                self._build_turn_error(
+                    message=f"Reached max step limit ({self.agent.max_steps}).",
+                    kind="max_steps",
+                    duration_ms=elapsed_ms(),
+                    run_usage=run_usage,
+                )
+            )
+            return out
+        if isinstance(exc, ContentFilterError):
+            sync_budget_usage()
+            if not self.is_subagent:
+                self.budget_tracker.finish_turn()
+            out.append(
+                self._build_turn_error(
+                    message=exc.message,
+                    kind="refusal",
+                    duration_ms=elapsed_ms(),
+                    run_usage=run_usage,
+                )
+            )
+            return out
+        sync_budget_usage()
+        if not self.is_subagent:
+            self.budget_tracker.finish_turn()
+        msg = str(exc)
+        if exc is not recorded_provider_error_exc:
+            unavail_ev = self._record_provider_error(exc, msg)
+            if unavail_ev is not None:
+                out.append(unavail_ev)
+        lower = msg.lower()
+        kind = (
+            "refusal"
+            if ("cyber_policy" in lower or "cybersecurity risk" in lower)
+            else ""
+        )
+        out.append(
+            self._build_turn_error(
+                message=msg,
+                kind=kind,
+                duration_ms=elapsed_ms(),
+                run_usage=run_usage,
+            )
+        )
         return out
 
     async def run_turn(self, user_prompt: str) -> AsyncGenerator[HarnessEvent, None]:
@@ -3617,32 +3708,35 @@ class HarnessRunner:
                     active_run_ref: list[Any] = [None]
                     fallback_retried_ref = [fallback_retried_for_request]
                     try:
-                        async for iter_ev in self._iter_agent_run(
-                            next_prompt=next_prompt,
-                            next_history=next_history,
-                            limits=limits,
-                            run_usage=run_usage,
-                            active_run_ref=active_run_ref,
-                            run_all_msgs_ref=run_all_msgs_ref,
-                            repeat_tracker=repeat_tracker,
-                            pending_compactions=pending_compactions,
-                            pending_repeated_calls=pending_repeated_calls,
-                            pending_budget_warnings=pending_budget_warnings,
-                            pending_cache_events=pending_cache_events,
-                            fallback_retried_ref=fallback_retried_ref,
-                            inject_80_ref=inject_80_ref,
-                            sync_budget_usage=_sync_budget_usage,
-                            todo_call_args=todo_call_args,
-                            bash_pre_snapshots=bash_pre_snapshots,
-                            bash_workspace_changed=bash_workspace_changed,
-                            completed_returns=completed_returns,
-                            turn_tool_calls_ref=turn_tool_calls_ref,
-                            mutated_in_turn_ref=mutated_in_turn_ref,
-                            interaction_bridge=interaction_bridge,
-                            live_interaction_queue=live_interaction_queue,
-                            emitted_text_flag=emitted_text_flag,
-                        ):
-                            yield iter_ev
+                        async with aclosing(
+                            self._iter_agent_run(
+                                next_prompt=next_prompt,
+                                next_history=next_history,
+                                limits=limits,
+                                run_usage=run_usage,
+                                active_run_ref=active_run_ref,
+                                run_all_msgs_ref=run_all_msgs_ref,
+                                repeat_tracker=repeat_tracker,
+                                pending_compactions=pending_compactions,
+                                pending_repeated_calls=pending_repeated_calls,
+                                pending_budget_warnings=pending_budget_warnings,
+                                pending_cache_events=pending_cache_events,
+                                fallback_retried_ref=fallback_retried_ref,
+                                inject_80_ref=inject_80_ref,
+                                sync_budget_usage=_sync_budget_usage,
+                                todo_call_args=todo_call_args,
+                                bash_pre_snapshots=bash_pre_snapshots,
+                                bash_workspace_changed=bash_workspace_changed,
+                                completed_returns=completed_returns,
+                                turn_tool_calls_ref=turn_tool_calls_ref,
+                                mutated_in_turn_ref=mutated_in_turn_ref,
+                                interaction_bridge=interaction_bridge,
+                                live_interaction_queue=live_interaction_queue,
+                                emitted_text_flag=emitted_text_flag,
+                            )
+                        ) as iter_events:
+                            async for iter_ev in iter_events:
+                                yield iter_ev
                         run = active_run_ref[0]
                         fallback_retried_for_request = fallback_retried_ref[0]
                         if mutated_in_turn_ref[0]:
@@ -3660,7 +3754,7 @@ class HarnessRunner:
                             cancel_message="Stopped: max step limit reached.",
                         )
                         raise
-                    except (asyncio.CancelledError, KeyboardInterrupt):
+                    except (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit):
                         active_run = active_run_ref[0]
                         self.agent.sandbox.cancel_running()
                         self._dequeue_undelivered_steers_from(active_run)
@@ -3917,69 +4011,17 @@ class HarnessRunner:
                 ):
                     yield ev
 
-            except _ContextLimitExceeded as e:
-                for ev in self._drain_pending_events(
+            except Exception as exc:  # noqa: BLE001
+                for ev in self._finalize_terminal_error_events(
+                    exc,
+                    recorded_provider_error_exc=recorded_provider_error_exc,
                     pending_compactions=pending_compactions,
                     pending_repeated_calls=pending_repeated_calls,
-                    include_budget=False,
+                    run_usage=run_usage,
+                    sync_budget_usage=_sync_budget_usage,
+                    elapsed_ms=_elapsed_ms,
                 ):
                     yield ev
-                _sync_budget_usage()
-                if not self.is_subagent:
-                    self.budget_tracker.finish_turn()
-                yield self._build_turn_error(
-                    message=str(e),
-                    kind="max_tokens",
-                    duration_ms=_elapsed_ms(),
-                    run_usage=run_usage,
-                )
-            except UsageLimitExceeded:
-                for ev in self._drain_pending_events(
-                    pending_repeated_calls=pending_repeated_calls,
-                    include_compactions=False,
-                    include_budget=False,
-                ):
-                    yield ev
-                _sync_budget_usage()
-                if not self.is_subagent:
-                    self.budget_tracker.finish_turn()
-                yield self._build_turn_error(
-                    message=f"Reached max step limit ({self.agent.max_steps}).",
-                    kind="max_steps",
-                    duration_ms=_elapsed_ms(),
-                    run_usage=run_usage,
-                )
-            except ContentFilterError as e:
-                _sync_budget_usage()
-                if not self.is_subagent:
-                    self.budget_tracker.finish_turn()
-                yield self._build_turn_error(
-                    message=e.message,
-                    kind="refusal",
-                    duration_ms=_elapsed_ms(),
-                    run_usage=run_usage,
-                )
-            except Exception as e:  # noqa: BLE001
-                _sync_budget_usage()
-                if not self.is_subagent:
-                    self.budget_tracker.finish_turn()
-                msg = str(e)
-                if e is not recorded_provider_error_exc:
-                    unavail_ev = self._record_provider_error(e, msg)
-                    if unavail_ev is not None:
-                        yield unavail_ev
-                lower = msg.lower()
-                kind = (
-                    "refusal"
-                    if ("cyber_policy" in lower or "cybersecurity risk" in lower)
-                    else ""
-                )
-                yield self._build_turn_error(
-                    message=msg,
-                    kind=kind,
-                    duration_ms=_elapsed_ms(),
-                    run_usage=run_usage,
-                )
             finally:
                 self._turn_active = False
                 self._active_run = None
