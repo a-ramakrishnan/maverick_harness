@@ -13,8 +13,10 @@ export interface DesktopSettings {
   extraArgs: string[];
   /** Pass `--allow-api-auto-approve` ("Allow everything"). Always false by default. */
   allowApiAutoApprove: boolean;
-  /** Optional starting workspace directory (expanded further in Phase 4). */
+  /** Optional starting workspace directory. */
   workspaceRoot: string | null;
+  /** Show native macOS notifications when Mel needs attention or finishes (default true). */
+  notifications: boolean;
 }
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
@@ -22,6 +24,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   extraArgs: [],
   allowApiAutoApprove: false,
   workspaceRoot: null,
+  notifications: true,
 };
 
 export function settingsFilePath(userDataDir: string): string {
@@ -114,6 +117,11 @@ export function loadDesktopSettings(options: {
     typeof fileData.allowApiAutoApprove === "boolean" ? fileData.allowApiAutoApprove : false;
   const allowApiAutoApprove = allowFromEnv ?? allowFromFile;
 
+  const notifFromEnv = parseBooleanFlag(env["MEL_NOTIFICATIONS"]);
+  const notifFromFile =
+    typeof fileData.notifications === "boolean" ? fileData.notifications : true;
+  const notifications = notifFromEnv ?? notifFromFile;
+
   const rawWorkspace =
     cliWorkspace ??
     env["MEL_WORKSPACE"]?.trim() ??
@@ -125,7 +133,34 @@ export function loadDesktopSettings(options: {
     extraArgs,
     allowApiAutoApprove,
     workspaceRoot,
+    notifications,
   };
+}
+
+/**
+ * Merge a partial settings update into `<userDataDir>/settings.json` atomically (`0600`).
+ */
+export function saveDesktopSettingsPatch(
+  userDataDir: string,
+  patch: Partial<DesktopSettings>,
+): void {
+  fs.mkdirSync(userDataDir, { recursive: true });
+  const filePath = settingsFilePath(userDataDir);
+  let existing: Record<string, unknown> = {};
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    }
+  } catch {
+    existing = {};
+  }
+  const merged: Record<string, unknown> = { ...existing, ...patch };
+  const tmpPath = `${filePath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmpPath, filePath);
 }
 
 export function buildServerManagerConfig(

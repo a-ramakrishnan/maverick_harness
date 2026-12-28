@@ -53,3 +53,18 @@ describe("F161: build-mac-app.mjs downloads Electron when missing and reports ac
     expect(res.stderr).not.toContain("Run `npm install` inside desktop/ first.");
   });
 });
+
+describe("M46 Phase 8: build-mac-app.mjs declares public.folder before signing", () => {
+  it("writes CFBundleDocumentTypes with public.folder in Info.plist before codesign", () => {
+    const scriptPath = path.resolve(__dirname, "..", "scripts", "build-mac-app.mjs");
+    const content = fs.readFileSync(scriptPath, "utf-8");
+
+    const docTypesIdx = content.indexOf("CFBundleDocumentTypes");
+    const publicFolderIdx = content.indexOf("public.folder");
+    const codesignIdx = content.indexOf('execFileSync("codesign"');
+
+    expect(docTypesIdx).toBeGreaterThan(-1);
+    expect(publicFolderIdx).toBeGreaterThan(docTypesIdx);
+    expect(codesignIdx).toBeGreaterThan(publicFolderIdx);
+  });
+});

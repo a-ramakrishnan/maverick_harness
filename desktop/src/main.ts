@@ -1,6 +1,16 @@
+import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { app, BrowserWindow, dialog, Menu, session, shell } from "electron";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  Menu,
+  Notification,
+  screen,
+  session,
+  shell,
+} from "electron";
 
 import {
   createSimpleHealthClient,
@@ -10,8 +20,19 @@ import {
 import { DesktopAppController, type ManagedWindow } from "./appController";
 import { buildServerManagerConfig, loadDesktopSettings } from "./config";
 import { buildDockAugmentedPath } from "./envPath";
-import { DesktopLogger } from "./logger";
+import { defaultMacLogDir, DesktopLogger } from "./logger";
+import type { DesktopNotificationPayload } from "./notifications";
 import { DESKTOP_WEB_PREFERENCES } from "./security";
+import type { WindowBounds } from "./state";
+import {
+  DEFAULT_WINDOW_HEIGHT,
+  DEFAULT_WINDOW_WIDTH,
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  type ResolvedWindowBounds,
+} from "./windowBounds";
+
+const APP_START_TIME_MS = Date.now();
 
 function resolveCustomUserDataDir(argv: readonly string[], env: NodeJS.ProcessEnv): string | null {
   const fromEnv = env["MEL_DESKTOP_USER_DATA"]?.trim();
@@ -29,15 +50,48 @@ function resolveCustomUserDataDir(argv: readonly string[], env: NodeJS.ProcessEn
   return null;
 }
 
+/**
+ * Extract an optional dropped folder path from second-instance argv (skipping flags & executable).
+ */
+function extractDroppedPathFromArgv(argv: readonly string[]): string | null {
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = (argv[i] ?? "").trim();
+    if (!arg) continue;
+    if (arg.startsWith("-")) {
+      if (
+        arg === "--user-data-dir" ||
+        arg === "--mel-executable" ||
+        arg === "--workspace"
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+    // Skip the unpackaged desktop directory argument when running via `electron .`
+    if (arg === "." || arg.endsWith("/desktop") || arg.endsWith("/main.js")) {
+      continue;
+    }
+    return arg;
+  }
+  return null;
+}
+
 const customUserData = resolveCustomUserDataDir(process.argv, process.env);
 if (customUserData) {
   app.setPath("userData", customUserData);
 }
 
-const logger = new DesktopLogger();
+const logDir =
+  process.env["MEL_DESKTOP_LOG_DIR"]?.trim() ||
+  defaultMacLogDir(process.env["HOME"], process.platform, app.getPath("userData"));
+const logger = new DesktopLogger({
+  logDir,
+  startTimeMs: APP_START_TIME_MS,
+});
 let selectedWorkspaceRoot: string | null = null;
 let preferredPort: number | null = null;
 let cleanExitComplete = false;
+const activeNotifications = new Set<Notification>();
 
 const initialSettings = loadDesktopSettings({
   userDataDir: app.getPath("userData"),
@@ -76,18 +130,69 @@ const launcher = new MelServerLauncher<SimpleHealthClient>({
   restartHint: "Click Retry or reopen Mel to try again.",
 });
 
-function createElectronWindow(): ManagedWindow {
+function signalDockAttention(): void {
+  if (process.platform === "darwin" && app.dock) {
+    app.dock.setBadge("•");
+    app.dock.bounce("informational");
+  }
+}
+
+function clearDockBadge(): void {
+  if (process.platform === "darwin" && app.dock) {
+    app.dock.setBadge("");
+  }
+}
+
+function showNativeNotification(
+  payload: DesktopNotificationPayload,
+  onClick: () => void,
+): void {
+  if (!Notification.isSupported()) {
+    return;
+  }
+
+  try {
+    const n = new Notification({
+      title: payload.title,
+      body: payload.body,
+    });
+    activeNotifications.add(n);
+    n.on("click", () => {
+      activeNotifications.delete(n);
+      onClick();
+    });
+    n.on("close", () => {
+      activeNotifications.delete(n);
+    });
+    n.on("failed", () => {
+      activeNotifications.delete(n);
+    });
+    n.show();
+  } catch {
+    // Dock badge & bounce were already signalled via `signalDockAttention`.
+  }
+}
+
+function createElectronWindow(initialBounds?: ResolvedWindowBounds): ManagedWindow {
   const bw = new BrowserWindow({
-    width: 1280,
-    height: 860,
-    minWidth: 800,
-    minHeight: 600,
+    width: initialBounds?.width ?? DEFAULT_WINDOW_WIDTH,
+    height: initialBounds?.height ?? DEFAULT_WINDOW_HEIGHT,
+    ...(initialBounds?.x !== undefined ? { x: initialBounds.x } : {}),
+    ...(initialBounds?.y !== undefined ? { y: initialBounds.y } : {}),
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     title: "Mel",
     backgroundColor: "#fafafa",
     webPreferences: {
       ...DESKTOP_WEB_PREFERENCES,
     },
   });
+
+  const readSafeBounds = (): WindowBounds | null => {
+    if (bw.isDestroyed() || bw.isMinimized()) return null;
+    const b = bw.getBounds();
+    return { x: b.x, y: b.y, width: b.width, height: b.height };
+  };
 
   return {
     loadURL: (url: string) => bw.loadURL(url),
@@ -97,6 +202,34 @@ function createElectronWindow(): ManagedWindow {
     isMinimized: () => bw.isMinimized(),
     restore: () => bw.restore(),
     isDestroyed: () => bw.isDestroyed(),
+    isFocused: () => !bw.isDestroyed() && bw.isVisible() && bw.isFocused(),
+    getBounds: readSafeBounds,
+    onFocus: (cb: () => void) => {
+      bw.on("focus", cb);
+    },
+    onBoundsChanged: (cb: (bounds: WindowBounds) => void) => {
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+      const schedule = () => {
+        if (debounceTimer !== null) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          const b = readSafeBounds();
+          if (b) cb(b);
+        }, 250);
+      };
+      bw.on("move", schedule);
+      bw.on("resize", schedule);
+      bw.on("closed", () => {
+        if (debounceTimer !== null) {
+          clearTimeout(debounceTimer);
+          debounceTimer = null;
+        }
+      });
+    },
+    onUrlChanged: (cb: (url: string) => void) => {
+      bw.webContents.on("did-navigate", (_event, url) => cb(url));
+      bw.webContents.on("did-navigate-in-page", (_event, url) => cb(url));
+    },
     onClose: (cb: () => void) => {
       let allowClose = false;
       bw.on("blur", () => {
@@ -182,6 +315,24 @@ function createElectronWindow(): ManagedWindow {
       );
       return Boolean(restored);
     },
+    switchSessionInPage: async (sessionId: string): Promise<boolean> => {
+      if (bw.isDestroyed()) return false;
+      const serialized = JSON.stringify(sessionId);
+      const handled = await bw.webContents.executeJavaScript(
+        `(() => {
+          try {
+            const ev = new CustomEvent("mel:open-session", {
+              detail: { sessionId: ${serialized} },
+              cancelable: true,
+            });
+            return !window.dispatchEvent(ev);
+          } catch {
+            return false;
+          }
+        })()`,
+      );
+      return Boolean(handled);
+    },
     reload: () => {
       if (!bw.isDestroyed()) {
         bw.webContents.reload();
@@ -197,6 +348,21 @@ function installMacMenu(): void {
       label: app.name || "Mel",
       submenu: [
         { role: "about" },
+        { type: "separator" },
+        {
+          label: "Enable Notifications",
+          type: "checkbox",
+          checked: controller.isNotificationsEnabled(),
+          click: (menuItem) => {
+            controller.setNotificationsEnabled(Boolean(menuItem.checked));
+          },
+        },
+        {
+          label: "Show Logs",
+          click: () => {
+            void controller.showLogs();
+          },
+        },
         { type: "separator" },
         { role: "hide" },
         { role: "hideOthers" },
@@ -244,6 +410,47 @@ const controller = new DesktopAppController({
   userDataDir: app.getPath("userData"),
   homeDir: process.env["HOME"],
   configuredWorkspace: initialSettings.workspaceRoot,
+  notificationsEnabled: initialSettings.notifications,
+  showNotification: showNativeNotification,
+  signalDockAttention,
+  clearDockBadge,
+  openLogsFolder: async (dir, currentPath) => {
+    if (currentPath && fs.existsSync(currentPath)) {
+      shell.showItemInFolder(currentPath);
+      return;
+    }
+    if (dir) {
+      try {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      } catch {
+        // ignore
+      }
+      await shell.openPath(dir);
+    }
+  },
+  showWarningMessage: async (title, detail) => {
+    if (!app.isReady()) {
+      await app.whenReady();
+    }
+    await dialog.showMessageBox({
+      type: "warning",
+      title,
+      message: title,
+      detail,
+      buttons: ["OK"],
+      defaultId: 0,
+    });
+  },
+  getDisplays: () => {
+    try {
+      const primary = screen.getPrimaryDisplay();
+      const all = screen.getAllDisplays();
+      const ordered = [primary, ...all.filter((d) => d.id !== primary.id)];
+      return ordered.map((d) => d.workArea);
+    } catch {
+      return [];
+    }
+  },
   onWorkspaceSelected: (ws) => {
     selectedWorkspaceRoot = ws;
   },
@@ -280,13 +487,24 @@ const controller = new DesktopAppController({
   quitApp: () => app.quit(),
 });
 
+// Phase 8: macOS can emit `open-file` BEFORE `app.whenReady()` when a folder is
+// dropped onto the closed Dock icon. Register this listener immediately!
+app.on("open-file", (event, filePath) => {
+  event.preventDefault();
+  void controller.handleDroppedPath(filePath);
+});
+
 if (controller.acquireSingleInstance()) {
-  app.on("second-instance", () => {
-    controller.handleSecondInstance();
+  app.on("second-instance", (_event, argv) => {
+    controller.handleSecondInstance(extractDroppedPathFromArgv(argv));
   });
 
   app.on("activate", () => {
     controller.handleActivate();
+  });
+
+  app.on("browser-window-focus", () => {
+    clearDockBadge();
   });
 
   app.on("window-all-closed", () => {
@@ -342,9 +560,9 @@ if (controller.acquireSingleInstance()) {
       callback({ cancel: !allowed });
     });
 
-    // Optional automated test hook — strictly disabled in packaged Mel.app builds (F160).
     await controller.onAppReady();
 
+    // Optional automated test hook — strictly disabled in packaged Mel.app builds (F160).
     const smokeScript = !app.isPackaged
       ? process.env["MEL_DESKTOP_SMOKE_TEST_SCRIPT"]?.trim()
       : undefined;
