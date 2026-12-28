@@ -220,4 +220,71 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
     );
     expect(screen.getAllByText(/allowed for this project/i).length).toBeGreaterThanOrEqual(1);
   });
+
+  it("F169: shows surface-specific hint under disabled Allow everything button for browser, desktop, and VS Code", () => {
+    const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
+      event_type: "ApprovalRequired",
+      ts: "2026-12-28T06:00:00Z",
+      call_id: "appr_hint",
+      tool_name: "run_bash",
+      args: { command: "pytest -v" },
+      reason: "Tool 'run_bash' requires approval",
+      risk_class: "exec",
+      always_allow_eligible: true,
+    };
+
+    // 1. Browser
+    const { rerender } = render(
+      <ApprovalBanner
+        approval={approval}
+        allowSession={false}
+        permissionMode="supervised"
+        surface="browser"
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/mel --serve --allow-api-auto-approve/)).toBeTruthy();
+
+    // 2. VS Code panel
+    rerender(
+      <ApprovalBanner
+        approval={approval}
+        allowSession={false}
+        permissionMode="supervised"
+        surface="vscode"
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/mel\.allowApiAutoApprove/)).toBeTruthy();
+    expect(screen.queryByText(/mel --serve/)).toBeNull();
+
+    // 3. Mel Desktop (explicit surface AND auto-detected via Electron userAgent)
+    rerender(
+      <ApprovalBanner
+        approval={approval}
+        allowSession={false}
+        permissionMode="supervised"
+        surface="desktop"
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Mel Desktop/)).toBeTruthy();
+    expect(screen.getByText(/allowApiAutoApprove/)).toBeTruthy();
+    expect(screen.queryByText(/mel --serve/)).toBeNull();
+
+    const uaSpy = vi
+      .spyOn(window.navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 Electron/45.0.0 Chrome/130.0.0.0");
+    rerender(
+      <ApprovalBanner
+        approval={approval}
+        allowSession={false}
+        permissionMode="supervised"
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Mel Desktop/)).toBeTruthy();
+    expect(screen.queryByText(/mel --serve/)).toBeNull();
+    uaSpy.mockRestore();
+  });
 });

@@ -3006,6 +3006,7 @@ def main(
     policy = build_policy(
         mode=resolved_permission_mode,
         container_mode=container_mode,
+        sandbox_type="docker" if sandbox_type == "docker" else "local",
         workspace_root=cwd_resolved,
         provenance_check=provenance_check,
         provenance_tracker=prov_tracker,

@@ -391,6 +391,7 @@ class PermissionPolicy:
         mode: PermissionMode | None = None,
         auto_approve: bool = False,
         container_mode: bool = False,
+        sandbox_type: SandboxKind = "local",
         read_only_tools: set[str] | None = None,
         edit_tools: set[str] | None = None,
         allowed_tools: set[str] | None = None,
@@ -411,6 +412,9 @@ class PermissionPolicy:
         else:
             self.mode = "full_access" if auto_approve else "supervised"
         self.container_mode = container_mode
+        self.sandbox_type: SandboxKind = (
+            "docker" if sandbox_type == "docker" else "local"
+        )
         self._has_custom_read_only_tools = read_only_tools is not None
         self._has_custom_edit_tools = edit_tools is not None
         self.read_only_tools = (
@@ -672,7 +676,7 @@ class PermissionPolicy:
             command = str(args.get("command", ""))
             workdir = str(args.get("workdir", "."))
             cwd_rel = normalize_cwd_rel(self.workspace_root, workdir)
-            sandbox_kind: SandboxKind = "docker" if self.container_mode else "local"
+            sandbox_kind: SandboxKind = self.sandbox_type
             if cwd_rel is not None and is_always_allow_eligible(command)[0]:
                 matched_entry, store_warn = self.project_command_store.find_match(
                     project_root=self.workspace_root,
@@ -775,6 +779,7 @@ def build_policy(
     mode: PermissionMode | None = None,
     auto_approve: bool = False,
     container_mode: bool = False,
+    sandbox_type: SandboxKind = "local",
     workspace_root: Path | None = None,
     read_only_tools: set[str] | None = None,
     edit_tools: set[str] | None = None,
@@ -837,6 +842,7 @@ def build_policy(
         mode=mode,
         auto_approve=auto_approve,
         container_mode=container_mode,
+        sandbox_type=sandbox_type,
         read_only_tools=read_only_tools,
         edit_tools=edit_tools,
         allowed_tools=allowed_tools,

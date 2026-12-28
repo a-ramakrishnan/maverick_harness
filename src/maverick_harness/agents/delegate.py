@@ -66,6 +66,7 @@ def _clone_policy_with_mode(
     return PermissionPolicy(
         mode=mode,
         container_mode=policy.container_mode,
+        sandbox_type=policy.sandbox_type,
         workspace_root=policy.workspace_root,
         risk_registry=policy.risk_registry.clone(),
         evaluators=list(policy.evaluators),
@@ -191,6 +192,7 @@ def make_delegate_tool(
                 sub_policy = PermissionPolicy(
                     mode=sub_mode,
                     container_mode=container_mode,
+                    sandbox_type=resolved_parent_policy.sandbox_type,
                     workspace_root=effective_root,
                     risk_registry=resolved_parent_policy.risk_registry.clone(),
                     evaluators=list(resolved_parent_policy.evaluators),
@@ -220,6 +222,7 @@ def make_delegate_tool(
                 sub_policy = PermissionPolicy(
                     mode=sub_mode,
                     container_mode=container_mode,
+                    sandbox_type=resolved_parent_policy.sandbox_type,
                     workspace_root=effective_root,
                     risk_registry=resolved_parent_policy.risk_registry.clone(),
                     evaluators=list(resolved_parent_policy.evaluators),
@@ -240,6 +243,9 @@ def make_delegate_tool(
             sub_policy = build_policy(
                 auto_approve=not spec.read_only and allow_mutating_subagents,
                 container_mode=container_mode,
+                sandbox_type=(
+                    "docker" if getattr(sandbox, "name", "") == "docker" else "local"
+                ),
                 workspace_root=effective_root,
             )
             sub_mode, mode_warn = tighten_permission_mode(
@@ -498,7 +504,11 @@ def build_agent_from_spec(
         else:
             effective_model = model_spec
     effective_policy = policy or build_policy(
-        auto_approve=False, workspace_root=effective_root
+        auto_approve=False,
+        sandbox_type=(
+            "docker" if getattr(sandbox, "name", "") == "docker" else "local"
+        ),
+        workspace_root=effective_root,
     )
     effective_mode, mode_warn = tighten_permission_mode(
         effective_policy.mode, spec.permission_mode, worker_name=spec.name

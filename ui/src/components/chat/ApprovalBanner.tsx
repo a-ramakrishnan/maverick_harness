@@ -65,6 +65,15 @@ function formatWhyLabel(source?: string, mode?: PermissionMode): string {
   return source;
 }
 
+export type ApprovalBannerSurface = "browser" | "desktop" | "vscode";
+
+function detectApprovalSurface(): ApprovalBannerSurface {
+  if (typeof navigator !== "undefined" && /\bElectron\b/i.test(navigator.userAgent)) {
+    return "desktop";
+  }
+  return "browser";
+}
+
 export function ApprovalBanner({
   approval,
   pendingCount,
@@ -73,6 +82,7 @@ export function ApprovalBanner({
   onOpenPreviewDiff,
   allowSession = true,
   permissionMode,
+  surface,
 }: {
   approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
   pendingCount?: number | undefined;
@@ -81,7 +91,9 @@ export function ApprovalBanner({
   onOpenPreviewDiff?: (() => void) | undefined;
   allowSession?: boolean;
   permissionMode?: PermissionMode | undefined;
+  surface?: ApprovalBannerSurface | undefined;
 }) {
+  const effectiveSurface = surface ?? detectApprovalSurface();
   const provenanceFiles = approval.provenance ?? [];
   const isProvenance = approval.policy_source === "provenance" || provenanceFiles.length > 0;
   const isOnceOnly = Boolean(approval.once_only || approval.hard_floor || isProvenance);
@@ -266,11 +278,35 @@ export function ApprovalBanner({
       </div>
       {!isOnceOnly && allowSessionDisabled && (
         <p className="mt-2 text-[11px] text-muted-foreground">
-          Restart with{" "}
-          <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
-            mel --serve --allow-api-auto-approve
-          </code>{" "}
-          to enable &ldquo;{allowSessionLabel}&rdquo;.
+          {effectiveSurface === "vscode" ? (
+            <>
+              Enable{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+                mel.allowApiAutoApprove
+              </code>{" "}
+              in VS Code settings to enable &ldquo;{allowSessionLabel}&rdquo;.
+            </>
+          ) : effectiveSurface === "desktop" ? (
+            <>
+              &ldquo;{allowSessionLabel}&rdquo; is off in Mel Desktop (enable{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+                allowApiAutoApprove
+              </code>{" "}
+              in{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+                settings.json
+              </code>{" "}
+              to turn it on).
+            </>
+          ) : (
+            <>
+              Restart with{" "}
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+                mel --serve --allow-api-auto-approve
+              </code>{" "}
+              to enable &ldquo;{allowSessionLabel}&rdquo;.
+            </>
+          )}
         </p>
       )}
     </section>

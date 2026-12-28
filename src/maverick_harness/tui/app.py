@@ -774,7 +774,7 @@ def _render_approval_panel(
             proj_name = resolve_project_root(policy.workspace_root).name or str(
                 policy.workspace_root
             )
-            sbx = "docker" if policy.container_mode else "local"
+            sbx = policy.sandbox_type
             project_note = (
                 f"\n[dim]Project allow (\\[p]): exact command in project "
                 f"'{rich_escape(proj_name)}' (folder: {rich_escape(cwd_rel)}, {sbx})[/dim]"
@@ -846,7 +846,7 @@ def _apply_approval_answer(
         ):
             store = policy.project_command_store or ProjectCommandStore()
             policy.project_command_store = store
-            sbx: SandboxKind = "docker" if policy.container_mode else "local"
+            sbx: SandboxKind = policy.sandbox_type
             store.add(
                 project_root=policy.workspace_root,
                 command=cmd_text,

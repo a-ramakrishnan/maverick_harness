@@ -1507,7 +1507,7 @@ def create_app(
         effective_mode = _effective_stored_mode(stored)
         policy = build_policy(
             mode=effective_mode,
-            container_mode=(stored.sandbox_type == "docker"),
+            sandbox_type="docker" if stored.sandbox_type == "docker" else "local",
             workspace_root=session_root,
             provenance_check=provenance_check,
             provenance_tracker=_make_provenance_tracker(
@@ -2298,7 +2298,7 @@ def create_app(
                 )
         policy = build_policy(
             mode=requested_mode,
-            container_mode=(req.sandbox == "docker"),
+            sandbox_type="docker" if req.sandbox == "docker" else "local",
             workspace_root=session_root,
             provenance_check=provenance_check,
             provenance_tracker=_make_provenance_tracker(session_id, session_root),
@@ -2537,7 +2537,7 @@ def create_app(
                 )
         policy = build_policy(
             mode=restored_mode,
-            container_mode=(sandbox_type == "docker"),
+            sandbox_type=sandbox_type,
             workspace_root=session_root,
             provenance_check=provenance_check,
             provenance_tracker=_make_provenance_tracker(new_session_id, session_root),

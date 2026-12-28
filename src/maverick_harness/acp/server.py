@@ -751,9 +751,7 @@ class MelAcpAgent:
                     if bash_project_eligible and bash_cwd_rel is not None:
                         store = policy.project_command_store or ProjectCommandStore()
                         policy.project_command_store = store
-                        sandbox_kind: SandboxKind = (
-                            "docker" if policy.container_mode else "local"
-                        )
+                        sandbox_kind: SandboxKind = policy.sandbox_type
                         store.add(
                             project_root=sess.workspace_root,
                             command=bash_cmd,
@@ -1187,6 +1185,7 @@ class MelAcpAgent:
         )
         policy = build_policy(
             auto_approve=False,
+            sandbox_type=self._sandbox_type,
             workspace_root=workspace_root,
             provenance_check=self._provenance_check,
             provenance_tracker=tracker,
@@ -1813,7 +1812,12 @@ class MelAcpAgent:
             old_agent = sess.runner.agent
             sandbox = self._make_sandbox(sess.workspace_root)
             new_policy = build_policy(
-                auto_approve=False, workspace_root=sess.workspace_root
+                auto_approve=False,
+                sandbox_type=self._sandbox_type,
+                workspace_root=sess.workspace_root,
+                provenance_check=self._provenance_check,
+                provenance_tracker=old_agent.policy.provenance_tracker,
+                project_command_store=old_agent.policy.project_command_store,
             )
             new_policy.plan_mode = old_agent.policy.plan_mode
             new_policy.plan_mode_source = old_agent.policy.plan_mode_source
