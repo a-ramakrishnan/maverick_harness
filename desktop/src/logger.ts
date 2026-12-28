@@ -15,6 +15,16 @@ const DEFAULT_MAX_FILE_BYTES = 1 * 1024 * 1024; // 1 MiB per file
 const DEFAULT_MAX_TOTAL_BYTES = 5 * 1024 * 1024; // 5 MiB total across rotated logs
 const CURRENT_LOG_FILENAME = "mel.log";
 
+// F193: Uvicorn logs every routine polling GET request as `[mel] INFO: <addr> - "GET ... HTTP/1.1" 200 OK`.
+// Skip successful GET access lines (2xx and 304) so an idle app never floods the log, while keeping
+// failed requests (4xx/5xx), mutating requests (POST/PATCH/DELETE), warnings, errors, and Mel's own logs.
+const ROUTINE_SUCCESSFUL_GET_RE =
+  /^\[mel\]\s+INFO:\s+\S+\s+-\s+"GET\s+[^"]*\s+HTTP\/[0-9.]+"\s+(?:2\d\d|304)\b/;
+
+export function isRoutineSuccessfulGetLog(message: string): boolean {
+  return ROUTINE_SUCCESSFUL_GET_RE.test(message.trim());
+}
+
 export function defaultMacLogDir(
   homeDir: string = process.env["HOME"]?.trim() || os.homedir(),
   platform: NodeJS.Platform = process.platform,
@@ -233,6 +243,7 @@ export class DesktopLogger implements ServerLogger {
   }
 
   info(message: string): void {
+    if (isRoutineSuccessfulGetLog(message)) return;
     this.write("info", message);
   }
 

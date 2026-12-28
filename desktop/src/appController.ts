@@ -69,6 +69,8 @@ export interface ManagedWindow {
   setWindowOpenHandler(handler: (url: string) => "deny"): void;
   captureLocalStorage(): Promise<Record<string, string>>;
   restoreLocalStorage(entries: Record<string, string>): Promise<boolean>;
+  /** Switch chat inside an already-loaded Web UI without reloading the page (F189). */
+  switchSessionInPage?(sessionId: string): Promise<boolean>;
   reload(): void;
 }
 
@@ -85,7 +87,9 @@ export interface DesktopAppControllerOptions {
   notificationPollIntervalMs?: number;
   /** Deliver a notification; clicking it invokes `onClick`. */
   showNotification?: (payload: DesktopNotificationPayload, onClick: () => void) => void;
-  /** Clear any fallback Dock badge when the window regains focus. */
+  /** Always set Dock badge and bounce once alongside a notification (F188). */
+  signalDockAttention?: () => void;
+  /** Clear the Dock badge when the window regains focus (F188). */
   clearDockBadge?: () => void;
   /** Open the app logs directory in Finder (Phase 5 / F164). */
   openLogsFolder?: (logDir: string | null, currentLogPath: string | null) => Promise<void> | void;
@@ -129,6 +133,7 @@ export class DesktopAppController {
     payload: DesktopNotificationPayload,
     onClick: () => void,
   ) => void;
+  private readonly signalDockAttention?: () => void;
   private readonly clearDockBadge?: () => void;
   private readonly openLogsFolderImpl?: (
     logDir: string | null,
@@ -173,6 +178,7 @@ export class DesktopAppController {
     this.configuredWorkspace = options.configuredWorkspace ?? null;
     this.notificationsEnabled = options.notificationsEnabled ?? true;
     this.showNotificationImpl = options.showNotification;
+    this.signalDockAttention = options.signalDockAttention;
     this.clearDockBadge = options.clearDockBadge;
     this.openLogsFolderImpl = options.openLogsFolder;
     this.showWarningMessageImpl = options.showWarningMessage;
@@ -203,6 +209,10 @@ export class DesktopAppController {
         return Boolean(win.isFocused?.());
       },
       onNotify: (payload) => {
+        // F188: Always set the Dock badge & bounce once alongside sending the OS notification,
+        // because macOS can silently hide notifications (authorizationStatus: Denied) while
+        // Electron still emits "show".
+        this.signalDockAttention?.();
         this.showNotificationImpl?.(payload, () => {
           void this.openSessionInWindow(payload.sessionId);
         });
@@ -525,6 +535,8 @@ export class DesktopAppController {
 
   /**
    * Open a specific chat session in the Mel window, reopening and focusing the window if closed.
+   * F189: If the Web UI is already loaded (not closed, not showing an error/starting screen),
+   * switch chats inside the page without reloading so unsent draft text in other chats is kept.
    */
   async openSessionInWindow(sessionId: string): Promise<void> {
     const cleanId = sessionId.trim();
@@ -533,13 +545,37 @@ export class DesktopAppController {
       this.state = { ...this.state, lastSessionId: cleanId };
       this.persistStateSafe();
     }
-    const win = this.showOrCreateWindow({ skipInitialLoad: true });
+
+    const existingWin = this.getWindow();
     const snap = this.launcher.getState();
     const token = this.launcher.getToken() ?? "";
-    if (snap.state === "ready" && snap.baseUrl) {
-      const origin = new URL(snap.baseUrl).origin;
-      this.setAllowedOrigin(origin);
-      this.loadedUiOrigin = origin;
+    const readyOrigin =
+      snap.state === "ready" && snap.baseUrl ? new URL(snap.baseUrl).origin : null;
+    const canTryInPageSwitch =
+      existingWin !== null &&
+      this.currentScreenError === null &&
+      readyOrigin !== null &&
+      existingWin.getURL().startsWith(readyOrigin);
+
+    const win = this.showOrCreateWindow({ skipInitialLoad: true });
+
+    if (canTryInPageSwitch && win === existingWin && typeof win.switchSessionInPage === "function") {
+      try {
+        const switched = await win.switchSessionInPage(cleanId);
+        if (switched) {
+          this.setAllowedOrigin(readyOrigin);
+          this.loadedUiOrigin = readyOrigin;
+          return;
+        }
+      } catch {
+        // Fall through to full load if in-page switch failed.
+      }
+    }
+
+    if (snap.state === "ready" && snap.baseUrl && readyOrigin) {
+      this.currentScreenError = null;
+      this.setAllowedOrigin(readyOrigin);
+      this.loadedUiOrigin = readyOrigin;
       await win.loadURL(buildWebUiUrl(snap.baseUrl, token, cleanId));
     }
   }
@@ -625,6 +661,7 @@ export class DesktopAppController {
       }
       this.window.show();
       this.window.focus();
+      this.clearDockBadge?.();
       return this.window;
     }
 
@@ -708,6 +745,7 @@ export class DesktopAppController {
 
     win.show();
     win.focus();
+    this.clearDockBadge?.();
     return win;
   }
 

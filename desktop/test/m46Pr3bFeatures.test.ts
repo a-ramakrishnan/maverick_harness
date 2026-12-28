@@ -12,7 +12,7 @@ import type {
 } from "../../shared/mel-launcher";
 import { DesktopAppController, type ManagedWindow } from "../src/appController";
 import { loadDesktopSettings, saveDesktopSettingsPatch } from "../src/config";
-import { defaultMacLogDir, DesktopLogger } from "../src/logger";
+import { defaultMacLogDir, DesktopLogger, isRoutineSuccessfulGetLog } from "../src/logger";
 import {
   DesktopNotificationWatcher,
   extractNotifiableEvents,
@@ -130,6 +130,20 @@ class FakeWindow implements ManagedWindow {
   }
   async restoreLocalStorage(): Promise<boolean> {
     return false;
+  }
+  switchedSessionsInPage: string[] = [];
+  allowInPageSwitch = false;
+  async switchSessionInPage(sessionId: string): Promise<boolean> {
+    if (!this.allowInPageSwitch) return false;
+    this.switchedSessionsInPage.push(sessionId);
+    const cur = this.getURL();
+    if (cur.startsWith("http://")) {
+      const u = new URL(cur);
+      u.searchParams.set("session", sessionId);
+      u.hash = "";
+      this.simulateNavigateInPage(u.toString());
+    }
+    return true;
   }
   reload(): void {}
   close(): void {
@@ -344,16 +358,18 @@ describe("M46 Phase 5 (F164): DesktopLogger file logging, permissions, rotation,
 describe("M46 Phase 6: main-process notifications, privacy, deduplication, and settings", () => {
   it("extracts only chat name + generic reason for all 5 notifiable events and skips TurnStopped & resolved items", () => {
     const events: ServerEventRecord[] = [
-      { seq: 1, event_type: "ApprovalRequired", call_id: "c-resolved" },
-      { seq: 2, event_type: "ApprovalResolved", call_id: "c-resolved" },
-      { seq: 3, event_type: "ApprovalRequired", call_id: "c-open" },
-      { seq: 4, event_type: "QuestionAsked", request_id: "q-open", kind: "question" },
-      { seq: 5, event_type: "QuestionAsked", request_id: "p-open", kind: "plan_approval" },
-      { seq: 6, event_type: "AssistantReply", awaiting_input: true },
-      { seq: 7, event_type: "AssistantReply", awaiting_input: false },
-      { seq: 8, event_type: "RunError" },
-      { seq: 9, event_type: "TurnStopped", reason: "cancelled" },
-      { seq: 10, event_type: "TurnStopped", reason: "interrupted" },
+      { seq: 1, event_type: "TurnStarted" },
+      { seq: 2, event_type: "ApprovalRequired", call_id: "c-resolved" },
+      { seq: 3, event_type: "ApprovalResolved", call_id: "c-resolved" },
+      { seq: 4, event_type: "ApprovalRequired", call_id: "c-open" },
+      { seq: 5, event_type: "QuestionAsked", request_id: "q-open", kind: "question" },
+      { seq: 6, event_type: "QuestionAsked", request_id: "p-open", kind: "plan_approval" },
+      { seq: 7, event_type: "AssistantReply", awaiting_input: true },
+      { seq: 8, event_type: "AssistantReply", awaiting_input: false },
+      { seq: 9, event_type: "TurnStarted" },
+      { seq: 10, event_type: "RunError" },
+      { seq: 11, event_type: "TurnStopped", reason: "cancelled" },
+      { seq: 12, event_type: "TurnStopped", reason: "interrupted" },
     ];
 
     const { notifications, maxSeq } = extractNotifiableEvents(
@@ -363,7 +379,7 @@ describe("M46 Phase 6: main-process notifications, privacy, deduplication, and s
       0,
     );
 
-    expect(maxSeq).toBe(10);
+    expect(maxSeq).toBe(12);
     expect(notifications.map((n) => [n.kind, n.title, n.body])).toEqual([
       ["approval", "Fix login bug", "Needs your approval"],
       ["question", "Fix login bug", "Has a question for you"],
@@ -983,5 +999,413 @@ describe("M46 Phase 8: dropping a folder on the Dock icon (open, starting, close
     // Never posted /api/sessions for any refused path.
     const postCalls = fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST");
     expect(postCalls).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F188–F193: PR #136 follow-up fixes
+// ---------------------------------------------------------------------------
+
+describe("F188–F193: Dock badge, in-page session switch, failed/stale polls, single final notice, locked chats, and log filtering", () => {
+  it("F188: always signals Dock badge + bounce alongside OS notification and clears badge when window focuses", async () => {
+    const tmp = makeTempDir("mel-f188-");
+    const fakeHome = path.join(tmp, "home");
+    const project = path.join(tmp, "project");
+    const userDataDir = path.join(tmp, "userdata");
+    fs.mkdirSync(fakeHome);
+    fs.mkdirSync(project);
+
+    const launcher = new FakeLauncher();
+    const windows: FakeWindow[] = [];
+    const notifications: DesktopNotificationPayload[] = [];
+    let dockSignals = 0;
+    let dockClears = 0;
+
+    let sessionEvents: ServerEventRecord[] = [];
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/api/sessions")) {
+        return jsonResponse([
+          {
+            session_id: "s1",
+            title: "Build task",
+            status: "idle",
+            turns: sessionEvents.length,
+            updated_at: `t-${sessionEvents.length}`,
+            workspace_root: project,
+          },
+        ]);
+      }
+      return jsonResponse(sessionEvents);
+    };
+
+    const controller = new DesktopAppController({
+      launcher: launcher.asLauncher(),
+      logger: new DesktopLogger({ sink: () => {} }),
+      userDataDir,
+      homeDir: fakeHome,
+      configuredWorkspace: project,
+      fetchImpl,
+      notificationPollIntervalMs: 0,
+      showNotification: (payload) => {
+        // Simulates macOS accepting notification (Electron emits "show") while silently hiding it.
+        notifications.push(payload);
+      },
+      signalDockAttention: () => {
+        dockSignals += 1;
+      },
+      clearDockBadge: () => {
+        dockClears += 1;
+      },
+      requestSingleInstanceLock: () => true,
+      createWindow: () => {
+        const w = new FakeWindow();
+        windows.push(w);
+        return w;
+      },
+      openExternal: vi.fn(),
+      quitApp: vi.fn(),
+    });
+
+    await controller.onAppReady();
+    await controller.pollNotificationsOnce();
+    windows[0]!.blur();
+    const clearsBefore = dockClears;
+
+    sessionEvents = [
+      { seq: 1, event_type: "TurnStarted" },
+      { seq: 2, event_type: "AssistantReply", awaiting_input: false },
+    ];
+    await controller.pollNotificationsOnce();
+
+    expect(notifications).toHaveLength(1);
+    expect(dockSignals).toBe(1);
+
+    // Bringing the window to front clears the Dock badge.
+    windows[0]!.focus();
+    expect(dockClears).toBeGreaterThan(clearsBefore);
+  });
+
+  it("F189: switches chat in-page without reloading when Web UI is loaded, and reloads only if closed or showing an error", async () => {
+    const tmp = makeTempDir("mel-f189-");
+    const fakeHome = path.join(tmp, "home");
+    const projectA = path.join(tmp, "proj-a");
+    const projectB = path.join(tmp, "proj-b");
+    const userDataDir = path.join(tmp, "userdata");
+    fs.mkdirSync(fakeHome);
+    fs.mkdirSync(projectA);
+    fs.mkdirSync(projectB);
+
+    const launcher = new FakeLauncher();
+    const windows: FakeWindow[] = [];
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (init?.method === "POST" && url.endsWith("/api/sessions")) {
+        return jsonResponse({ session_id: "sess-drop-b" });
+      }
+      return jsonResponse([]);
+    };
+
+    const controller = new DesktopAppController({
+      launcher: launcher.asLauncher(),
+      logger: new DesktopLogger({ sink: () => {} }),
+      userDataDir,
+      homeDir: fakeHome,
+      configuredWorkspace: projectA,
+      fetchImpl,
+      notificationPollIntervalMs: 0,
+      requestSingleInstanceLock: () => true,
+      createWindow: () => {
+        const w = new FakeWindow();
+        w.allowInPageSwitch = true;
+        windows.push(w);
+        return w;
+      },
+      openExternal: vi.fn(),
+      quitApp: vi.fn(),
+    });
+
+    await controller.onAppReady();
+    const win = windows[0]!;
+    const loadSpy = vi.spyOn(win, "loadURL");
+
+    // 1. Folder drop while Web UI is already loaded -> switches in-page, NO full reload!
+    await controller.handleDroppedPath(projectB);
+    expect(win.switchedSessionsInPage).toEqual(["sess-drop-b"]);
+    expect(loadSpy).not.toHaveBeenCalled();
+
+    // 2. Notification click for another chat while Web UI is loaded -> switches in-page, NO full reload!
+    await controller.openSessionInWindow("sess-other");
+    expect(win.switchedSessionsInPage).toEqual(["sess-drop-b", "sess-other"]);
+    expect(loadSpy).not.toHaveBeenCalled();
+
+    // 3. Window showing an error screen -> reloads to Web UI!
+    launcher.emit({ state: "error", error: "Temporary failure" });
+    launcher.emit({ state: "ready", baseUrl: "http://127.0.0.1:43210", pid: 9999, error: null });
+    // Put window onto a starting/error data URL explicitly to test the error-screen reload fallback.
+    win.loadedUrls.push("data:text/html;charset=utf-8,error");
+    loadSpy.mockClear();
+    await controller.openSessionInWindow("sess-after-err");
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(loadSpy.mock.calls[0]?.[0]).toContain("?session=sess-after-err");
+
+    // 4. Window closed -> reopens and loads URL directly!
+    win.close();
+    await controller.openSessionInWindow("sess-reopen");
+    expect(windows).toHaveLength(2);
+    expect(windows[1]!.loadedUrls).toEqual([
+      buildWebUiUrl("http://127.0.0.1:43210", launcher.getToken()!, "sess-reopen"),
+    ]);
+  });
+
+  it("F190: retries failed baseline & turn-end reads cleanly without announcing old replies or losing Finished, and ignores reads across resetBaseline", async () => {
+    const notified: DesktopNotificationPayload[] = [];
+
+    // --- Part A: failed baseline read does not save seq=0; next read baselines silently, then new reply notifies once ---
+    let failEvents = true;
+    const oldEvents: ServerEventRecord[] = [
+      { seq: 1, event_type: "TurnStarted" },
+      { seq: 2, event_type: "AssistantReply", awaiting_input: false },
+      { seq: 3, event_type: "TurnStarted" },
+      { seq: 4, event_type: "AssistantReply", awaiting_input: false },
+      { seq: 5, event_type: "TurnStarted" },
+      { seq: 6, event_type: "AssistantReply", awaiting_input: false },
+    ];
+    let turns = 3;
+    let status = "idle";
+    let updatedAt = "t0";
+
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/api/sessions")) {
+        return jsonResponse([
+          { session_id: "s1", title: "History chat", status, turns, updated_at: updatedAt },
+        ]);
+      }
+      if (failEvents) {
+        return new Response("server busy", { status: 503 });
+      }
+      return jsonResponse([...oldEvents]);
+    };
+
+    const watcher = new DesktopNotificationWatcher({
+      fetchImpl,
+      logger: new DesktopLogger({ sink: () => {} }),
+      isEnabled: () => true,
+      isWindowFocused: () => false,
+      onNotify: (p) => notified.push(p),
+      pollIntervalMs: 0,
+    });
+
+    watcher.start("http://127.0.0.1:41234", "tok");
+    await watcher.pollOnce(); // baseline fails for s1 -> pending silent baseline (NOT 0!)
+    expect(notified).toHaveLength(0);
+
+    // Next poll succeeds -> takes silent baseline at seq 6, emits 0 notifications (NOT 3 old ones!)
+    failEvents = false;
+    await watcher.pollOnce();
+    expect(notified).toHaveLength(0);
+
+    // --- Part B: task finishes, events read fails once -> state unchanged, retries next poll and sends Finished ---
+    turns = 4;
+    status = "idle";
+    updatedAt = "t1";
+    oldEvents.push(
+      { seq: 7, event_type: "TurnStarted" },
+      { seq: 8, event_type: "AssistantReply", awaiting_input: false },
+    );
+    failEvents = true;
+    await watcher.pollOnce(); // fails -> must NOT mark updatedAt=t1 as seen!
+    expect(notified).toHaveLength(0);
+
+    failEvents = false;
+    await watcher.pollOnce(); // retries -> sees seq 8 and emits exactly 1 Finished!
+    expect(notified).toHaveLength(1);
+    expect(notified[0]?.kind).toBe("finished");
+
+    // --- Part C: a read that began before resetBaseline is ignored and sends nothing old ---
+    let releaseDeferred!: () => void;
+    const deferred = new Promise<void>((resolve) => {
+      releaseDeferred = resolve;
+    });
+    const resetNotified: DesktopNotificationPayload[] = [];
+    let delayEvents = true;
+    const resetFetch: FetchLike = async (url) => {
+      if (url.endsWith("/api/sessions")) {
+        return jsonResponse([
+          { session_id: "s2", title: "Reset chat", status: "running", turns: 1, updated_at: "t1" },
+        ]);
+      }
+      if (delayEvents) {
+        await deferred;
+      }
+      return jsonResponse([
+        { seq: 1, event_type: "TurnStarted" },
+        { seq: 2, event_type: "AssistantReply", awaiting_input: false },
+      ]);
+    };
+
+    const resetWatcher = new DesktopNotificationWatcher({
+      fetchImpl: resetFetch,
+      logger: new DesktopLogger({ sink: () => {} }),
+      isEnabled: () => true,
+      isWindowFocused: () => false,
+      onNotify: (p) => resetNotified.push(p),
+      pollIntervalMs: 0,
+    });
+    resetWatcher.start("http://127.0.0.1:41234", "tok1");
+    // Baseline first (quick)
+    delayEvents = false;
+    await resetWatcher.pollOnce();
+    expect(resetNotified).toHaveLength(0);
+
+    // Start a delayed poll, then call resetBaseline() while it is mid-flight!
+    delayEvents = true;
+    const inFlight = resetWatcher.pollOnce();
+    await new Promise((r) => setTimeout(r, 10));
+    resetWatcher.resetBaseline();
+    releaseDeferred();
+    await inFlight;
+
+    // Fresh poll after reset takes a silent baseline -> nothing old announced!
+    delayEvents = false;
+    await resetWatcher.pollOnce();
+    expect(resetNotified).toHaveLength(0);
+  });
+
+  it("F191: emits at most one final notification per turn, with RunError winning over AssistantReply", () => {
+    const events: ServerEventRecord[] = [
+      { seq: 1, event_type: "TurnStarted" },
+      { seq: 2, event_type: "AssistantReply", awaiting_input: false },
+      { seq: 3, event_type: "RunError" },
+    ];
+    const { notifications } = extractNotifiableEvents("s1", "Repeat stop chat", events, 0);
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]?.kind).toBe("error");
+    expect(notifications[0]?.body).toBe("Task failed");
+
+    // Two replies in the same turn also collapse to a single Finished notification.
+    const twoReplies: ServerEventRecord[] = [
+      { seq: 1, event_type: "TurnStarted" },
+      { seq: 2, event_type: "AssistantReply", awaiting_input: false },
+      { seq: 3, event_type: "AssistantReply", awaiting_input: false },
+    ];
+    const res2 = extractNotifiableEvents("s1", "Multi reply", twoReplies, 0);
+    expect(res2.notifications).toHaveLength(1);
+    expect(res2.notifications[0]?.kind).toBe("finished");
+  });
+
+  it("F192: skips chats held by another server (locked_by_other) and takes a silent baseline when released", async () => {
+    const notified: DesktopNotificationPayload[] = [];
+    let lockedByOther = false;
+    let status = "idle";
+    let turns = 0;
+    let updatedAt = "t0";
+    let events: ServerEventRecord[] = [];
+
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/api/sessions")) {
+        return jsonResponse([
+          {
+            session_id: "shared-chat",
+            title: "Shared chat",
+            status,
+            turns,
+            updated_at: updatedAt,
+            locked_by_other: lockedByOther,
+          },
+        ]);
+      }
+      return jsonResponse([...events]);
+    };
+
+    const watcher = new DesktopNotificationWatcher({
+      fetchImpl,
+      logger: new DesktopLogger({ sink: () => {} }),
+      isEnabled: () => true,
+      isWindowFocused: () => false,
+      onNotify: (p) => notified.push(p),
+      pollIntervalMs: 0,
+    });
+
+    watcher.start("http://127.0.0.1:41234", "tok");
+    await watcher.pollOnce(); // baseline
+    expect(notified).toHaveLength(0);
+
+    // VS Code acquires lock, asks for approval, and finishes a turn -> Mel.app must announce NOTHING.
+    lockedByOther = true;
+    status = "awaiting_approval";
+    turns = 1;
+    updatedAt = "t1";
+    events = [
+      { seq: 1, event_type: "TurnStarted" },
+      { seq: 2, event_type: "ApprovalRequired", call_id: "vscode-c1" },
+    ];
+    await watcher.pollOnce();
+    expect(notified).toHaveLength(0);
+
+    status = "idle";
+    updatedAt = "t2";
+    events.push(
+      { seq: 3, event_type: "ApprovalResolved", call_id: "vscode-c1" },
+      { seq: 4, event_type: "AssistantReply", awaiting_input: false },
+    );
+    await watcher.pollOnce();
+    expect(notified).toHaveLength(0);
+
+    // VS Code releases lock -> Mel.app takes a silent new position (seq=4), still 0 notifications.
+    lockedByOther = false;
+    await watcher.pollOnce();
+    expect(notified).toHaveLength(0);
+
+    // Now Mel.app runs a turn in the same chat -> notifies normally!
+    turns = 2;
+    updatedAt = "t3";
+    events.push(
+      { seq: 5, event_type: "TurnStarted" },
+      { seq: 6, event_type: "AssistantReply", awaiting_input: false },
+    );
+    await watcher.pollOnce();
+    expect(notified).toHaveLength(1);
+    expect(notified[0]?.kind).toBe("finished");
+  });
+
+  it("F193: skips routine successful GET request lines in DesktopLogger while keeping errors, warnings, and Mel messages", () => {
+    const tmp = makeTempDir("mel-f193-");
+    const logDir = path.join(tmp, "Logs", "Mel");
+    const sinkLines: string[] = [];
+    const logger = new DesktopLogger({ logDir, sink: (l) => sinkLines.push(l) });
+
+    expect(
+      isRoutineSuccessfulGetLog('[mel] INFO:     127.0.0.1:64745 - "GET /api/health HTTP/1.1" 200 OK'),
+    ).toBe(true);
+    expect(
+      isRoutineSuccessfulGetLog('[mel] INFO:     127.0.0.1:64749 - "GET /api/sessions HTTP/1.1" 304 Not Modified'),
+    ).toBe(true);
+    expect(
+      isRoutineSuccessfulGetLog('[mel] INFO:     127.0.0.1:64745 - "GET /api/sessions/x/events HTTP/1.1" 500 Internal Server Error'),
+    ).toBe(false);
+    expect(
+      isRoutineSuccessfulGetLog('[mel] INFO:     127.0.0.1:64745 - "POST /api/sessions HTTP/1.1" 200 OK'),
+    ).toBe(false);
+
+    // Simulate idle app polling -> adds zero lines to mel.log!
+    logger.info('[mel] INFO:     127.0.0.1:64745 - "GET /api/health HTTP/1.1" 200 OK');
+    logger.info('[mel] INFO:     127.0.0.1:64749 - "GET /api/sessions HTTP/1.1" 200 OK');
+    expect(sinkLines).toHaveLength(0);
+    expect(fs.existsSync(logDir)).toBe(false);
+
+    // Failed GET, POST, warnings, errors, and Mel startup messages ARE logged!
+    logger.info('[mel] INFO:     Started server process [12345]');
+    logger.info('[mel] WARNING:  Slow tool response');
+    logger.info('[mel] INFO:     127.0.0.1:64745 - "GET /api/sessions/missing/events HTTP/1.1" 404 Not Found');
+    logger.info('[mel] INFO:     127.0.0.1:64745 - "POST /api/sessions HTTP/1.1" 200 OK');
+    logger.error('[mel] ERROR:    Unexpected failure');
+
+    expect(sinkLines).toHaveLength(5);
+    const disk = fs.readFileSync(path.join(logDir, "mel.log"), "utf-8");
+    expect(disk).toContain("Started server process [12345]");
+    expect(disk).toContain("WARNING:  Slow tool response");
+    expect(disk).toContain("404 Not Found");
+    expect(disk).toContain("POST /api/sessions");
+    expect(disk).toContain("Unexpected failure");
+    expect(disk).not.toContain('GET /api/health');
   });
 });

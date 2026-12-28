@@ -15,6 +15,7 @@ import { reportLovableError } from "../lib/lovable-error-reporting";
 import { AppSidebar } from "../components/shell/AppSidebar";
 import { THEME_INIT_SCRIPT } from "../components/shell/ThemeToggle";
 import { HarnessProvider } from "../store/HarnessProvider";
+import { useHarnessStore } from "../store/harness-store";
 
 function NotFoundComponent() {
   return (
@@ -125,12 +126,39 @@ function RootShell({ children }: { children: ReactNode }) {
   );
 }
 
+/**
+ * Handles in-page session switching dispatched by the macOS desktop host (F189)
+ * without reloading the document, preserving unsent draft text in other chats.
+ * Grants the page zero extra host/Mac capabilities.
+ */
+export function DesktopSessionBridge() {
+  const router = useRouter();
+  const store = useHarnessStore();
+
+  useEffect(() => {
+    const onOpenSession = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId?: unknown }>).detail;
+      const sessionId = typeof detail?.sessionId === "string" ? detail.sessionId.trim() : "";
+      if (!sessionId) return;
+      event.preventDefault();
+      void router.navigate({ to: "/", search: { session: sessionId } });
+      void store.syncRunningSessions().then(() => store.ensureSessionEventsLoaded(sessionId));
+      void store.refreshWorkspaces();
+    };
+    window.addEventListener("mel:open-session", onOpenSession);
+    return () => window.removeEventListener("mel:open-session", onOpenSession);
+  }, [router, store]);
+
+  return null;
+}
+
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
 
   return (
     <QueryClientProvider client={queryClient}>
       <HarnessProvider>
+        <DesktopSessionBridge />
         <div className="flex h-dvh overflow-hidden bg-sidebar text-foreground">
           <AppSidebar />
           <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-card md:my-3 md:mr-3 md:rounded-xl md:border md:border-border md:shadow-panel">

@@ -130,19 +130,24 @@ const launcher = new MelServerLauncher<SimpleHealthClient>({
   restartHint: "Click Retry or reopen Mel to try again.",
 });
 
+function signalDockAttention(): void {
+  if (process.platform === "darwin" && app.dock) {
+    app.dock.setBadge("•");
+    app.dock.bounce("informational");
+  }
+}
+
+function clearDockBadge(): void {
+  if (process.platform === "darwin" && app.dock) {
+    app.dock.setBadge("");
+  }
+}
+
 function showNativeNotification(
   payload: DesktopNotificationPayload,
   onClick: () => void,
 ): void {
-  const fallbackDockAttention = () => {
-    if (process.platform === "darwin" && app.dock) {
-      app.dock.setBadge("•");
-      app.dock.bounce("informational");
-    }
-  };
-
   if (!Notification.isSupported()) {
-    fallbackDockAttention();
     return;
   }
 
@@ -161,11 +166,10 @@ function showNativeNotification(
     });
     n.on("failed", () => {
       activeNotifications.delete(n);
-      fallbackDockAttention();
     });
     n.show();
   } catch {
-    fallbackDockAttention();
+    // Dock badge & bounce were already signalled via `signalDockAttention`.
   }
 }
 
@@ -311,6 +315,24 @@ function createElectronWindow(initialBounds?: ResolvedWindowBounds): ManagedWind
       );
       return Boolean(restored);
     },
+    switchSessionInPage: async (sessionId: string): Promise<boolean> => {
+      if (bw.isDestroyed()) return false;
+      const serialized = JSON.stringify(sessionId);
+      const handled = await bw.webContents.executeJavaScript(
+        `(() => {
+          try {
+            const ev = new CustomEvent("mel:open-session", {
+              detail: { sessionId: ${serialized} },
+              cancelable: true,
+            });
+            return !window.dispatchEvent(ev);
+          } catch {
+            return false;
+          }
+        })()`,
+      );
+      return Boolean(handled);
+    },
     reload: () => {
       if (!bw.isDestroyed()) {
         bw.webContents.reload();
@@ -390,11 +412,8 @@ const controller = new DesktopAppController({
   configuredWorkspace: initialSettings.workspaceRoot,
   notificationsEnabled: initialSettings.notifications,
   showNotification: showNativeNotification,
-  clearDockBadge: () => {
-    if (process.platform === "darwin" && app.dock) {
-      app.dock.setBadge("");
-    }
-  },
+  signalDockAttention,
+  clearDockBadge,
   openLogsFolder: async (dir, currentPath) => {
     if (currentPath && fs.existsSync(currentPath)) {
       shell.showItemInFolder(currentPath);
@@ -482,6 +501,10 @@ if (controller.acquireSingleInstance()) {
 
   app.on("activate", () => {
     controller.handleActivate();
+  });
+
+  app.on("browser-window-focus", () => {
+    clearDockBadge();
   });
 
   app.on("window-all-closed", () => {

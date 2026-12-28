@@ -646,7 +646,7 @@ exports.run = async () => {
   );
 
   it.skipIf(!melBin || !electronBin || !fs.existsSync(distMain))(
-    "M46 PR 3B E2E: writes user-only startup log without token, restores last chat + window bounds across restart, and opens dropped folder without restarting Mel",
+    "M46 PR 3B E2E: writes user-only startup log without token or routine GETs (F193), preserves unsent draft across folder drop & notification click (F189), and restores last chat + window bounds",
     async () => {
       const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mel-electron-pr3b-"));
       const fakeHome = path.join(tmpRoot, "home");
@@ -700,17 +700,77 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
     await new Promise((r) => setTimeout(r, 300));
     const boundsBeforeQuit = bw.getBounds();
 
-    // Drop project-b onto Mel while open -> creates an idle chat in workspaceB without restarting mel.
-    const dropOk = await controller.handleDroppedPath(workspaceB);
+    // F189: create Chat A, navigate to it, and type unsent draft text into its composer.
+    const respA = await fetch(snap.baseUrl + "/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify({
+        workspace_root: process.env.MEL_WORKSPACE,
+        agent_name: "build",
+        sandbox: "local",
+        permission_mode: "supervised",
+        auto_approve: false,
+      }),
+    });
+    const chatA = await respA.json();
+    await controller.openSessionInWindow(chatA.session_id);
     await waitFor(async () => {
       const w = getBw();
       if (!w || w.webContents.isLoading()) return false;
-      return w.webContents.getURL().includes("?session=");
+      return await w.webContents.executeJavaScript(
+        "Boolean(document.querySelector('textarea'))"
+      );
+    }, 15000, "Chat A composer rendered");
+
+    // Set unsent draft text in Chat A via React's controlled textarea value setter.
+    await getBw().webContents.executeJavaScript(\`
+      (() => {
+        const ta = document.querySelector("textarea");
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+        setter.call(ta, "unsent draft before drop");
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+      })()
+    \`);
+    await waitFor(async () => {
+      return (await getBw().webContents.executeJavaScript("document.querySelector('textarea').value")) === "unsent draft before drop";
+    }, 5000, "draft typed in Chat A");
+
+    // Drop project-b onto Mel while open -> switches in-page without reload or restarting mel!
+    const dropOk = await controller.handleDroppedPath(workspaceB);
+    await waitFor(async () => {
+      const w = getBw();
+      if (!w) return false;
+      const cur = new URL(w.webContents.getURL()).searchParams.get("session");
+      return Boolean(cur && cur !== chatA.session_id);
     }, 15000, "dropped folder session opened");
 
     const droppedUrl = getBw().webContents.getURL();
     const droppedSessionId = new URL(droppedUrl).searchParams.get("session");
     const samePidAfterDrop = launcher.getState().pid === snap.pid;
+
+    // Switch back to Chat A via notification click path (openSessionInWindow) -> unsent draft MUST still be there!
+    await controller.openSessionInWindow(chatA.session_id);
+    const draftAfterDrop = await waitFor(async () => {
+      const val = await getBw().webContents.executeJavaScript("document.querySelector('textarea') ? document.querySelector('textarea').value : ''");
+      return val === "unsent draft before drop" ? val : null;
+    }, 10000, "unsent draft preserved in Chat A after folder drop");
+
+    // Now simulate clicking a notification for droppedSessionId, then returning to Chat A -> draft STILL preserved!
+    await controller.openSessionInWindow(droppedSessionId);
+    await waitFor(async () => {
+      return new URL(getBw().webContents.getURL()).searchParams.get("session") === droppedSessionId;
+    }, 10000, "switched to droppedSessionId via notification click");
+    await controller.openSessionInWindow(chatA.session_id);
+    const draftAfterNotifClick = await waitFor(async () => {
+      const val = await getBw().webContents.executeJavaScript("document.querySelector('textarea') ? document.querySelector('textarea').value : ''");
+      return val === "unsent draft before drop" ? val : null;
+    }, 10000, "unsent draft preserved after notification click");
+
+    // End on droppedSessionId so phase 2 verifies Phase 7 restore of droppedSessionId.
+    await controller.openSessionInWindow(droppedSessionId);
+    await waitFor(async () => {
+      return new URL(getBw().webContents.getURL()).searchParams.get("session") === droppedSessionId;
+    }, 10000, "final switch to droppedSessionId");
 
     // Wait briefly for did-finish-load so startup.page_loaded is written.
     await new Promise((r) => setTimeout(r, 300));
@@ -726,6 +786,8 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
         dropOk,
         samePidAfterDrop,
         droppedSessionId,
+        draftAfterDrop,
+        draftAfterNotifClick,
         boundsBeforeQuit,
       }),
     );
@@ -759,6 +821,8 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
         dropOk?: boolean;
         samePidAfterDrop?: boolean;
         droppedSessionId?: string | null;
+        draftAfterDrop?: string | null;
+        draftAfterNotifClick?: string | null;
         boundsBeforeQuit?: { x: number; y: number; width: number; height: number };
         restoredSessionId?: string | null;
         restoredBounds?: { x: number; y: number; width: number; height: number };
@@ -808,9 +872,11 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
         expect(r1.dropOk).toBe(true);
         expect(r1.samePidAfterDrop).toBe(true);
         expect(r1.droppedSessionId).toBeTruthy();
+        expect(r1.draftAfterDrop).toBe("unsent draft before drop");
+        expect(r1.draftAfterNotifClick).toBe("unsent draft before drop");
         expect(await waitForPidExit(r1.melPid, 10_000)).toBe(true);
 
-        // Phase 5 log check: ~/Library/Logs/Mel/mel.log under fakeHome, 0600 mode, start timings, no token.
+        // Phase 5 & F193 log check: ~/Library/Logs/Mel/mel.log under fakeHome, 0600 mode, start timings, no token, no routine 200 GETs.
         expect(r1.logPath).toBe(path.join(fakeHome, "Library", "Logs", "Mel", "mel.log"));
         const logFd = fs.openSync(r1.logPath!, "r");
         let logMode = 0;
@@ -828,6 +894,7 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
         expect(logContent).toContain("Startup step [server_healthy]:");
         expect(logContent).toContain("Startup step [page_loaded]:");
         expect(logContent).not.toContain(r1.token!);
+        expect(logContent).not.toMatch(/"GET \/api\/(?:health|sessions) HTTP\/1\.1" 200/);
 
         // Phase 7 reopen check: restores the exact dropped chat AND custom window size!
         const r2 = await runPr3b("second_same_port", "pr3b-2.json");
