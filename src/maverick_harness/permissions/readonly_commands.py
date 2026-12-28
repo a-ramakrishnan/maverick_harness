@@ -107,6 +107,7 @@ _DANGEROUS_GIT_CONFIG_KEYS: frozenset[str] = frozenset(
         "core.gitproxy",
         "core.attributesfile",
         "diff.external",
+        "extensions.partialclone",
         "gpg.program",
         "gpg.x509.program",
         "gpg.openpgp.program",
@@ -134,6 +135,7 @@ _DANGEROUS_GIT_CONFIG_SECTIONS: frozenset[str] = frozenset(
         "guitool",
         "man",
         "fsmonitor",
+        "protocol",
     }
 )
 
@@ -734,8 +736,6 @@ def _validate_ls_du_glob_arg(
         return False
     if not real_dir.is_relative_to(ws_real) or not resolved_dir.is_relative_to(ws_real):
         return False
-    if raw.startswith("/") and real_dir == ws_real:
-        return False
     if not real_dir.is_dir():
         return False
 
@@ -758,7 +758,12 @@ def _validate_ls_du_glob_arg(
         next_paths: list[Path] = []
         seg_has_glob = any(c in _UNQUOTED_GLOB_CHARS for c in seg)
         if "[" in seg and (
-            "[^" in seg or "]" not in seg or seg.index("]") < seg.index("[")
+            "[^" in seg
+            or "[:" in seg
+            or "[." in seg
+            or "[=" in seg
+            or "]" not in seg
+            or seg.index("]") < seg.index("[")
         ):
             return False
         for parent in current_paths:
@@ -1619,7 +1624,14 @@ def _is_dangerous_git_config_entry(key: str, val: str) -> bool:
         return True
     if section == "merge" and leaf in {"driver", "tool"}:
         return True
-    if section == "remote" and leaf in {"uploadpack", "receivepack", "proxy"}:
+    if section == "remote" and leaf in {
+        "uploadpack",
+        "receivepack",
+        "proxy",
+        "promisor",
+        "partialclonefilter",
+        "vcs",
+    }:
         return True
     if section == "gpg" and leaf in {"program", "defaultkeycommand"}:
         return True
@@ -1758,6 +1770,25 @@ def _is_safe_git_repo_config(target_dir: Path, ws_real: Path) -> bool:
         else:
             key, val = kv, ""
         if _is_dangerous_git_config_entry(key, val):
+            return False
+
+    # 4. After the config check passes, refuse if the repository contains any nested
+    #    gitlink repository (mode 160000) anywhere in the repo, even without .gitmodules.
+    try:
+        ls_res = subprocess.run(
+            [git_bin, "--no-pager", "ls-files", "--stage", "-z"],
+            cwd=str(toplevel),
+            check=False,
+            capture_output=True,
+            timeout=5.0,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if ls_res.returncode != 0:
+        return False
+    for entry in ls_res.stdout.split(b"\x00"):
+        if entry.startswith(b"160000 "):
             return False
 
     return True

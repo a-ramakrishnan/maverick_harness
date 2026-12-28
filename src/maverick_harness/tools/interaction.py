@@ -384,7 +384,10 @@ _DESCRIPTIVE_LIST_ITEM_RE = re.compile(
 )
 _INLINE_NUMBERED_SPLIT_RE = re.compile(r"(?=(?:^|\s)\d+[.)]\s+)")
 _DESCRIPTIVE_LEADIN_RE = re.compile(
-    r"^(?:it\s+has\s+these|here\s+are\s+the\s+(?:available|existing|current)|available\s+(?:commands|options|features)|the\s+(?:file|script|app|tool|program)\s+(?:has|supports|provides|contains))\b",
+    r"^(?:it\s+has\s+these|here\s+are\s+the\s+(?:available|existing|current)|"
+    r"available\s+(?:commands|options|features)|"
+    r"the\s+(?:file|script|app|tool|program)\s+(?:has|supports|provides|contains)|"
+    r"you\s+can(?:\s+do\s+the\s+following)?)\b",
     re.IGNORECASE,
 )
 _PLAN_APPROVAL_CUE_RE = re.compile(
@@ -472,7 +475,14 @@ def looks_like_written_plan(text: str) -> bool:
         or _PLAN_PROSE_SEQUENCE_RE.search(stripped)
     )
     has_approval_cue = bool(_PLAN_APPROVAL_CUE_RE.search(stripped))
-    has_descriptive_leadin = bool(_DESCRIPTIVE_LEADIN_RE.search(lines[0]))
+    leadin_lines = [
+        ln
+        for ln in lines[:4]
+        if not _NUMBERED_STEP_RE.match(ln) and not _BULLET_STEP_RE.match(ln)
+    ]
+    has_descriptive_leadin = any(
+        _DESCRIPTIVE_LEADIN_RE.search(ln) for ln in leadin_lines
+    )
 
     # Expand inline numbered steps like "1. Add a rename command 2. Update the tests 3. Run them"
     # so single-line and multi-line numbered step lists are handled identically (F174).

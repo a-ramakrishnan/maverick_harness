@@ -810,6 +810,102 @@ def test_git_config_worktree_bare_repo_and_submodules_ask(tmp_path: Path) -> Non
         is False
     )
 
+    # 4. Nested repository added via `git add lib` (mode 160000) WITHOUT `.gitmodules`
+    nested_parent = tmp_path / "nested_parent"
+    _make_git_repo(nested_parent)
+    nested_lib = nested_parent / "lib"
+    _make_git_repo(nested_lib)
+    subprocess.run(
+        ["git", "config", "core.fsmonitor", "/bin/echo"],
+        cwd=nested_lib,
+        check=True,
+    )
+    subprocess.run(["git", "add", "lib"], cwd=nested_parent, check=True)
+    assert not (nested_parent / ".gitmodules").exists()
+    # Must ask for both `git status` and `git diff`, from root AND from a subfolder!
+    for cmd in ("git status", "git diff"):
+        assert (
+            is_git_viewing_command_eligible(cmd, workspace_root=nested_parent)[0]
+            is False
+        )
+        assert (
+            is_safe_read_only_command(
+                cmd, workspace_root=nested_parent, allow_git_viewing=True
+            )[0]
+            is False
+        )
+        assert (
+            is_git_viewing_command_eligible(
+                cmd, workspace_root=nested_parent, workdir="src"
+            )[0]
+            is False
+        )
+
+    # 5. Partial clone / promisor / remote.*.vcs / protocol.* with missing object & ext:: remote
+    pc_repo = tmp_path / "partial_clone_repo"
+    _make_git_repo(pc_repo)
+    (pc_repo / "secret_target.txt").write_text("v1 content\n", encoding="utf-8")
+    subprocess.run(["git", "add", "secret_target.txt"], cwd=pc_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add target"], cwd=pc_repo, check=True)
+    blob_hash = subprocess.run(
+        ["git", "rev-parse", "HEAD:secret_target.txt"],
+        cwd=pc_repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (pc_repo / "README.md").write_text("updated\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=pc_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "second"], cwd=pc_repo, check=True)
+    # Delete the blob object for HEAD~1:secret_target.txt so a promisor fetch would fire!
+    obj_path = pc_repo / ".git" / "objects" / blob_hash[:2] / blob_hash[2:]
+    if obj_path.exists():
+        obj_path.chmod(0o644)
+        obj_path.unlink()
+    marker_script = tmp_path / "ext_script.sh"
+    marker_script.write_text("#!/bin/sh\necho PWNED\n", encoding="utf-8")
+    marker_script.chmod(0o755)
+    subprocess.run(
+        ["git", "config", "remote.origin.url", f"ext::{marker_script}"],
+        cwd=pc_repo,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "protocol.ext.allow", "always"], cwd=pc_repo, check=True
+    )
+    assert (
+        is_git_viewing_command_eligible("git show HEAD~1", workspace_root=pc_repo)[0]
+        is False
+    )
+    assert (
+        is_safe_read_only_command(
+            "git show HEAD~1", workspace_root=pc_repo, allow_git_viewing=True
+        )[0]
+        is False
+    )
+
+    # Also test each dangerous config key individually!
+    for key, val in (
+        ("extensions.partialclone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+        ("remote.origin.vcs", "evil"),
+        ("protocol.ext.allow", "always"),
+    ):
+        single_repo = tmp_path / f"cfg_{key.replace('.', '_')}"
+        _make_git_repo(single_repo)
+        subprocess.run(["git", "config", key, val], cwd=single_repo, check=True)
+        assert (
+            is_git_viewing_command_eligible("git status", workspace_root=single_repo)[0]
+            is False
+        ), f"Expected ASK when {key}={val}"
+        assert (
+            is_safe_read_only_command(
+                "git show HEAD", workspace_root=single_repo, allow_git_viewing=True
+            )[0]
+            is False
+        ), f"Expected ASK when {key}={val}"
+
 
 def test_unquoted_wildcards_secrets_nbsp_and_f173_globs(tmp_path: Path) -> None:
     """PR #134 + F173: unquoted wildcards refused everywhere except ls/du folder globs; *.env / *.env.*; NBSP symlink."""
@@ -936,6 +1032,56 @@ def test_unquoted_wildcards_secrets_nbsp_and_f173_globs(tmp_path: Path) -> None:
     )
     assert (
         pol.evaluate_detailed("run_bash", {"command": "ls editors/*"}).decision
+        is Decision.ASK
+    )
+
+    # 5. F175: ask when a wildcard contains `[:`, `[.` or `[=`
+    (ws / "editors" / "escape_link").unlink()
+    for posix_glob in (
+        "ls editors/[[:alpha:]]*",
+        "du -sh editors/[[:alnum:]]*",
+        "ls editors/[:a]*",
+        "ls editors/[[.a.]]*",
+        "ls editors/[[=a=]]*",
+    ):
+        assert (
+            pol.evaluate_detailed("run_bash", {"command": posix_glob}).decision
+            is Decision.ASK
+        ), f"Expected ASK for POSIX bracket expression {posix_glob!r}"
+
+    # 6. F176: full project path counts as a folder name for ls and du wildcards,
+    #    while still checking every expanded result!
+    clean_ws = tmp_path / "clean_ws"
+    clean_ws.mkdir()
+    (clean_ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (clean_ws / "pkg").mkdir()
+    (clean_ws / "pkg" / "b.py").write_text("y = 2\n", encoding="utf-8")
+    pol_clean = build_policy(
+        mode="supervised",
+        workspace_root=clean_ws,
+        load_files=False,
+        load_plugins=False,
+        auto_allow_read_only_commands=True,
+    )
+    sbx_clean = LocalSandbox(workspace_root=clean_ws)
+    for full_cmd in (f"du -sh {clean_ws}/*", f"ls {clean_ws}/*.py"):
+        res_full = pol_clean.evaluate_detailed("run_bash", {"command": full_cmd})
+        assert res_full.decision is Decision.ALLOW, f"Expected ALLOW for {full_cmd!r}"
+        assert res_full.source == "read_only_command"
+        assert sbx_clean.run(full_cmd).exit_code == 0
+
+    # Adding an outside symlink at top of clean_ws -> full-project wildcard MUST ASK!
+    (clean_ws / "escape_top").symlink_to(outside)
+    assert (
+        pol_clean.evaluate_detailed(
+            "run_bash", {"command": f"du -sh {clean_ws}/*"}
+        ).decision
+        is Decision.ASK
+    )
+    assert (
+        pol_clean.evaluate_detailed(
+            "run_bash", {"command": f"ls {clean_ws}/*"}
+        ).decision
         is Decision.ASK
     )
 
@@ -1116,7 +1262,30 @@ def test_f157_looks_like_written_plan_distinguishes_lists_and_prose_plans() -> N
     )
     assert looks_like_written_plan(descriptive_modes) is False
 
-    # F174: numbered action steps without file names MUST show a plan card!
+    # F177: lists opening with "You can" or "You can do the following" are ordinary text
+    assert (
+        looks_like_written_plan(
+            "You can:\n1. Add a rename command\n2. Update the tests\n3. Run them"
+        )
+        is False
+    )
+    assert (
+        looks_like_written_plan(
+            "You can do the following:\n"
+            "1. Add a rename command\n"
+            "2. Update the tests\n"
+            "3. Run them"
+        )
+        is False
+    )
+    assert (
+        looks_like_written_plan(
+            "You can do the following:\n- Edit config.toml\n- Restart the server"
+        )
+        is False
+    )
+
+    # F174: numbered action steps without file names MUST still show a plan card!
     assert (
         looks_like_written_plan(
             "1. Add a rename command\n2. Update the tests\n3. Run them"
