@@ -116,11 +116,9 @@ class LocalSandbox:
         with self._proc_lock:
             self._cancel_gen += 1
             if self._starting_runs > 0:
-                self._cancelled = True
                 killed = True
             for proc in list(self._active_procs):
                 if proc.poll() is None:
-                    self._cancelled = True
                     killed = True
                     procs_to_kill.append(proc)
             if (
@@ -128,7 +126,6 @@ class LocalSandbox:
                 and self._active_proc not in self._active_procs
                 and self._active_proc.poll() is None
             ):
-                self._cancelled = True
                 killed = True
                 procs_to_kill.append(self._active_proc)
             if self._proc is not None and self._proc.poll() is None:
@@ -303,7 +300,6 @@ class LocalSandbox:
                 if self._cancel_gen != start_gen:
                     # F210: a Stop arrived between entering run()/Popen and registering proc.
                     cancelled_during_start = True
-                    self._cancelled = True
                 else:
                     self._active_proc = proc
                     self._active_procs.add(proc)
@@ -313,9 +309,6 @@ class LocalSandbox:
                     stdout, _stderr = proc.communicate(timeout=2)
                 except subprocess.TimeoutExpired:
                     stdout = ""
-                with self._proc_lock:
-                    if self._starting_runs == 0 and not self._active_procs:
-                        self._cancelled = False
                 return CommandResult(
                     exit_code=137,
                     stdout=stdout.strip(),
@@ -323,9 +316,9 @@ class LocalSandbox:
                 )
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
             with self._proc_lock:
-                was_cancelled = self._cancelled or (self._cancel_gen != start_gen)
-                if len(self._active_procs) <= 1 and self._starting_runs == 0:
-                    self._cancelled = False
+                # F211: decide cancellation strictly from this call's generation so
+                # concurrent stops or failed Popen calls never leak into the next run().
+                was_cancelled = self._cancel_gen != start_gen
             if was_cancelled:
                 return CommandResult(
                     exit_code=137,
