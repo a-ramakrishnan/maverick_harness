@@ -3042,10 +3042,15 @@ def create_app(
                     status_code=404, detail=f"Session '{session_id}' not found."
                 )
             return {"released": session_id}
-        if sess.active_turn:
+        if (
+            sess.active_turn
+            or sess.pending_approvals
+            or sess.pending_inputs
+            or sess.queued_prompts
+        ):
             raise HTTPException(
                 status_code=409,
-                detail="Cannot release a session while a turn is running.",
+                detail="Cannot release a session while a turn, approval, question, or queued prompt is active.",
             )
         sessions.pop(session_id, None)
         for fut in sess.pending_approvals.values():

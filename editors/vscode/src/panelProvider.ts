@@ -152,6 +152,10 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     messages: string[];
     token: string;
   }> = [];
+  private pendingBackgroundReleases = new Set<string>();
+  private backgroundReleaseTimer: ReturnType<typeof setInterval> | null = null;
+  private backgroundReleasePollMs: number;
+  private pollingBackgroundReleases = false;
 
   constructor(options: {
     extensionUri: vscode.Uri;
@@ -160,6 +164,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     approvalCoordinator: ApprovalCoordinator;
     showLogs: () => void;
     reconnectDelaysMs?: readonly number[];
+    backgroundReleasePollMs?: number;
   }) {
     this.extensionUri = options.extensionUri;
     this.serverManager = options.serverManager;
@@ -170,6 +175,10 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       options.reconnectDelaysMs && options.reconnectDelaysMs.length > 0
         ? options.reconnectDelaysMs
         : [500, 1000, 2000, 3000];
+    this.backgroundReleasePollMs =
+      typeof options.backgroundReleasePollMs === "number"
+        ? options.backgroundReleasePollMs
+        : 1500;
     this.workspaceRoot = this.computeWorkspaceRoot();
 
     this.unsubscribeServerState = this.serverManager.onStateChange((snap) => {
@@ -277,6 +286,113 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       status === "awaiting_approval" ||
       status === "awaiting_input"
     );
+  }
+
+  /**
+   * F155: A session is busy (and must stay locked) if it has a running task,
+   * an open approval or question, or any queued prompt waiting to run.
+   */
+  private static isSessionBusy(
+    info: SessionInfo | null | undefined,
+    events?: HarnessEvent[],
+  ): boolean {
+    if (!info) return false;
+    if (MelPanelProvider.isActiveStatus(info.status)) return true;
+    if (Array.isArray(info.queued_prompts) && info.queued_prompts.length > 0) {
+      return true;
+    }
+    if (events && events.length > 0) {
+      if (findPendingApprovals(events).length > 0) return true;
+      if (findLastPendingQuestion(events) !== null) return true;
+    }
+    return false;
+  }
+
+  private isCurrentSessionBusy(): boolean {
+    if (this.streaming) return true;
+    if (this.pendingApprovals.length > 0) return true;
+    if (this.pendingQuestion !== null) return true;
+    return MelPanelProvider.isSessionBusy(this.activeSession, this.events);
+  }
+
+  private scheduleBackgroundRelease(sessionId: string): void {
+    if (!sessionId) return;
+    this.pendingBackgroundReleases.add(sessionId);
+    if (this.backgroundReleaseTimer === null && this.backgroundReleasePollMs > 0) {
+      this.backgroundReleaseTimer = setInterval(() => {
+        void this.pollPendingBackgroundReleases();
+      }, this.backgroundReleasePollMs);
+    }
+  }
+
+  private stopBackgroundReleaseWatcher(): void {
+    if (this.backgroundReleaseTimer !== null) {
+      clearInterval(this.backgroundReleaseTimer);
+      this.backgroundReleaseTimer = null;
+    }
+  }
+
+  /**
+   * F155: Poll background sessions that stayed locked when the user switched away,
+   * releasing each once it is genuinely idle (no running task, open approval/question,
+   * or queued message) and still not the active open chat.
+   */
+  async pollPendingBackgroundReleases(): Promise<void> {
+    if (this.pollingBackgroundReleases) return;
+    if (this.pendingBackgroundReleases.size === 0) {
+      this.stopBackgroundReleaseWatcher();
+      return;
+    }
+    const client = this.serverManager.getClient();
+    if (!client) return;
+
+    this.pollingBackgroundReleases = true;
+    try {
+      for (const sid of [...this.pendingBackgroundReleases]) {
+        if (sid === this.activeSessionId) {
+          this.pendingBackgroundReleases.delete(sid);
+          continue;
+        }
+        let info: SessionInfo;
+        try {
+          info = await client.getSession(sid);
+        } catch (err) {
+          if (err instanceof MelApiError && (err.status === 404 || err.status === 409)) {
+            this.pendingBackgroundReleases.delete(sid);
+          }
+          continue;
+        }
+        if (sid === this.activeSessionId) {
+          this.pendingBackgroundReleases.delete(sid);
+          continue;
+        }
+        if (MelPanelProvider.isSessionBusy(info)) {
+          continue;
+        }
+        let events: HarnessEvent[];
+        try {
+          events = await client.getSessionEvents(sid);
+        } catch {
+          continue;
+        }
+        if (sid === this.activeSessionId) {
+          this.pendingBackgroundReleases.delete(sid);
+          continue;
+        }
+        if (MelPanelProvider.isSessionBusy(info, events)) {
+          continue;
+        }
+        const released = await this.releaseSessionById(sid);
+        if (released) {
+          this.pendingBackgroundReleases.delete(sid);
+        }
+      }
+    } finally {
+      this.pollingBackgroundReleases = false;
+      if (this.pendingBackgroundReleases.size === 0) {
+        this.stopBackgroundReleaseWatcher();
+      }
+    }
   }
 
   private static lastEventSeq(events: readonly HarnessEvent[]): number {
@@ -590,11 +706,18 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     if (!client) return;
 
     // Switching away to a new chat never cancels an active turn on the old chat (F146).
-    const prevRunning =
-      this.streaming || MelPanelProvider.isActiveStatus(this.activeSession?.status);
+    // F155: if the old chat is busy, keep it locked and watch it in the background so it
+    // releases automatically once it becomes genuinely idle.
+    const prevSid = this.activeSessionId;
+    const prevReadOnly = this.readOnly;
+    const prevBusy = this.isCurrentSessionBusy();
     this.detachStream();
-    if (!prevRunning) {
-      await this.releaseActiveSession();
+    if (prevSid && !prevReadOnly) {
+      if (prevBusy) {
+        this.scheduleBackgroundRelease(prevSid);
+      } else {
+        await this.releaseSessionById(prevSid);
+      }
     }
     this.workspaceRoot = this.computeWorkspaceRoot();
     try {
@@ -603,6 +726,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         agent_name: options?.agent_name,
         model_spec: options?.model_spec,
       });
+      this.pendingBackgroundReleases.delete(created.session_id);
       this.activeSessionId = created.session_id;
       this.activeSession = created;
       this.events = [];
@@ -624,13 +748,20 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     if (!client) return;
     if (this.activeSessionId && this.activeSessionId !== sessionId) {
       // Switching chats detaches our live viewer without stopping the running task (F146).
-      const prevRunning =
-        this.streaming || MelPanelProvider.isActiveStatus(this.activeSession?.status);
+      // F155: keep busy sessions locked and release them automatically once idle.
+      const prevSid = this.activeSessionId;
+      const prevReadOnly = this.readOnly;
+      const prevBusy = this.isCurrentSessionBusy();
       this.detachStream();
-      if (!prevRunning) {
-        await this.releaseActiveSession();
+      if (!prevReadOnly) {
+        if (prevBusy) {
+          this.scheduleBackgroundRelease(prevSid);
+        } else {
+          await this.releaseSessionById(prevSid);
+        }
       }
     }
+    this.pendingBackgroundReleases.delete(sessionId);
     this.activeSessionId = sessionId;
     this.notice = null;
     try {
@@ -642,26 +773,32 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     this.pushState();
   }
 
-  async releaseActiveSession(): Promise<void> {
+  private async releaseSessionById(sid: string): Promise<boolean> {
     const client = this.serverManager.getClient();
-    const sid = this.activeSessionId;
-    if (!client || !sid || this.readOnly) return;
-    if (this.streaming || MelPanelProvider.isActiveStatus(this.activeSession?.status)) {
-      return;
-    }
+    if (!client || !sid) return false;
     // Retry briefly on HTTP 409 while the server finishes releasing active_turn.
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         await client.releaseSession(sid);
-        return;
+        return true;
       } catch (err) {
         if (err instanceof MelApiError && err.status === 409 && attempt < 4) {
           await new Promise<void>((r) => setTimeout(r, 150));
           continue;
         }
-        return;
+        return false;
       }
     }
+    return false;
+  }
+
+  async releaseActiveSession(): Promise<void> {
+    const sid = this.activeSessionId;
+    if (!sid || this.readOnly) return;
+    if (this.isCurrentSessionBusy()) {
+      return;
+    }
+    await this.releaseSessionById(sid);
   }
 
   async revertTurn(turn: number): Promise<void> {
@@ -1609,6 +1746,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   async dispose(): Promise<void> {
     this.unsubscribeServerState?.();
     this.unsubscribeServerState = null;
+    this.stopBackgroundReleaseWatcher();
+    this.pendingBackgroundReleases.clear();
     this.detachStream();
     await this.releaseActiveSession();
   }
