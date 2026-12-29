@@ -278,7 +278,7 @@ jobs:
       - name: Upload complete release bundle (including practice runs)
         uses: actions/upload-artifact@v7
         with:
-          name: release-bundle-v${{ needs.verify-versions.outputs.version }}
+          name: mel-release-v${{ needs.verify-versions.outputs.version }}
           path: release-dist/*
           if-no-files-found: error
           retention-days: 14
@@ -292,7 +292,7 @@ jobs:
       - name: Download assembled release bundle
         uses: actions/download-artifact@v8
         with:
-          name: release-bundle-v${{ needs.verify-versions.outputs.version }}
+          name: mel-release-v${{ needs.verify-versions.outputs.version }}
           path: publish-bundle
 
       - name: Download extracted release notes (if present)
