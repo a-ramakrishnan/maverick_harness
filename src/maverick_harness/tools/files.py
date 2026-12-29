@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from maverick_harness.context.output_store import OutputStore
     from maverick_harness.lsp.manager import LspManager
 
 from maverick_harness.context.diagnostics import check_file_diagnostics
@@ -781,6 +782,7 @@ def make_file_tools(
     allow_outside_workspace: bool = False,
     workspace_root: Path | None = None,
     lsp_manager: LspManager | None = None,
+    store: OutputStore | None = None,
 ) -> tuple[list[Callable[..., Any]], list[Callable[..., Any]]]:
     """Build (read_only_file_tools, write_file_tools) bound to a workspace root and policy."""
     bound_root = workspace_root.resolve() if workspace_root is not None else None
@@ -804,6 +806,22 @@ def make_file_tools(
         if isinstance(target, str):
             return target
         if not target.exists():
+            if store is not None:
+                candidate = path.strip()
+                matched_id: str | None = None
+                if candidate and candidate in store:
+                    matched_id = candidate
+                elif (
+                    candidate.endswith(".txt")
+                    and candidate[:-4]
+                    and candidate[:-4] in store
+                ):
+                    matched_id = candidate[:-4]
+                if matched_id is not None:
+                    return (
+                        f"Error: '{matched_id}' is a saved tool output id, not a workspace file. "
+                        f"Use recall_output('{matched_id}', start_line={start_line}, end_line={end_line}) instead."
+                    )
             return f"Error: file not found: {path}"
         if target.is_dir():
             return f"Error: '{path}' is a directory. Use glob_files to list it."

@@ -17,6 +17,7 @@ from maverick_harness.tools.todo import make_todo_write_tool
 from maverick_harness.tools.web import (
     DownloadFn,
     SearchFn,
+    WebTurnState,
     make_web_fetch_tool,
     make_web_search_tool,
 )
@@ -69,13 +70,22 @@ def get_tools(
         allow_outside_workspace=container_mode,
         workspace_root=effective_root,
         lsp_manager=active_lsp_mgr,
+        store=store,
     )
+    fallback_web_state = WebTurnState()
     read_only_tools: list[Callable] = [
         *ro_file_tools,
         make_load_skill_tool(effective_root),
-        make_web_fetch_tool(store=store, download_fn=web_download_fn),
+        make_web_fetch_tool(
+            store=store,
+            download_fn=web_download_fn,
+            turn_state=fallback_web_state,
+        ),
     ]
-    search_tool = make_web_search_tool(search_fn=web_search_fn)
+    search_tool = make_web_search_tool(
+        search_fn=web_search_fn,
+        turn_state=fallback_web_state,
+    )
     if search_tool is not None:
         read_only_tools.append(search_tool)
     if store is not None:

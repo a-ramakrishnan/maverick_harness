@@ -2,6 +2,7 @@ import asyncio
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from pydantic_ai.messages import (
@@ -371,3 +372,60 @@ def test_output_store_polish_fixes() -> None:
 
     # 5. recall_output is treated as a read-only tool in compaction summary trimming
     assert "recall_output" in READ_ONLY_TOOLS
+
+
+def test_f207_read_file_directs_saved_output_id_to_recall_output(
+    tmp_path: Path,
+) -> None:
+    from maverick_harness.tools.files import make_file_tools
+    from maverick_harness.tools.registry import get_tools
+
+    # 1. In-memory store via make_file_tools
+    store = OutputStore()
+    store.put("call_saved_42", "line one\nline two\nline three")
+    ro_tools, _ = make_file_tools(workspace_root=tmp_path, store=store)
+    read_fn = next(fn for fn in ro_tools if fn.__name__ == "read_file")
+
+    err = read_fn("call_saved_42", start_line=10, end_line=50)
+    assert err.startswith("Error:")
+    assert "recall_output('call_saved_42', start_line=10, end_line=50)" in err
+
+    # Also recognizes "<id>.txt" variant and points to the real id
+    err_txt = read_fn("call_saved_42.txt")
+    assert err_txt.startswith("Error:")
+    assert "recall_output('call_saved_42', start_line=1, end_line=200)" in err_txt
+
+    # Unrelated missing file keeps the normal error
+    missing = read_fn("does_not_exist.py")
+    assert missing == "Error: file not found: does_not_exist.py"
+
+    # Real workspace file with the same name as a saved output id still reads the file
+    (tmp_path / "call_saved_42").write_text("workspace content\n", encoding="utf-8")
+    real_out = read_fn("call_saved_42")
+    assert "workspace content" in real_out
+
+    # Secret files and path traversal remain blocked even if stored
+    store.put(".env", "fake")
+    assert "blocked" in read_fn(".env").lower()
+    assert "escapes workspace root" in read_fn("../call_saved_42").lower()
+
+    # 2. Disk-backed store after simulated restart + get_tools integration
+    session_dir = tmp_path / "outputs" / "web" / "sess-f207"
+    writer_store = OutputStore(session_dir=session_dir)
+    writer_store.put("web_abcdef1234", "saved web payload line 1\nline 2")
+
+    reloaded_store = OutputStore(session_dir=session_dir)
+    tools = get_tools(
+        read_only=True,
+        workspace_root=tmp_path,
+        store=reloaded_store,
+        include_lsp=False,
+    )
+    reg_read = next(fn for fn in tools if fn.__name__ == "read_file")
+    reg_recall = next(fn for fn in tools if fn.__name__ == "recall_output")
+
+    hint = reg_read("web_abcdef1234")
+    assert hint.startswith("Error:")
+    assert "recall_output('web_abcdef1234'" in hint
+    recalled = reg_recall("web_abcdef1234", start_line=1, end_line=20)
+    assert "saved web payload line 1" in recalled

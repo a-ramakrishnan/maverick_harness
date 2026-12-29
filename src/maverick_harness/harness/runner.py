@@ -163,7 +163,7 @@ from maverick_harness.tools.todo import (
     format_todo_carryover_note,
     validate_todo_items,
 )
-from maverick_harness.tools.web import parse_web_fetch_trace_summary
+from maverick_harness.tools.web import WebTurnState, parse_web_fetch_trace_summary
 
 
 def extract_todos_from_messages(messages: list[ModelMessage]) -> list[TodoItem]:
@@ -3714,6 +3714,7 @@ class HarnessRunner:
                     max_seconds=sleep_cfg.max_seconds,
                     max_turn_seconds=sleep_cfg.max_turn_seconds,
                 ),
+                web_turn_state=WebTurnState(),
             )
             interaction_ctx_token = ACTIVE_HUMAN_INPUT_BRIDGE.set(interaction_bridge)
             awaiting_partial_msgs: list[ModelMessage] = []

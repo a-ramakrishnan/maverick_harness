@@ -53,6 +53,7 @@ from maverick_harness.permissions.provenance import ProvenanceRecord, Provenance
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.registry import get_tools
+from maverick_harness.tools.web import ACTIVE_WEB_TURN_STATE, WebTurnState
 
 if TYPE_CHECKING:
     from maverick_harness.lsp.manager import LspManager
@@ -318,6 +319,7 @@ class CodingAgent:
         """Run one user turn (may execute multiple LLM <-> tool steps internally)."""
         limits = UsageLimits(request_limit=self.max_steps)
         run_usage = RunUsage()
+        web_token = ACTIVE_WEB_TURN_STATE.set(WebTurnState())
         try:
             result = self._agent.run_sync(
                 user_prompt,
@@ -330,6 +332,7 @@ class CodingAgent:
         except UsageLimitExceeded:
             return f"[Stopped: reached max step limit ({self.max_steps})]"
         finally:
+            ACTIVE_WEB_TURN_STATE.reset(web_token)
             self.last_usage = (
                 run_usage.input_tokens or 0,
                 run_usage.output_tokens or 0,
@@ -341,6 +344,7 @@ class CodingAgent:
         """Async version of run_turn (safe to await from inside async tools / event loops)."""
         limits = UsageLimits(request_limit=self.max_steps)
         run_usage = RunUsage()
+        web_token = ACTIVE_WEB_TURN_STATE.set(WebTurnState())
         try:
             result = await self._agent.run(
                 user_prompt,
@@ -353,6 +357,7 @@ class CodingAgent:
         except UsageLimitExceeded:
             return f"[Stopped: reached max step limit ({self.max_steps})]"
         finally:
+            ACTIVE_WEB_TURN_STATE.reset(web_token)
             self.last_usage = (
                 run_usage.input_tokens or 0,
                 run_usage.output_tokens or 0,

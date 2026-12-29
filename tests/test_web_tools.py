@@ -1320,3 +1320,231 @@ def test_offline_web_evals_fixture_and_prompt_injection(
         (r.case_id, [(c.name, c.passed, c.detail) for c in r.checks])
         for r in report.results
     ]
+
+
+# ---------------------------------------------------------------------------
+# F208: Per-turn web call nudge & same-turn page fetch caching
+# ---------------------------------------------------------------------------
+
+
+def test_f208_web_call_nudge_once_at_ten_and_same_page_cache() -> None:
+    from maverick_harness.tools.web import WebTurnState
+
+    download_calls: list[str] = []
+    fail_once = {"flag": True}
+
+    async def fake_download(url: str, **_kwargs: Any) -> httpx2.Response:
+        download_calls.append(url)
+        if url.endswith("/flaky") and fail_once["flag"]:
+            fail_once["flag"] = False
+            req = httpx2.Request("GET", url)
+            raise httpx2.HTTPStatusError(
+                "500", request=req, response=httpx2.Response(500, request=req)
+            )
+        if url.endswith("/redirect"):
+            final_req = httpx2.Request("GET", "https://example.com/final-dest")
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/plain"},
+                content=b"redirected body",
+                request=final_req,
+            )
+        return _make_response(
+            url,
+            f"Body for {url} (fetch #{len(download_calls)})",
+            content_type="text/plain",
+        )
+
+    async def fake_search(query: str, max_results: int) -> list[dict[str, str]]:
+        return [
+            {
+                "title": f"Hit {query}",
+                "url": "https://example.com/hit",
+                "snippet": "snippet",
+            }
+        ]
+
+    state = WebTurnState()
+    fetch = make_web_fetch_tool(download_fn=fake_download, turn_state=state)
+    search = make_web_search_tool(
+        search_fn=fake_search, backend_override="tavily", turn_state=state
+    )
+    assert search is not None
+
+    # Calls 1-2: same page with fragment / host case / default port returns saved copy without re-downloading
+    out1 = asyncio.run(fetch("https://example.com/docs#intro"))
+    out2 = asyncio.run(fetch("HTTPS://Example.COM:443/docs#details"))
+    assert out1 == out2
+    assert len(download_calls) == 1
+    assert "answer now" not in out1.lower()
+
+    # Call 3: root URL without and with trailing slash share cache
+    root1 = asyncio.run(fetch("https://example.com"))
+    root2 = asyncio.run(fetch("https://example.com/"))
+    assert root1 == root2
+    assert len(download_calls) == 2
+
+    # Calls 5-6: failed fetch is NOT cached; retry downloads again and succeeds
+    err5 = asyncio.run(fetch("https://example.com/flaky"))
+    assert err5.startswith("Error: HTTP 500")
+    ok6 = asyncio.run(fetch("https://example.com/flaky"))
+    assert "Body for https://example.com/flaky" in ok6
+    assert len(download_calls) == 4
+
+    # Calls 7-8: redirect target is also cached
+    red7 = asyncio.run(fetch("https://example.com/redirect"))
+    red8 = asyncio.run(fetch("https://example.com/final-dest"))
+    assert red7 == red8
+    assert len(download_calls) == 5
+
+    # Call 9: search call — still below 10, no nudge yet
+    s9 = asyncio.run(search("mel docs"))
+    assert "still missing" not in s9.lower()
+    assert state.call_count == 9
+    assert state.nudge_sent is False
+
+    # Call 10: fresh fetch hits threshold -> gets ONE short nudge note
+    out10 = asyncio.run(fetch("https://example.com/page-ten"))
+    assert state.call_count == 10
+    assert state.nudge_sent is True
+    assert "10 web calls in this turn" in out10
+    assert "what is still missing" in out10.lower()
+
+    # Call 11: re-fetching page-ten returns the clean saved copy WITHOUT repeating the nudge
+    out11 = asyncio.run(fetch("https://example.com/page-ten"))
+    assert len(download_calls) == 6
+    assert "10 web calls in this turn" not in out11
+    assert "Body for https://example.com/page-ten" in out11
+
+    # Call 12: another web_search also does NOT repeat the nudge
+    s12 = asyncio.run(search("another query"))
+    assert "web calls in this turn" not in s12
+
+
+def test_f208_harness_runner_per_turn_web_nudge_and_cache_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    download_counts: dict[str, int] = {}
+
+    async def fake_download(url: str, **_kwargs: Any) -> httpx2.Response:
+        download_counts[url] = download_counts.get(url, 0) + 1
+        return _make_response(
+            url,
+            f"content v{download_counts[url]} for {url}",
+            content_type="text/plain",
+        )
+
+    async def fake_search(query: str, max_results: int) -> list[dict[str, str]]:
+        return [
+            {
+                "title": f"Result {query}",
+                "url": "https://example.com/shared",
+                "snippet": "desc",
+            }
+        ]
+
+    tools = get_tools(
+        read_only=True,
+        workspace_root=tmp_path,
+        web_download_fn=fake_download,
+        web_search_fn=fake_search,
+        include_lsp=False,
+    )
+    agent = CodingAgent(
+        model_spec="openai:gpt-6.1-terra",
+        tools=tools,
+        policy=PermissionPolicy(auto_approve=True),
+        workspace_root=tmp_path,
+        max_steps=20,
+    )
+
+    turn_num = 0
+    step_in_turn = 0
+    turn1_returns: list[str] = []
+    turn2_returns: list[str] = []
+
+    def scripted(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step_in_turn
+        step_in_turn += 1
+        last_req = messages[-1]
+        if isinstance(last_req, ModelRequest):
+            for part in last_req.parts:
+                if isinstance(part, ToolReturnPart):
+                    if turn_num == 1:
+                        turn1_returns.append(str(part.content))
+                    else:
+                        turn2_returns.append(str(part.content))
+
+        if turn_num == 1:
+            # Make 11 web calls across steps (5 searches + 6 fetches including a duplicate URL)
+            plan: list[tuple[str, dict[str, Any]]] = [
+                ("web_search", {"query": "q1"}),
+                ("web_fetch", {"url": "https://example.com/shared"}),
+                ("web_fetch", {"url": "https://example.com/shared"}),  # cached!
+                ("web_search", {"query": "q2"}),
+                ("web_search", {"query": "q3"}),
+                ("web_search", {"query": "q4"}),
+                ("web_search", {"query": "q5"}),
+                ("web_fetch", {"url": "https://example.com/p2"}),
+                ("web_fetch", {"url": "https://example.com/p3"}),
+                ("web_fetch", {"url": "https://example.com/p4"}),  # 10th -> nudge!
+                ("web_fetch", {"url": "https://example.com/p5"}),  # 11th -> no repeat
+            ]
+            if step_in_turn <= len(plan):
+                tname, targs = plan[step_in_turn - 1]
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name=tname,
+                            args=targs,
+                            tool_call_id=f"t1_{step_in_turn}",
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content="Turn 1 done.")])
+
+        # Turn 2: fetch the same URL again — must download fresh (v2) and have no nudge
+        if step_in_turn == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="web_fetch",
+                        args={"url": "https://example.com/shared"},
+                        tool_call_id="t2_1",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Turn 2 done.")])
+
+    agent._agent.model = FunctionModel(scripted)
+    runner = HarnessRunner(agent)
+
+    async def _run_two_turns() -> None:
+        nonlocal turn_num, step_in_turn
+        turn_num = 1
+        step_in_turn = 0
+        _ = [ev async for ev in runner.run_turn("Research topic")]
+        turn_num = 2
+        step_in_turn = 0
+        _ = [ev async for ev in runner.run_turn("Refresh shared page")]
+
+    asyncio.run(_run_two_turns())
+
+    assert len(turn1_returns) == 11
+    # Duplicate fetch in turn 1 returned the exact saved v1 copy (no extra download in turn 1)
+    assert turn1_returns[1] == turn1_returns[2]
+    assert "content v1 for https://example.com/shared" in turn1_returns[1]
+    # Exactly ONE nudge, on the 10th web call (index 9)
+    nudge_indices = [
+        i for i, text in enumerate(turn1_returns) if "web calls in this turn" in text
+    ]
+    assert nudge_indices == [9]
+    assert "what is still missing" in turn1_returns[9].lower()
+
+    # Turn 2 got a fresh WebTurnState: fetched v2 from network and had no nudge
+    assert download_counts["https://example.com/shared"] == 2
+    assert len(turn2_returns) == 1
+    assert "content v2 for https://example.com/shared" in turn2_returns[0]
+    assert "web calls in this turn" not in turn2_returns[0]
