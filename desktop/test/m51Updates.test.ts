@@ -1099,6 +1099,17 @@ exit 1
       PATH: `${fakeBin}:${process.env["PATH"] ?? ""}`,
     };
 
+    const readBackupFileAndMode = (filePath: string): { mode: number; content: string } => {
+      const fd = fs.openSync(filePath, "r");
+      try {
+        const mode = fs.fstatSync(fd).mode & 0o777;
+        const content = fs.readFileSync(fd, "utf-8");
+        return { mode, content };
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+
     const pubOut = path.join(tmp, "update-public-key.pem");
     const backup1 = path.join(tmp, "backup-1.pem");
 
@@ -1110,11 +1121,10 @@ exit 1
     );
     expect(r1.status).toBe(0);
     expect(r1.stdout + r1.stderr).not.toContain("BEGIN PRIVATE KEY");
-    expect(fs.existsSync(backup1)).toBe(true);
-    expect(fs.statSync(backup1).mode & 0o777).toBe(0o600);
-    expect(fs.readFileSync(pubOut, "utf-8")).toContain("BEGIN PUBLIC KEY");
+    const { mode: firstBackupMode, content: firstBackup } = readBackupFileAndMode(backup1);
+    expect(firstBackupMode).toBe(0o600);
     const firstPub = fs.readFileSync(pubOut, "utf-8");
-    const firstBackup = fs.readFileSync(backup1, "utf-8");
+    expect(firstPub).toContain("BEGIN PUBLIC KEY");
     expect(fs.readFileSync(ghSecretFile, "utf-8")).toBe(firstBackup);
 
     // 2. Second run without --replace-key stops because update-public-key.pem already has a real key.
@@ -1151,7 +1161,7 @@ exit 1
     );
     expect(r4.status).toBe(1);
     expect(r4.stderr).toContain("Refusing to overwrite existing backup file");
-    expect(fs.readFileSync(backup1, "utf-8")).toBe(firstBackup);
+    expect(readBackupFileAndMode(backup1).content).toBe(firstBackup);
     expect(fs.readFileSync(pubOut, "utf-8")).toBe(firstPub);
 
     // 5. F213: Symlinked folder outside the repo pointing inside the repo is refused via realpath!
@@ -1210,8 +1220,9 @@ exit 1
     expect(rGhFail.stderr).toContain("GitHub secret MEL_RELEASE_SIGNING_KEY: NOT saved");
     expect(rGhFail.stderr).toContain(`Public key ${placeholderPub}: NOT saved`);
     expect(rGhFail.stdout + rGhFail.stderr).not.toContain("BEGIN PRIVATE KEY");
-    expect(fs.existsSync(backupGhFail)).toBe(true);
-    expect(fs.statSync(backupGhFail).mode & 0o777).toBe(0o600);
+    const ghFailBackup = readBackupFileAndMode(backupGhFail);
+    expect(ghFailBackup.mode).toBe(0o600);
+    expect(ghFailBackup.content).toContain("BEGIN PRIVATE KEY");
     expect(fs.readFileSync(placeholderPub, "utf-8")).toBe("UNCONFIGURED_MEL_UPDATE_PUBLIC_KEY\n");
 
     // 8. Explicit --replace-key with a brand-new backup path succeeds and rotates the key.
@@ -1222,7 +1233,7 @@ exit 1
       { env: { ...baseEnv, FAKE_GH_HAS_SECRET: "1" }, encoding: "utf-8" },
     );
     expect(rReplace.status).toBe(0);
-    expect(fs.existsSync(backupRotated)).toBe(true);
+    expect(readBackupFileAndMode(backupRotated).mode).toBe(0o600);
     expect(fs.readFileSync(pubOut, "utf-8")).not.toBe(firstPub);
   });
 
