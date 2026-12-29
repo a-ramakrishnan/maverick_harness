@@ -46,7 +46,7 @@ jobs:
 
       - name: Upload extracted release notes
         if: hashFiles('release-notes.md') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-notes
           path: release-notes.md
@@ -108,7 +108,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload Python and VS Code release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: python-and-vscode-artifacts
           path: |
@@ -118,7 +118,7 @@ jobs:
           retention-days: 7
 
       - name: Upload installer inputs for macOS app build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mac-installer-inputs
           path: |
@@ -141,7 +141,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download wheel and constraints for bundled installer
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: mac-installer-inputs
           path: installer-inputs
@@ -228,7 +228,7 @@ jobs:
           npx vitest run test/electronWindow.e2e.test.ts
 
       - name: Upload macOS app zip artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mac-app-artifact
           path: dist/Mel-*-macos-arm64.zip
@@ -240,20 +240,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download Python and VS Code artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: python-and-vscode-artifacts
           path: release-dist
 
       - name: Download macOS app zip artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: mac-app-artifact
           path: release-dist
 
       - name: Download extracted release notes (if present)
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-notes
           path: release-meta
@@ -276,7 +276,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload complete release bundle (including practice runs)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundle-v${{ needs.verify-versions.outputs.version }}
           path: release-dist/*
@@ -290,14 +290,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download assembled release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle-v${{ needs.verify-versions.outputs.version }}
           path: publish-bundle
 
       - name: Download extracted release notes (if present)
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-notes
           path: publish-meta
@@ -313,10 +313,12 @@ jobs:
         run: |
           if [ -f publish-meta/release-notes.md ]; then
             gh release create "${GITHUB_REF_NAME}" publish-bundle/* \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "Mel Harness ${GITHUB_REF_NAME}" \
               --notes-file publish-meta/release-notes.md
           else
             gh release create "${GITHUB_REF_NAME}" publish-bundle/* \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "Mel Harness ${GITHUB_REF_NAME}" \
               --generate-notes
           fi
