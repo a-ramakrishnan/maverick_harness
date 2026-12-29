@@ -8,6 +8,11 @@ if (!appVersion) {
   throw new Error("desktop/package.json is missing a valid version.");
 }
 
+const updatePublicKeyPath = path.resolve("update-public-key.pem");
+const updatePublicKeyPem = fs.existsSync(updatePublicKeyPath)
+  ? fs.readFileSync(updatePublicKeyPath, "utf-8").trim()
+  : "";
+
 const watch = process.argv.includes("--watch");
 
 const ctx = await esbuild.context({
@@ -22,6 +27,7 @@ const ctx = await esbuild.context({
   logLevel: "info",
   define: {
     __MEL_APP_VERSION__: JSON.stringify(appVersion),
+    __MEL_UPDATE_PUBLIC_KEY__: JSON.stringify(updatePublicKeyPem),
   },
 });
 

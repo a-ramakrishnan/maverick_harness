@@ -61,6 +61,8 @@ interface ElectronRunResult {
   darkClassOnLoad?: boolean;
   themeOnLoad?: string | null;
   reopenKeptSamePid?: boolean;
+  updatesButtonVisibleWithoutScroll?: boolean;
+  updatesButtonRect?: { top: number; bottom: number; height: number; viewportHeight: number };
   sawOllamaScreen?: boolean;
   sawOpenAnywayButton?: boolean;
   providerKeysOpened?: boolean;
@@ -242,6 +244,25 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
     out.clipboardWriteOk = clipRes.writeOk;
     out.clipboardReadDenied = clipRes.readDenied;
 
+    // F215: "Check for updates" must be fully visible at the default window size without scrolling.
+    const updatesVis = await bw.webContents.executeJavaScript(\`
+      (() => {
+        const link = document.querySelector('a[href="mel-action://check-for-updates"]');
+        if (!link) return { found: false };
+        const rect = link.getBoundingClientRect();
+        return {
+          found: true,
+          top: rect.top,
+          bottom: rect.bottom,
+          height: rect.height,
+          viewportHeight: window.innerHeight,
+          visibleWithoutScroll: rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight,
+        };
+      })()
+    \`);
+    out.updatesButtonVisibleWithoutScroll = Boolean(updatesVis && updatesVis.visibleWithoutScroll);
+    out.updatesButtonRect = updatesVis && updatesVis.found ? updatesVis : undefined;
+
     // Fix 1: choose Dark mode in the real page.
     await bw.webContents.executeJavaScript(\`
       window.localStorage.setItem("maverick-theme", "dark");
@@ -338,6 +359,7 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
         expect(r1.result.blockedRequests).toEqual([]);
         expect(r1.result.clipboardWriteOk).toBe(true);
         expect(r1.result.clipboardReadDenied).toBe(true);
+        expect(r1.result.updatesButtonVisibleWithoutScroll).toBe(true);
         expect(r1.result.themeBeforeQuit).toBe("dark");
         expect(r1.result.reopenKeptSamePid).toBe(true);
         expect(await waitForPidExit(r1.result.melPid, 10_000)).toBe(true);

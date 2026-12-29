@@ -44,6 +44,14 @@ jobs:
           VERSION=$(uv run --no-sync python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Verify release signing public key (F212)
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/sign-release-manifest.mjs --check-public-key --public-key desktop/update-public-key.pem
+          else
+            node scripts/sign-release-manifest.mjs --check-public-key --public-key desktop/update-public-key.pem --warn-only
+          fi
+
       - name: Upload extracted release notes
         if: hashFiles('release-notes.md') != ''
         uses: actions/upload-artifact@v7
@@ -239,6 +247,9 @@ jobs:
     needs: [verify-versions, build-python-and-vscode, build-mac-app]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Download Python and VS Code artifacts
         uses: actions/download-artifact@v8
         with:
@@ -275,6 +286,17 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Practice release manifest signing with throwaway key
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          APP_VERSION: ${{ needs.verify-versions.outputs.version }}
+        run: |
+          node scripts/sign-release-manifest.mjs --practice \
+            --zip "release-dist/Mel-${APP_VERSION}-macos-arm64.zip" \
+            --version "${APP_VERSION}" \
+            --min-macos "13.0" \
+            --out "release-dist/mel-update-macos-arm64.json"
+
       - name: Upload complete release bundle (including practice runs)
         uses: actions/upload-artifact@v7
         with:
@@ -289,6 +311,9 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Download assembled release bundle
         uses: actions/download-artifact@v8
         with:
@@ -306,6 +331,23 @@ jobs:
         run: |
           cd publish-bundle
           sha256sum -c SHA256SUMS.txt
+
+      - name: Sign and verify macOS update manifest
+        env:
+          APP_VERSION: ${{ needs.verify-versions.outputs.version }}
+          MEL_RELEASE_SIGNING_KEY: ${{ secrets.MEL_RELEASE_SIGNING_KEY }}
+        run: |
+          node scripts/sign-release-manifest.mjs --sign \
+            --zip "publish-bundle/Mel-${APP_VERSION}-macos-arm64.zip" \
+            --version "${APP_VERSION}" \
+            --min-macos "13.0" \
+            --public-key desktop/update-public-key.pem \
+            --out publish-bundle/mel-update-macos-arm64.json
+          node scripts/sign-release-manifest.mjs --verify \
+            --manifest publish-bundle/mel-update-macos-arm64.json \
+            --zip "publish-bundle/Mel-${APP_VERSION}-macos-arm64.zip" \
+            --version "${APP_VERSION}" \
+            --public-key desktop/update-public-key.pem
 
       - name: Create GitHub Release
         env:

@@ -135,4 +135,34 @@ describe("AppSidebar live connection & token", () => {
     expect(disabledSwitch).toBeDisabled();
     expect(disabledSwitch).toHaveAttribute("aria-checked", "false");
   });
+
+  it("M51 PR 1: shows Check for updates button at the bottom of the sidebar only inside Mel.app", () => {
+    // Normal web browser: button is hidden
+    const uaSpy = vi
+      .spyOn(window.navigator, "userAgent", "get")
+      .mockReturnValue(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0",
+      );
+    try {
+      const { unmount } = render(<AppSidebar />);
+      expect(screen.queryByRole("link", { name: /Check for updates/i })).not.toBeInTheDocument();
+      unmount();
+
+      // Mel.app (Electron): button is shown, links ONLY to mel-action://check-for-updates,
+      // and is pinned in a non-scrolling footer directly inside <aside> (F215) so it stays
+      // fully visible at the default window size without scrolling.
+      uaSpy.mockReturnValue(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Electron/45.8.2 Chrome/130.0.0.0",
+      );
+      render(<AppSidebar />);
+      const link = screen.getByRole("link", { name: /Check for updates/i });
+      expect(link).toBeInTheDocument();
+      expect(link).toHaveAttribute("href", "mel-action://check-for-updates");
+      const footer = screen.getByTestId("desktop-updates-footer");
+      expect(footer.className).toContain("shrink-0");
+      expect(footer.parentElement?.tagName).toBe("ASIDE");
+    } finally {
+      uaSpy.mockRestore();
+    }
+  });
 });

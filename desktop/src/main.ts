@@ -17,7 +17,11 @@ import {
   MelServerLauncher,
   type SimpleHealthClient,
 } from "../../shared/mel-launcher";
-import { DesktopAppController, type ManagedWindow } from "./appController";
+import {
+  DesktopAppController,
+  type ManagedUpdateWindow,
+  type ManagedWindow,
+} from "./appController";
 import { MEL_APP_VERSION } from "./appVersion";
 import { buildServerManagerConfig, loadDesktopSettings } from "./config";
 import { buildDockAugmentedPath } from "./envPath";
@@ -26,6 +30,7 @@ import { defaultMacLogDir, DesktopLogger } from "./logger";
 import type { DesktopNotificationPayload } from "./notifications";
 import { DESKTOP_WEB_PREFERENCES } from "./security";
 import type { WindowBounds } from "./state";
+import { checkForMelUpdate } from "./updateChecker";
 import {
   DEFAULT_WINDOW_HEIGHT,
   DEFAULT_WINDOW_WIDTH,
@@ -343,6 +348,45 @@ function createElectronWindow(initialBounds?: ResolvedWindowBounds): ManagedWind
   };
 }
 
+function createElectronUpdateWindow(): ManagedUpdateWindow {
+  const bw = new BrowserWindow({
+    width: 480,
+    height: 400,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    title: "Mel Updates",
+    backgroundColor: "#fafafa",
+    webPreferences: {
+      ...DESKTOP_WEB_PREFERENCES,
+    },
+  });
+
+  return {
+    loadURL: (url: string) => bw.loadURL(url),
+    getURL: () => (bw.isDestroyed() ? "" : bw.webContents.getURL()),
+    show: () => bw.show(),
+    focus: () => bw.focus(),
+    close: () => {
+      if (!bw.isDestroyed()) bw.close();
+    },
+    isDestroyed: () => bw.isDestroyed(),
+    onClosed: (cb: () => void) => {
+      bw.on("closed", cb);
+    },
+    onWillNavigate: (cb: (url: string, preventDefault: () => void) => void) => {
+      bw.webContents.on("will-navigate", (event, url) => {
+        cb(url, () => event.preventDefault());
+      });
+    },
+    setWindowOpenHandler: (handler: (url: string) => "deny") => {
+      bw.webContents.setWindowOpenHandler(({ url }) => ({
+        action: handler(url),
+      }));
+    },
+  };
+}
+
 function installMacMenu(): void {
   if (process.platform !== "darwin") return;
   const template: Electron.MenuItemConstructorOptions[] = [
@@ -525,6 +569,15 @@ const controller = new DesktopAppController({
   },
   requestSingleInstanceLock: () => app.requestSingleInstanceLock(),
   createWindow: createElectronWindow,
+  createUpdateWindow: createElectronUpdateWindow,
+  isPackaged: app.isPackaged,
+  appVersion: MEL_APP_VERSION,
+  checkForUpdateFn: () =>
+    checkForMelUpdate({
+      currentVersion: MEL_APP_VERSION,
+      isPackaged: app.isPackaged,
+      env: process.env,
+    }),
   openExternal: (url: string) => shell.openExternal(url),
   quitApp: () => app.quit(),
 });
