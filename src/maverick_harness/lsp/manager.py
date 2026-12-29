@@ -7,7 +7,7 @@ import atexit
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -654,6 +654,22 @@ class LspManager:
                 path, line_zero, character_utf16, timeout=eff_timeout
             ),
         )
+
+    async def sync_files(
+        self,
+        language: LspLanguage,
+        paths: Sequence[Path],
+    ) -> None:
+        """Open/sync a batch of files into the language server (used by F128 TS references)."""
+        if not paths:
+            return
+
+        async def _op(c: LspClient) -> None:
+            for p in paths:
+                with suppress(OSError, LspError):
+                    await c.ensure_file_synced(p)
+
+        await self._run_with_restart(language, _op)
 
     async def references(
         self,

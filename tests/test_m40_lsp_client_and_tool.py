@@ -526,6 +526,159 @@ def test_real_typescript_language_server_lookup(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("with_tsconfig", [True, False])
+@pytest.mark.skipif(
+    shutil.which("typescript-language-server") is None,
+    reason="typescript-language-server not installed globally on PATH",
+)
+def test_f128_real_typescript_first_references_finds_all_files(
+    tmp_path: Path, with_tsconfig: bool
+) -> None:
+    """F128: Fresh TypeScript session finds all 3 uses on the very first references lookup, with and without tsconfig.json."""
+
+    async def _run() -> None:
+        root = tmp_path / ("ts_with_cfg" if with_tsconfig else "ts_no_cfg")
+        root.mkdir()
+        if with_tsconfig:
+            (root / "tsconfig.json").write_text(
+                '{"compilerOptions": {"strict": true, "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler"}}\n',
+                encoding="utf-8",
+            )
+        (root / "util.ts").write_text(
+            "export function computeScore(x: number): number {\n  return x * 2;\n}\n",
+            encoding="utf-8",
+        )
+        (root / "caller_a.ts").write_text(
+            'import { computeScore } from "./util";\n'
+            "export const scoreA = computeScore(10);\n",
+            encoding="utf-8",
+        )
+        (root / "caller_b.ts").write_text(
+            'import { computeScore } from "./util";\n'
+            "export const scoreB = computeScore(20);\n",
+            encoding="utf-8",
+        )
+        mgr = LspManager(root, config=LspConfig())
+        lsp = make_lsp_tool(workspace_root=root, manager=mgr)
+        try:
+            refs = await lsp("references", "util.ts", line=1, symbol="computeScore")
+            assert "util.ts:1" in refs, refs
+            assert "caller_a.ts:2" in refs, refs
+            assert "caller_b.ts:2" in refs, refs
+            assert "not returned by LSP" not in refs, refs
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_f128_ts_references_opens_candidate_files_and_retries_once(
+    tmp_path: Path,
+) -> None:
+    """F128 deterministic check: TypeScript references opens text-match files and re-queries once; note stays neutral for decoys."""
+
+    fake_ts_script = tmp_path / "fake_ts_lsp.py"
+    fake_ts_script.write_text(
+        """import json, sys
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+opened = set()
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\\r\\n", b"\\n"):
+            break
+        k, _, v = line.decode("ascii", errors="replace").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {"referencesProvider": True}}})
+    elif method == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        opened.add(uri)
+    elif method == "textDocument/diagnostic":
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}})
+    elif method == "textDocument/references":
+        # Return references ONLY for files already opened (excluding decoy.ts)
+        locs = []
+        for uri in sorted(opened):
+            p = Path(unquote(urlparse(uri).path))
+            if p.name == "decoy.ts":
+                continue
+            for idx, ln in enumerate(p.read_text(encoding="utf-8").splitlines()):
+                if "computeScore" in ln and not ln.strip().startswith("import "):
+                    locs.append({
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": idx, "character": ln.index("computeScore")},
+                            "end": {"line": idx, "character": ln.index("computeScore") + 12},
+                        },
+                    })
+        send({"jsonrpc": "2.0", "id": mid, "result": locs})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": None})
+    elif method == "exit":
+        break
+""",
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        root = tmp_path / "fake_ts_ws"
+        root.mkdir()
+        (root / "util.ts").write_text(
+            "export function computeScore(x: number): number { return x * 2; }\n",
+            encoding="utf-8",
+        )
+        (root / "caller_a.ts").write_text(
+            'import { computeScore } from "./util";\nconst a = computeScore(1);\n',
+            encoding="utf-8",
+        )
+        (root / "caller_b.ts").write_text(
+            'import { computeScore } from "./util";\nconst b = computeScore(2);\n',
+            encoding="utf-8",
+        )
+        (root / "decoy.ts").write_text(
+            "// mentions computeScore in a comment only\n",
+            encoding="utf-8",
+        )
+        cfg = LspConfig(
+            custom_commands={"typescript": (sys.executable, str(fake_ts_script))}
+        )
+        mgr = LspManager(root, config=cfg)
+        lsp = make_lsp_tool(workspace_root=root, manager=mgr)
+        try:
+            refs = await lsp("references", "util.ts", line=1, symbol="computeScore")
+            assert "util.ts:1" in refs, refs
+            assert "caller_a.ts:2" in refs, refs
+            assert "caller_b.ts:2" in refs, refs
+            assert "decoy.ts (lines 1)" in refs, refs
+            assert "usually a different class/symbol" not in refs
+            assert "not returned by LSP" in refs
+        finally:
+            await mgr.shutdown()
+
+    asyncio.run(_run())
+
+
 # ---------------------------------------------------------------------------
 # Lifecycle tests: lazy start, shared workspace, idle shutdown, crash recovery,
 # timeout + cancel, orphan-free process group cleanup
