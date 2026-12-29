@@ -14,10 +14,12 @@ from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 
-from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.toolsets import AbstractToolset
+
+if TYPE_CHECKING:
+    from pydantic_ai.mcp import MCPToolset
 
 from maverick_harness.mcp.approval import ApprovalState
 from maverick_harness.mcp.config import (

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import os
 import stat
@@ -7,18 +9,12 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
-from openai import AsyncOpenAI
-from pydantic_ai.models import Model
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-from pydantic_ai.models.openrouter import OpenRouterModel
-from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model
 
 from maverick_harness.agent.pricing import (
     builtin_pricing_per_million,
@@ -689,6 +685,10 @@ def create_model(
                 "Missing ANTHROPIC_API_KEY in .env or environment. "
                 "Set ANTHROPIC_API_KEY, or pass --model openai:<model> or --model ollama:<model>."
             )
+        from anthropic import AsyncAnthropic
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
         return AnthropicModel(
             model_name,
             provider=AnthropicProvider(
@@ -707,6 +707,9 @@ def create_model(
                 "Missing OPENROUTER_API_KEY in .env or environment. "
                 "Set OPENROUTER_API_KEY, or pass --model openai:<model> or --model ollama:<model>."
             )
+        from pydantic_ai.models.openrouter import OpenRouterModel
+        from pydantic_ai.providers.openrouter import OpenRouterProvider
+
         _ensure_openrouter_windows_loaded()
         return OpenRouterModel(
             model_name,
@@ -720,6 +723,10 @@ def create_model(
                 "Missing OPENAI_API_KEY in .env or environment. "
                 "Set OPENAI_API_KEY, or pass --model openrouter:<model> or --model ollama:<model>."
             )
+        from openai import AsyncOpenAI
+        from pydantic_ai.models.openai import OpenAIResponsesModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         return OpenAIResponsesModel(
             model_name,
             provider=OpenAIProvider(
@@ -731,6 +738,9 @@ def create_model(
         )
 
     if provider_name == "ollama":
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         return OpenAIChatModel(
             model_name,
@@ -738,6 +748,9 @@ def create_model(
         )
 
     if provider_name == "lmstudio":
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         base_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
         return OpenAIChatModel(
             model_name,

@@ -1,5 +1,10 @@
 """MCP (Model Context Protocol) client configuration and integration."""
 
+from __future__ import annotations
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 from maverick_harness.mcp.approval import (
     APPROVAL_MISMATCH_DETAIL,
     DYNAMIC_RUNNER_PROGRAMS,
@@ -42,24 +47,54 @@ from maverick_harness.mcp.config import (
     project_mcp_config_path,
     resolve_mcp_config,
 )
-from maverick_harness.mcp.session import (
-    McpLiveState,
-    McpServerStatus,
-    McpSession,
-    format_mcp_status,
-)
-from maverick_harness.mcp.toolsets import (
-    BUILTIN_TOOL_NAMES,
-    MAX_RECOMMENDED_MCP_TOOLS,
-    SchemaAwareToolset,
-    ToolCollision,
-    build_raw_mcp_toolset,
-    extract_toolset_schemas,
-    format_mcp_tool_result,
-    resolve_mcp_tool_risk,
-    resolve_tool_collisions,
-    wrap_mcp_toolset,
-)
+
+if TYPE_CHECKING:
+    from maverick_harness.mcp.session import (
+        McpLiveState,
+        McpServerStatus,
+        McpSession,
+        format_mcp_status,
+    )
+    from maverick_harness.mcp.toolsets import (
+        BUILTIN_TOOL_NAMES,
+        MAX_RECOMMENDED_MCP_TOOLS,
+        SchemaAwareToolset,
+        ToolCollision,
+        build_raw_mcp_toolset,
+        extract_toolset_schemas,
+        format_mcp_tool_result,
+        resolve_mcp_tool_risk,
+        resolve_tool_collisions,
+        wrap_mcp_toolset,
+    )
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "McpLiveState": "maverick_harness.mcp.session",
+    "McpServerStatus": "maverick_harness.mcp.session",
+    "McpSession": "maverick_harness.mcp.session",
+    "format_mcp_status": "maverick_harness.mcp.session",
+    "BUILTIN_TOOL_NAMES": "maverick_harness.mcp.toolsets",
+    "MAX_RECOMMENDED_MCP_TOOLS": "maverick_harness.mcp.toolsets",
+    "SchemaAwareToolset": "maverick_harness.mcp.toolsets",
+    "ToolCollision": "maverick_harness.mcp.toolsets",
+    "build_raw_mcp_toolset": "maverick_harness.mcp.toolsets",
+    "extract_toolset_schemas": "maverick_harness.mcp.toolsets",
+    "format_mcp_tool_result": "maverick_harness.mcp.toolsets",
+    "resolve_mcp_tool_risk": "maverick_harness.mcp.toolsets",
+    "resolve_tool_collisions": "maverick_harness.mcp.toolsets",
+    "wrap_mcp_toolset": "maverick_harness.mcp.toolsets",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod = import_module(module_name)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
+
 
 __all__ = [
     "APPROVAL_MISMATCH_DETAIL",

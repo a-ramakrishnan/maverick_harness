@@ -1,14 +1,15 @@
+from __future__ import annotations
+
 from collections.abc import Callable, Collection
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from maverick_harness.context.output_store import OutputStore
 from maverick_harness.context.skills import make_load_skill_tool
-from maverick_harness.lsp.manager import LspManager, get_shared_lsp_manager
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.files import make_file_tools
 from maverick_harness.tools.interaction import make_ask_user_tool, make_plan_mode_tools
-from maverick_harness.tools.lsp import make_lsp_tool
 from maverick_harness.tools.recall import make_recall_tool
 from maverick_harness.tools.shell import make_bash_tool
 from maverick_harness.tools.sleep import make_sleep_tool
@@ -19,6 +20,9 @@ from maverick_harness.tools.web import (
     make_web_fetch_tool,
     make_web_search_tool,
 )
+
+if TYPE_CHECKING:
+    from maverick_harness.lsp.manager import LspManager
 
 
 def get_tools(
@@ -53,9 +57,14 @@ def get_tools(
     if include_lsp and effective_root is not None:
         is_docker = getattr(sandbox, "name", "") == "docker"
         if not is_docker:
-            active_lsp_mgr = lsp_manager or get_shared_lsp_manager(
-                effective_root, is_docker_sandbox=False
-            )
+            if lsp_manager is not None:
+                active_lsp_mgr = lsp_manager
+            else:
+                from maverick_harness.lsp.manager import get_shared_lsp_manager
+
+                active_lsp_mgr = get_shared_lsp_manager(
+                    effective_root, is_docker_sandbox=False
+                )
     ro_file_tools, rw_file_tools = make_file_tools(
         allow_outside_workspace=container_mode,
         workspace_root=effective_root,
@@ -82,6 +91,8 @@ def get_tools(
         and effective_root is not None
         and active_lsp_mgr.has_any_discoverable_server()
     ):
+        from maverick_harness.tools.lsp import make_lsp_tool
+
         read_only_tools.append(
             make_lsp_tool(
                 active_lsp_mgr,

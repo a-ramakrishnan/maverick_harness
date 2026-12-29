@@ -87,7 +87,7 @@ Small-sample pilot runs on `v1.0-terminal-bench` using [Harbor](https://github.c
 
 ```bash
 # 1. Install (no Node.js required — the built Web UI is included)
-uv tool install git+https://github.com/a-ramakrishnan/maverick_harness
+uv tool install --compile-bytecode git+https://github.com/a-ramakrishnan/maverick_harness
 
 # 2. Check your environment (and optionally run `maverick-harness init` to save API keys to ~/.maverick/.env)
 maverick-harness doctor
@@ -183,7 +183,7 @@ You can also run the Web UI in a standalone macOS desktop app (`desktop/`) that 
 ```bash
 # 1. Update your installed `mel` first (older releases such as v0.12.0 cannot open
 #    chats saved by newer database formats):
-uv tool install --force git+https://github.com/a-ramakrishnan/maverick_harness
+uv tool install --force --compile-bytecode git+https://github.com/a-ramakrishnan/maverick_harness
 
 # 2. Build and open Mel.app (`build:app` downloads Electron automatically if missing;
 #    you can also run `npx install-electron` directly):
@@ -205,7 +205,7 @@ open out/Mel.app         # Or run directly in dev with `npm start`
 
 Mel runs as an **Agent Client Protocol (ACP)** stdio agent via `mel acp` (or `maverick-harness acp`). It is tested with **Zed**; other ACP v1 clients (such as T3 Code) should work as well.
 
-1. Install Mel Harness so `mel` is on your `PATH` (`uv tool install git+https://github.com/a-ramakrishnan/maverick_harness`) and save your API keys to `~/.maverick/.env` via `mel init` (or start Ollama locally).
+1. Install Mel Harness so `mel` is on your `PATH` (`uv tool install --compile-bytecode git+https://github.com/a-ramakrishnan/maverick_harness`) and save your API keys to `~/.maverick/.env` via `mel init` (or start Ollama locally).
 2. Add Mel as a custom agent server in Zed's `settings.json` (`~/.config/zed/settings.json`):
 
 ```json
