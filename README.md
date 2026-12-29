@@ -178,20 +178,34 @@ npm run dev
 
 #### Mel Desktop App (macOS)
 
-You can also run the Web UI in a standalone macOS desktop app (`desktop/`) that starts and stops your installed `mel` automatically without a terminal:
+You can run the Web UI in a standalone macOS desktop app (`Mel.app`) that starts and stops `mel` automatically without opening a terminal.
 
-```bash
-# 1. Update your installed `mel` first (older releases such as v0.12.0 cannot open
-#    chats saved by newer database formats):
-uv tool install --force --compile-bytecode git+https://github.com/a-ramakrishnan/maverick_harness
+**Requirements:** Apple silicon Mac (`arm64`), macOS 13 (Ventura) or newer, and an internet connection during first-time setup to download Python 3.12 (if needed) and the tested Python libraries (`Mel.app` itself includes the Mel package and a checksum-verified copy of `uv`).
 
-# 2. Build and open Mel.app (`build:app` downloads Electron automatically if missing;
-#    you can also run `npx install-electron` directly):
-cd desktop
-npm ci
-npm run build:app        # Builds desktop/out/Mel.app
-open out/Mel.app         # Or run directly in dev with `npm start`
-```
+**Install from GitHub Releases:**
+
+1. Download `Mel-0.13.0-macos-arm64.zip` (and optionally `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/a-ramakrishnan/maverick_harness/releases).
+2. *(Optional)* Verify the download checksum in Terminal:
+   ```bash
+   shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+   ```
+3. Unzip the download and move `Mel.app` into `/Applications`.
+4. **First launch (unsigned app):** `Mel.app` is ad-hoc signed without an Apple Developer account, so macOS blocks it the first time you open it. Open **Mel.app** once, click **Done** on the macOS warning, then open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
+5. If `mel` isn't installed yet (or is older than `0.13.0`), `Mel.app` explains what will be installed, where (`~/.local/bin/mel`), and what will be downloaded — click **Install Mel** (or **Update Mel**) to set it up in one click.
+
+**Updating:**
+
+- Choose **Mel → Check for Updates…** to open the GitHub Releases page in your browser (`Mel.app` never contacts GitHub on its own).
+- Download the new `Mel-<version>-macos-arm64.zip`, replace `/Applications/Mel.app`, close any other running Mel windows, VS Code panels, Zed sessions, or terminal `mel` servers, and open `Mel.app` to click **Update Mel**.
+- Because each release is ad-hoc signed, macOS may ask you to click **Open Anyway** and re-allow **System Settings → Notifications** after replacing `Mel.app`.
+- `Mel.app` never replaces a newer `mel`, a custom `executablePath`, a developer/editable install, or a `mel` installed outside `uv` — in those cases it shows the manual update command instead.
+
+**Removing:**
+
+1. Quit `Mel.app` (`Cmd-Q`) and move `/Applications/Mel.app` to the Trash.
+2. *(Optional)* Remove the CLI engine (`uv tool uninstall maverick-harness`), desktop app data (`~/Library/Application Support/Mel` and `~/Library/Logs/Mel`), and your saved chats/keys (`~/.maverick`).
+
+**Highlights:**
 
 - Uses your installed `mel` by default (set `MEL_EXECUTABLE=/path/to/mel` or `executablePath` in `~/Library/Application Support/Mel/settings.json` to test another build).
 - Remembers your last project folder, last open chat, and window size/position across restarts (and asks you to pick a folder on first launch; never starts in `/` or your home folder).
@@ -200,6 +214,16 @@ open out/Mel.app         # Or run directly in dev with `npm start`
 - **App logs:** Rotating, user-only (`0600`) startup and runtime logs (with per-step start timings and bearer tokens redacted) are saved in `~/Library/Logs/Mel/`. Use **Mel → Show Logs** to open them in Finder.
 - Keeps running tasks alive when you close the window, warns on `Cmd-Q` while a task is active, and stops `mel` cleanly when you quit. `"Allow everything"` stays off by default.
 - **Keep Mac awake while working (macOS):** Across all surfaces (Web UI, Mac app, VS Code, Zed, and Terminal), Mel holds `caffeinate -i` tied to Mel's process while any chat, helper, verify, eval, or swarm run is actively working, and releases it whenever Mel finishes, crashes, or waits for your input (approval, question, or plan). Closing the lid still puts the Mac to sleep. To disable it, set `keep_awake = false` in `~/.maverick/config.toml` (no-op on Linux).
+- **Third-party licences:** Mel, Electron, Chromium, and `uv` licences are included inside `Mel.app/Contents/Resources/licenses/`.
+
+**Building `Mel.app` from source (local development):**
+
+```bash
+cd desktop
+npm ci
+npm run build:app        # Builds, signs, and verifies desktop/out/Mel.app
+open out/Mel.app         # Or run directly in dev with `npm start`
+```
 
 ### 3. Using Mel in an editor (ACP)
 

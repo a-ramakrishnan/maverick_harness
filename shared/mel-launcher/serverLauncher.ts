@@ -133,12 +133,21 @@ export function findMelExecutable(
   const fromPath = searchPathForBinary(binName, env);
   if (fromPath) return fromPath;
 
-  const fallbacks = [
+  const fallbacks: string[] = [];
+  const uvToolBinDir = env["UV_TOOL_BIN_DIR"]?.trim();
+  if (uvToolBinDir) {
+    fallbacks.push(path.join(uvToolBinDir, binName));
+  }
+  const uvToolDir = env["UV_TOOL_DIR"]?.trim();
+  if (uvToolDir) {
+    fallbacks.push(path.join(uvToolDir, "maverick-harness", "bin", binName));
+  }
+  fallbacks.push(
     path.join(home, ".local", "bin", binName),
     path.join(home, ".local", "share", "uv", "tools", "maverick-harness", "bin", binName),
     "/opt/homebrew/bin/mel",
     "/usr/local/bin/mel",
-  ];
+  );
   for (const candidate of fallbacks) {
     if (isExecutableFile(candidate)) return candidate;
   }

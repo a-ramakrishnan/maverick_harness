@@ -1,0 +1,129 @@
+"""Tests for M46 PR 4B unified version enforcement, uv pin, licences, and release workflow."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_versions.py"
+
+
+def _make_fake_repo(
+    tmp_path: Path,
+    *,
+    py_ver: str = "0.13.0",
+    vscode_ver: str = "0.13.0",
+    desktop_ver: str = "0.13.0",
+    changelog: str = "# Changelog\n\n## [Unreleased]\n\n## [0.13.0] - 2026-12-29\n\n### Added\n- Mac app\n",
+) -> Path:
+    (tmp_path / "pyproject.toml").write_text(
+        f'[project]\nname = "maverick-harness"\nversion = "{py_ver}"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "editors" / "vscode").mkdir(parents=True)
+    (tmp_path / "editors" / "vscode" / "package.json").write_text(
+        json.dumps({"name": "mel-vscode", "version": vscode_ver}),
+        encoding="utf-8",
+    )
+    (tmp_path / "desktop").mkdir(parents=True)
+    (tmp_path / "desktop" / "package.json").write_text(
+        json.dumps({"name": "mel-desktop", "version": desktop_ver}),
+        encoding="utf-8",
+    )
+    (tmp_path / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
+    return tmp_path
+
+
+def test_repo_versions_match_0_13_0_and_changelog_extracts(tmp_path: Path) -> None:
+    notes_out = tmp_path / "notes.md"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_SCRIPT),
+            "--repo-root",
+            str(REPO_ROOT),
+            "--tag",
+            "v0.13.0",
+            "--extract-notes",
+            str(notes_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "0.13.0" in res.stdout
+    notes = notes_out.read_text(encoding="utf-8")
+    assert "Mel macOS Desktop App" in notes
+    assert "Smart Shell Permissions" in notes
+
+
+@pytest.mark.parametrize(
+    ("py_ver", "vscode_ver", "desktop_ver", "tag"),
+    [
+        ("0.12.0", "0.13.0", "0.13.0", None),
+        ("0.13.0", "0.12.0", "0.13.0", None),
+        ("0.13.0", "0.13.0", "0.12.0", None),
+        ("0.13.0", "0.13.0", "0.13.0", "v0.14.0"),
+    ],
+)
+def test_verify_versions_fails_on_any_mismatch(
+    tmp_path: Path,
+    py_ver: str,
+    vscode_ver: str,
+    desktop_ver: str,
+    tag: str | None,
+) -> None:
+    fake_repo = _make_fake_repo(
+        tmp_path,
+        py_ver=py_ver,
+        vscode_ver=vscode_ver,
+        desktop_ver=desktop_ver,
+    )
+    cmd = [sys.executable, str(VERIFY_SCRIPT), "--repo-root", str(fake_repo)]
+    if tag is not None:
+        cmd.extend(["--tag", tag])
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert res.returncode == 1
+    assert "ERROR:" in res.stderr
+
+
+def test_uv_pin_and_licenses_present() -> None:
+    pin_path = REPO_ROOT / "desktop" / "uv-pin.json"
+    pin = json.loads(pin_path.read_text(encoding="utf-8"))
+    assert pin["target"] == "aarch64-apple-darwin"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", pin["version"])
+    assert re.fullmatch(r"[0-9a-f]{64}", pin["sha256"])
+    assert pin["url"].startswith("https://github.com/astral-sh/uv/releases/download/")
+    assert pin["version"] in pin["url"]
+
+    for lic_name in ("UV-LICENSE-MIT", "UV-LICENSE-APACHE"):
+        lic_path = REPO_ROOT / "desktop" / "assets" / "licenses" / lic_name
+        assert lic_path.is_file()
+        assert lic_path.stat().st_size > 200
+
+
+def test_release_workflow_supports_practice_run_and_gates_publish() -> None:
+    wf = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "workflow_dispatch:" in wf
+    assert "scripts/verify_versions.py" in wf
+    assert "build-mac-app:" in wf
+    assert "macos-latest" in wf
+    assert "electronWindow.e2e.test.ts" in wf
+    assert "SHA256SUMS.txt" in wf
+    assert "codesign --verify --deep --strict" in wf
+    # Publish job must depend on assemble-and-checksum (which depends on Mac + Ubuntu builds)
+    # and run ONLY on tag pushes, never on workflow_dispatch practice runs.
+    assert "needs: [verify-versions, build-python-and-vscode, build-mac-app]" in wf
+    assert "needs: [verify-versions, assemble-and-checksum]" in wf
+    assert (
+        "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in wf
+    )

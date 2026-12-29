@@ -18,8 +18,10 @@ import {
   type SimpleHealthClient,
 } from "../../shared/mel-launcher";
 import { DesktopAppController, type ManagedWindow } from "./appController";
+import { MEL_APP_VERSION } from "./appVersion";
 import { buildServerManagerConfig, loadDesktopSettings } from "./config";
 import { buildDockAugmentedPath } from "./envPath";
+import { findBundledInstallerPayload, inspectInstalledMel } from "./installer";
 import { defaultMacLogDir, DesktopLogger } from "./logger";
 import type { DesktopNotificationPayload } from "./notifications";
 import { DESKTOP_WEB_PREFERENCES } from "./security";
@@ -348,6 +350,12 @@ function installMacMenu(): void {
       label: app.name || "Mel",
       submenu: [
         { role: "about" },
+        {
+          label: "Check for Updates…",
+          click: () => {
+            void controller.checkForUpdates();
+          },
+        },
         { type: "separator" },
         {
           label: "Enable Notifications",
@@ -404,6 +412,10 @@ function installMacMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+const bundledInstallerOverride = !app.isPackaged
+  ? process.env["MEL_BUNDLED_INSTALLER_DIR"]?.trim() || null
+  : null;
+
 const controller = new DesktopAppController({
   launcher,
   logger,
@@ -411,6 +423,35 @@ const controller = new DesktopAppController({
   homeDir: process.env["HOME"],
   configuredWorkspace: initialSettings.workspaceRoot,
   notificationsEnabled: initialSettings.notifications,
+  inspectMel: () => {
+    const settings = loadDesktopSettings({
+      userDataDir: app.getPath("userData"),
+      env: process.env,
+      argv: process.argv,
+    });
+    const augmentedPath = buildDockAugmentedPath({
+      basePath: process.env["PATH"],
+      homeDir: process.env["HOME"],
+    });
+    const bundledPayload = findBundledInstallerPayload({
+      resourcesPath: process.resourcesPath,
+      overrideDir: bundledInstallerOverride,
+    });
+    return inspectInstalledMel({
+      configuredExecutablePath: settings.executablePath,
+      env: { ...process.env, PATH: augmentedPath },
+      homeDir: process.env["HOME"],
+      requiredVersion: MEL_APP_VERSION,
+      bundledPayload,
+    });
+  },
+  installerEnv: {
+    ...process.env,
+    PATH: buildDockAugmentedPath({
+      basePath: process.env["PATH"],
+      homeDir: process.env["HOME"],
+    }),
+  },
   showNotification: showNativeNotification,
   signalDockAttention,
   clearDockBadge,

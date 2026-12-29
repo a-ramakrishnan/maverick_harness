@@ -68,3 +68,20 @@ describe("M46 Phase 8: build-mac-app.mjs declares public.folder before signing",
     expect(codesignIdx).toBeGreaterThan(publicFolderIdx);
   });
 });
+
+describe("M46 PR 4B: build-mac-app.mjs bundles licences, pinned uv, and verifies codesign", () => {
+  it("bundles Mel, Electron, Chromium, and uv licences and verifies signature & uv checksum", () => {
+    const scriptPath = path.resolve(__dirname, "..", "scripts", "build-mac-app.mjs");
+    const content = fs.readFileSync(scriptPath, "utf-8");
+
+    expect(content).toContain("MEL-LICENSE");
+    expect(content).toContain("ELECTRON-LICENSE");
+    expect(content).toContain("LICENSES.chromium.html");
+    expect(content).toContain("UV-LICENSE-MIT");
+    expect(content).toContain("UV-LICENSE-APACHE");
+    expect(content).toContain("uv-pin.json");
+    expect(content).toContain("SHA-256 mismatch");
+    expect(content).toContain("--verify");
+    expect(content).toContain("--strict");
+  });
+});
