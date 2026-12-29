@@ -127,3 +127,8 @@ def test_release_workflow_supports_practice_run_and_gates_publish() -> None:
     assert (
         "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in wf
     )
+    # Publish job does not run actions/checkout, so gh release create must pass --repo.
+    assert wf.count('--repo "${GITHUB_REPOSITORY}"') == 2
+    # F204: avoid Node 20 deprecated v4 artifact actions.
+    assert "actions/upload-artifact@v4" not in wf
+    assert "actions/download-artifact@v4" not in wf
