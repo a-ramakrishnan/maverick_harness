@@ -11,6 +11,7 @@ import {
   Network,
   PanelLeft,
   Pencil,
+  RefreshCw,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -60,6 +61,10 @@ function enginePortLabel(): string {
     return `:${window.location.port}`;
   }
   return ":8420";
+}
+
+function isMelDesktopApp(): boolean {
+  return typeof navigator !== "undefined" && /\bElectron\b/i.test(navigator.userAgent);
 }
 
 const SANDBOXES: Sandbox[] = ["local", "docker"];
@@ -122,6 +127,7 @@ export function AppSidebar() {
   const [renameDraft, setRenameDraft] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
   const renameHandledRef = useRef(false);
+  const inDesktopApp = isMelDesktopApp();
 
   useEffect(() => {
     if (renamingId) {
@@ -680,7 +686,37 @@ export function AppSidebar() {
               </Button>
               <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
               <ThemeToggle />
+              {inDesktopApp && (
+                <Button
+                  asChild
+                  variant="outline"
+                  size="sm"
+                  className="mt-3 h-8 w-full justify-start gap-2 text-xs"
+                >
+                  <a href="mel-action://check-for-updates">
+                    <RefreshCw className="size-3.5 text-muted-foreground" /> Check for updates
+                  </a>
+                </Button>
+              )}
             </div>
+          </div>
+        )}
+        {collapsed && inDesktopApp && (
+          <div className="mt-auto shrink-0 border-t border-sidebar-border px-2 py-2.5">
+            <Button
+              asChild
+              variant="ghost"
+              size="icon"
+              className="mx-auto flex size-8 text-muted-foreground hover:text-foreground"
+            >
+              <a
+                href="mel-action://check-for-updates"
+                title="Check for updates"
+                aria-label="Check for updates"
+              >
+                <RefreshCw className="size-4" />
+              </a>
+            </Button>
           </div>
         )}
       </div>

@@ -1,13 +1,14 @@
 import {
   fetchActiveHealthTasksCount,
   fetchActiveSessionsSummary,
+  isAllowedLocalOrigin,
   NonRetryableServerError,
   type FetchLike,
   type MelServerLauncher,
   type ServerStateSnapshot,
   type SimpleHealthClient,
 } from "../../shared/mel-launcher";
-import { MEL_RELEASES_URL } from "./appVersion";
+import { MEL_APP_VERSION, MEL_RELEASES_URL } from "./appVersion";
 import { saveDesktopSettingsPatch } from "./config";
 import {
   detectOllamaNotRunning,
@@ -51,6 +52,11 @@ import {
   type WindowBounds,
 } from "./state";
 import {
+  checkForMelUpdate,
+  type UpdateCheckResult,
+} from "./updateChecker";
+import { buildUpdateWindowDataUrl } from "./updateWindowPage";
+import {
   resolveRestoredWindowBounds,
   type DisplayWorkArea,
   type ResolvedWindowBounds,
@@ -84,6 +90,21 @@ export interface ManagedWindow {
   /** Switch chat inside an already-loaded Web UI without reloading the page (F189). */
   switchSessionInPage?(sessionId: string): Promise<boolean>;
   reload(): void;
+}
+
+/**
+ * Minimal window interface for the standalone "Mel Updates" dialog window (M51 PR 1).
+ */
+export interface ManagedUpdateWindow {
+  loadURL(url: string): Promise<void> | void;
+  getURL(): string;
+  show(): void;
+  focus(): void;
+  close(): void;
+  isDestroyed(): boolean;
+  onClosed(cb: () => void): void;
+  onWillNavigate(cb: (url: string, preventDefault: () => void) => void): void;
+  setWindowOpenHandler(handler: (url: string) => "deny"): void;
 }
 
 export interface DesktopAppControllerOptions {
@@ -123,8 +144,16 @@ export interface DesktopAppControllerOptions {
   startMelInstallFn?: typeof startMelInstall;
   /** Optional running-process checker override for tests. */
   checkRunningMelProcessesFn?: () => RunningMelProcess[] | RunningMelProcessCheckResult;
-  /** Optional GitHub Releases URL opened by "Check for Updates…". */
+  /** Optional GitHub Releases URL opened by "Check for Updates…" when no update window is configured. */
   releasesUrl?: string;
+  /** Whether the app is running as a packaged/released Mel.app bundle. */
+  isPackaged?: boolean;
+  /** Current Mel.app version (defaults to MEL_APP_VERSION). */
+  appVersion?: string;
+  /** Optional update-check runner override (defaults to `checkForMelUpdate`). */
+  checkForUpdateFn?: () => Promise<UpdateCheckResult>;
+  /** Optional factory for the standalone "Mel Updates" dialog window (M51 PR 1). */
+  createUpdateWindow?: () => ManagedUpdateWindow;
   /** Optional environment passed to the bundled installer. */
   installerEnv?: NodeJS.ProcessEnv;
   fetchImpl?: FetchLike;
@@ -173,6 +202,10 @@ export class DesktopAppController {
     | RunningMelProcess[]
     | RunningMelProcessCheckResult;
   private readonly releasesUrl: string;
+  private readonly isPackaged: boolean;
+  private readonly appVersion: string;
+  private readonly checkForUpdateFn?: () => Promise<UpdateCheckResult>;
+  private readonly createUpdateWindow?: () => ManagedUpdateWindow;
   private readonly installerEnv?: NodeJS.ProcessEnv;
   private readonly fetchImpl: FetchLike;
   private readonly requestSingleInstanceLock: () => boolean;
@@ -185,6 +218,9 @@ export class DesktopAppController {
   private notificationsEnabled: boolean;
   private state: DesktopPersistedState;
   private window: ManagedWindow | null = null;
+  private updateWindow: ManagedUpdateWindow | null = null;
+  private updateCheckInFlight: Promise<UpdateCheckResult> | null = null;
+  private lastUpdateCheckResult: UpdateCheckResult | null = null;
   private allowedOrigin: string | null = null;
   private activeWorkspace: string | null = null;
   private lastKnownHealthActiveTasks = 0;
@@ -225,6 +261,10 @@ export class DesktopAppController {
     this.startMelInstallFn = options.startMelInstallFn ?? startMelInstall;
     this.checkRunningMelProcessesFn = options.checkRunningMelProcessesFn;
     this.releasesUrl = options.releasesUrl ?? MEL_RELEASES_URL;
+    this.isPackaged = Boolean(options.isPackaged);
+    this.appVersion = options.appVersion ?? MEL_APP_VERSION;
+    this.checkForUpdateFn = options.checkForUpdateFn;
+    this.createUpdateWindow = options.createUpdateWindow;
     this.installerEnv = options.installerEnv;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.requestSingleInstanceLock = options.requestSingleInstanceLock;
@@ -315,12 +355,158 @@ export class DesktopAppController {
   }
 
   /**
-   * Open the GitHub Releases page in the user's normal browser (M46 PR 4B Phase 3).
+   * Check GitHub Releases ONLY on explicit user click (menu item or sidebar button),
+   * verify the Ed25519 signature in the main process, and display the result in
+   * the dedicated "Mel Updates" window (M51 PR 1).
    * Mel.app never contacts GitHub in the background.
    */
-  async checkForUpdates(): Promise<void> {
-    this.logger.info(`Opening Mel releases page: ${this.releasesUrl}`);
-    await this.openExternal(this.releasesUrl);
+  async checkForUpdates(): Promise<UpdateCheckResult | null> {
+    if (!this.createUpdateWindow && !this.checkForUpdateFn) {
+      this.logger.info(`Opening Mel releases page: ${this.releasesUrl}`);
+      await this.openExternal(this.releasesUrl);
+      return null;
+    }
+
+    const updateWin = this.ensureUpdateWindow();
+    if (updateWin) {
+      updateWin.show();
+      updateWin.focus();
+    }
+
+    if (this.updateCheckInFlight) {
+      return this.updateCheckInFlight;
+    }
+
+    this.logger.info("User initiated update check.");
+    if (updateWin && !updateWin.isDestroyed()) {
+      void updateWin.loadURL(
+        buildUpdateWindowDataUrl({
+          status: "checking",
+          currentVersion: this.appVersion,
+        }),
+      );
+    }
+
+    const runCheck = async (): Promise<UpdateCheckResult> => {
+      try {
+        const result = this.checkForUpdateFn
+          ? await this.checkForUpdateFn()
+          : await checkForMelUpdate({
+              currentVersion: this.appVersion,
+              isPackaged: this.isPackaged,
+              env: this.installerEnv ?? process.env,
+              fetchImpl: this.fetchImpl,
+            });
+        this.lastUpdateCheckResult = result;
+        this.logger.info(`Update check result: ${result.status}`);
+        const currentWin = this.getUpdateWindow();
+        if (currentWin && !currentWin.isDestroyed()) {
+          void currentWin.loadURL(buildUpdateWindowDataUrl(result));
+        }
+        return result;
+      } catch (err) {
+        const fallback: UpdateCheckResult = {
+          status: "no_internet",
+          currentVersion: this.appVersion,
+          message:
+            err instanceof Error && err.message
+              ? err.message
+              : "Could not reach GitHub. Check your internet connection and try again.",
+        };
+        this.lastUpdateCheckResult = fallback;
+        const currentWin = this.getUpdateWindow();
+        if (currentWin && !currentWin.isDestroyed()) {
+          void currentWin.loadURL(buildUpdateWindowDataUrl(fallback));
+        }
+        return fallback;
+      } finally {
+        this.updateCheckInFlight = null;
+      }
+    };
+
+    this.updateCheckInFlight = runCheck();
+    return this.updateCheckInFlight;
+  }
+
+  getUpdateWindow(): ManagedUpdateWindow | null {
+    return this.updateWindow && !this.updateWindow.isDestroyed() ? this.updateWindow : null;
+  }
+
+  getLastUpdateCheckResult(): UpdateCheckResult | null {
+    return this.lastUpdateCheckResult;
+  }
+
+  private ensureUpdateWindow(): ManagedUpdateWindow | null {
+    if (!this.createUpdateWindow) return null;
+    const existing = this.getUpdateWindow();
+    if (existing) return existing;
+
+    const uwin = this.createUpdateWindow();
+    this.updateWindow = uwin;
+
+    uwin.onClosed(() => {
+      if (this.updateWindow === uwin) {
+        this.updateWindow = null;
+      }
+    });
+
+    uwin.onWillNavigate((url, preventDefault) => {
+      if (url.startsWith(STARTING_PAGE_DATA_PREFIX)) {
+        return;
+      }
+      preventDefault();
+      if (url.startsWith(MEL_ACTION_PREFIX)) {
+        this.handleUpdateWindowActionUrl(uwin, url);
+        return;
+      }
+      this.logger.error(`Blocked disallowed navigation in update window: ${url}`);
+    });
+
+    uwin.setWindowOpenHandler((url) => {
+      this.logger.error(`Blocked popup in update window: ${url}`);
+      return "deny";
+    });
+
+    return uwin;
+  }
+
+  private handleUpdateWindowActionUrl(uwin: ManagedUpdateWindow, url: string): void {
+    if (!uwin.getURL().startsWith(STARTING_PAGE_DATA_PREFIX)) {
+      this.logger.error(`Blocked update window action from untrusted page: ${url}`);
+      return;
+    }
+    if (url === "mel-action://close-update-window") {
+      if (!uwin.isDestroyed()) uwin.close();
+      return;
+    }
+    if (url === "mel-action://check-updates-again") {
+      void this.checkForUpdates();
+      return;
+    }
+    if (url === "mel-action://open-release-page") {
+      // Until PR 2, "Update Mel to X" opens the verified release page in the user's browser.
+      const res = this.lastUpdateCheckResult;
+      if (res && res.status === "update_available") {
+        this.logger.info(`Opening Mel release page: ${res.releaseUrl}`);
+        void this.openExternal(res.releaseUrl);
+      } else {
+        this.logger.error("Ignored open-release-page action without a verified available update.");
+      }
+      return;
+    }
+    this.logger.error(`Blocked unknown update window action: ${url}`);
+  }
+
+  private closeUpdateWindowIfOpen(): void {
+    const uwin = this.getUpdateWindow();
+    if (uwin) {
+      this.updateWindow = null;
+      try {
+        uwin.close();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   isInstallInProgress(): boolean {
@@ -866,6 +1052,7 @@ export class DesktopAppController {
     }
 
     this.quitting = true;
+    this.closeUpdateWindowIfOpen();
     const activeInstall = this.activeInstallHandle;
     if (activeInstall) {
       activeInstall.cancel();
@@ -893,6 +1080,7 @@ export class DesktopAppController {
       return this.terminationPromise;
     }
     this.quitting = true;
+    this.closeUpdateWindowIfOpen();
     this.logger.info(`Received ${signal}; shutting down Mel desktop app cleanly.`);
     this.terminationPromise = (async () => {
       const activeInstall = this.activeInstallHandle;
@@ -942,9 +1130,25 @@ export class DesktopAppController {
 
   private handleInternalActionUrl(win: ManagedWindow, url: string): boolean {
     if (!url.startsWith(MEL_ACTION_PREFIX)) return false;
-    // Security rule (M46 PR 4B): ONLY honor internal action links from our own
-    // inline starting/install/error screen — NEVER from the Web UI chat page.
-    if (!win.getURL().startsWith(STARTING_PAGE_DATA_PREFIX)) {
+    const currentUrl = win.getURL();
+    const isStartingScreen = currentUrl.startsWith(STARTING_PAGE_DATA_PREFIX);
+    const isTrustedChatPage =
+      this.allowedOrigin !== null && isAllowedLocalOrigin(currentUrl, this.allowedOrigin);
+
+    // M51 PR 1: The chat page may ONLY ask the app to open its update window;
+    // every other mel-action:// link from it stays strictly blocked.
+    if (url === "mel-action://check-for-updates") {
+      if (isTrustedChatPage || isStartingScreen) {
+        void this.checkForUpdates();
+        return true;
+      }
+      this.logger.error(`Blocked internal action link from untrusted page: ${url}`);
+      return true;
+    }
+
+    // Security rule (M46 PR 4B): every other internal action link is ONLY honored
+    // from our own inline starting/install/error screen — NEVER from the Web UI chat page.
+    if (!isStartingScreen) {
       this.logger.error(`Blocked internal action link from untrusted page: ${url}`);
       return true;
     }

@@ -135,4 +135,29 @@ describe("AppSidebar live connection & token", () => {
     expect(disabledSwitch).toBeDisabled();
     expect(disabledSwitch).toHaveAttribute("aria-checked", "false");
   });
+
+  it("M51 PR 1: shows Check for updates button at the bottom of the sidebar only inside Mel.app", () => {
+    // Normal web browser: button is hidden
+    const uaSpy = vi
+      .spyOn(window.navigator, "userAgent", "get")
+      .mockReturnValue(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0",
+      );
+    try {
+      const { unmount } = render(<AppSidebar />);
+      expect(screen.queryByRole("link", { name: /Check for updates/i })).not.toBeInTheDocument();
+      unmount();
+
+      // Mel.app (Electron): button is shown and links ONLY to mel-action://check-for-updates
+      uaSpy.mockReturnValue(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Electron/45.8.2 Chrome/130.0.0.0",
+      );
+      render(<AppSidebar />);
+      const link = screen.getByRole("link", { name: /Check for updates/i });
+      expect(link).toBeInTheDocument();
+      expect(link).toHaveAttribute("href", "mel-action://check-for-updates");
+    } finally {
+      uaSpy.mockRestore();
+    }
+  });
 });

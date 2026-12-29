@@ -277,8 +277,12 @@ fs.writeFileSync(
   ) + "\n",
 );
 
-// Install Mel icon.
+// Install Mel icon and update-verification public key.
 fs.copyFileSync(iconIcns, path.join(resourcesDir, "icon.icns"));
+const updatePubKeySrc = path.join(desktopDir, "update-public-key.pem");
+if (fs.existsSync(updatePubKeySrc)) {
+  fs.copyFileSync(updatePubKeySrc, path.join(resourcesDir, "update-public-key.pem"));
+}
 
 // Copy Mel, Electron, Chromium, and uv licences into Contents/Resources/licenses/.
 fs.mkdirSync(licensesDir, { recursive: true });
