@@ -828,7 +828,7 @@ def test_m46_serve_ctrl_c_exits_cleanly_without_aborted(tmp_path: Path) -> None:
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        bufsize=0,
     )
     output_lines: list[str] = []
     try:
@@ -836,25 +836,34 @@ def test_m46_serve_ctrl_c_exits_cleanly_without_aborted(tmp_path: Path) -> None:
         import select as _select
         import urllib.request as _urllib_req
 
-        # F141: wait with non-blocking select until Uvicorn prints "Uvicorn running on"
+        # F141: wait with non-blocking select + unbuffered os.read (avoiding TextIOWrapper
+        # read-ahead hiding buffered lines from select) until Uvicorn prints "Uvicorn running on"
         # AND responds to /api/health, ensuring signal handlers are installed before SIGINT.
         deadline = time.monotonic() + 20.0
         saw_running = False
+        raw_buf = ""
+        fd = proc.stdout.fileno()
         while time.monotonic() < deadline:
             remaining = max(0.05, min(0.25, deadline - time.monotonic()))
-            rlist, _, _ = _select.select([proc.stdout], [], [], remaining)
+            rlist, _, _ = _select.select([fd], [], [], remaining)
             if rlist:
-                line = proc.stdout.readline()
-                if not line:
+                chunk = os.read(fd, 4096)
+                if not chunk:
                     if proc.poll() is not None:
                         break
                     continue
-                output_lines.append(line)
-                if "Uvicorn running on" in line:
-                    saw_running = True
+                raw_buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in raw_buf:
+                    line, raw_buf = raw_buf.split("\n", 1)
+                    output_lines.append(line + "\n")
+                    if "Uvicorn running on" in line:
+                        saw_running = True
+                if saw_running:
                     break
             elif proc.poll() is not None:
                 break
+        if raw_buf:
+            output_lines.append(raw_buf)
         assert saw_running, (
             f"Server did not finish starting in time. Output:\n{''.join(output_lines)}"
         )
@@ -890,7 +899,12 @@ def test_m46_serve_ctrl_c_exits_cleanly_without_aborted(tmp_path: Path) -> None:
 
         proc.send_signal(signal.SIGINT)
         rest, _ = proc.communicate(timeout=10)
-        output_lines.append(rest or "")
+        if rest:
+            output_lines.append(
+                rest.decode("utf-8", errors="replace")
+                if isinstance(rest, bytes)
+                else rest
+            )
     finally:
         if proc.poll() is None:
             proc.kill()

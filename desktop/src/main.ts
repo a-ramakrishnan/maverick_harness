@@ -18,8 +18,10 @@ import {
   type SimpleHealthClient,
 } from "../../shared/mel-launcher";
 import { DesktopAppController, type ManagedWindow } from "./appController";
+import { MEL_APP_VERSION } from "./appVersion";
 import { buildServerManagerConfig, loadDesktopSettings } from "./config";
 import { buildDockAugmentedPath } from "./envPath";
+import { findBundledInstallerPayload, inspectInstalledMelAsync } from "./installer";
 import { defaultMacLogDir, DesktopLogger } from "./logger";
 import type { DesktopNotificationPayload } from "./notifications";
 import { DESKTOP_WEB_PREFERENCES } from "./security";
@@ -348,6 +350,12 @@ function installMacMenu(): void {
       label: app.name || "Mel",
       submenu: [
         { role: "about" },
+        {
+          label: "Check for Updates…",
+          click: () => {
+            void controller.checkForUpdates();
+          },
+        },
         { type: "separator" },
         {
           label: "Enable Notifications",
@@ -404,6 +412,10 @@ function installMacMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+const bundledInstallerOverride = !app.isPackaged
+  ? process.env["MEL_BUNDLED_INSTALLER_DIR"]?.trim() || null
+  : null;
+
 const controller = new DesktopAppController({
   launcher,
   logger,
@@ -411,6 +423,36 @@ const controller = new DesktopAppController({
   homeDir: process.env["HOME"],
   configuredWorkspace: initialSettings.workspaceRoot,
   notificationsEnabled: initialSettings.notifications,
+  inspectMel: async () => {
+    const settings = loadDesktopSettings({
+      userDataDir: app.getPath("userData"),
+      env: process.env,
+      argv: process.argv,
+    });
+    const augmentedPath = buildDockAugmentedPath({
+      basePath: process.env["PATH"],
+      homeDir: process.env["HOME"],
+    });
+    const bundledPayload = findBundledInstallerPayload({
+      resourcesPath: process.resourcesPath,
+      overrideDir: bundledInstallerOverride,
+    });
+    return inspectInstalledMelAsync({
+      configuredExecutablePath: settings.executablePath,
+      env: { ...process.env, PATH: augmentedPath },
+      homeDir: process.env["HOME"],
+      requiredVersion: MEL_APP_VERSION,
+      bundledPayload,
+      cacheDir: app.getPath("userData"),
+    });
+  },
+  installerEnv: {
+    ...process.env,
+    PATH: buildDockAugmentedPath({
+      basePath: process.env["PATH"],
+      homeDir: process.env["HOME"],
+    }),
+  },
   showNotification: showNativeNotification,
   signalDockAttention,
   clearDockBadge,
@@ -514,6 +556,26 @@ if (controller.acquireSingleInstance()) {
     }
   });
 
+  // F199: Ensure SIGTERM / SIGINT cleanly stops any active install or server and exits.
+  let signalShutdownStarted = false;
+  const onTerminationSignal = (signal: NodeJS.Signals) => {
+    if (signalShutdownStarted) return;
+    signalShutdownStarted = true;
+    void controller
+      .handleTerminationSignal(signal)
+      .catch((err) => {
+        logger.error(
+          `Error stopping Mel on ${signal}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => {
+        cleanExitComplete = true;
+        app.exit(0);
+      });
+  };
+  process.on("SIGTERM", () => onTerminationSignal("SIGTERM"));
+  process.on("SIGINT", () => onTerminationSignal("SIGINT"));
+
   let quitCheckInFlight = false;
   app.on("before-quit", (event) => {
     if (cleanExitComplete) return;
@@ -525,7 +587,10 @@ if (controller.acquireSingleInstance()) {
       .then((shouldQuit) => {
         if (shouldQuit) {
           cleanExitComplete = true;
-          app.quit();
+          // F199: Always end the process cleanly once cleanup finishes (including when
+          // macOS Electron's own SIGTERM/SIGINT handler triggers before-quit while idle
+          // on the Install/Update screen).
+          app.exit(0);
         }
       })
       .catch((err) => {
@@ -533,7 +598,7 @@ if (controller.acquireSingleInstance()) {
           `Error stopping Mel on quit: ${err instanceof Error ? err.message : String(err)}`,
         );
         cleanExitComplete = true;
-        app.quit();
+        app.exit(0);
       })
       .finally(() => {
         quitCheckInFlight = false;

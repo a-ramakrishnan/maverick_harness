@@ -99,3 +99,4 @@ editors/vscode/*.vsix
 desktop/node_modules/
 desktop/dist/
 desktop/out/
+desktop/.uv-cache/

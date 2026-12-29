@@ -58,7 +58,7 @@ export function formatDesktopError(options: {
       kind: "missing_mel",
       heading: "Mel isn't installed",
       subtitle:
-        "Could not find the `mel` command on your Mac. Install Mel (`uv tool install git+https://github.com/a-ramakrishnan/maverick_harness`) or set a custom path in desktop settings, then click Retry.",
+        "Could not find the `mel` command on your Mac. Install Mel (`uv tool install --compile-bytecode git+https://github.com/a-ramakrishnan/maverick_harness`) or set a custom path in desktop settings, then click Retry.",
       detail: raw,
       actionLabel: "Retry",
       actionHref: "mel-action://retry",

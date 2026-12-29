@@ -863,7 +863,7 @@ describe("DesktopAppController (M46 Phases 3–5)", () => {
         expect(rendered, tc.name).toContain("mel-action://retry");
         if (tc.mode === "missing") {
           expect(rendered).toContain(
-            "uv tool install git+https://github.com/a-ramakrishnan/maverick_harness",
+            "uv tool install --compile-bytecode git+https://github.com/a-ramakrishnan/maverick_harness",
           );
           expect(rendered).not.toContain("uv tool install maverick-harness");
         }

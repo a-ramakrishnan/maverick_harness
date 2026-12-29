@@ -12,20 +12,27 @@ function escapeHtml(text: string): string {
 export type StartingPageActionHref =
   | "mel-action://retry"
   | "mel-action://choose-folder"
-  | "mel-action://open-anyway";
+  | "mel-action://open-anyway"
+  | "mel-action://install-mel"
+  | "mel-action://cancel-install"
+  | "mel-action://show-logs";
 
 export interface StartingPageOptions {
   heading?: string;
   subtitle?: string;
+  infoLines?: string[];
   error?: string | null;
+  showSpinner?: boolean;
   actionLabel?: string | null;
   actionHref?: StartingPageActionHref | null;
   secondaryActionLabel?: string | null;
   secondaryActionHref?: StartingPageActionHref | null;
+  tertiaryActionLabel?: string | null;
+  tertiaryActionHref?: StartingPageActionHref | null;
 }
 
 /**
- * Render the inline Light-mode "Starting Mel…" screen (or error/folder-picker view with Retry).
+ * Render the inline Light-mode "Starting Mel…" screen (or install/update/error/folder-picker view).
  * Uses zero external assets or scripts so it loads instantaneously with sandbox ON.
  */
 export function buildStartingPageHtml(options: StartingPageOptions = {}): string {
@@ -39,12 +46,20 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
         ? "Check that Mel is installed and up to date."
         : "Launching the local Mel engine on 127.0.0.1"),
   );
+
+  const infoLines = (options.infoLines ?? []).filter((l) => l.trim().length > 0);
+  const infoBlock =
+    infoLines.length > 0
+      ? `<div class="info">${infoLines.map((l) => `<p class="info-line">${escapeHtml(l)}</p>`).join("")}</div>`
+      : "";
+
+  const shouldSpin = options.showSpinner ?? (!isError && infoLines.length === 0);
+  const spinnerBlock = shouldSpin ? `<div class="spinner" aria-hidden="true"></div>` : "";
   const errorBlock =
     options.error && options.error.trim()
       ? `<pre class="err">${escapeHtml(options.error)}</pre>`
-      : isError
-        ? ""
-        : `<div class="spinner" aria-hidden="true"></div>`;
+      : "";
+
   const actionButtons: string[] = [];
   if (options.actionLabel && options.actionHref) {
     actionButtons.push(
@@ -54,6 +69,11 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
   if (options.secondaryActionLabel && options.secondaryActionHref) {
     actionButtons.push(
       `<a class="btn btn-secondary" href="${escapeHtml(options.secondaryActionHref)}">${escapeHtml(options.secondaryActionLabel)}</a>`,
+    );
+  }
+  if (options.tertiaryActionLabel && options.tertiaryActionHref) {
+    actionButtons.push(
+      `<a class="btn btn-secondary" href="${escapeHtml(options.tertiaryActionHref)}">${escapeHtml(options.tertiaryActionLabel)}</a>`,
     );
   }
   const actionBlock =
@@ -85,7 +105,7 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
       padding: 32px;
     }
     .card {
-      max-width: 520px;
+      max-width: 560px;
       width: 100%;
       background: #ffffff;
       border: 1px solid #e4e4e7;
@@ -119,6 +139,24 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
       color: #52525b;
       line-height: 1.5;
     }
+    .info {
+      margin: 16px 0 0;
+      padding: 12px 14px;
+      background: #f4f4f5;
+      border: 1px solid #e4e4e7;
+      border-radius: 8px;
+      text-align: left;
+    }
+    .info-line {
+      margin: 0 0 6px;
+      font-size: 12px;
+      color: #27272a;
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .info-line:last-child {
+      margin-bottom: 0;
+    }
     .spinner {
       width: 24px;
       height: 24px;
@@ -146,6 +184,7 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
       margin-top: 18px;
       display: flex;
       justify-content: center;
+      flex-wrap: wrap;
       gap: 10px;
     }
     .btn {
@@ -175,6 +214,8 @@ export function buildStartingPageHtml(options: StartingPageOptions = {}): string
       <div class="badge">M</div>
       <h1>${heading}</h1>
       <p>${subtitle}</p>
+      ${infoBlock}
+      ${spinnerBlock}
       ${errorBlock}
       ${actionBlock}
     </section>

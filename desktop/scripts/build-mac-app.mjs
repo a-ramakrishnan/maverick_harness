@@ -1,12 +1,52 @@
 import { execFileSync } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopDir, "..");
+
+function parseArgs(argv) {
+  const out = {
+    uvArchive: null,
+    wheel: null,
+    constraints: null,
+    zipOut: null,
+    skipInstaller: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--uv-archive" && argv[i + 1]) {
+      out.uvArchive = path.resolve(argv[++i]);
+    } else if (arg === "--wheel" && argv[i + 1]) {
+      out.wheel = path.resolve(argv[++i]);
+    } else if (arg === "--constraints" && argv[i + 1]) {
+      out.constraints = path.resolve(argv[++i]);
+    } else if (arg === "--zip" && argv[i + 1]) {
+      out.zipOut = path.resolve(argv[++i]);
+    } else if (arg === "--skip-installer") {
+      out.skipInstaller = true;
+    }
+  }
+  return out;
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex");
+}
+
+const args = parseArgs(process.argv.slice(2));
 const pkg = JSON.parse(fs.readFileSync(path.join(desktopDir, "package.json"), "utf-8"));
-const version = String(pkg.version || "0.12.0");
+const version = String(pkg.version || "").trim();
+if (!version) {
+  console.error("desktop/package.json is missing a valid version.");
+  process.exit(1);
+}
 
 if (process.platform !== "darwin") {
   console.error("Mel.app packaging is only supported on macOS.");
@@ -15,7 +55,8 @@ if (process.platform !== "darwin") {
 
 const electronPkgDir = path.join(desktopDir, "node_modules", "electron");
 const electronInstallScript = path.join(electronPkgDir, "install.js");
-const electronApp = path.join(electronPkgDir, "dist", "Electron.app");
+const electronDistDir = path.join(electronPkgDir, "dist");
+const electronApp = path.join(electronDistDir, "Electron.app");
 const distMain = path.join(desktopDir, "dist", "main.js");
 const iconIcns = path.join(desktopDir, "assets", "icon.icns");
 
@@ -55,12 +96,153 @@ if (!fs.existsSync(iconIcns)) {
   process.exit(1);
 }
 
+// Required licence files bundled inside Mel.app/Contents/Resources/licenses/ (M46 PR 4B Phase 4).
+const requiredLicenses = [
+  { name: "MEL-LICENSE", src: path.join(repoRoot, "LICENSE") },
+  { name: "ELECTRON-LICENSE", src: path.join(electronDistDir, "LICENSE") },
+  { name: "LICENSES.chromium.html", src: path.join(electronDistDir, "LICENSES.chromium.html") },
+  { name: "UV-LICENSE-MIT", src: path.join(desktopDir, "assets", "licenses", "UV-LICENSE-MIT") },
+  {
+    name: "UV-LICENSE-APACHE",
+    src: path.join(desktopDir, "assets", "licenses", "UV-LICENSE-APACHE"),
+  },
+];
+for (const lic of requiredLicenses) {
+  if (!fs.existsSync(lic.src)) {
+    console.error(`Required licence file missing: ${lic.src}`);
+    process.exit(1);
+  }
+}
+
+function ensurePinnedUvBinary(destUvPath, pin) {
+  const cacheDir = path.join(desktopDir, ".uv-cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const archivePath = args.uvArchive ?? path.join(cacheDir, pin.archive);
+
+  if (!fs.existsSync(archivePath)) {
+    console.log(`Downloading pinned uv ${pin.version} (${pin.archive})...`);
+    const tmpDownload = `${archivePath}.tmp-${process.pid}`;
+    try {
+      execFileSync("curl", ["-fsSL", pin.url, "-o", tmpDownload], { stdio: "inherit" });
+      fs.renameSync(tmpDownload, archivePath);
+    } catch (err) {
+      fs.rmSync(tmpDownload, { force: true });
+      throw err;
+    }
+  }
+
+  const actualSha = sha256File(archivePath).toLowerCase();
+  const expectedSha = String(pin.sha256).toLowerCase();
+  if (actualSha !== expectedSha) {
+    throw new Error(
+      `SHA-256 mismatch for ${archivePath}: expected ${expectedSha}, got ${actualSha}`,
+    );
+  }
+  console.log(`Verified uv ${pin.version} archive SHA-256 (${actualSha})`);
+
+  const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), "mel-uv-extract-"));
+  try {
+    execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], { stdio: "inherit" });
+    const candidates = [
+      path.join(extractDir, `uv-${pin.target}`, "uv"),
+      path.join(extractDir, "uv"),
+    ];
+    const found = candidates.find((p) => fs.existsSync(p));
+    if (!found) {
+      throw new Error(`Could not find extracted uv binary inside ${archivePath}`);
+    }
+    fs.copyFileSync(found, destUvPath);
+    fs.chmodSync(destUvPath, 0o755);
+  } finally {
+    fs.rmSync(extractDir, { recursive: true, force: true });
+  }
+}
+
+function buildOrCopyWheel(destInstallerDir) {
+  const expectedWheelName = `maverick_harness-${version}-py3-none-any.whl`;
+  let srcWheel = args.wheel;
+  let tempWheelDir = null;
+
+  if (!srcWheel) {
+    tempWheelDir = fs.mkdtempSync(path.join(os.tmpdir(), "mel-wheel-build-"));
+    console.log(`Building Mel ${version} wheel for bundled installer...`);
+    try {
+      execFileSync("uv", ["build", "--wheel", "--offline", "--out-dir", tempWheelDir], {
+        cwd: repoRoot,
+        stdio: "inherit",
+      });
+    } catch {
+      execFileSync("uv", ["build", "--wheel", "--out-dir", tempWheelDir], {
+        cwd: repoRoot,
+        stdio: "inherit",
+      });
+    }
+    const wheels = fs.readdirSync(tempWheelDir).filter((f) => f.endsWith(".whl"));
+    if (wheels.length !== 1) {
+      throw new Error(`Expected 1 wheel from uv build, found: ${wheels.join(", ")}`);
+    }
+    srcWheel = path.join(tempWheelDir, wheels[0]);
+  }
+
+  try {
+    const wheelName = path.basename(srcWheel);
+    if (wheelName !== expectedWheelName) {
+      throw new Error(
+        `Wheel filename mismatch: expected ${expectedWheelName}, got ${wheelName}`,
+      );
+    }
+    // Verify embedded Web UI static index.html is inside the wheel.
+    const listing = execFileSync("unzip", ["-l", srcWheel], { encoding: "utf-8" });
+    if (!listing.includes("maverick_harness/server/static/index.html")) {
+      throw new Error(`Built wheel ${wheelName} is missing embedded static Web UI index.html`);
+    }
+    const destWheel = path.join(destInstallerDir, wheelName);
+    fs.copyFileSync(srcWheel, destWheel);
+    return { wheelName, destWheel };
+  } finally {
+    if (tempWheelDir) {
+      fs.rmSync(tempWheelDir, { recursive: true, force: true });
+    }
+  }
+}
+
+function buildOrCopyConstraints(destInstallerDir) {
+  const constraintsFilename = "constraints.txt";
+  const destConstraints = path.join(destInstallerDir, constraintsFilename);
+  if (args.constraints) {
+    fs.copyFileSync(args.constraints, destConstraints);
+    return { constraintsFilename, destConstraints };
+  }
+  console.log("Exporting tested library versions (constraints.txt) from uv.lock...");
+  execFileSync(
+    "uv",
+    [
+      "export",
+      "--frozen",
+      "--no-dev",
+      "--no-emit-project",
+      "--no-hashes",
+      "--no-annotate",
+      "--no-header",
+      "--output-file",
+      destConstraints,
+    ],
+    {
+      cwd: repoRoot,
+      stdio: "inherit",
+    },
+  );
+  return { constraintsFilename, destConstraints };
+}
+
 const outDir = path.join(desktopDir, "out");
 const appBundle = path.join(outDir, "Mel.app");
 const contentsDir = path.join(appBundle, "Contents");
 const macOsDir = path.join(contentsDir, "MacOS");
 const resourcesDir = path.join(contentsDir, "Resources");
 const appDir = path.join(resourcesDir, "app");
+const licensesDir = path.join(resourcesDir, "licenses");
+const installerDir = path.join(resourcesDir, "installer");
 const infoPlist = path.join(contentsDir, "Info.plist");
 
 fs.mkdirSync(outDir, { recursive: true });
@@ -98,6 +280,39 @@ fs.writeFileSync(
 // Install Mel icon.
 fs.copyFileSync(iconIcns, path.join(resourcesDir, "icon.icns"));
 
+// Copy Mel, Electron, Chromium, and uv licences into Contents/Resources/licenses/.
+fs.mkdirSync(licensesDir, { recursive: true });
+for (const lic of requiredLicenses) {
+  fs.copyFileSync(lic.src, path.join(licensesDir, lic.name));
+}
+
+// Bundle checksum-verified uv + matching Mel wheel + tested constraints (M46 PR 4B Phase 2).
+let bundledUvPath = null;
+if (!args.skipInstaller) {
+  const pin = JSON.parse(fs.readFileSync(path.join(desktopDir, "uv-pin.json"), "utf-8"));
+  fs.mkdirSync(installerDir, { recursive: true });
+  bundledUvPath = path.join(installerDir, "uv");
+  ensurePinnedUvBinary(bundledUvPath, pin);
+  const { wheelName, destWheel } = buildOrCopyWheel(installerDir);
+  const { constraintsFilename, destConstraints } = buildOrCopyConstraints(installerDir);
+
+  const manifest = {
+    version,
+    wheelFilename: wheelName,
+    wheelSha256: sha256File(destWheel),
+    constraintsFilename,
+    constraintsSha256: sha256File(destConstraints),
+    uvVersion: String(pin.version),
+    uvFilename: "uv",
+    uvSha256: sha256File(bundledUvPath),
+  };
+  fs.writeFileSync(
+    path.join(installerDir, "manifest.json"),
+    JSON.stringify(manifest, null, 2) + "\n",
+  );
+  console.log(`Bundled installer payload: Mel ${version} + uv ${pin.version}`);
+}
+
 // Update Info.plist metadata.
 function setPlistKey(key, value) {
   try {
@@ -118,6 +333,7 @@ setPlistKey("CFBundleIdentifier", "com.maverickharness.mel");
 setPlistKey("CFBundleShortVersionString", version);
 setPlistKey("CFBundleVersion", version);
 setPlistKey("CFBundleIconFile", "icon.icns");
+setPlistKey("LSMinimumSystemVersion", "13.0");
 
 // M46 Phase 8: declare folder support in Info.plist before signing so macOS
 // Finder and the Dock allow dropping folders onto Mel.app.
@@ -140,9 +356,34 @@ runPlistBuddy("Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate");
 runPlistBuddy("Add :CFBundleDocumentTypes:0:LSItemContentTypes array");
 runPlistBuddy("Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string public.folder");
 
-// Ad-hoc sign so macOS launches the modified bundle cleanly from the Dock / Finder.
+// Ad-hoc sign bundled uv first (if present) and then the full app bundle,
+// then verify signature strictly so macOS launches cleanly after Open Anyway.
+if (bundledUvPath && fs.existsSync(bundledUvPath)) {
+  execFileSync("codesign", ["--force", "--sign", "-", bundledUvPath], {
+    stdio: "inherit",
+  });
+  // Update manifest uvSha256 after ad-hoc signing uv so runtime verification matches!
+  const manifestPath = path.join(installerDir, "manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
+  manifest.uvSha256 = sha256File(bundledUvPath);
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+}
+
 execFileSync("codesign", ["--force", "--deep", "--sign", "-", appBundle], {
   stdio: "inherit",
 });
+execFileSync("codesign", ["--verify", "--deep", "--strict", appBundle], {
+  stdio: "inherit",
+});
 
-console.log(`Built ${appBundle} (version ${version})`);
+console.log(`Built and verified ${appBundle} (version ${version})`);
+
+if (args.zipOut) {
+  fs.mkdirSync(path.dirname(args.zipOut), { recursive: true });
+  fs.rmSync(args.zipOut, { force: true });
+  execFileSync("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appBundle, args.zipOut], {
+    stdio: "inherit",
+  });
+  const zipSha = sha256File(args.zipOut);
+  console.log(`Zipped ${args.zipOut} (sha256: ${zipSha})`);
+}

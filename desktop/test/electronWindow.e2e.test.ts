@@ -908,4 +908,289 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
     },
     120_000,
   );
+
+  it.skipIf(!melBin || !electronBin || !fs.existsSync(distMain))(
+    "F199: SIGTERM cleanly exits the real Electron app both while idle and during an in-progress install",
+    async () => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mel-f199-sigterm-"));
+      try {
+        // Case 1: SIGTERM while idle with running mel server -> Electron + mel both exit cleanly.
+        const idleHome = path.join(tmpRoot, "idle-home");
+        const idleUd = path.join(tmpRoot, "idle-ud");
+        const idleWs = path.join(tmpRoot, "idle-ws");
+        fs.mkdirSync(idleHome);
+        fs.mkdirSync(idleUd);
+        fs.mkdirSync(idleWs);
+        const readyFile = path.join(tmpRoot, "idle-ready.json");
+        const idleSmoke = path.join(tmpRoot, "idle-smoke.cjs");
+        fs.writeFileSync(
+          idleSmoke,
+          `
+const fs = require("node:fs");
+exports.run = async ({ launcher }) => {
+  const deadline = Date.now() + 25000;
+  while (Date.now() < deadline) {
+    const s = launcher.getState();
+    if (s.state === "ready" && s.pid) {
+      fs.writeFileSync(${JSON.stringify(readyFile)}, JSON.stringify({ melPid: s.pid }));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("Timed out waiting for mel ready");
+};
+`,
+        );
+
+        const idleProc = childProcess.spawn(electronBin!, [desktopDir], {
+          cwd: desktopDir,
+          env: {
+            ...process.env,
+            HOME: idleHome,
+            MEL_EXECUTABLE: melBin!,
+            MEL_WORKSPACE: idleWs,
+            MEL_DESKTOP_USER_DATA: idleUd,
+            MEL_DESKTOP_SMOKE_TEST_SCRIPT: idleSmoke,
+            OPENAI_API_KEY: "sk-f199-test",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        try {
+          const deadline = Date.now() + 25_000;
+          while (!fs.existsSync(readyFile) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          expect(fs.existsSync(readyFile)).toBe(true);
+          const { melPid } = JSON.parse(fs.readFileSync(readyFile, "utf-8")) as { melPid: number };
+
+          const exitCode = await new Promise<number | null>((resolve, reject) => {
+            const t = setTimeout(() => {
+              try {
+                idleProc.kill("SIGKILL");
+              } catch {}
+              reject(new Error("Electron app did not exit on SIGTERM while idle"));
+            }, 10_000);
+            idleProc.once("exit", (code) => {
+              clearTimeout(t);
+              resolve(code);
+            });
+            idleProc.kill("SIGTERM");
+          });
+
+          expect(exitCode).toBe(0);
+          expect(await waitForPidExit(melPid, 10_000)).toBe(true);
+        } finally {
+          if (idleProc.exitCode === null) {
+            try {
+              idleProc.kill("SIGKILL");
+            } catch {}
+          }
+        }
+
+        // Case 2: SIGTERM during an active install -> cancels uv child and exits cleanly.
+        const instHome = path.join(tmpRoot, "inst-home");
+        const instUd = path.join(tmpRoot, "inst-ud");
+        const instWs = path.join(tmpRoot, "inst-ws");
+        const payloadDir = path.join(tmpRoot, "inst-payload");
+        fs.mkdirSync(instHome);
+        fs.mkdirSync(instUd);
+        fs.mkdirSync(instWs);
+        fs.mkdirSync(payloadDir);
+
+        const uvPidFile = path.join(tmpRoot, "uv-pid.txt");
+        const fakeUv = path.join(payloadDir, "uv");
+        fs.writeFileSync(
+          fakeUv,
+          `#!/bin/sh\necho $$ > ${JSON.stringify(uvPidFile)}\necho "Downloading python..."\nsleep 60\n`,
+          { mode: 0o755 },
+        );
+        const fakeWheel = path.join(payloadDir, "maverick_harness-0.13.0-py3-none-any.whl");
+        const fakeConstraints = path.join(payloadDir, "constraints.txt");
+        fs.writeFileSync(fakeWheel, "wheel");
+        fs.writeFileSync(fakeConstraints, "click==8.5.1\n");
+
+        const cryptoMod = await import("node:crypto");
+        const sha = (p: string) =>
+          cryptoMod.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+        fs.writeFileSync(
+          path.join(payloadDir, "manifest.json"),
+          JSON.stringify({
+            version: "0.13.0",
+            wheelFilename: "maverick_harness-0.13.0-py3-none-any.whl",
+            wheelSha256: sha(fakeWheel),
+            constraintsFilename: "constraints.txt",
+            constraintsSha256: sha(fakeConstraints),
+            uvVersion: "0.13.4",
+            uvFilename: "uv",
+            uvSha256: sha(fakeUv),
+          }),
+        );
+
+        const instSmoke = path.join(tmpRoot, "inst-smoke.cjs");
+        fs.writeFileSync(
+          instSmoke,
+          `
+exports.run = async ({ controller }) => {
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (controller.getPendingInstallInspection()?.canAutoInstall) {
+      void controller.runPendingMelInstall();
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("Timed out waiting for pending install prompt");
+};
+`,
+        );
+
+        const instProc = childProcess.spawn(electronBin!, [desktopDir], {
+          cwd: desktopDir,
+          env: {
+            ...process.env,
+            HOME: instHome,
+            PATH: "/usr/bin:/bin",
+            MEL_WORKSPACE: instWs,
+            MEL_DESKTOP_USER_DATA: instUd,
+            MEL_BUNDLED_INSTALLER_DIR: payloadDir,
+            MEL_DESKTOP_SMOKE_TEST_SCRIPT: instSmoke,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        try {
+          const deadline = Date.now() + 20_000;
+          while (!fs.existsSync(uvPidFile) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          expect(fs.existsSync(uvPidFile)).toBe(true);
+          const uvPid = Number(fs.readFileSync(uvPidFile, "utf-8").trim());
+
+          const exitCode = await new Promise<number | null>((resolve, reject) => {
+            const t = setTimeout(() => {
+              try {
+                instProc.kill("SIGKILL");
+              } catch {}
+              reject(new Error("Electron app did not exit on SIGTERM during install"));
+            }, 10_000);
+            instProc.once("exit", (code) => {
+              clearTimeout(t);
+              resolve(code);
+            });
+            instProc.kill("SIGTERM");
+          });
+
+          expect(exitCode).toBe(0);
+          expect(await waitForPidExit(uvPid, 10_000)).toBe(true);
+        } finally {
+          if (instProc.exitCode === null) {
+            try {
+              instProc.kill("SIGKILL");
+            } catch {}
+          }
+        }
+
+        // Case 3 (PR #138 F199): SIGTERM and SIGINT while sitting idle on the Update screen
+        // must fully exit the real Electron app cleanly!
+        for (const sig of ["SIGTERM", "SIGINT"] as const) {
+          const updHome = path.join(tmpRoot, `upd-home-${sig}`);
+          const updUd = path.join(tmpRoot, `upd-ud-${sig}`);
+          const updWs = path.join(tmpRoot, `upd-ws-${sig}`);
+          const toolDir = path.join(updHome, ".local", "share", "uv", "tools", "maverick-harness");
+          const binDir = path.join(updHome, ".local", "bin");
+          fs.mkdirSync(path.join(toolDir, "bin"), { recursive: true });
+          fs.mkdirSync(binDir, { recursive: true });
+          fs.mkdirSync(updUd, { recursive: true });
+          fs.mkdirSync(updWs, { recursive: true });
+
+          const oldMel = path.join(toolDir, "bin", "mel");
+          fs.writeFileSync(
+            oldMel,
+            '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "mel, version 0.12.0"; exit 0; fi\nexit 0\n',
+            { mode: 0o755 },
+          );
+          fs.writeFileSync(
+            path.join(toolDir, "uv-receipt.toml"),
+            `[tool]\nrequirements = [{ name = "maverick-harness", git = "https://github.com/a-ramakrishnan/maverick_harness?rev=v0.12.0" }]\nentrypoints = [{ name = "mel", install-path = "${path.join(binDir, "mel")}", from = "maverick-harness" }]\n`,
+          );
+          fs.symlinkSync(oldMel, path.join(binDir, "mel"));
+
+          const shownMarker = path.join(tmpRoot, `upd-shown-${sig}.txt`);
+          const updSmoke = path.join(tmpRoot, `upd-smoke-${sig}.cjs`);
+          fs.writeFileSync(
+            updSmoke,
+            `
+const fs = require("node:fs");
+exports.run = async ({ BrowserWindow }) => {
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    const bw = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+    if (bw) {
+      const url = bw.webContents.getURL();
+      if (url.startsWith("data:text/html;charset=utf-8,")) {
+        const html = decodeURIComponent(url.slice("data:text/html;charset=utf-8,".length));
+        if (html.includes("Update Mel to 0.13.0") && html.includes("mel-action://install-mel")) {
+          fs.writeFileSync(${JSON.stringify(shownMarker)}, "shown");
+          return;
+        }
+      }
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("Timed out waiting for Update screen");
+};
+`,
+          );
+
+          const updProc = childProcess.spawn(electronBin!, [desktopDir], {
+            cwd: desktopDir,
+            env: {
+              ...process.env,
+              HOME: updHome,
+              PATH: "/usr/bin:/bin",
+              MEL_WORKSPACE: updWs,
+              MEL_DESKTOP_USER_DATA: updUd,
+              MEL_BUNDLED_INSTALLER_DIR: payloadDir,
+              MEL_DESKTOP_SMOKE_TEST_SCRIPT: updSmoke,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+          try {
+            const deadline = Date.now() + 25_000;
+            while (!fs.existsSync(shownMarker) && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            expect(fs.existsSync(shownMarker), sig).toBe(true);
+
+            const exitCode = await new Promise<number | null>((resolve, reject) => {
+              const t = setTimeout(() => {
+                try {
+                  updProc.kill("SIGKILL");
+                } catch {}
+                reject(new Error(`Electron app did not exit on ${sig} while idle on Update screen`));
+              }, 10_000);
+              updProc.once("exit", (code) => {
+                clearTimeout(t);
+                resolve(code);
+              });
+              updProc.kill(sig);
+            });
+
+            expect(exitCode, sig).toBe(0);
+          } finally {
+            if (updProc.exitCode === null) {
+              try {
+                updProc.kill("SIGKILL");
+              } catch {}
+            }
+          }
+        }
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
 });

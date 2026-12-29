@@ -4,13 +4,57 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build & Publish GitHub Release
+  verify-versions:
+    name: Verify Matching Versions
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      is_tag_release: ${{ steps.check.outputs.is_tag_release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify Mel, VS Code extension, and Mac app versions match
+        id: check
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            uv run --no-sync python scripts/verify_versions.py \
+              --tag "${GITHUB_REF_NAME}" \
+              --extract-notes release-notes.md
+            echo "is_tag_release=true" >> "$GITHUB_OUTPUT"
+          else
+            uv run --no-sync python scripts/verify_versions.py \
+              --extract-notes release-notes.md
+            echo "is_tag_release=false" >> "$GITHUB_OUTPUT"
+          fi
+          VERSION=$(uv run --no-sync python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload extracted release notes
+        if: hashFiles('release-notes.md') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 7
+
+  build-python-and-vscode:
+    name: Build Python Packages & VS Code Extension
+    needs: verify-versions
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -33,40 +77,12 @@ jobs:
             ui/package-lock.json
             editors/vscode/package-lock.json
 
-      - name: Verify tag matches pyproject.toml and extract CHANGELOG notes
-        run: |
-          python3 -c '
-          import json, os, re, tomllib
-          from pathlib import Path
-
-          tag = os.environ["GITHUB_REF_NAME"]
-          expected = tag.lstrip("v")
-          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-          actual = data["project"]["version"]
-          assert actual == expected, f"Tag {tag} does not match pyproject.toml version {actual}"
-
-          vsc_pkg = json.loads(Path("editors/vscode/package.json").read_text(encoding="utf-8"))
-          vsc_version = vsc_pkg["version"]
-          assert vsc_version == expected, (
-              f"Tag {tag} does not match editors/vscode/package.json version {vsc_version}"
-          )
-
-          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          pattern = re.compile(rf"^## \[{re.escape(expected)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
-          m = pattern.search(changelog)
-          if m and m.group(1).strip():
-              Path("release-notes.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
-              print(f"Extracted CHANGELOG.md notes for {expected}")
-          else:
-              print(f"No CHANGELOG.md section found for {expected}; will use generated notes")
-          '
-
       - name: Build wheel and sdist
         run: uv build
 
       - name: Verify embedded static Web UI is inside the wheel
         run: |
-          python3 -c '
+          uv run --no-sync python -c '
           import glob, zipfile
           wheels = glob.glob("dist/*.whl")
           assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
@@ -76,6 +92,11 @@ jobs:
           print("Verified embedded Web UI in", wheels[0])
           '
 
+      - name: Export tested dependency constraints from uv.lock
+        run: |
+          uv export --frozen --no-dev --no-emit-project --no-hashes --no-annotate --no-header \
+            --output-file dist/constraints.txt
+
       - name: Build VS Code extension (.vsix)
         run: |
           npm --prefix ui ci
@@ -84,18 +105,218 @@ jobs:
           npm --prefix editors/vscode run build:ext
           (cd editors/vscode && npx vsce package --no-dependencies)
           cp editors/vscode/*.vsix dist/
-          ls -lh dist/*.vsix
+          ls -lh dist/
+
+      - name: Upload Python and VS Code release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-and-vscode-artifacts
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/*.vsix
+          retention-days: 7
+
+      - name: Upload installer inputs for macOS app build
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-installer-inputs
+          path: |
+            dist/*.whl
+            dist/constraints.txt
+          retention-days: 7
+
+  build-mac-app:
+    name: Build & Test Mel.app (macos-latest, arm64)
+    needs: [verify-versions, build-python-and-vscode]
+    runs-on: macos-latest
+    steps:
+      - name: Verify Apple Silicon runner
+        run: |
+          ARCH="$(uname -m)"
+          echo "Runner architecture: ${ARCH}"
+          test "${ARCH}" = "arm64"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download wheel and constraints for bundled installer
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-installer-inputs
+          path: installer-inputs
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 and sync dependencies
+        run: |
+          uv python install 3.12
+          uv sync --frozen
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install desktop dependencies (with real Electron.app for E2E & packaging)
+        working-directory: desktop
+        run: npm ci
+
+      - name: Typecheck and build desktop main bundle
+        working-directory: desktop
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Build, sign, verify, and zip Mel.app
+        env:
+          APP_VERSION: ${{ needs.verify-versions.outputs.version }}
+        run: |
+          WHEEL_PATH="$(ls -1 installer-inputs/maverick_harness-*.whl)"
+          node desktop/scripts/build-mac-app.mjs \
+            --wheel "${WHEEL_PATH}" \
+            --constraints installer-inputs/constraints.txt \
+            --zip "dist/Mel-${APP_VERSION}-macos-arm64.zip"
+          ls -lh "dist/Mel-${APP_VERSION}-macos-arm64.zip"
+
+      - name: Verify unzipped Mel.app signature, version, licences, and installer manifest
+        env:
+          APP_VERSION: ${{ needs.verify-versions.outputs.version }}
+        run: |
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "${VERIFY_DIR}"' EXIT
+          ditto -x -k "dist/Mel-${APP_VERSION}-macos-arm64.zip" "${VERIFY_DIR}"
+          APP="${VERIFY_DIR}/Mel.app"
+          codesign --verify --deep --strict "${APP}"
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP}/Contents/Info.plist")"
+          test "${PLIST_VER}" = "${APP_VERSION}"
+          for lic in MEL-LICENSE ELECTRON-LICENSE LICENSES.chromium.html UV-LICENSE-MIT UV-LICENSE-APACHE; do
+            test -s "${APP}/Contents/Resources/licenses/${lic}"
+          done
+          uv run --no-sync python - "${APP}" "${APP_VERSION}" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          app = Path(sys.argv[1])
+          expected_ver = sys.argv[2]
+          inst = app / "Contents" / "Resources" / "installer"
+          manifest = json.loads((inst / "manifest.json").read_text(encoding="utf-8"))
+          assert manifest["version"] == expected_ver, manifest
+          for key_name, key_sha in [
+              ("uvFilename", "uvSha256"),
+              ("wheelFilename", "wheelSha256"),
+              ("constraintsFilename", "constraintsSha256"),
+          ]:
+              target = inst / manifest[key_name]
+              assert target.is_file(), f"Missing {target}"
+              actual = hashlib.sha256(target.read_bytes()).hexdigest()
+              assert actual == manifest[key_sha], f"SHA mismatch for {target}: {actual} != {manifest[key_sha]}"
+          print("Verified unzipped Mel.app bundle, licences, signature, and installer payload.")
+          PY
+
+      - name: Run desktop unit, integration, and real Electron window E2E tests
+        working-directory: desktop
+        env:
+          MEL_TEST_BIN: ${{ github.workspace }}/.venv/bin/mel
+        run: |
+          npm test
+          npx vitest run test/electronWindow.e2e.test.ts
+
+      - name: Upload macOS app zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-app-artifact
+          path: dist/Mel-*-macos-arm64.zip
+          retention-days: 7
+
+  assemble-and-checksum:
+    name: Assemble Release Bundle & Checksums
+    needs: [verify-versions, build-python-and-vscode, build-mac-app]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Python and VS Code artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-and-vscode-artifacts
+          path: release-dist
+
+      - name: Download macOS app zip artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-app-artifact
+          path: release-dist
+
+      - name: Download extracted release notes (if present)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: release-meta
+
+      - name: Verify all expected release files and generate SHA256SUMS.txt
+        env:
+          APP_VERSION: ${{ needs.verify-versions.outputs.version }}
+        run: |
+          cd release-dist
+          test -s "maverick_harness-${APP_VERSION}-py3-none-any.whl"
+          test -s "maverick_harness-${APP_VERSION}.tar.gz"
+          test -s "mel-vscode-${APP_VERSION}.vsix"
+          test -s "Mel-${APP_VERSION}-macos-arm64.zip"
+          sha256sum \
+            "Mel-${APP_VERSION}-macos-arm64.zip" \
+            "maverick_harness-${APP_VERSION}-py3-none-any.whl" \
+            "maverick_harness-${APP_VERSION}.tar.gz" \
+            "mel-vscode-${APP_VERSION}.vsix" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload complete release bundle (including practice runs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-v${{ needs.verify-versions.outputs.version }}
+          path: release-dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify-versions, assemble-and-checksum]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download assembled release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-v${{ needs.verify-versions.outputs.version }}
+          path: publish-bundle
+
+      - name: Download extracted release notes (if present)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-notes
+          path: publish-meta
+
+      - name: Re-verify checksums before publishing
+        run: |
+          cd publish-bundle
+          sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -f release-notes.md ]; then
-            gh release create "${GITHUB_REF_NAME}" dist/* \
+          if [ -f publish-meta/release-notes.md ]; then
+            gh release create "${GITHUB_REF_NAME}" publish-bundle/* \
               --title "Mel Harness ${GITHUB_REF_NAME}" \
-              --notes-file release-notes.md
+              --notes-file publish-meta/release-notes.md
           else
-            gh release create "${GITHUB_REF_NAME}" dist/* \
+            gh release create "${GITHUB_REF_NAME}" publish-bundle/* \
               --title "Mel Harness ${GITHUB_REF_NAME}" \
               --generate-notes
           fi
