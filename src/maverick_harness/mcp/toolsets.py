@@ -10,18 +10,15 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from fastmcp.client.transports import (
-    SSETransport,
-    StdioTransport,
-    StreamableHttpTransport,
-)
 from pydantic_ai import RunContext
-from pydantic_ai.mcp import CallToolFunc, MCPToolset
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 from pydantic_ai.toolsets.wrapper import WrapperToolset
+
+if TYPE_CHECKING:
+    from pydantic_ai.mcp import CallToolFunc, MCPToolset
 
 from maverick_harness.mcp.config import McpServerEntry
 from maverick_harness.permissions.gate import Approver, _check_permission_async
@@ -253,6 +250,8 @@ def _build_transport(entry: McpServerEntry) -> Any:
     if entry.transport == "stdio":
         if not entry.command:
             raise ValueError(f"MCP server '{entry.name}' has no stdio command.")
+        from fastmcp.client.transports import StdioTransport
+
         # Keep MCP SDK's safe default environment (PATH, HOME, etc.) plus entry.env only.
         # keep_alive=False ensures exiting the session's AsyncExitStack terminates the process.
         return StdioTransport(
@@ -266,6 +265,8 @@ def _build_transport(entry: McpServerEntry) -> Any:
     if entry.transport == "sse":
         if not entry.url:
             raise ValueError(f"MCP server '{entry.name}' has no SSE URL.")
+        from fastmcp.client.transports import SSETransport
+
         return SSETransport(
             url=entry.url,
             headers=dict(entry.headers) if entry.headers else None,
@@ -274,6 +275,8 @@ def _build_transport(entry: McpServerEntry) -> Any:
     if entry.transport == "http":
         if not entry.url:
             raise ValueError(f"MCP server '{entry.name}' has no HTTP URL.")
+        from fastmcp.client.transports import StreamableHttpTransport
+
         return StreamableHttpTransport(
             url=entry.url,
             headers=dict(entry.headers) if entry.headers else None,
@@ -348,6 +351,8 @@ def build_raw_mcp_toolset(
         except Exception as exc:  # noqa: BLE001
             return f"Error calling MCP tool '{prefixed_name}': {exc}"
         return format_mcp_tool_result(raw_result)
+
+    from pydantic_ai.mcp import MCPToolset
 
     return MCPToolset(
         client,

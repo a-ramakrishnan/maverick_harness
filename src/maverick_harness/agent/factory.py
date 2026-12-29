@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import os
 import stat
@@ -7,18 +9,12 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from anthropic import AsyncAnthropic
 from dotenv import load_dotenv
-from openai import AsyncOpenAI
-from pydantic_ai.models import Model
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-from pydantic_ai.models.openrouter import OpenRouterModel
-from pydantic_ai.providers.anthropic import AnthropicProvider
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.providers.openrouter import OpenRouterProvider
+
+if TYPE_CHECKING:
+    from pydantic_ai.models import Model
 
 from maverick_harness.agent.pricing import (
     builtin_pricing_per_million,
@@ -593,13 +589,25 @@ def check_ollama_model_ready(
         )
 
 
+_OLLAMA_UNRELIABLE_DEFAULT_CTX = 4096
+
+
 def check_ollama_context_mismatch(
     model_spec: str,
     *,
     context_window: int | None = None,
     base_url: str | None = None,
+    observed_prompt_tokens: int | None = None,
+    estimated_prompt_tokens: int | None = None,
 ) -> str | None:
-    """Return a 1-line warning if a loaded Ollama model's context_length is smaller than the assumed window."""
+    """Return a 1-line warning if a loaded Ollama model's context_length is smaller than the assumed window.
+
+    F129: Ollama dynamic-context builds (``--ctx-size 0``) often report ``context_length=4096``
+    in ``/api/ps`` even when reading much larger prompts in full. For ``4096``, only warn when
+    a real request confirms truncation (``estimated_prompt_tokens`` exceeds ``4096`` while Ollama
+    reported ``observed_prompt_tokens <= 4096``). For any reported ``context_length``, never warn
+    when ``observed_prompt_tokens`` already exceeds it.
+    """
     if not model_spec.lower().startswith("ollama:"):
         return None
     _, model_name = parse_model_spec(model_spec)
@@ -615,6 +623,18 @@ def check_ollama_context_mismatch(
             and ctx_len > 0
             and ctx_len < assumed
         ):
+            if observed_prompt_tokens is not None and observed_prompt_tokens > ctx_len:
+                return None
+            if ctx_len == _OLLAMA_UNRELIABLE_DEFAULT_CTX:
+                is_truncated = (
+                    observed_prompt_tokens is not None
+                    and observed_prompt_tokens > 0
+                    and observed_prompt_tokens <= ctx_len
+                    and estimated_prompt_tokens is not None
+                    and estimated_prompt_tokens > int(ctx_len * 1.15)
+                )
+                if not is_truncated:
+                    return None
             return (
                 f"Ollama loaded '{name}' with context_length={ctx_len:,}, "
                 f"but Mel assumes {assumed:,}. "
@@ -689,6 +709,10 @@ def create_model(
                 "Missing ANTHROPIC_API_KEY in .env or environment. "
                 "Set ANTHROPIC_API_KEY, or pass --model openai:<model> or --model ollama:<model>."
             )
+        from anthropic import AsyncAnthropic
+        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.providers.anthropic import AnthropicProvider
+
         return AnthropicModel(
             model_name,
             provider=AnthropicProvider(
@@ -707,6 +731,9 @@ def create_model(
                 "Missing OPENROUTER_API_KEY in .env or environment. "
                 "Set OPENROUTER_API_KEY, or pass --model openai:<model> or --model ollama:<model>."
             )
+        from pydantic_ai.models.openrouter import OpenRouterModel
+        from pydantic_ai.providers.openrouter import OpenRouterProvider
+
         _ensure_openrouter_windows_loaded()
         return OpenRouterModel(
             model_name,
@@ -720,6 +747,10 @@ def create_model(
                 "Missing OPENAI_API_KEY in .env or environment. "
                 "Set OPENAI_API_KEY, or pass --model openrouter:<model> or --model ollama:<model>."
             )
+        from openai import AsyncOpenAI
+        from pydantic_ai.models.openai import OpenAIResponsesModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         return OpenAIResponsesModel(
             model_name,
             provider=OpenAIProvider(
@@ -731,6 +762,9 @@ def create_model(
         )
 
     if provider_name == "ollama":
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         return OpenAIChatModel(
             model_name,
@@ -738,6 +772,9 @@ def create_model(
         )
 
     if provider_name == "lmstudio":
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
         base_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
         return OpenAIChatModel(
             model_name,

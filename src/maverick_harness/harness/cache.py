@@ -10,9 +10,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic_ai.models.anthropic import AnthropicModelSettings
+if TYPE_CHECKING:
+    from pydantic_ai.models.anthropic import AnthropicModelSettings
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,8 @@ def resolve_cache_ttl(
 
 def build_anthropic_cache_settings(cache_ttl: CacheTtl) -> AnthropicModelSettings:
     """Build AnthropicModelSettings with automatic + instructions + tools cache breakpoints."""
+    from pydantic_ai.models.anthropic import AnthropicModelSettings
+
     if cache_ttl == "off":
         return AnthropicModelSettings()
     return AnthropicModelSettings(

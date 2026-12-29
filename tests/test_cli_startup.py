@@ -182,7 +182,7 @@ def test_doctor_detects_ollama_context_mismatch_and_exits_1(
     )
     monkeypatch.setattr(
         "maverick_harness.cli.detect_ollama_running_models",
-        lambda: [{"name": "qwen3.5:4b", "context_length": 4096}],
+        lambda: [{"name": "qwen3.5:4b", "context_length": 8192}],
     )
     monkeypatch.setattr(
         "maverick_harness.cli.shutil.which",
@@ -207,8 +207,45 @@ def test_doctor_detects_ollama_context_mismatch_and_exits_1(
     runner = CliRunner()
     res = runner.invoke(main, ["doctor"])
     assert res.exit_code == 1
-    assert "4,096" in res.output
+    assert "8,192" in res.output
     assert "OLLAMA_CONTEXT_LENGTH" in res.output
+
+
+def test_f129_doctor_does_not_fail_on_unverified_ollama_4096_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("maverick_harness.cli.load_harness_env", lambda: None)
+    monkeypatch.setattr(
+        "maverick_harness.cli.detect_local_ollama_models", lambda: ["qwen3.5:9b"]
+    )
+    monkeypatch.setattr(
+        "maverick_harness.cli.detect_ollama_running_models",
+        lambda: [{"name": "qwen3.5:9b", "context_length": 4096}],
+    )
+    monkeypatch.setattr(
+        "maverick_harness.cli.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"uv", "docker"} else None,
+    )
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "29.9.3\n"
+
+    monkeypatch.setattr(
+        "maverick_harness.cli.subprocess.run", lambda *_a, **_kw: _FakeProc()
+    )
+    (tmp_path / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(
+        "maverick_harness.server.app.get_static_ui_dir", lambda *_a, **_kw: tmp_path
+    )
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "16384")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    runner = CliRunner()
+    res = runner.invoke(main, ["doctor"])
+    assert res.exit_code == 0, res.output
+    assert "Unverified" in res.output
 
 
 def test_server_defaults_health_swarm_and_evals_to_detected_model(
@@ -395,18 +432,56 @@ def test_init_writes_env_and_never_overwrites_without_confirmation(
 def test_check_ollama_context_mismatch_warns_only_when_smaller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # F129: /api/ps reporting 4,096 alone (dynamic-context Ollama build) does NOT warn.
     monkeypatch.setattr(
         "maverick_harness.agent.factory.detect_ollama_running_models",
-        lambda **_kw: [{"name": "qwen3.5:4b", "context_length": 4096}],
+        lambda **_kw: [{"name": "qwen3.5:9b", "context_length": 4096}],
+    )
+    assert check_ollama_context_mismatch("ollama:qwen3.5:9b") is None
+
+    # F129: real request reading > 4,096 tokens in full -> NO warning.
+    assert (
+        check_ollama_context_mismatch(
+            "ollama:qwen3.5:9b",
+            observed_prompt_tokens=17523,
+            estimated_prompt_tokens=17500,
+        )
+        is None
+    )
+
+    # F129: real request truncated to <= 4,096 despite a larger prompt -> warning stays!
+    warn_4096 = check_ollama_context_mismatch(
+        "ollama:qwen3.5:9b",
+        observed_prompt_tokens=4096,
+        estimated_prompt_tokens=8000,
+    )
+    assert warn_4096 is not None
+    assert "4,096" in warn_4096
+    assert "OLLAMA_CONTEXT_LENGTH" in warn_4096
+
+    # Explicit non-4096 smaller context still warns when smaller than assumed window.
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_ollama_running_models",
+        lambda **_kw: [{"name": "qwen3.5:4b", "context_length": 8192}],
     )
     warn = check_ollama_context_mismatch("ollama:qwen3.5:4b")
     assert warn is not None
-    assert "4,096" in warn
+    assert "8,192" in warn
     assert "OLLAMA_CONTEXT_LENGTH" in warn
 
-    # Matches when context_window override is 4096
+    # Matches when context_window override is 8192
     assert (
-        check_ollama_context_mismatch("ollama:qwen3.5:4b", context_window=4096) is None
+        check_ollama_context_mismatch("ollama:qwen3.5:4b", context_window=8192) is None
+    )
+
+    # No warning if real request usage already exceeds the reported context_length
+    assert (
+        check_ollama_context_mismatch(
+            "ollama:qwen3.5:4b",
+            observed_prompt_tokens=12000,
+            estimated_prompt_tokens=12000,
+        )
+        is None
     )
 
     # No warning when Ollama reports no running models
@@ -415,6 +490,63 @@ def test_check_ollama_context_mismatch_warns_only_when_smaller(
         lambda **_kw: [],
     )
     assert check_ollama_context_mismatch("ollama:qwen3.5:4b") is None
+
+
+def test_f129_runner_warns_on_real_ollama_4096_truncation_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """End-to-end F129 check in HarnessRunner: >4,096 read in full -> no warning; truncated to 4,096 -> warning."""
+    import asyncio
+
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.usage import RequestUsage
+
+    from maverick_harness.agent.loop import CodingAgent
+    from maverick_harness.harness.events import BudgetWarning
+    from maverick_harness.harness.runner import HarnessRunner
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.factory.detect_ollama_running_models",
+        lambda **_kw: [{"name": "qwen3.5:9b", "context_length": 4096}],
+    )
+    big_prompt = "alpha beta gamma delta " * 1400  # > 5,000 estimated tokens
+
+    def _make_runner(reported_input_tokens: int) -> HarnessRunner:
+        def _responder(_messages: object, _info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[TextPart("ok")],
+                usage=RequestUsage(input_tokens=reported_input_tokens, output_tokens=5),
+            )
+
+        monkeypatch.setattr(
+            "maverick_harness.agent.loop.create_model",
+            lambda *_a, **_kw: FunctionModel(_responder),
+        )
+        agent = CodingAgent(
+            model_spec="ollama:qwen3.5:9b",
+            workspace_root=tmp_path,
+            include_lsp=False,
+        )
+        return HarnessRunner(agent)
+
+    async def _run(reported_in: int) -> list[BudgetWarning]:
+        r = _make_runner(reported_in)
+        warns: list[BudgetWarning] = []
+        async for ev in r.run_turn(big_prompt):
+            if isinstance(ev, BudgetWarning) and "4,096" in ev.message:
+                warns.append(ev)
+        await r.agent.aclose()
+        return warns
+
+    # 1. Full prompt read (>4,096 tokens reported by Ollama) -> NO warning.
+    assert asyncio.run(_run(6200)) == []
+
+    # 2. Prompt truncated to 4,096 despite >5,000 tokens sent -> warning emitted!
+    trunc_warns = asyncio.run(_run(4096))
+    assert len(trunc_warns) == 1
+    assert "4,096" in trunc_warns[0].message
+    assert "OLLAMA_CONTEXT_LENGTH" in trunc_warns[0].message
 
 
 def test_actionable_errors_for_ollama_docker_and_port_in_use(
@@ -569,12 +701,12 @@ def test_eval_report_includes_ollama_context_warning(
 
     monkeypatch.setattr(
         "maverick_harness.agent.factory.detect_ollama_running_models",
-        lambda **_kw: [{"name": "qwen3.5:4b", "context_length": 4096}],
+        lambda **_kw: [{"name": "qwen3.5:4b", "context_length": 8192}],
     )
     runner = EvalRunner(suite_name="empty", default_model="ollama:qwen3.5:4b")
     report = asyncio.run(runner.run([]))
     assert len(report.warnings) == 1
-    assert "4,096" in report.warnings[0]
+    assert "8,192" in report.warnings[0]
     assert "OLLAMA_CONTEXT_LENGTH" in report.warnings[0]
 
 

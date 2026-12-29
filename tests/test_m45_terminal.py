@@ -583,7 +583,7 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
             parts=[
                 ToolCallPart(
                     tool_name="sleep",
-                    args={"seconds": 0.45, "reason": "pre-err"},
+                    args={"seconds": 1.0, "reason": "pre-err"},
                     tool_call_id="s-err",
                 )
             ]
@@ -606,17 +606,23 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         pty_drv.send(b"\x04")
         pos = pty_drv.read_until("Mel is still working.", start_pos=pos)
 
-        # Still able to type a steer on the same live input line before the error hits
+        # Still able to type a steer on the same live input line before the error hits.
+        # F141: wait explicitly for the crash message and returned-message notice before
+        # waiting for the idle prompt (don't race on an earlier prompt redraw).
         err_start = pos
         pty_drv.send(b"save-this-steer\r")
-        pos = pty_drv.read_until("you >", start_pos=err_start)
+        pos = pty_drv.read_until("simulated model crash", start_pos=err_start)
+        returned_pos = pty_drv.read_until(
+            "Returned 1 waiting message(s) to the input box.", start_pos=pos
+        )
+        pty_drv.read_until("you >", start_pos=returned_pos)
+        pos = pty_drv.read_until("save-this-steer", start_pos=returned_pos)
         err_seg = pty_drv.clean_slice(err_start)
         assert "simulated model crash" in err_seg
         assert "Returned 1 waiting message(s) to the input box." in err_seg
 
-        # Pressing Enter at the pre-filled idle prompt sends the recovered steer
-        pty_drv.drain_for(0.15)
-        submit_start = len(pty_drv.captured)
+        # Pre-filled idle prompt has rendered the returned steer text; pressing Enter submits it
+        submit_start = pos
         pty_drv.send(b"\r")
         pty_drv.read_until("RECOVERED_ERR:save-this-steer", start_pos=submit_start)
         pos = pty_drv.read_until("you >", start_pos=submit_start)

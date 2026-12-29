@@ -37,6 +37,7 @@ _TEXT_FALLBACK_MAX_FILES = 5_000
 _TEXT_FALLBACK_MAX_BYTES = 512 * 1024
 _TEXT_FALLBACK_MAX_EXTRA_FILES = 30
 _TEXT_FALLBACK_MAX_LINES_PER_FILE = 5
+_TS_REFERENCES_OPEN_CAP = 30
 
 
 def _display_path(path: Path, workspace_root: Path) -> str:
@@ -358,6 +359,35 @@ def make_lsp_tool(
                     lsp_files,
                     language=lang,
                 )
+                # F128: TypeScript's tsserver may not have loaded unopened workspace files
+                # yet (or uses an inferred project without tsconfig.json). Open candidate
+                # files that mention the symbol (capped) and ask once more.
+                if lang == "typescript" and extra_text_files:
+                    candidate_paths: list[Path] = []
+                    for rel_p, _matched_lines in extra_text_files[
+                        :_TS_REFERENCES_OPEN_CAP
+                    ]:
+                        cand = (bound_root / rel_p).resolve()
+                        if cand.is_file() and not _is_secret_path(cand):
+                            candidate_paths.append(cand)
+                    if candidate_paths:
+                        await manager.sync_files(lang, candidate_paths)
+                        locs = await manager.references(
+                            lang, target, line_zero, utf16_col
+                        )
+                        formatted, lsp_files, truncated = _format_locations(
+                            locs, bound_root, max_results=max_results
+                        )
+                        (
+                            extra_text_files,
+                            in_scope_unconfirmed,
+                        ) = await asyncio.to_thread(
+                            _find_text_only_reference_files,
+                            bound_root,
+                            symbol.strip(),
+                            lsp_files,
+                            language=lang,
+                        )
                 out: list[str] = []
                 if formatted:
                     out.append(
@@ -374,7 +404,7 @@ def make_lsp_tool(
                     )
                 if extra_text_files:
                     out.append(
-                        "Also mentioned in files not returned by LSP (text-only matches: usually a different class/symbol with the same name, or files outside server config like tests/):"
+                        "Also mentioned in files not returned by LSP (text-only matches — may be another symbol with the same name, dynamic/untyped usage, or files outside server scope):"
                     )
                     for rel_p, matched_lines in extra_text_files:
                         lns = ", ".join(str(n) for n in matched_lines)

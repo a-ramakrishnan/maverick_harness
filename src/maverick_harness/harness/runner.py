@@ -969,6 +969,7 @@ class HarnessRunner:
         self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
+        self._ollama_ctx_warned_models: set[str] = set()
         self.last_compaction_report: CompactionReport | None = None
         self.live_messages: list[ModelMessage] | None = None
         self.decision_counts: dict[str, int] = {}
@@ -2065,6 +2066,7 @@ class HarnessRunner:
         self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
+        self._ollama_ctx_warned_models.clear()
         self.budget_tracker.invalidate_prompt_cache()
         if (
             self.todos
@@ -2413,6 +2415,32 @@ class HarnessRunner:
                     model_spec=self.agent.model_spec,
                 )
             )
+        if (
+            not self.is_subagent
+            and self.agent.model_spec.lower().startswith("ollama:")
+            and d_in > 0
+            and d_in <= 4096
+            and self._last_request_estimated_input > int(4096 * 1.15)
+            and self.agent.model_spec not in self._ollama_ctx_warned_models
+        ):
+            from maverick_harness.agent.factory import check_ollama_context_mismatch
+
+            ctx_warn = check_ollama_context_mismatch(
+                self.agent.model_spec,
+                context_window=self.agent.context_window,
+                observed_prompt_tokens=d_in,
+                estimated_prompt_tokens=self._last_request_estimated_input,
+            )
+            if ctx_warn:
+                self._ollama_ctx_warned_models.add(self.agent.model_spec)
+                pending_budget_warnings.append(
+                    BudgetWarning(
+                        scope="model",
+                        dimension="tokens",
+                        message=ctx_warn,
+                        model_spec=self.agent.model_spec,
+                    )
+                )
         self.last_request_at = datetime.now(UTC).isoformat()
         prefix_hash, prompt_hash, tools_hash = self.agent.prefix_fingerprint()
         req_idx = self.cache_tracker.request_count + 1
@@ -4264,6 +4292,7 @@ class HarnessRunner:
         self._last_request_estimated_input = 0
         self._last_request_model_spec = ""
         self._last_request_message_count = 0
+        self._ollama_ctx_warned_models.clear()
         self.budget_tracker.invalidate_prompt_cache()
         self.cache_tracker.reset()
         self.last_compaction_report = None

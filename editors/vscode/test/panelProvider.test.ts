@@ -1221,3 +1221,270 @@ describe("MelPanelProvider session switching during active turn", () => {
     await panel.dispose();
   });
 });
+
+describe("F155: background session lock release when switched-away task becomes truly idle", () => {
+  it("keeps switched-away chat locked while running, awaiting approval/question, or having queued prompts, then releases once truly idle", async () => {
+    let s1: SessionInfo = { ...makeSession("s1", "First"), status: "idle" };
+    const s2: SessionInfo = { ...makeSession("s2", "Second"), status: "idle" };
+    let s1Events: HarnessEvent[] = [];
+    const releasedIds: string[] = [];
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+      }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockImplementation(async () => [s1, s2]),
+      getSession: vi.fn().mockImplementation(async (sid: string) => (sid === "s1" ? { ...s1 } : { ...s2 })),
+      getSessionEvents: vi
+        .fn()
+        .mockImplementation(async (sid: string) => (sid === "s1" ? [...s1Events] : [])),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      releaseSession: vi.fn().mockImplementation(async (sid: string) => {
+        releasedIds.push(sid);
+        return { released: sid };
+      }),
+      streamTurn: vi.fn().mockImplementation(
+        async (
+          _sid: string,
+          _prompt: string,
+          _onEv: (e: HarnessEvent) => void,
+          signal?: AbortSignal,
+        ) => {
+          s1 = { ...s1, status: "running" };
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve());
+          });
+        },
+      ),
+      streamSessionEvents: vi.fn().mockResolvedValue(undefined),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.12.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 456,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+      backgroundReleasePollMs: 0,
+    });
+
+    await panel.refreshAll();
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    // 1. Start a task in s1, then switch to s2 -> s1 must NOT be released while running.
+    const turnPromise = dispatch({ type: "sendPrompt", prompt: "long work" });
+    await new Promise((r) => setTimeout(r, 10));
+    await panel.selectSession("s2");
+    await turnPromise;
+    expect(releasedIds).toEqual([]);
+
+    // 2. Still running -> poll keeps s1 locked.
+    await panel.pollPendingBackgroundReleases();
+    expect(releasedIds).toEqual([]);
+
+    // 3. Waiting for approval -> stays locked.
+    s1 = { ...s1, status: "awaiting_approval" };
+    s1Events = [
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-29T00:00:01Z",
+        call_id: "c1",
+        tool_name: "bash",
+        args: {},
+        reason: "needs approval",
+      },
+    ];
+    await panel.pollPendingBackgroundReleases();
+    expect(releasedIds).toEqual([]);
+
+    // 4. Waiting for a question -> stays locked.
+    s1 = { ...s1, status: "awaiting_input" };
+    s1Events = [
+      {
+        event_type: "QuestionAsked",
+        ts: "2026-12-29T00:00:02Z",
+        request_id: "q1",
+        question: "Proceed?",
+      },
+    ];
+    await panel.pollPendingBackgroundReleases();
+    expect(releasedIds).toEqual([]);
+
+    // 5. Status briefly idle, but queued prompt is still waiting -> stays locked!
+    s1 = {
+      ...s1,
+      status: "idle",
+      queued_prompts: [{ queue_id: "qp1", prompt: "follow up", created_at: "" }],
+    };
+    s1Events = [];
+    await panel.pollPendingBackgroundReleases();
+    expect(releasedIds).toEqual([]);
+
+    // 6. Status idle, no queued prompts, but unresolved approval event still open -> stays locked!
+    s1 = { ...s1, status: "idle", queued_prompts: [] };
+    s1Events = [
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-29T00:00:03Z",
+        call_id: "c2",
+        tool_name: "bash",
+        args: {},
+        reason: "still open",
+      },
+    ];
+    await panel.pollPendingBackgroundReleases();
+    expect(releasedIds).toEqual([]);
+
+    // 7. Truly idle (no running task, no open approval/question, no queued prompt) -> released!
+    s1Events = [
+      {
+        event_type: "ApprovalRequired",
+        ts: "2026-12-29T00:00:03Z",
+        call_id: "c2",
+        tool_name: "bash",
+        args: {},
+        reason: "still open",
+      },
+      {
+        event_type: "ApprovalResolved",
+        ts: "2026-12-29T00:00:04Z",
+        call_id: "c2",
+        decision: "allow_once",
+      },
+    ];
+    await panel.pollPendingBackgroundReleases();
+    expect(releasedIds).toEqual(["s1"]);
+
+    await panel.dispose();
+  });
+
+  it("does not release a background chat if the user switches back to it before it finishes", async () => {
+    let s1: SessionInfo = { ...makeSession("s1", "First"), status: "idle" };
+    const s2: SessionInfo = { ...makeSession("s2", "Second"), status: "idle" };
+    const releasedIds: string[] = [];
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+      }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockImplementation(async () => [s1, s2]),
+      getSession: vi.fn().mockImplementation(async (sid: string) => (sid === "s1" ? { ...s1 } : { ...s2 })),
+      getSessionEvents: vi.fn().mockResolvedValue([]),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      releaseSession: vi.fn().mockImplementation(async (sid: string) => {
+        releasedIds.push(sid);
+        return { released: sid };
+      }),
+      streamTurn: vi.fn().mockImplementation(
+        async (
+          _sid: string,
+          _prompt: string,
+          _onEv: (e: HarnessEvent) => void,
+          signal?: AbortSignal,
+        ) => {
+          s1 = { ...s1, status: "running" };
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve());
+          });
+        },
+      ),
+      streamSessionEvents: vi.fn().mockResolvedValue(undefined),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.12.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 456,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+      backgroundReleasePollMs: 0,
+    });
+
+    await panel.refreshAll();
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    const turnPromise = dispatch({ type: "sendPrompt", prompt: "work" });
+    await new Promise((r) => setTimeout(r, 10));
+    await panel.selectSession("s2");
+    await turnPromise;
+
+    // Switch back to s1 before it finishes, then s1 becomes idle -> s1 must STAY open/locked!
+    await panel.selectSession("s1");
+    s1 = { ...s1, status: "idle" };
+    await panel.pollPendingBackgroundReleases();
+    expect(releasedIds).not.toContain("s1");
+    expect(releasedIds).toEqual(["s2"]);
+
+    await panel.dispose();
+  });
+});

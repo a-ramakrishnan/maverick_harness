@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import Agent, UsageLimitExceeded, UsageLimits
 from pydantic_ai.capabilities import ProcessHistory
@@ -41,7 +43,6 @@ from maverick_harness.harness.cache import (
     normalize_cache_ttl,
 )
 from maverick_harness.harness.events import ProvenanceRecorded
-from maverick_harness.lsp.manager import LspManager, get_shared_lsp_manager
 from maverick_harness.mcp.toolsets import (
     extract_toolset_schemas,
     filter_toolsets_by_names,
@@ -52,6 +53,9 @@ from maverick_harness.permissions.provenance import ProvenanceRecord, Provenance
 from maverick_harness.sandbox.base import SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.registry import get_tools
+
+if TYPE_CHECKING:
+    from maverick_harness.lsp.manager import LspManager
 
 
 class CodingAgent:
@@ -157,9 +161,14 @@ class CodingAgent:
             and self.workspace_root is not None
             and getattr(self.sandbox, "name", "") != "docker"
         ):
-            self._lsp_manager = lsp_manager or get_shared_lsp_manager(
-                self.workspace_root, is_docker_sandbox=False
-            )
+            if lsp_manager is not None:
+                self._lsp_manager = lsp_manager
+            else:
+                from maverick_harness.lsp.manager import get_shared_lsp_manager
+
+                self._lsp_manager = get_shared_lsp_manager(
+                    self.workspace_root, is_docker_sandbox=False
+                )
             self._lsp_manager.acquire_session()
 
         if tools is not None:

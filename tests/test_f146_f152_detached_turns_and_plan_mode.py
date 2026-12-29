@@ -978,7 +978,7 @@ def builder(agent_name: str, **kwargs):
             return ModelResponse(parts=[
                 ToolCallPart(
                     "run_bash",
-                    {{"command": f"echo $$ > {{marker}} && sleep 30"}},
+                    {{"command": f"echo $$ > {{marker}}.tmp && mv {{marker}}.tmp {{marker}} && exec sleep 30"}},
                     "b1",
                 ),
             ])
@@ -1056,14 +1056,19 @@ finally:
                     if line.startswith("data: "):
                         break  # Close page!
 
-            # Wait until detached task writes work.txt and launches sleep 30 with NO page open
+            # Wait until detached task writes work.txt and atomically publishes child PID
             deadline = time.monotonic() + 10.0
-            while not marker.exists() and time.monotonic() < deadline:
+            child_pid: int | None = None
+            while time.monotonic() < deadline:
+                if marker.exists():
+                    raw_pid = marker.read_text(encoding="utf-8").strip()
+                    if raw_pid.isdigit():
+                        child_pid = int(raw_pid)
+                        break
                 time.sleep(0.05)
-            assert marker.exists(), (
+            assert child_pid is not None, (
                 "Detached task never reached run_bash with page closed"
             )
-            child_pid = int(marker.read_text(encoding="utf-8").strip())
 
         # Send real Ctrl-C (SIGINT) while NO page is connected
         t0 = time.monotonic()
@@ -1075,13 +1080,16 @@ finally:
         assert elapsed < 8.0
         assert "Traceback" not in err
 
-        # Child sleep process must be gone
-        time.sleep(0.1)
+        # F141: Poll until child sleep process is reaped instead of a fixed 0.1s sleep
+        reap_deadline = time.monotonic() + 5.0
         child_alive = True
-        try:
-            os.kill(child_pid, 0)
-        except OSError:
-            child_alive = False
+        while time.monotonic() < reap_deadline:
+            try:
+                os.kill(child_pid, 0)
+            except OSError:
+                child_alive = False
+                break
+            time.sleep(0.05)
         assert not child_alive
 
         # Checkpoints 0 and 1 saved, and TurnStopped persisted
