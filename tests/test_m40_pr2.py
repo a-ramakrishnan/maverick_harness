@@ -1166,16 +1166,17 @@ def test_f114_real_pyright_large_file_edit_warms_up_and_reports_errors(
             assert "Successfully edited large_mod.py" in out1
             assert ("New LSP errors" in out1) or ("LSP note:" in out1)
 
-            # Wait for background file warmup to finish caching confirmed diagnostics
+            # F141: Wait until background warmup actually finishes analyzing edit 1
+            # (confirmed cache containing edit 1's diagnostic, not a stale pre-edit empty list).
             if "LSP note:" in out1:
                 warm_deadline = time.monotonic() + 15.0
                 cached = None
                 while time.monotonic() < warm_deadline:
                     cached = mgr.get_cached_diagnostics("python", dst_app)
-                    if cached is not None and cached[1]:
+                    if cached is not None and cached[1] and len(cached[0]) >= 1:
                         break
                     await asyncio.sleep(0.1)
-                assert cached is not None and cached[1]
+                assert cached is not None and cached[1] and len(cached[0]) >= 1
             out2 = await edit_tool(
                 "large_mod.py",
                 "_f114_anchor_2 = 2",

@@ -833,20 +833,60 @@ def test_m46_serve_ctrl_c_exits_cleanly_without_aborted(tmp_path: Path) -> None:
     output_lines: list[str] = []
     try:
         assert proc.stdout is not None
+        import select as _select
+        import urllib.request as _urllib_req
+
+        # F141: wait with non-blocking select until Uvicorn prints "Uvicorn running on"
+        # AND responds to /api/health, ensuring signal handlers are installed before SIGINT.
         deadline = time.monotonic() + 20.0
-        ready = False
+        saw_running = False
         while time.monotonic() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                if proc.poll() is not None:
+            remaining = max(0.05, min(0.25, deadline - time.monotonic()))
+            rlist, _, _ = _select.select([proc.stdout], [], [], remaining)
+            if rlist:
+                line = proc.stdout.readline()
+                if not line:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                output_lines.append(line)
+                if "Uvicorn running on" in line:
+                    saw_running = True
                     break
-                time.sleep(0.05)
-                continue
-            output_lines.append(line)
-            if "Application startup complete." in line:
-                ready = True
+            elif proc.poll() is not None:
                 break
-        assert ready, f"Server did not start in time. Output:\n{''.join(output_lines)}"
+        assert saw_running, (
+            f"Server did not finish starting in time. Output:\n{''.join(output_lines)}"
+        )
+
+        bearer_token = ""
+        for ln in output_lines:
+            if "Bearer Token:" in ln:
+                bearer_token = ln.split("Bearer Token:", 1)[1].strip()
+                break
+
+        health_ok = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                req = _urllib_req.Request(
+                    f"http://127.0.0.1:{free_port}/api/health",
+                    headers=(
+                        {"Authorization": f"Bearer {bearer_token}"}
+                        if bearer_token
+                        else {}
+                    ),
+                )
+                with _urllib_req.urlopen(req, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        health_ok = True
+                        break
+            except OSError:
+                time.sleep(0.05)
+        assert health_ok, (
+            f"Server /api/health did not become ready. Output:\n{''.join(output_lines)}"
+        )
 
         proc.send_signal(signal.SIGINT)
         rest, _ = proc.communicate(timeout=10)
