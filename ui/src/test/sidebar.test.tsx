@@ -148,7 +148,9 @@ describe("AppSidebar live connection & token", () => {
       expect(screen.queryByRole("link", { name: /Check for updates/i })).not.toBeInTheDocument();
       unmount();
 
-      // Mel.app (Electron): button is shown and links ONLY to mel-action://check-for-updates
+      // Mel.app (Electron): button is shown, links ONLY to mel-action://check-for-updates,
+      // and is pinned in a non-scrolling footer directly inside <aside> (F215) so it stays
+      // fully visible at the default window size without scrolling.
       uaSpy.mockReturnValue(
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Electron/45.8.2 Chrome/130.0.0.0",
       );
@@ -156,6 +158,9 @@ describe("AppSidebar live connection & token", () => {
       const link = screen.getByRole("link", { name: /Check for updates/i });
       expect(link).toBeInTheDocument();
       expect(link).toHaveAttribute("href", "mel-action://check-for-updates");
+      const footer = screen.getByTestId("desktop-updates-footer");
+      expect(footer.className).toContain("shrink-0");
+      expect(footer.parentElement?.tagName).toBe("ASIDE");
     } finally {
       uaSpy.mockRestore();
     }

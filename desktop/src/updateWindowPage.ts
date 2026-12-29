@@ -65,7 +65,7 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
       href: "mel-action://close-update-window",
     };
   } else if (state.status === "no_internet") {
-    heading = "No internet connection";
+    heading = "Could not reach GitHub";
     subtitle = state.message;
     primaryButton = {
       label: "Try Again",

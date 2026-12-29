@@ -189,3 +189,44 @@ def test_m51_pr1_release_signing_workflow_and_setup_script() -> None:
     assert publish_section.index(
         "sign-release-manifest.mjs --verify"
     ) < publish_section.index("gh release create")
+
+    # F212: Early check in verify-versions (before build-python-and-vscode / build-mac-app)
+    # stops tag releases and warns on practice runs if update-public-key.pem isn't real.
+    verify_section = wf[: wf.index("\n  build-python-and-vscode:\n")]
+    assert "sign-release-manifest.mjs --check-public-key" in verify_section
+    assert "--warn-only" in verify_section
+
+    # Exercise --check-public-key directly against the placeholder key (fails on tag, warns on practice).
+    sign_script = REPO_ROOT / "scripts" / "sign-release-manifest.mjs"
+    pub_key = REPO_ROOT / "desktop" / "update-public-key.pem"
+    if "UNCONFIGURED_MEL_UPDATE_PUBLIC_KEY" in pub_key.read_text(encoding="utf-8"):
+        tag_res = subprocess.run(
+            [
+                "node",
+                str(sign_script),
+                "--check-public-key",
+                "--public-key",
+                str(pub_key),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert tag_res.returncode == 1
+        assert "ERROR:" in tag_res.stderr
+
+        practice_res = subprocess.run(
+            [
+                "node",
+                str(sign_script),
+                "--check-public-key",
+                "--public-key",
+                str(pub_key),
+                "--warn-only",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert practice_res.returncode == 0
+        assert "::warning::" in practice_res.stderr

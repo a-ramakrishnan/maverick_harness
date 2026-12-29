@@ -293,7 +293,7 @@ export function AppSidebar() {
           ))}
         </nav>
 
-        <div className="mt-4 flex min-h-48 flex-1 flex-col">
+        <div className="mt-3 flex min-h-32 flex-1 flex-col">
           {onChat && !collapsed && (
             <>
               <div className="flex shrink-0 items-center justify-between px-4 pb-1.5">
@@ -314,7 +314,7 @@ export function AppSidebar() {
               </div>
               <div
                 aria-label="Sessions grouped by project"
-                className="mt-2.5 min-h-32 flex-1 space-y-2.5 overflow-y-auto px-3 pb-2"
+                className="mt-2 min-h-24 flex-1 space-y-2.5 overflow-y-auto px-3 pb-2"
               >
                 {sessionGroups.map((group) => (
                   <div key={group.key} className="space-y-1">
@@ -528,11 +528,11 @@ export function AppSidebar() {
         </div>
 
         {collapsed ? (
-          <div className="flex shrink-0 justify-center border-t border-sidebar-border py-3">
+          <div className="flex shrink-0 justify-center border-t border-sidebar-border py-2.5">
             <ThemeToggle collapsed />
           </div>
         ) : (
-          <div className="shrink-0 space-y-2.5 border-t border-sidebar-border px-3.5 py-3">
+          <div className="shrink-0 space-y-2 border-t border-sidebar-border px-3.5 py-2.5">
             {(() => {
               const current = sessions.find((s) => s.session_id === activeSession) ?? sessions[0];
               if (!current) return null;
@@ -680,29 +680,25 @@ export function AppSidebar() {
                 size="sm"
                 type="button"
                 onClick={() => setSettingsOpen(true)}
-                className="mb-3 h-8 w-full justify-start gap-2 text-xs"
+                className="mb-2 h-8 w-full justify-start gap-2 text-xs"
               >
                 <KeyRound className="size-3.5 text-muted-foreground" /> Provider Keys
               </Button>
-              <p className="mb-2 text-[11px] font-medium text-muted-foreground">Appearance</p>
+              <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">Appearance</p>
               <ThemeToggle />
-              {inDesktopApp && (
-                <Button
-                  asChild
-                  variant="outline"
-                  size="sm"
-                  className="mt-3 h-8 w-full justify-start gap-2 text-xs"
-                >
-                  <a href="mel-action://check-for-updates">
-                    <RefreshCw className="size-3.5 text-muted-foreground" /> Check for updates
-                  </a>
-                </Button>
-              )}
             </div>
           </div>
         )}
-        {collapsed && inDesktopApp && (
-          <div className="mt-auto shrink-0 border-t border-sidebar-border px-2 py-2.5">
+      </div>
+      {inDesktopApp && (
+        <div
+          data-testid="desktop-updates-footer"
+          className={cn(
+            "shrink-0 border-t border-sidebar-border",
+            collapsed ? "px-2 py-2" : "px-3.5 py-2",
+          )}
+        >
+          {collapsed ? (
             <Button
               asChild
               variant="ghost"
@@ -717,9 +713,20 @@ export function AppSidebar() {
                 <RefreshCw className="size-4" />
               </a>
             </Button>
-          </div>
-        )}
-      </div>
+          ) : (
+            <Button
+              asChild
+              variant="outline"
+              size="sm"
+              className="h-8 w-full justify-start gap-2 text-xs"
+            >
+              <a href="mel-action://check-for-updates">
+                <RefreshCw className="size-3.5 text-muted-foreground" /> Check for updates
+              </a>
+            </Button>
+          )}
+        </div>
+      )}
       <SettingsModal open={settingsOpen} onOpenChange={setSettingsOpen} />
     </aside>
   );

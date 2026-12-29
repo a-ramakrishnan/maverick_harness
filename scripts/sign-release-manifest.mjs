@@ -3,10 +3,12 @@
  * Sign and verify Mel's macOS update manifest (`mel-update-macos-arm64.json`) with Ed25519 (M51 PR 1).
  *
  * Modes:
- *   --sign     Sign the release zip using MEL_RELEASE_SIGNING_KEY (env) and verify against --public-key.
- *   --verify   Verify an existing signed manifest against --public-key (and --zip if given).
- *   --practice Generate an ephemeral throwaway Ed25519 keypair, sign & verify the zip,
- *              and self-test that tampering, wrong keys, and missing signatures fail.
+ *   --sign             Sign the release zip using MEL_RELEASE_SIGNING_KEY (env) and verify against --public-key.
+ *   --verify           Verify an existing signed manifest against --public-key (and --zip if given).
+ *   --practice         Generate an ephemeral throwaway Ed25519 keypair, sign & verify the zip,
+ *                      and self-test that tampering, wrong keys, and missing signatures fail.
+ *   --check-public-key Verify that --public-key holds a real Ed25519 public key (F212).
+ *                      Pass --warn-only on practice runs to warn instead of failing.
  *
  * Security: Never prints or logs private key material.
  */
@@ -212,12 +214,15 @@ function parseArgs(argv) {
     publicKey: path.join(repoRoot, "desktop", "update-public-key.pem"),
     out: null,
     manifest: null,
+    warnOnly: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--sign") opts.mode = "sign";
     else if (arg === "--verify") opts.mode = "verify";
     else if (arg === "--practice") opts.mode = "practice";
+    else if (arg === "--check-public-key") opts.mode = "check-public-key";
+    else if (arg === "--warn-only") opts.warnOnly = true;
     else if (arg === "--zip" && argv[i + 1]) opts.zip = path.resolve(argv[++i]);
     else if (arg === "--version" && argv[i + 1]) opts.version = argv[++i];
     else if (arg === "--min-macos" && argv[i + 1]) opts.minMacOS = argv[++i];
@@ -234,7 +239,33 @@ function parseArgs(argv) {
 function runCli() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.mode) {
-    throw new Error("Specify one of --sign, --verify, or --practice.");
+    throw new Error("Specify one of --sign, --verify, --practice, or --check-public-key.");
+  }
+
+  if (opts.mode === "check-public-key") {
+    let reason = "";
+    try {
+      if (!fs.existsSync(opts.publicKey)) {
+        throw new Error(`Public key file not found: ${opts.publicKey}`);
+      }
+      const publicKeyPem = fs.readFileSync(opts.publicKey, "utf-8");
+      parseEd25519PublicKey(publicKeyPem);
+      console.log(`Verified Ed25519 release signing public key at ${opts.publicKey}.`);
+      return;
+    } catch (err) {
+      reason = err instanceof Error ? err.message : String(err);
+    }
+
+    if (opts.warnOnly) {
+      console.warn(
+        `::warning::${opts.publicKey} does not contain a real Ed25519 public key (${reason}). ` +
+          "Practice runs continue with a throwaway key, but tag releases will stop until you run `node scripts/setup-release-signing.mjs`.",
+      );
+      return;
+    }
+    throw new Error(
+      `Release signing public key check failed for ${opts.publicKey}: ${reason}`,
+    );
   }
 
   if (opts.mode === "sign") {

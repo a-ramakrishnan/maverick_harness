@@ -44,6 +44,14 @@ jobs:
           VERSION=$(uv run --no-sync python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Verify release signing public key (F212)
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            node scripts/sign-release-manifest.mjs --check-public-key --public-key desktop/update-public-key.pem
+          else
+            node scripts/sign-release-manifest.mjs --check-public-key --public-key desktop/update-public-key.pem --warn-only
+          fi
+
       - name: Upload extracted release notes
         if: hashFiles('release-notes.md') != ''
         uses: actions/upload-artifact@v7

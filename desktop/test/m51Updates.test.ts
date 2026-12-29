@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -790,5 +791,473 @@ describe("M51 PR 1: DesktopAppController update window & chat-link security", ()
     expect(updateWins[0]!.simulateNavigate("mel-action://close-update-window")).toBe(true);
     expect(updateWins[0]!.isDestroyed()).toBe(true);
     expect(controller.getUpdateWindow()).toBeNull();
+  });
+});
+
+describe("M51 PR 1 fixes: stalled replies, 64 KB stream cap, hardened key setup, F212 & F213", () => {
+  async function startLocalHttpServer(
+    handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+  ): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+    const sockets = new Set<import("node:net").Socket>();
+    const server = http.createServer(handler);
+    server.on("connection", (sock) => {
+      sockets.add(sock);
+      sock.on("close", () => sockets.delete(sock));
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected TCP server address");
+    }
+    return {
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+      close: async () => {
+        for (const s of sockets) {
+          s.destroy();
+        }
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  it("times out a stalled mid-body reply for BOTH requests, shows 'Could not reach GitHub', and Try Again starts a new check", async () => {
+    const tmp = makeTempDir("mel-m51-stall-");
+    const key = generateKeypair();
+    const pubPath = path.join(tmp, "pub.pem");
+    fs.writeFileSync(pubPath, key.publicKeyPem, "utf-8");
+
+    const signed = signUpdateManifest(
+      {
+        schemaVersion: 1,
+        version: "0.14.0",
+        filename: "Mel-0.14.0-macos-arm64.zip",
+        size: 135_000_000,
+        sha256: "d".repeat(64),
+        minMacOS: "13.0",
+      },
+      key.privateKeyPem,
+    );
+
+    let mode: "stall_release" | "stall_manifest" | "ok" = "stall_release";
+    let releaseHits = 0;
+    let manifestHits = 0;
+
+    const srv = await startLocalHttpServer((req, res) => {
+      if (req.url === "/releases/latest") {
+        releaseHits += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        if (mode === "stall_release") {
+          // Send headers and partial body, then stall forever!
+          res.write('{"tag_name":"v0.14.0","assets":[');
+          return;
+        }
+        res.end(
+          JSON.stringify({
+            tag_name: "v0.14.0",
+            html_url: "https://github.com/a-ramakrishnan/maverick_harness/releases/tag/v0.14.0",
+            body: "- Recovered after Try Again",
+            assets: [
+              {
+                name: "Mel-0.14.0-macos-arm64.zip",
+                size: 135_000_000,
+                browser_download_url: `${srv.baseUrl}/download/Mel-0.14.0-macos-arm64.zip`,
+              },
+              {
+                name: UPDATE_MANIFEST_FILENAME,
+                size: 400,
+                browser_download_url: `${srv.baseUrl}/download/${UPDATE_MANIFEST_FILENAME}`,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === `/download/${UPDATE_MANIFEST_FILENAME}`) {
+        manifestHits += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        if (mode === "stall_manifest") {
+          // Send headers and partial signed manifest body, then stall forever!
+          res.write('{"schemaVersion":1,"version":"0.14.0",');
+          return;
+        }
+        res.end(JSON.stringify(signed));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const env = {
+        MEL_UPDATE_API_URL: `${srv.baseUrl}/releases/latest`,
+        MEL_UPDATE_PUBLIC_KEY_FILE: pubPath,
+      };
+
+      // 1. Request 1 (release JSON) sends headers + partial body then stalls -> times out cleanly.
+      const t0 = Date.now();
+      const res1 = await checkForMelUpdate({
+        currentVersion: "0.13.0",
+        isPackaged: false,
+        env,
+        timeoutMs: 200,
+      });
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      expect(res1.status).toBe("no_internet");
+      expect(releaseHits).toBe(1);
+      const html1 = decodeDataUrl(buildUpdateWindowDataUrl(res1));
+      expect(html1).toContain("Could not reach GitHub");
+      expect(html1).toContain("Try Again");
+
+      // 2. Request 2 (signed manifest) sends headers + partial body then stalls -> times out cleanly.
+      mode = "stall_manifest";
+      const t1 = Date.now();
+      const res2 = await checkForMelUpdate({
+        currentVersion: "0.13.0",
+        isPackaged: false,
+        env,
+        timeoutMs: 200,
+      });
+      expect(Date.now() - t1).toBeLessThan(3_000);
+      expect(res2.status).toBe("no_internet");
+      expect(manifestHits).toBe(1);
+      const html2 = decodeDataUrl(buildUpdateWindowDataUrl(res2));
+      expect(html2).toContain("Could not reach GitHub");
+      expect(html2).toContain("Try Again");
+
+      // 3. Inside DesktopAppController: timeout shows "Could not reach GitHub", and clicking
+      //    Try Again (`mel-action://check-updates-again`) starts a brand-new check that succeeds.
+      const tmpHome = makeTempDir("mel-m51-retry-home-");
+      const userDataDir = makeTempDir("mel-m51-retry-ud-");
+      const workspace = makeTempDir("mel-m51-retry-ws-");
+      const logger = new DesktopLogger({ logDir: path.join(userDataDir, "logs") });
+      const launcher = {
+        onStateChange: () => () => {},
+        setTurnActiveChecker: () => {},
+        getState: () => ({
+          state: "ready",
+          baseUrl: "http://127.0.0.1:45678",
+          error: null,
+          errorKind: null,
+          pid: 1234,
+        }),
+        getToken: () => "tok-secret",
+        getLastHealth: () => ({ ok: true, active_turns: 0 }),
+        start: async () => "http://127.0.0.1:45678",
+        stop: async () => {},
+        restart: async () => "http://127.0.0.1:45678",
+      } as unknown as MelServerLauncher<SimpleHealthClient>;
+      const mainWin = new FakeMainWindow();
+      const updateWins: FakeUpdateWindow[] = [];
+
+      const controller = new DesktopAppController({
+        launcher,
+        logger,
+        userDataDir,
+        homeDir: tmpHome,
+        configuredWorkspace: workspace,
+        notificationPollIntervalMs: 0,
+        requestSingleInstanceLock: () => true,
+        createWindow: () => mainWin,
+        createUpdateWindow: () => {
+          const uw = new FakeUpdateWindow();
+          updateWins.push(uw);
+          return uw;
+        },
+        checkForUpdateFn: () =>
+          checkForMelUpdate({
+            currentVersion: "0.13.0",
+            isPackaged: false,
+            env,
+            timeoutMs: 200,
+          }),
+        openExternal: vi.fn(),
+        quitApp: () => {},
+      });
+
+      mode = "stall_manifest";
+      const firstResult = await controller.checkForUpdates();
+      expect(firstResult?.status).toBe("no_internet");
+      expect(updateWins).toHaveLength(1);
+      expect(updateWins[0]!.lastDecodedHtml()).toContain("Could not reach GitHub");
+      expect(updateWins[0]!.lastDecodedHtml()).toContain("Try Again");
+
+      // Now server recovers; clicking Try Again starts a new check and shows the update.
+      mode = "ok";
+      expect(updateWins[0]!.simulateNavigate("mel-action://check-updates-again")).toBe(true);
+      await vi.waitFor(() => {
+        expect(updateWins[0]!.lastDecodedHtml()).toContain("Mel v0.14.0 is available");
+      });
+      expect(releaseHits).toBe(4);
+      expect(manifestHits).toBe(3);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("stops reading the signed manifest immediately once it exceeds 64 KB without waiting for EOF", async () => {
+    const tmp = makeTempDir("mel-m51-cap-");
+    const key = generateKeypair();
+    const pubPath = path.join(tmp, "pub.pem");
+    fs.writeFileSync(pubPath, key.publicKeyPem, "utf-8");
+
+    const srv = await startLocalHttpServer((req, res) => {
+      if (req.url === "/releases/latest") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            tag_name: "v0.14.0",
+            html_url: "https://github.com/a-ramakrishnan/maverick_harness/releases/tag/v0.14.0",
+            assets: [
+              {
+                name: "Mel-0.14.0-macos-arm64.zip",
+                size: 135_000_000,
+                browser_download_url: `${srv.baseUrl}/download/Mel-0.14.0-macos-arm64.zip`,
+              },
+              {
+                name: UPDATE_MANIFEST_FILENAME,
+                size: 100_000,
+                browser_download_url: `${srv.baseUrl}/download/${UPDATE_MANIFEST_FILENAME}`,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === `/download/${UPDATE_MANIFEST_FILENAME}`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        // Stream 70 KB then NEVER close the socket — client must abort as soon as >64 KB arrives!
+        res.write("x".repeat(70 * 1024));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const t0 = Date.now();
+      const res = await checkForMelUpdate({
+        currentVersion: "0.13.0",
+        isPackaged: false,
+        env: {
+          MEL_UPDATE_API_URL: `${srv.baseUrl}/releases/latest`,
+          MEL_UPDATE_PUBLIC_KEY_FILE: pubPath,
+        },
+        timeoutMs: 10_000,
+      });
+      // Must return well before the 10 s timeout!
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      expect(res.status).toBe("bad_signature");
+      if (res.status === "bad_signature") {
+        expect(res.detail).toContain("maximum allowed size");
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("setup-release-signing.mjs refuses second run, existing secret, existing backup, symlinked repo backup (F213), unwritable backup dir, and reports partial state on gh failure", () => {
+    const tmp = makeTempDir("mel-m51-setup-hardened-");
+    const fakeBin = path.join(tmp, "bin");
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const ghLogPath = path.join(tmp, "gh.log");
+    const ghSecretFile = path.join(tmp, "gh-secret.txt");
+    const fakeGhPath = path.join(fakeBin, "gh");
+
+    // Fake `gh` script controlled by env vars (no secrets logged).
+    fs.writeFileSync(
+      fakeGhPath,
+      `#!/bin/sh
+echo "GH_CMD:$*" >> "${ghLogPath}"
+if [ "$1" = "secret" ] && [ "$2" = "list" ]; then
+  if [ "$FAKE_GH_LIST_FAIL" = "1" ]; then
+    echo "not authenticated" >&2
+    exit 1
+  fi
+  if [ "$FAKE_GH_HAS_SECRET" = "1" ]; then
+    printf "MEL_RELEASE_SIGNING_KEY\\t2026-12-29\\n"
+  fi
+  exit 0
+fi
+if [ "$1" = "secret" ] && [ "$2" = "set" ]; then
+  if [ "$FAKE_GH_SET_FAIL" = "1" ]; then
+    echo "simulated gh secret set outage" >&2
+    exit 1
+  fi
+  cat > "${ghSecretFile}"
+  exit 0
+fi
+exit 1
+`,
+      { mode: 0o755 },
+    );
+
+    const baseEnv = {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env["PATH"] ?? ""}`,
+    };
+
+    const pubOut = path.join(tmp, "update-public-key.pem");
+    const backup1 = path.join(tmp, "backup-1.pem");
+
+    // 1. First run succeeds: writes backup (0600), stores GH secret, writes public key; never prints private key.
+    const r1 = spawnSync(
+      process.execPath,
+      [setupScriptPath, "--backup", backup1, "--public-key-out", pubOut],
+      { env: baseEnv, encoding: "utf-8" },
+    );
+    expect(r1.status).toBe(0);
+    expect(r1.stdout + r1.stderr).not.toContain("BEGIN PRIVATE KEY");
+    expect(fs.existsSync(backup1)).toBe(true);
+    expect(fs.statSync(backup1).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(pubOut, "utf-8")).toContain("BEGIN PUBLIC KEY");
+    const firstPub = fs.readFileSync(pubOut, "utf-8");
+    const firstBackup = fs.readFileSync(backup1, "utf-8");
+    expect(fs.readFileSync(ghSecretFile, "utf-8")).toBe(firstBackup);
+
+    // 2. Second run without --replace-key stops because update-public-key.pem already has a real key.
+    const backup2 = path.join(tmp, "backup-2.pem");
+    const r2 = spawnSync(
+      process.execPath,
+      [setupScriptPath, "--backup", backup2, "--public-key-out", pubOut],
+      { env: baseEnv, encoding: "utf-8" },
+    );
+    expect(r2.status).toBe(1);
+    expect(r2.stderr).toContain("installed copies of Mel.app");
+    expect(r2.stderr).toContain("--replace-key");
+    expect(fs.existsSync(backup2)).toBe(false);
+    expect(fs.readFileSync(pubOut, "utf-8")).toBe(firstPub);
+
+    // 3. Even with a fresh placeholder pubkey, if GitHub secret already exists, stop unless --replace-key.
+    const placeholderPub = path.join(tmp, "placeholder-pub.pem");
+    fs.writeFileSync(placeholderPub, "UNCONFIGURED_MEL_UPDATE_PUBLIC_KEY\n", "utf-8");
+    const r3 = spawnSync(
+      process.execPath,
+      [setupScriptPath, "--backup", backup2, "--public-key-out", placeholderPub],
+      { env: { ...baseEnv, FAKE_GH_HAS_SECRET: "1" }, encoding: "utf-8" },
+    );
+    expect(r3.status).toBe(1);
+    expect(r3.stderr).toContain("MEL_RELEASE_SIGNING_KEY");
+    expect(r3.stderr).toContain("--replace-key");
+    expect(fs.existsSync(backup2)).toBe(false);
+
+    // 4. Existing backup file is NEVER overwritten, even with --replace-key!
+    const r4 = spawnSync(
+      process.execPath,
+      [setupScriptPath, "--replace-key", "--backup", backup1, "--public-key-out", pubOut],
+      { env: { ...baseEnv, FAKE_GH_HAS_SECRET: "1" }, encoding: "utf-8" },
+    );
+    expect(r4.status).toBe(1);
+    expect(r4.stderr).toContain("Refusing to overwrite existing backup file");
+    expect(fs.readFileSync(backup1, "utf-8")).toBe(firstBackup);
+    expect(fs.readFileSync(pubOut, "utf-8")).toBe(firstPub);
+
+    // 5. F213: Symlinked folder outside the repo pointing inside the repo is refused via realpath!
+    const symlinkDir = path.join(tmp, "outside-link-to-repo");
+    fs.symlinkSync(path.join(repoRoot, "desktop"), symlinkDir);
+    const symlinkedBackup = path.join(symlinkDir, "escaped-key.pem");
+    const rLink = spawnSync(
+      process.execPath,
+      [setupScriptPath, "--dry-run", "--backup", symlinkedBackup, "--public-key-out", placeholderPub],
+      { env: baseEnv, encoding: "utf-8" },
+    );
+    expect(rLink.status).toBe(1);
+    expect(rLink.stderr).toContain("Refusing to save the private key inside the git repository");
+
+    // 6. Backup folder that cannot be written fails BEFORE calling `gh secret set` or updating pubkey.
+    const blockerFile = path.join(tmp, "not-a-dir");
+    fs.writeFileSync(blockerFile, "file", "utf-8");
+    const unwritableBackup = path.join(blockerFile, "sub", "key.pem");
+    fs.writeFileSync(ghLogPath, "", "utf-8");
+    const rUnwritable = spawnSync(
+      process.execPath,
+      [
+        setupScriptPath,
+        "--replace-key",
+        "--backup",
+        unwritableBackup,
+        "--public-key-out",
+        placeholderPub,
+      ],
+      { env: baseEnv, encoding: "utf-8" },
+    );
+    expect(rUnwritable.status).toBe(1);
+    expect(rUnwritable.stderr).toContain("Local backup: NOT saved");
+    expect(rUnwritable.stderr).toContain("GitHub secret MEL_RELEASE_SIGNING_KEY: NOT saved");
+    expect(rUnwritable.stderr).toContain("NOT saved");
+    expect(fs.readFileSync(ghLogPath, "utf-8")).not.toContain("secret set");
+    expect(fs.readFileSync(placeholderPub, "utf-8")).toBe("UNCONFIGURED_MEL_UPDATE_PUBLIC_KEY\n");
+
+    // 7. `gh secret set` failure: backup WAS saved first, secret NOT saved, public key NOT updated,
+    //    and error message explicitly reports what was and wasn't saved.
+    const backupGhFail = path.join(tmp, "backup-gh-fail.pem");
+    const rGhFail = spawnSync(
+      process.execPath,
+      [
+        setupScriptPath,
+        "--replace-key",
+        "--backup",
+        backupGhFail,
+        "--public-key-out",
+        placeholderPub,
+      ],
+      { env: { ...baseEnv, FAKE_GH_SET_FAIL: "1" }, encoding: "utf-8" },
+    );
+    expect(rGhFail.status).toBe(1);
+    expect(rGhFail.stderr).toContain(`Local backup: SAVED at`);
+    expect(rGhFail.stderr).toContain("GitHub secret MEL_RELEASE_SIGNING_KEY: NOT saved");
+    expect(rGhFail.stderr).toContain(`Public key ${placeholderPub}: NOT saved`);
+    expect(rGhFail.stdout + rGhFail.stderr).not.toContain("BEGIN PRIVATE KEY");
+    expect(fs.existsSync(backupGhFail)).toBe(true);
+    expect(fs.statSync(backupGhFail).mode & 0o777).toBe(0o600);
+    expect(fs.readFileSync(placeholderPub, "utf-8")).toBe("UNCONFIGURED_MEL_UPDATE_PUBLIC_KEY\n");
+
+    // 8. Explicit --replace-key with a brand-new backup path succeeds and rotates the key.
+    const backupRotated = path.join(tmp, "backup-rotated.pem");
+    const rReplace = spawnSync(
+      process.execPath,
+      [setupScriptPath, "--replace-key", "--backup", backupRotated, "--public-key-out", pubOut],
+      { env: { ...baseEnv, FAKE_GH_HAS_SECRET: "1" }, encoding: "utf-8" },
+    );
+    expect(rReplace.status).toBe(0);
+    expect(fs.existsSync(backupRotated)).toBe(true);
+    expect(fs.readFileSync(pubOut, "utf-8")).not.toBe(firstPub);
+  });
+
+  it("F212: sign-release-manifest.mjs --check-public-key fails on placeholder, warns on --warn-only, and passes on a real Ed25519 key", () => {
+    const tmp = makeTempDir("mel-m51-f212-");
+    const badKeyPath = path.join(tmp, "placeholder.pem");
+    fs.writeFileSync(badKeyPath, "UNCONFIGURED_MEL_UPDATE_PUBLIC_KEY\n", "utf-8");
+    const goodKeyPath = path.join(tmp, "real.pem");
+    fs.writeFileSync(goodKeyPath, generateKeypair().publicKeyPem, "utf-8");
+
+    // Tag release (strict): fails on placeholder
+    const resTagBad = spawnSync(
+      process.execPath,
+      [signScriptPath, "--check-public-key", "--public-key", badKeyPath],
+      { encoding: "utf-8" },
+    );
+    expect(resTagBad.status).toBe(1);
+    expect(resTagBad.stderr).toContain("ERROR:");
+
+    // Practice run (--warn-only): warns and exits 0
+    const resPracticeBad = spawnSync(
+      process.execPath,
+      [signScriptPath, "--check-public-key", "--public-key", badKeyPath, "--warn-only"],
+      { encoding: "utf-8" },
+    );
+    expect(resPracticeBad.status).toBe(0);
+    expect(resPracticeBad.stderr).toContain("::warning::");
+
+    // Real Ed25519 public key: exits 0 cleanly
+    const resGood = spawnSync(
+      process.execPath,
+      [signScriptPath, "--check-public-key", "--public-key", goodKeyPath],
+      { encoding: "utf-8" },
+    );
+    expect(resGood.status).toBe(0);
+    expect(resGood.stdout).toContain("Verified Ed25519");
   });
 });

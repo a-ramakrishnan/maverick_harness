@@ -837,3 +837,36 @@ _LiveCtrl.__init__ = _wrapped_live_init
         assert pty_drv.proc.returncode == 0
     finally:
         pty_drv.close()
+
+
+def test_f216_raw_preserving_input_skips_cooked_mode_during_stdout_flush() -> None:
+    """F216: live steer input keeps raw mode across run_in_terminal() stdout flushes so Ctrl-D is not eaten by ICANON."""
+    from contextlib import contextmanager
+
+    from prompt_toolkit.input.defaults import DummyInput
+
+    from maverick_harness.tui.app import _RawPreservingInput
+
+    events: list[str] = []
+
+    class _TrackingInput(DummyInput):
+        @contextmanager
+        def raw_mode(self):
+            events.append("raw_enter")
+            try:
+                yield
+            finally:
+                events.append("raw_exit")
+
+        @contextmanager
+        def cooked_mode(self):
+            events.append("cooked_enter")
+            try:
+                yield
+            finally:
+                events.append("cooked_exit")
+
+    wrapped = _RawPreservingInput(_TrackingInput())
+    with wrapped.raw_mode(), wrapped.cooked_mode():
+        events.append("stdout_write")
+    assert events == ["raw_enter", "stdout_write", "raw_exit"]

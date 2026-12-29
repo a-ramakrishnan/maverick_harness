@@ -6,7 +6,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable
-from contextlib import aclosing, suppress
+from contextlib import AbstractContextManager, aclosing, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +14,10 @@ from typing import Any
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.formatted_text import ANSI
+from prompt_toolkit.input.base import Input
+from prompt_toolkit.input.defaults import create_input
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding.key_processor import KeyPress
 from prompt_toolkit.output.defaults import create_output
 from prompt_toolkit.patch_stdout import StdoutProxy, patch_stdout
 from rich.console import Console
@@ -216,6 +219,58 @@ def _is_terminal_prompt_active() -> bool:
     return state is not None and state.lock.locked()
 
 
+class _RawPreservingInput(Input):
+    """Input proxy that keeps the TTY in raw mode across run_in_terminal() stdout flushes (F216).
+
+    ``prompt_toolkit.patch_stdout`` uses ``run_in_terminal()`` to erase and redraw
+    the live prompt around background writes, which normally toggles
+    ``input.cooked_mode()`` (re-enabling POSIX ``ICANON``/``ECHO``/``ISIG``) for the
+    duration of each write. A Ctrl-D (``0x04``) arriving during that window is
+    consumed as ``VEOF`` by the kernel line discipline and lost before prompt_toolkit
+    can read it. Modal prompts exit ``prompt_async`` via ``suspend_for_modal()``
+    (which exits ``raw_mode()`` cleanly), so stdout flushes never need cooked mode.
+    """
+
+    def __init__(self, inner: Input) -> None:
+        self._inner = inner
+
+    def fileno(self) -> int:
+        return self._inner.fileno()
+
+    def typeahead_hash(self) -> str:
+        return self._inner.typeahead_hash()
+
+    def read_keys(self) -> list[KeyPress]:
+        return self._inner.read_keys()
+
+    def flush_keys(self) -> list[KeyPress]:
+        return self._inner.flush_keys()
+
+    def flush(self) -> None:
+        self._inner.flush()
+
+    @property
+    def closed(self) -> bool:
+        return self._inner.closed
+
+    def raw_mode(self) -> AbstractContextManager[None]:
+        return self._inner.raw_mode()
+
+    def cooked_mode(self) -> AbstractContextManager[None]:
+        return nullcontext()
+
+    def attach(
+        self, input_ready_callback: Callable[[], None]
+    ) -> AbstractContextManager[None]:
+        return self._inner.attach(input_ready_callback)
+
+    def detach(self) -> AbstractContextManager[None]:
+        return self._inner.detach()
+
+    def close(self) -> None:
+        self._inner.close()
+
+
 class _LiveTerminalController:
     """Keeps the terminal input line live while Mel works, with spinner inside the prompt (M45)."""
 
@@ -256,6 +311,7 @@ class _LiveTerminalController:
 
         self._live_session: PromptSession[Any] = PromptSession(
             key_bindings=kb,
+            input=_RawPreservingInput(create_input()),
             output=create_output(
                 stdout=getattr(sys.stdout, "original_stdout", sys.stdout)
             ),
