@@ -304,13 +304,16 @@ export function VscodePanelApp({
   const lastEventKey = lastEvent
     ? `${lastEvent.event_type}:${"seq" in lastEvent ? String(lastEvent.seq ?? "") : ""}:${lastEvent.ts ?? ""}`
     : "";
-  const { containerRef: timelineRef, handleScroll: handleTimelineScroll } =
-    useTimelineAutoScroll<HTMLElement>({
-      sessionId: session?.session_id,
-      eventsLoaded,
-      contentKey: `${events.length}:${items.length}:${lastEventKey}`,
-      extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${snapshot.streaming ? "1" : "0"}:${session?.status ?? ""}`,
-    });
+  const {
+    containerRef: timelineRef,
+    handleScroll: handleTimelineScroll,
+    jumpToBottom,
+  } = useTimelineAutoScroll<HTMLElement>({
+    sessionId: session?.session_id,
+    eventsLoaded,
+    contentKey: `${events.length}:${items.length}:${lastEventKey}`,
+    extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${snapshot.streaming ? "1" : "0"}:${session?.status ?? ""}`,
+  });
 
   const sessionOptions: MonoOption[] = useMemo(() => {
     return snapshot.sessions.map((s) => ({
@@ -391,6 +394,7 @@ export function VscodePanelApp({
   const send = () => {
     const trimmed = draft.trim();
     if (!trimmed || snapshot.readOnly || snapshot.serverState !== "ready") return;
+    jumpToBottom();
     api.postMessage({ type: "sendPrompt", prompt: trimmed });
     setDraft("");
   };
@@ -398,6 +402,7 @@ export function VscodePanelApp({
   const queue = () => {
     const trimmed = draft.trim();
     if (!trimmed || snapshot.readOnly) return;
+    jumpToBottom();
     api.postMessage({ type: "queuePrompt", prompt: trimmed });
     setDraft("");
   };
@@ -405,6 +410,7 @@ export function VscodePanelApp({
   const steer = () => {
     const trimmed = draft.trim();
     if (!trimmed || snapshot.readOnly) return;
+    jumpToBottom();
     api.postMessage({ type: "steerPrompt", prompt: trimmed });
     setDraft("");
   };
@@ -412,6 +418,7 @@ export function VscodePanelApp({
   const interrupt = () => {
     const trimmed = draft.trim();
     if (!trimmed || snapshot.readOnly) return;
+    jumpToBottom();
     api.postMessage({ type: "interruptPrompt", prompt: trimmed });
     setDraft("");
   };

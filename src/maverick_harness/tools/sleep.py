@@ -15,6 +15,7 @@ from typing import Any
 from maverick_harness.harness.events import SleepFinished, SleepStarted
 from maverick_harness.harness.interaction import ACTIVE_HUMAN_INPUT_BRIDGE
 from maverick_harness.permissions.gate import ACTIVE_TOOL_CALL_ID
+from maverick_harness.tools.web import clear_active_web_fetch_cache
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +191,7 @@ def make_sleep_tool(
             raise
 
         budget.spent_seconds += effective
+        clear_active_web_fetch_cache()
         if bridge is not None:
             bridge.emit(
                 SleepFinished(

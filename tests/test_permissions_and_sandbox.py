@@ -91,3 +91,58 @@ def test_persistent_local_sandbox_state_stderr_timeout_and_exit_recovery(
         assert sb.run("echo alive").stdout == "alive"
     finally:
         sb.close()
+
+
+def test_f210_local_sandbox_stop_between_popen_and_register_is_not_lost(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import subprocess
+    import threading
+    import time
+
+    sb = LocalSandbox(workspace_root=tmp_path)
+    orig_popen = subprocess.Popen
+    popen_returned = threading.Event()
+    cancel_finished = threading.Event()
+    spawned: list[subprocess.Popen[str]] = []
+
+    def delayed_popen(*args, **kwargs):
+        proc = orig_popen(*args, **kwargs)
+        spawned.append(proc)
+        popen_returned.set()
+        # Hold right between Popen returning and LocalSandbox.run registering _active_proc.
+        assert cancel_finished.wait(timeout=5.0), "cancel_running was never called"
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", delayed_popen)
+
+    result_box: list[object] = []
+
+    def _run_cmd() -> None:
+        result_box.append(sb.run("sleep 30", timeout_seconds=30))
+
+    t0 = time.monotonic()
+    worker = threading.Thread(target=_run_cmd)
+    worker.start()
+
+    assert popen_returned.wait(timeout=5.0), "Popen did not start in time"
+    killed = sb.cancel_running()
+    cancel_finished.set()
+    worker.join(timeout=5.0)
+    elapsed = time.monotonic() - t0
+
+    assert not worker.is_alive(), "run() hung instead of honouring Stop"
+    assert elapsed < 5.0
+    assert killed is True
+    assert len(result_box) == 1
+    res = result_box[0]
+    assert res.exit_code == 137  # type: ignore[attr-defined]
+    assert "cancelled" in res.stderr.lower()  # type: ignore[attr-defined]
+    assert spawned and spawned[0].poll() is not None
+
+    # Subsequent commands on the same sandbox must still work normally.
+    monkeypatch.setattr(subprocess, "Popen", orig_popen)
+    after = sb.run("echo still-works", timeout_seconds=10)
+    assert after.exit_code == 0
+    assert after.stdout == "still-works"

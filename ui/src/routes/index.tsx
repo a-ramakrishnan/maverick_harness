@@ -132,13 +132,16 @@ function ChatView() {
   const lastEventKey = lastEvent
     ? `${lastEvent.event_type}:${"seq" in lastEvent ? String(lastEvent.seq ?? "") : ""}:${lastEvent.ts ?? ""}`
     : "";
-  const { containerRef: timelineRef, handleScroll: handleTimelineScroll } =
-    useTimelineAutoScroll<HTMLDivElement>({
-      sessionId: activeId,
-      eventsLoaded,
-      contentKey: `${events.length}:${visibleItems.length}:${lastEventKey}`,
-      extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${session?.status ?? ""}`,
-    });
+  const {
+    containerRef: timelineRef,
+    handleScroll: handleTimelineScroll,
+    jumpToBottom,
+  } = useTimelineAutoScroll<HTMLDivElement>({
+    sessionId: activeId,
+    eventsLoaded,
+    contentKey: `${events.length}:${visibleItems.length}:${lastEventKey}`,
+    extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${session?.status ?? ""}`,
+  });
 
   if (!session) {
     return (
@@ -171,6 +174,7 @@ function ChatView() {
   const supportsInterrupt = Boolean(state.serverCapabilities?.interrupt);
 
   const send = () => {
+    if (draft.trim()) jumpToBottom();
     store.sendPrompt(id, draft);
     setDraft("");
   };
@@ -179,6 +183,7 @@ function ChatView() {
     if (!draft.trim()) return;
     const text = draft;
     setDraft("");
+    jumpToBottom();
     void store.queuePrompt(id, text);
   };
 
@@ -186,6 +191,7 @@ function ChatView() {
     if (!draft.trim()) return;
     const text = draft;
     setDraft("");
+    jumpToBottom();
     void store.steerPrompt(id, text);
   };
 
@@ -193,6 +199,7 @@ function ChatView() {
     if (!draft.trim()) return;
     const text = draft;
     setDraft("");
+    jumpToBottom();
     void store.interruptPrompt(id, text);
   };
 

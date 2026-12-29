@@ -1328,7 +1328,11 @@ def test_offline_web_evals_fixture_and_prompt_injection(
 
 
 def test_f208_web_call_nudge_once_at_ten_and_same_page_cache() -> None:
-    from maverick_harness.tools.web import WebTurnState
+    from maverick_harness.tools.web import (
+        SAVED_WEB_COPY_NOTE,
+        WebTurnState,
+        parse_web_fetch_trace_summary,
+    )
 
     download_calls: list[str] = []
     fail_once = {"flag": True}
@@ -1371,17 +1375,20 @@ def test_f208_web_call_nudge_once_at_ten_and_same_page_cache() -> None:
     )
     assert search is not None
 
-    # Calls 1-2: same page with fragment / host case / default port returns saved copy without re-downloading
+    # Calls 1-2: same page with fragment / host case / default port returns saved copy
+    # with one short saved-copy note, without re-downloading.
     out1 = asyncio.run(fetch("https://example.com/docs#intro"))
     out2 = asyncio.run(fetch("HTTPS://Example.COM:443/docs#details"))
-    assert out1 == out2
+    assert SAVED_WEB_COPY_NOTE not in out1
+    assert out2 == f"{out1}\n\n{SAVED_WEB_COPY_NOTE}"
+    assert parse_web_fetch_trace_summary(out2) is not None
     assert len(download_calls) == 1
     assert "answer now" not in out1.lower()
 
-    # Call 3: root URL without and with trailing slash share cache
+    # Calls 3-4: root URL without and with trailing slash share cache
     root1 = asyncio.run(fetch("https://example.com"))
     root2 = asyncio.run(fetch("https://example.com/"))
-    assert root1 == root2
+    assert root2 == f"{root1}\n\n{SAVED_WEB_COPY_NOTE}"
     assert len(download_calls) == 2
 
     # Calls 5-6: failed fetch is NOT cached; retry downloads again and succeeds
@@ -1389,12 +1396,13 @@ def test_f208_web_call_nudge_once_at_ten_and_same_page_cache() -> None:
     assert err5.startswith("Error: HTTP 500")
     ok6 = asyncio.run(fetch("https://example.com/flaky"))
     assert "Body for https://example.com/flaky" in ok6
+    assert SAVED_WEB_COPY_NOTE not in ok6
     assert len(download_calls) == 4
 
     # Calls 7-8: redirect target is also cached
     red7 = asyncio.run(fetch("https://example.com/redirect"))
     red8 = asyncio.run(fetch("https://example.com/final-dest"))
-    assert red7 == red8
+    assert red8 == f"{red7}\n\n{SAVED_WEB_COPY_NOTE}"
     assert len(download_calls) == 5
 
     # Call 9: search call — still below 10, no nudge yet
@@ -1409,12 +1417,14 @@ def test_f208_web_call_nudge_once_at_ten_and_same_page_cache() -> None:
     assert state.nudge_sent is True
     assert "10 web calls in this turn" in out10
     assert "what is still missing" in out10.lower()
+    assert SAVED_WEB_COPY_NOTE not in out10
 
-    # Call 11: re-fetching page-ten returns the clean saved copy WITHOUT repeating the nudge
+    # Call 11: re-fetching page-ten returns the saved copy with saved-copy note, WITHOUT repeating nudge
     out11 = asyncio.run(fetch("https://example.com/page-ten"))
     assert len(download_calls) == 6
     assert "10 web calls in this turn" not in out11
     assert "Body for https://example.com/page-ten" in out11
+    assert out11.count(SAVED_WEB_COPY_NOTE) == 1
 
     # Call 12: another web_search also does NOT repeat the nudge
     s12 = asyncio.run(search("another query"))
@@ -1532,9 +1542,11 @@ def test_f208_harness_runner_per_turn_web_nudge_and_cache_reset(
 
     asyncio.run(_run_two_turns())
 
+    from maverick_harness.tools.web import SAVED_WEB_COPY_NOTE
+
     assert len(turn1_returns) == 11
-    # Duplicate fetch in turn 1 returned the exact saved v1 copy (no extra download in turn 1)
-    assert turn1_returns[1] == turn1_returns[2]
+    # Duplicate fetch in turn 1 returned the saved v1 copy with one short note (no extra download)
+    assert turn1_returns[2] == f"{turn1_returns[1]}\n\n{SAVED_WEB_COPY_NOTE}"
     assert "content v1 for https://example.com/shared" in turn1_returns[1]
     # Exactly ONE nudge, on the 10th web call (index 9)
     nudge_indices = [
@@ -1543,8 +1555,122 @@ def test_f208_harness_runner_per_turn_web_nudge_and_cache_reset(
     assert nudge_indices == [9]
     assert "what is still missing" in turn1_returns[9].lower()
 
-    # Turn 2 got a fresh WebTurnState: fetched v2 from network and had no nudge
+    # Turn 2 got a fresh WebTurnState: fetched v2 from network and had no nudge or saved-copy note
     assert download_counts["https://example.com/shared"] == 2
     assert len(turn2_returns) == 1
     assert "content v2 for https://example.com/shared" in turn2_returns[0]
     assert "web calls in this turn" not in turn2_returns[0]
+    assert SAVED_WEB_COPY_NOTE not in turn2_returns[0]
+
+
+def test_f208_sleep_clears_turn_web_fetch_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from maverick_harness.tools.web import SAVED_WEB_COPY_NOTE
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-called")
+    fetch_count = 0
+
+    async def fake_download(url: str, **_kwargs: Any) -> httpx2.Response:
+        nonlocal fetch_count
+        fetch_count += 1
+        return _make_response(
+            url,
+            f"status=version-{fetch_count}",
+            content_type="text/plain",
+        )
+
+    tools = get_tools(
+        read_only=True,
+        workspace_root=tmp_path,
+        web_download_fn=fake_download,
+        include_sleep=True,
+        include_lsp=False,
+    )
+    agent = CodingAgent(
+        model_spec="openai:gpt-6.1-terra",
+        tools=tools,
+        policy=PermissionPolicy(auto_approve=True),
+        workspace_root=tmp_path,
+        max_steps=10,
+    )
+
+    step = 0
+    seen_returns: list[tuple[str, str]] = []
+
+    def scripted(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal step
+        step += 1
+        last_req = messages[-1]
+        if isinstance(last_req, ModelRequest):
+            for part in last_req.parts:
+                if isinstance(part, ToolReturnPart):
+                    seen_returns.append((part.tool_name, str(part.content)))
+
+        if step == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="web_fetch",
+                        args={"url": "https://example.com/status"},
+                        tool_call_id="f_1",
+                    )
+                ]
+            )
+        if step == 2:
+            # Before sleep: returns saved v1 copy with saved-copy note.
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="web_fetch",
+                        args={"url": "https://example.com/status"},
+                        tool_call_id="f_2",
+                    )
+                ]
+            )
+        if step == 3:
+            # Sleep clears the turn's saved pages.
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="sleep",
+                        args={"seconds": 0.01, "reason": "wait for status update"},
+                        tool_call_id="s_1",
+                    )
+                ]
+            )
+        if step == 4:
+            # After sleep: fetches fresh v2 content from network.
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="web_fetch",
+                        args={"url": "https://example.com/status"},
+                        tool_call_id="f_3",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="Updated status observed.")])
+
+    agent._agent.model = FunctionModel(scripted)
+    runner = HarnessRunner(agent)
+
+    async def _run() -> None:
+        _ = [ev async for ev in runner.run_turn("Poll status after waiting")]
+
+    asyncio.run(_run())
+
+    assert fetch_count == 2
+    assert [name for name, _ in seen_returns] == [
+        "web_fetch",
+        "web_fetch",
+        "sleep",
+        "web_fetch",
+    ]
+    assert "status=version-1" in seen_returns[0][1]
+    assert SAVED_WEB_COPY_NOTE not in seen_returns[0][1]
+    assert "status=version-1" in seen_returns[1][1]
+    assert SAVED_WEB_COPY_NOTE in seen_returns[1][1]
+    assert "status=version-2" in seen_returns[3][1]
+    assert SAVED_WEB_COPY_NOTE not in seen_returns[3][1]

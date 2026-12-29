@@ -47,6 +47,19 @@ export function useTimelineAutoScroll<T extends HTMLElement = HTMLDivElement>({
     nearBottomRef.current = isNearBottom(el);
   }, []);
 
+  /** F209: Jump straight to the end and resume following (e.g. when the user sends a message). */
+  const jumpToBottom = useCallback(() => {
+    if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    nearBottomRef.current = true;
+    const el = containerRef.current;
+    if (el) {
+      scrollContainerToBottom(el);
+    }
+  }, []);
+
   useLayoutEffect(() => {
     if (rafIdRef.current !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(rafIdRef.current);
@@ -93,5 +106,5 @@ export function useTimelineAutoScroll<T extends HTMLElement = HTMLDivElement>({
     };
   }, []);
 
-  return { containerRef, handleScroll };
+  return { containerRef, handleScroll, jumpToBottom };
 }

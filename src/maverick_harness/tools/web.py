@@ -44,6 +44,7 @@ MAX_WEB_SEARCH_RESULTS: int = 10
 DEFAULT_WEB_SEARCH_TIMEOUT: float = 15.0
 MAX_SNIPPET_CHARS: int = 500
 DEFAULT_WEB_CALL_NUDGE_THRESHOLD: int = 10
+SAVED_WEB_COPY_NOTE = "[Saved copy from earlier in this turn — not re-fetched.]"
 
 WebSearchBackendName = Literal["tavily", "duckduckgo"]
 
@@ -64,6 +65,10 @@ class WebTurnState:
     call_count: int = 0
     nudge_sent: bool = False
     fetch_cache: dict[str, str] = field(default_factory=dict)
+
+    def clear_fetch_cache(self) -> None:
+        """Drop saved page bodies (e.g. after sleep) so subsequent fetches are fresh."""
+        self.fetch_cache.clear()
 
     def record_call_and_maybe_nudge(self, output: str) -> str:
         """Increment this turn's web call counter and append the nudge note once at threshold."""
@@ -96,6 +101,13 @@ def _active_web_turn_state(fallback: WebTurnState | None) -> WebTurnState | None
     if ctx_state is not None:
         return ctx_state
     return fallback
+
+
+def clear_active_web_fetch_cache() -> None:
+    """Clear the active turn's cached web_fetch pages (called after sleep)."""
+    state = _active_web_turn_state(None)
+    if state is not None:
+        state.clear_fetch_cache()
 
 
 def _normalize_fetch_cache_key(url: str) -> str:
@@ -380,7 +392,9 @@ def make_web_fetch_tool(
         if state is not None:
             cached = state.fetch_cache.get(cache_key)
             if cached is not None:
-                return state.record_call_and_maybe_nudge(cached)
+                return state.record_call_and_maybe_nudge(
+                    f"{cached}\n\n{SAVED_WEB_COPY_NOTE}"
+                )
 
         def _finish(result_text: str, *, cache_urls: tuple[str, ...] = ()) -> str:
             if state is not None:

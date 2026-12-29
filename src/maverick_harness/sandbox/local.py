@@ -40,6 +40,9 @@ class LocalSandbox:
         self.persistent = persistent
         self._proc: subprocess.Popen[bytes] | None = None
         self._active_proc: subprocess.Popen[str] | None = None
+        self._active_procs: set[subprocess.Popen[str]] = set()
+        self._starting_runs: int = 0
+        self._cancel_gen: int = 0
         self._lock = threading.Lock()
         self._proc_lock = threading.Lock()
         self._cancelled = False
@@ -109,20 +112,32 @@ class LocalSandbox:
     def cancel_running(self) -> bool:
         """Kill any currently running shell process group immediately."""
         killed = False
+        procs_to_kill: list[subprocess.Popen[bytes] | subprocess.Popen[str]] = []
         with self._proc_lock:
-            active = self._active_proc
-            persistent_proc = self._proc
-            if active is not None and active.poll() is None:
+            self._cancel_gen += 1
+            if self._starting_runs > 0:
                 self._cancelled = True
                 killed = True
-            if persistent_proc is not None and persistent_proc.poll() is None:
+            for proc in list(self._active_procs):
+                if proc.poll() is None:
+                    self._cancelled = True
+                    killed = True
+                    procs_to_kill.append(proc)
+            if (
+                self._active_proc is not None
+                and self._active_proc not in self._active_procs
+                and self._active_proc.poll() is None
+            ):
+                self._cancelled = True
+                killed = True
+                procs_to_kill.append(self._active_proc)
+            if self._proc is not None and self._proc.poll() is None:
                 self._cancelled = True
                 self._was_restarted = True
                 killed = True
-        if active is not None and active.poll() is None:
-            self._kill_process_group(active)
-        if persistent_proc is not None and persistent_proc.poll() is None:
-            self._kill_process_group(persistent_proc)
+                procs_to_kill.append(self._proc)
+        for proc in procs_to_kill:
+            self._kill_process_group(proc)
         return killed
 
     def _run_persistent(
@@ -265,6 +280,11 @@ class LocalSandbox:
             return CommandResult(exit_code=1, stderr=cwd)
 
         proc: subprocess.Popen[str] | None = None
+        registered_start = False
+        with self._proc_lock:
+            start_gen = self._cancel_gen
+            self._starting_runs += 1
+            registered_start = True
         try:
             proc = subprocess.Popen(
                 command,
@@ -276,13 +296,36 @@ class LocalSandbox:
                 text=True,
                 start_new_session=True,
             )
+            cancelled_during_start = False
             with self._proc_lock:
-                self._cancelled = False
-                self._active_proc = proc
+                self._starting_runs = max(0, self._starting_runs - 1)
+                registered_start = False
+                if self._cancel_gen != start_gen:
+                    # F210: a Stop arrived between entering run()/Popen and registering proc.
+                    cancelled_during_start = True
+                    self._cancelled = True
+                else:
+                    self._active_proc = proc
+                    self._active_procs.add(proc)
+            if cancelled_during_start:
+                self._kill_process_group(proc)
+                try:
+                    stdout, _stderr = proc.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    stdout = ""
+                with self._proc_lock:
+                    if self._starting_runs == 0 and not self._active_procs:
+                        self._cancelled = False
+                return CommandResult(
+                    exit_code=137,
+                    stdout=stdout.strip(),
+                    stderr="Command cancelled by user.",
+                )
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
             with self._proc_lock:
-                was_cancelled = self._cancelled
-                self._cancelled = False
+                was_cancelled = self._cancelled or (self._cancel_gen != start_gen)
+                if len(self._active_procs) <= 1 and self._starting_runs == 0:
+                    self._cancelled = False
             if was_cancelled:
                 return CommandResult(
                     exit_code=137,
@@ -309,10 +352,13 @@ class LocalSandbox:
         except (OSError, ValueError) as e:
             return CommandResult(exit_code=1, stderr=f"Error executing command: {e}")
         finally:
-            if proc is not None:
-                with self._proc_lock:
+            with self._proc_lock:
+                if registered_start:
+                    self._starting_runs = max(0, self._starting_runs - 1)
+                if proc is not None:
+                    self._active_procs.discard(proc)
                     if self._active_proc is proc:
-                        self._active_proc = None
+                        self._active_proc = next(iter(self._active_procs), None)
 
     def close(self) -> None:
         """Terminate any running command and the persistent shell process group if active."""
