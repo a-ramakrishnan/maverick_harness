@@ -1463,6 +1463,7 @@ def _run_doctor(
     expected_ctx = int(expected_ctx_raw) if expected_ctx_raw.isdigit() else 0
     running_ollama = detect_ollama_running_models()
     mismatches: list[str] = []
+    unverified_4096: list[str] = []
     loaded_info: list[str] = []
     for item in running_ollama:
         mname = str(item.get("name", ""))
@@ -1470,15 +1471,24 @@ def _run_doctor(
         if isinstance(ctx_len, int) and ctx_len > 0:
             loaded_info.append(f"{mname} ({ctx_len:,})")
             if expected_ctx > 0 and ctx_len < expected_ctx:
-                mismatches.append(
-                    f"{mname}: loaded {ctx_len:,} < OLLAMA_NUM_CTX={expected_ctx:,}"
-                )
+                if ctx_len == 4096:
+                    unverified_4096.append(mname)
+                else:
+                    mismatches.append(
+                        f"{mname}: loaded {ctx_len:,} < OLLAMA_NUM_CTX={expected_ctx:,}"
+                    )
     if mismatches:
         has_blocker = True
         table.add_row(
             "Ollama context",
             "[red]FAIL[/red]",
             f"{'; '.join(mismatches)} — set OLLAMA_CONTEXT_LENGTH={expected_ctx} on the Ollama server and restart it",
+        )
+    elif unverified_4096:
+        table.add_row(
+            "Ollama context",
+            "[yellow]Unverified[/yellow]",
+            f"{', '.join(unverified_4096)} reported 4,096 in /api/ps (dynamic-context Ollama builds may report 4,096 even with a larger window); Mel warns only if a real request is truncated",
         )
     elif loaded_info:
         table.add_row(
