@@ -33,6 +33,7 @@ import {
   prependReturnedMessages,
 } from "@/lib/harness/timeline";
 import { formatCacheHitPct, sumUsage } from "@/lib/harness/usage";
+import { useTimelineAutoScroll } from "@/lib/harness/useTimelineAutoScroll";
 import {
   getVsCodeApi,
   type ExtensionToWebviewMessage,
@@ -98,7 +99,6 @@ export function VscodePanelApp({
     (initialSnapshot ?? INITIAL_SNAPSHOT).activeSessionId,
   );
   activeSessionIdRef.current = snapshot.activeSessionId;
-  const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const sid = snapshot.activeSessionId;
@@ -299,9 +299,18 @@ export function VscodePanelApp({
     return session?.todos ?? [];
   }, [events, session?.todos]);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" });
-  }, [events.length, session?.session_id, approval, openQuestion]);
+  const eventsLoaded = Boolean(session && (events.length > 0 || session.turns === 0));
+  const lastEvent = events[events.length - 1];
+  const lastEventKey = lastEvent
+    ? `${lastEvent.event_type}:${"seq" in lastEvent ? String(lastEvent.seq ?? "") : ""}:${lastEvent.ts ?? ""}`
+    : "";
+  const { containerRef: timelineRef, handleScroll: handleTimelineScroll } =
+    useTimelineAutoScroll<HTMLElement>({
+      sessionId: session?.session_id,
+      eventsLoaded,
+      contentKey: `${events.length}:${items.length}:${lastEventKey}`,
+      extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${snapshot.streaming ? "1" : "0"}:${session?.status ?? ""}`,
+    });
 
   const sessionOptions: MonoOption[] = useMemo(() => {
     return snapshot.sessions.map((s) => ({
@@ -755,7 +764,11 @@ export function VscodePanelApp({
       )}
 
       {/* Main timeline */}
-      <main className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+      <main
+        ref={timelineRef}
+        onScroll={handleTimelineScroll}
+        className="min-h-0 flex-1 overflow-y-auto px-3 py-3"
+      >
         {!session ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
             <p className="text-xs font-medium text-foreground">
@@ -820,7 +833,6 @@ export function VscodePanelApp({
             )}
           </div>
         )}
-        <div ref={endRef} />
       </main>
 
       {/* Pending question or plan approval card */}

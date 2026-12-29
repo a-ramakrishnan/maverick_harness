@@ -19,6 +19,7 @@ import {
   prependReturnedMessages,
 } from "@/lib/harness/timeline";
 import { sumUsage } from "@/lib/harness/usage";
+import { useTimelineAutoScroll } from "@/lib/harness/useTimelineAutoScroll";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
 export const Route = createFileRoute("/")({
@@ -67,7 +68,6 @@ function ChatView() {
   const [inspectorTab, setInspectorTab] = useState<"details" | "changes">("details");
   const [focusDiffFile, setFocusDiffFile] = useState<string | null>(null);
   const [decisionFilter, setDecisionFilter] = useState<"all" | "only" | "hide">("all");
-  const endRef = useRef<HTMLDivElement>(null);
 
   const items = useMemo(() => buildTimeline(events), [events]);
   const decisionCount = useMemo(
@@ -127,9 +127,18 @@ function ChatView() {
     if (window.innerWidth < 1100) setInspectorOpen(false);
   }, []);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [events.length, activeId, approval, openQuestion]);
+  const eventsLoaded = Boolean(activeId && state.events[activeId] !== undefined);
+  const lastEvent = events[events.length - 1];
+  const lastEventKey = lastEvent
+    ? `${lastEvent.event_type}:${"seq" in lastEvent ? String(lastEvent.seq ?? "") : ""}:${lastEvent.ts ?? ""}`
+    : "";
+  const { containerRef: timelineRef, handleScroll: handleTimelineScroll } =
+    useTimelineAutoScroll<HTMLDivElement>({
+      sessionId: activeId,
+      eventsLoaded,
+      contentKey: `${events.length}:${visibleItems.length}:${lastEventKey}`,
+      extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${session?.status ?? ""}`,
+    });
 
   if (!session) {
     return (
@@ -208,6 +217,8 @@ function ChatView() {
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
           <div
+            ref={timelineRef}
+            onScroll={handleTimelineScroll}
             className="workspace-timeline min-h-0 flex-1 overflow-y-auto"
             aria-label="Turn timeline"
             role="log"
@@ -304,7 +315,6 @@ function ChatView() {
                   sleepReason={liveTurn.activeSleepReason}
                 />
               )}
-              <div ref={endRef} />
             </div>
           </div>
           <div className="bg-card">
