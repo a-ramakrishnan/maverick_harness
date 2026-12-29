@@ -986,7 +986,9 @@ function findLeftoverInstallerUvPids(uvDirs: ResolvedUvDirs): number[] {
   const pids = new Set<number>();
   const pidFile = path.join(uvDirs.toolDir, INSTALLER_UV_PID_FILENAME);
 
-  // 1. Check recorded installer uv PID file (verify PID is alive and not recycled for an unrelated process).
+  // F203: Stop ONLY the installer recorded in this Mel's own `.mel-install-uv.pid`
+  // (never scan globally for other bundled `uv` processes belonging to another Mel
+  // instance or isolated test in a different HOME).
   try {
     if (fs.existsSync(pidFile)) {
       const raw = JSON.parse(fs.readFileSync(pidFile, "utf-8")) as { pid?: unknown };
@@ -997,7 +999,7 @@ function findLeftoverInstallerUvPids(uvDirs: ResolvedUvDirs): number[] {
           timeout: 2_000,
         });
         const cmd = (psCheck.stdout ?? "").trim();
-        // Match real uv (`tool install`) or test fake-uv scripts referencing our installer/wheel/uv.
+        // Verify PID is still a uv/installer process and wasn't recycled for an unrelated process.
         if (
           cmd &&
           (/\buv\b/i.test(cmd) ||
@@ -1012,40 +1014,6 @@ function findLeftoverInstallerUvPids(uvDirs: ResolvedUvDirs): number[] {
     }
   } catch {
     // Ignore malformed PID file.
-  }
-
-  // 2. Also scan user processes for any leftover `uv tool install ... maverick_harness` targeting this install.
-  try {
-    const args =
-      typeof process.getuid === "function"
-        ? ["-u", String(process.getuid()), "-o", "pid=,args="]
-        : ["-ax", "-o", "pid=,args="];
-    const res = childProcess.spawnSync("ps", args, {
-      encoding: "utf-8",
-      timeout: 3_000,
-    });
-    if (res.status === 0 && res.stdout) {
-      const realToolDir = safeRealpath(uvDirs.toolDir);
-      for (const rawLine of res.stdout.split(/\r?\n/)) {
-        const line = rawLine.trim();
-        const m = /^(\d+)\s+(.+)$/.exec(line);
-        if (!m) continue;
-        const pid = Number(m[1]);
-        const cmd = (m[2] ?? "").trim();
-        if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
-        const isBundledUvSwap =
-          cmd.includes("tool install") &&
-          (cmd.includes("maverick_harness") || cmd.includes("maverick-harness")) &&
-          (cmd.includes("installer/uv") ||
-            cmd.includes(uvDirs.toolDir) ||
-            cmd.includes(realToolDir));
-        if (isBundledUvSwap) {
-          pids.add(pid);
-        }
-      }
-    }
-  } catch {
-    // Best-effort scan.
   }
 
   return [...pids];
