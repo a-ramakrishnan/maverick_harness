@@ -21,7 +21,7 @@ import { DesktopAppController, type ManagedWindow } from "./appController";
 import { MEL_APP_VERSION } from "./appVersion";
 import { buildServerManagerConfig, loadDesktopSettings } from "./config";
 import { buildDockAugmentedPath } from "./envPath";
-import { findBundledInstallerPayload, inspectInstalledMel } from "./installer";
+import { findBundledInstallerPayload, inspectInstalledMelAsync } from "./installer";
 import { defaultMacLogDir, DesktopLogger } from "./logger";
 import type { DesktopNotificationPayload } from "./notifications";
 import { DESKTOP_WEB_PREFERENCES } from "./security";
@@ -423,7 +423,7 @@ const controller = new DesktopAppController({
   homeDir: process.env["HOME"],
   configuredWorkspace: initialSettings.workspaceRoot,
   notificationsEnabled: initialSettings.notifications,
-  inspectMel: () => {
+  inspectMel: async () => {
     const settings = loadDesktopSettings({
       userDataDir: app.getPath("userData"),
       env: process.env,
@@ -437,12 +437,13 @@ const controller = new DesktopAppController({
       resourcesPath: process.resourcesPath,
       overrideDir: bundledInstallerOverride,
     });
-    return inspectInstalledMel({
+    return inspectInstalledMelAsync({
       configuredExecutablePath: settings.executablePath,
       env: { ...process.env, PATH: augmentedPath },
       homeDir: process.env["HOME"],
       requiredVersion: MEL_APP_VERSION,
       bundledPayload,
+      cacheDir: app.getPath("userData"),
     });
   },
   installerEnv: {
@@ -554,6 +555,26 @@ if (controller.acquireSingleInstance()) {
       app.quit();
     }
   });
+
+  // F199: Ensure SIGTERM / SIGINT cleanly stops any active install or server and exits.
+  let signalShutdownStarted = false;
+  const onTerminationSignal = (signal: NodeJS.Signals) => {
+    if (signalShutdownStarted) return;
+    signalShutdownStarted = true;
+    void controller
+      .handleTerminationSignal(signal)
+      .catch((err) => {
+        logger.error(
+          `Error stopping Mel on ${signal}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => {
+        cleanExitComplete = true;
+        app.exit(0);
+      });
+  };
+  process.on("SIGTERM", () => onTerminationSignal("SIGTERM"));
+  process.on("SIGINT", () => onTerminationSignal("SIGINT"));
 
   let quitCheckInFlight = false;
   app.on("before-quit", (event) => {

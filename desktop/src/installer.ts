@@ -12,6 +12,9 @@ export const MANUAL_INSTALL_COMMAND =
 export const MANUAL_UPDATE_COMMAND =
   "uv tool install --force --compile-bytecode git+https://github.com/a-ramakrishnan/maverick_harness";
 
+/** Default timeout for `mel --version` probes (cold v0.12.0 startup can exceed 5s). */
+export const DEFAULT_VERSION_PROBE_TIMEOUT_MS = 20_000;
+
 export interface BundledInstallerManifest {
   version: string;
   wheelFilename: string;
@@ -35,7 +38,11 @@ export interface ResolvedUvDirs {
   homeDir: string;
   toolBinDir: string;
   toolDir: string;
-  cacheDir: string;
+  /**
+   * Explicit `UV_CACHE_DIR` override when set in env; `null` otherwise so the
+   * bundled `uv` uses its own native default (`~/.cache/uv`) (F196).
+   */
+  cacheDir: string | null;
   pythonInstallDir: string;
 }
 
@@ -66,6 +73,10 @@ export interface RunningMelProcess {
   pid: number;
   command: string;
 }
+
+export type RunningMelProcessCheckResult =
+  | { ok: true; processes: RunningMelProcess[] }
+  | { ok: false; error: string };
 
 export type InstallProgressStage =
   | "verifying"
@@ -116,6 +127,27 @@ export interface InstallDisclosure {
   lines: string[];
 }
 
+export interface VersionProbeResult {
+  version: string | null;
+  rawOutput: string;
+  fromCache?: boolean;
+  timedOut?: boolean;
+}
+
+interface CachedVersionEntry {
+  mtimeMs: number;
+  size: number;
+  version: string;
+  rawOutput: string;
+}
+
+const memoryVersionCache = new Map<string, CachedVersionEntry>();
+const VERSION_CACHE_FILENAME = "mel-version-cache.json";
+
+export function clearMelVersionCache(): void {
+  memoryVersionCache.clear();
+}
+
 export function computeFileSha256(filePath: string): string {
   const hash = crypto.createHash("sha256");
   const data = fs.readFileSync(filePath);
@@ -131,6 +163,15 @@ function safeRealpath(p: string): string {
   }
 }
 
+function pathExistsIncludingBrokenSymlink(target: string): boolean {
+  try {
+    fs.lstatSync(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveUvDirs(
   env: NodeJS.ProcessEnv = process.env,
   homeDirOverride?: string,
@@ -142,11 +183,10 @@ export function resolveUvDirs(
   const toolDir = path.resolve(
     env["UV_TOOL_DIR"]?.trim() || path.join(homeDir, ".local", "share", "uv", "tools"),
   );
-  const defaultCache =
-    process.platform === "darwin"
-      ? path.join(homeDir, "Library", "Caches", "uv")
-      : path.join(homeDir, ".cache", "uv");
-  const cacheDir = path.resolve(env["UV_CACHE_DIR"]?.trim() || defaultCache);
+  // F196: Do NOT override UV_CACHE_DIR to ~/Library/Caches/uv; leave null unless explicitly
+  // set in env so bundled uv uses its own native default (~/.cache/uv).
+  const explicitCache = env["UV_CACHE_DIR"]?.trim();
+  const cacheDir = explicitCache ? path.resolve(explicitCache) : null;
   const pythonInstallDir = path.resolve(
     env["UV_PYTHON_INSTALL_DIR"]?.trim() || path.join(homeDir, ".local", "share", "uv", "python"),
   );
@@ -231,7 +271,11 @@ export function verifyBundledInstallerPayload(
 ): { ok: true } | { ok: false; reason: string } {
   const checks: Array<{ label: string; filePath: string; expected: string }> = [
     { label: "bundled uv binary", filePath: payload.uvPath, expected: payload.manifest.uvSha256 },
-    { label: "bundled Mel package", filePath: payload.wheelPath, expected: payload.manifest.wheelSha256 },
+    {
+      label: "bundled Mel package",
+      filePath: payload.wheelPath,
+      expected: payload.manifest.wheelSha256,
+    },
     {
       label: "tested library constraints",
       filePath: payload.constraintsPath,
@@ -266,32 +310,283 @@ export function verifyBundledInstallerPayload(
   return { ok: true };
 }
 
+function readVersionCacheFromDisk(cacheDir: string | null | undefined): Record<string, CachedVersionEntry> {
+  if (!cacheDir) return {};
+  const filePath = path.join(cacheDir, VERSION_CACHE_FILENAME);
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return parsed as Record<string, CachedVersionEntry>;
+  } catch {
+    return {};
+  }
+}
+
+function writeVersionCacheToDisk(
+  cacheDir: string | null | undefined,
+  realMel: string,
+  entry: CachedVersionEntry,
+): void {
+  if (!cacheDir) return;
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const existing = readVersionCacheFromDisk(cacheDir);
+    existing[realMel] = entry;
+    // Keep cache bounded.
+    const keys = Object.keys(existing);
+    if (keys.length > 24) {
+      for (const k of keys.slice(0, keys.length - 24)) {
+        delete existing[k];
+      }
+    }
+    const filePath = path.join(cacheDir, VERSION_CACHE_FILENAME);
+    const tmpPath = `${filePath}.tmp-${process.pid}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(existing, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Cache write failure is non-fatal.
+  }
+}
+
+function lookupCachedVersion(
+  melPath: string,
+  cacheDir?: string | null,
+): { realMel: string; stat: { mtimeMs: number; size: number } | null; hit: VersionProbeResult | null } {
+  const realMel = safeRealpath(melPath);
+  let stat: { mtimeMs: number; size: number } | null = null;
+  try {
+    const st = fs.statSync(realMel);
+    if (st.isFile()) {
+      stat = { mtimeMs: st.mtimeMs, size: st.size };
+    }
+  } catch {
+    return { realMel, stat: null, hit: null };
+  }
+  if (!stat) return { realMel, stat: null, hit: null };
+
+  const mem = memoryVersionCache.get(realMel);
+  if (mem && mem.mtimeMs === stat.mtimeMs && mem.size === stat.size) {
+    return {
+      realMel,
+      stat,
+      hit: { version: mem.version, rawOutput: mem.rawOutput, fromCache: true },
+    };
+  }
+
+  const disk = readVersionCacheFromDisk(cacheDir)[realMel];
+  if (
+    disk &&
+    typeof disk.version === "string" &&
+    disk.mtimeMs === stat.mtimeMs &&
+    disk.size === stat.size
+  ) {
+    memoryVersionCache.set(realMel, disk);
+    return {
+      realMel,
+      stat,
+      hit: { version: disk.version, rawOutput: disk.rawOutput ?? "", fromCache: true },
+    };
+  }
+
+  return { realMel, stat, hit: null };
+}
+
+function parseNormalizedVersion(combined: string): string | null {
+  const parsed = parseSemver(combined);
+  if (!parsed) return null;
+  return parsed.prerelease
+    ? `${parsed.major}.${parsed.minor}.${parsed.patch}-${parsed.prerelease}`
+    : `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+}
+
 /**
- * Probe `mel --version` with a short timeout and return the parsed semver string.
+ * Probe `mel --version` asynchronously without blocking the Electron main thread (F200),
+ * with a 20s default timeout (so cold v0.12.0 startup does not time out) and an
+ * mtime+size cache keyed by real path.
+ */
+export async function probeMelVersionAsync(
+  melPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: {
+    timeoutMs?: number;
+    cacheDir?: string | null;
+    bypassCache?: boolean;
+  },
+): Promise<VersionProbeResult> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_VERSION_PROBE_TIMEOUT_MS;
+  const cached = options?.bypassCache
+    ? { realMel: safeRealpath(melPath), stat: null, hit: null }
+    : lookupCachedVersion(melPath, options?.cacheDir);
+  if (cached.hit) {
+    return cached.hit;
+  }
+
+  const result = await new Promise<VersionProbeResult>((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+
+    let proc: childProcess.ChildProcess;
+    try {
+      proc = childProcess.spawn(melPath, ["--version"], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      resolve({ version: null, rawOutput: "" });
+      return;
+    }
+
+    const done = (val: VersionProbeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        if (proc.exitCode === null) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }, 1_000);
+      done({ version: null, rawOutput: `${stdout}\n${stderr}`.trim(), timedOut: true });
+    }, timeoutMs);
+
+    proc.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout += typeof chunk === "string" ? chunk : chunk.toString("utf-8");
+    });
+    proc.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr += typeof chunk === "string" ? chunk : chunk.toString("utf-8");
+    });
+
+    proc.once("error", () => {
+      done({ version: null, rawOutput: `${stdout}\n${stderr}`.trim() });
+    });
+
+    proc.once("exit", (code) => {
+      const combined = `${stdout}\n${stderr}`.trim();
+      if (timedOut || (code !== 0 && !combined)) {
+        done({ version: null, rawOutput: combined, timedOut });
+        return;
+      }
+      const version = parseNormalizedVersion(combined);
+      done({ version, rawOutput: combined, fromCache: false });
+    });
+  });
+
+  if (result.version) {
+    let stat = cached.stat;
+    if (!stat) {
+      try {
+        const st = fs.statSync(cached.realMel);
+        if (st.isFile()) stat = { mtimeMs: st.mtimeMs, size: st.size };
+      } catch {
+        stat = null;
+      }
+    }
+    if (stat) {
+      const entry: CachedVersionEntry = {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        version: result.version,
+        rawOutput: result.rawOutput,
+      };
+      memoryVersionCache.set(cached.realMel, entry);
+      writeVersionCacheToDisk(options?.cacheDir, cached.realMel, entry);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Synchronous `mel --version` probe (20s default timeout). Prefer `probeMelVersionAsync`
+ * on the Electron main thread so the window never freezes.
  */
 export function probeMelVersion(
   melPath: string,
   env: NodeJS.ProcessEnv = process.env,
-): { version: string | null; rawOutput: string } {
+  timeoutMs: number = DEFAULT_VERSION_PROBE_TIMEOUT_MS,
+): VersionProbeResult {
   try {
     const res = childProcess.spawnSync(melPath, ["--version"], {
       env,
       encoding: "utf-8",
-      timeout: 5_000,
+      timeout: timeoutMs,
     });
     const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim();
-    if (res.status !== 0 && !combined) {
-      return { version: null, rawOutput: combined };
+    const timedOut = Boolean(res.error && (res.error as NodeJS.ErrnoException).code === "ETIMEDOUT");
+    if (timedOut || (res.status !== 0 && !combined)) {
+      return { version: null, rawOutput: combined, timedOut };
     }
-    const parsed = parseSemver(combined);
-    if (!parsed) return { version: null, rawOutput: combined };
-    const normalized = parsed.prerelease
-      ? `${parsed.major}.${parsed.minor}.${parsed.patch}-${parsed.prerelease}`
-      : `${parsed.major}.${parsed.minor}.${parsed.patch}`;
-    return { version: normalized, rawOutput: combined };
+    return { version: parseNormalizedVersion(combined), rawOutput: combined };
   } catch {
     return { version: null, rawOutput: "" };
   }
+}
+
+/**
+ * Extract ONLY the `requirements = [ ... ]` value from a `uv-receipt.toml` file,
+ * ignoring `entrypoints` (which contain `install-path = "..."` on every uv install).
+ */
+export function extractUvReceiptRequirementsBlock(receiptText: string): string | null {
+  // Match `requirements = [` as a standalone TOML key (at start of line, optionally indented).
+  const keyMatch = /^[ \t]*requirements[ \t]*=[ \t]*\[/m.exec(receiptText);
+  if (!keyMatch) return null;
+
+  const openIdx = keyMatch.index + keyMatch[0].length - 1;
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  let inComment = false;
+
+  for (let i = openIdx; i < receiptText.length; i += 1) {
+    const ch = receiptText[i]!;
+    if (inComment) {
+      if (ch === "\n") inComment = false;
+      continue;
+    }
+    if (quote !== null) {
+      if (escaped) {
+        escaped = false;
+      } else if (quote === '"' && ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        return receiptText.slice(openIdx, i + 1);
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -318,8 +613,7 @@ export function classifyMelInstallation(options: {
   const expectedSymlink = path.join(options.uvDirs.toolBinDir, "mel");
 
   const resolvedMatchesUvTool =
-    realMel === expectedToolBin ||
-    realMel === safeRealpath(expectedToolBin);
+    realMel === expectedToolBin || realMel === safeRealpath(expectedToolBin);
   const entryMatchesUvLocation =
     path.resolve(options.melPath) === path.resolve(expectedSymlink) ||
     path.resolve(options.melPath) === path.resolve(path.join(expectedToolRoot, "bin", "mel")) ||
@@ -335,17 +629,27 @@ export function classifyMelInstallation(options: {
     }
     try {
       const receipt = fs.readFileSync(receiptPath, "utf-8");
-      if (/\beditable\s*=/i.test(receipt)) {
+      const reqBlock = extractUvReceiptRequirementsBlock(receipt);
+      if (!reqBlock) {
+        return {
+          source: "external",
+          reason: `Could not read requirements from uv-receipt.toml for ${options.melPath}; won't replace automatically.`,
+        };
+      }
+      // Inspect ONLY the `requirements` block (never `entrypoints` / `install-path`).
+      if (/(?:^|[\s,{])editable\s*=/i.test(reqBlock)) {
         return {
           source: "developer",
           reason: `Mel at ${options.melPath} is an editable developer install and won't be replaced automatically.`,
         };
       }
-      // A local `path = "..."` pointing to a source directory (not a `.whl` archive)
+      // A local `path = "..."` (or `'...'`) pointing to a source directory (not a `.whl` archive)
       // is a developer install from a local checkout — never overwrite it.
-      const pathMatches = [...receipt.matchAll(/\bpath\s*=\s*"([^"]+)"/gi)];
+      const pathMatches = [
+        ...reqBlock.matchAll(/(?:^|[\s,{])path\s*=\s*(?:"([^"]+)"|'([^']+)')/gi),
+      ];
       for (const m of pathMatches) {
-        const refPath = (m[1] ?? "").trim();
+        const refPath = (m[1] ?? m[2] ?? "").trim();
         if (refPath && !refPath.toLowerCase().endsWith(".whl")) {
           return {
             source: "developer",
@@ -382,70 +686,27 @@ export function classifyMelInstallation(options: {
   };
 }
 
-/**
- * Inspect the currently installed `mel` executable (if any) and decide whether Mel.app
- * can start it normally, offer one-click Install/Update, or show manual steps.
- */
-export function inspectInstalledMel(options: {
+function finalizeInspection(options: {
+  melPath: string;
   configuredExecutablePath: string;
-  env?: NodeJS.ProcessEnv;
-  homeDir?: string;
-  requiredVersion?: string;
-  bundledPayload?: BundledInstallerPayload | null;
-  probeVersionFn?: (melPath: string, env: NodeJS.ProcessEnv) => { version: string | null; rawOutput: string };
+  requiredVersion: string;
+  bundledPayload: BundledInstallerPayload | null;
+  uvDirs: ResolvedUvDirs;
+  probed: VersionProbeResult;
 }): MelInspectionResult {
-  const env = options.env ?? process.env;
-  const requiredVersion = (options.requiredVersion ?? MEL_APP_VERSION).trim();
-  const uvDirs = resolveUvDirs(env, options.homeDir);
-  const bundledPayload = options.bundledPayload ?? null;
-  const probe = options.probeVersionFn ?? probeMelVersion;
-
-  const searchEnv: NodeJS.ProcessEnv = {
-    ...env,
-    HOME: uvDirs.homeDir,
-  };
-  const melPath = findMelExecutable(options.configuredExecutablePath, searchEnv);
-
-  if (!melPath) {
-    if (options.configuredExecutablePath.trim()) {
-      return {
-        status: "custom_missing",
-        melPath: null,
-        installedVersion: null,
-        requiredVersion,
-        installSource: "custom",
-        canAutoInstall: false,
-        mode: null,
-        manualReason: `Mel was not found at your custom path "${options.configuredExecutablePath.trim()}". Fix or clear executablePath in settings.json (or MEL_EXECUTABLE), then click Retry.`,
-        bundledPayload,
-        uvDirs,
-      };
-    }
-    return {
-      status: "missing",
-      melPath: null,
-      installedVersion: null,
-      requiredVersion,
-      installSource: null,
-      canAutoInstall: Boolean(bundledPayload),
-      mode: "install",
-      manualReason: bundledPayload
-        ? null
-        : `Install Mel manually with:\n${MANUAL_INSTALL_COMMAND}`,
-      bundledPayload,
-      uvDirs,
-    };
-  }
-
+  const { melPath, configuredExecutablePath, requiredVersion, bundledPayload, uvDirs, probed } =
+    options;
   const classification = classifyMelInstallation({
     melPath,
-    configuredExecutablePath: options.configuredExecutablePath,
+    configuredExecutablePath,
     uvDirs,
   });
-  const probed = probe(melPath, searchEnv);
   const installedVersion = probed.version;
 
   if (!installedVersion) {
+    const why = probed.timedOut
+      ? `Mel at ${melPath} took too long to answer \`--version\`.`
+      : `Could not read the version of Mel at ${melPath}.`;
     return {
       status: "unknown_version",
       melPath,
@@ -454,7 +715,7 @@ export function inspectInstalledMel(options: {
       installSource: classification.source,
       canAutoInstall: false,
       mode: null,
-      manualReason: `Could not read the version of Mel at ${melPath}. Update manually with:\n${MANUAL_UPDATE_COMMAND}`,
+      manualReason: `${why} Check that Mel works in Terminal or update manually with:\n${MANUAL_UPDATE_COMMAND}`,
       bundledPayload,
       uvDirs,
     };
@@ -509,7 +770,7 @@ export function inspectInstalledMel(options: {
 
   // Installed version is older than what Mel.app needs (e.g. 0.12.0 < 0.13.0).
   const isNormalUv =
-    classification.source === "uv_tool" && !options.configuredExecutablePath.trim();
+    classification.source === "uv_tool" && !configuredExecutablePath.trim();
   const canAutoInstall = Boolean(bundledPayload && isNormalUv);
   let manualReason: string | null = null;
   if (!isNormalUv) {
@@ -534,6 +795,248 @@ export function inspectInstalledMel(options: {
     bundledPayload,
     uvDirs,
   };
+}
+
+/**
+ * Inspect installed `mel` asynchronously (non-blocking, with 20s timeout and mtime/size cache).
+ */
+export async function inspectInstalledMelAsync(options: {
+  configuredExecutablePath: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  requiredVersion?: string;
+  bundledPayload?: BundledInstallerPayload | null;
+  cacheDir?: string | null;
+  versionTimeoutMs?: number;
+  probeVersionAsyncFn?: (
+    melPath: string,
+    env: NodeJS.ProcessEnv,
+  ) => Promise<VersionProbeResult>;
+}): Promise<MelInspectionResult> {
+  const env = options.env ?? process.env;
+  const requiredVersion = (options.requiredVersion ?? MEL_APP_VERSION).trim();
+  const uvDirs = resolveUvDirs(env, options.homeDir);
+  const bundledPayload = options.bundledPayload ?? null;
+
+  const searchEnv: NodeJS.ProcessEnv = {
+    ...env,
+    HOME: uvDirs.homeDir,
+  };
+  const melPath = findMelExecutable(options.configuredExecutablePath, searchEnv);
+
+  if (!melPath) {
+    if (options.configuredExecutablePath.trim()) {
+      return {
+        status: "custom_missing",
+        melPath: null,
+        installedVersion: null,
+        requiredVersion,
+        installSource: "custom",
+        canAutoInstall: false,
+        mode: null,
+        manualReason: `Mel was not found at your custom path "${options.configuredExecutablePath.trim()}". Fix or clear executablePath in settings.json (or MEL_EXECUTABLE), then click Retry.`,
+        bundledPayload,
+        uvDirs,
+      };
+    }
+    return {
+      status: "missing",
+      melPath: null,
+      installedVersion: null,
+      requiredVersion,
+      installSource: null,
+      canAutoInstall: Boolean(bundledPayload),
+      mode: "install",
+      manualReason: bundledPayload ? null : `Install Mel manually with:\n${MANUAL_INSTALL_COMMAND}`,
+      bundledPayload,
+      uvDirs,
+    };
+  }
+
+  const probed = options.probeVersionAsyncFn
+    ? await options.probeVersionAsyncFn(melPath, searchEnv)
+    : await probeMelVersionAsync(melPath, searchEnv, {
+        timeoutMs: options.versionTimeoutMs ?? DEFAULT_VERSION_PROBE_TIMEOUT_MS,
+        cacheDir: options.cacheDir,
+      });
+
+  return finalizeInspection({
+    melPath,
+    configuredExecutablePath: options.configuredExecutablePath,
+    requiredVersion,
+    bundledPayload,
+    uvDirs,
+    probed,
+  });
+}
+
+/**
+ * Synchronous wrapper around Mel inspection (kept for tests/callers that don't need async).
+ */
+export function inspectInstalledMel(options: {
+  configuredExecutablePath: string;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  requiredVersion?: string;
+  bundledPayload?: BundledInstallerPayload | null;
+  probeVersionFn?: (melPath: string, env: NodeJS.ProcessEnv) => VersionProbeResult;
+}): MelInspectionResult {
+  const env = options.env ?? process.env;
+  const requiredVersion = (options.requiredVersion ?? MEL_APP_VERSION).trim();
+  const uvDirs = resolveUvDirs(env, options.homeDir);
+  const bundledPayload = options.bundledPayload ?? null;
+  const probe = options.probeVersionFn ?? probeMelVersion;
+
+  const searchEnv: NodeJS.ProcessEnv = {
+    ...env,
+    HOME: uvDirs.homeDir,
+  };
+  const melPath = findMelExecutable(options.configuredExecutablePath, searchEnv);
+
+  if (!melPath) {
+    if (options.configuredExecutablePath.trim()) {
+      return {
+        status: "custom_missing",
+        melPath: null,
+        installedVersion: null,
+        requiredVersion,
+        installSource: "custom",
+        canAutoInstall: false,
+        mode: null,
+        manualReason: `Mel was not found at your custom path "${options.configuredExecutablePath.trim()}". Fix or clear executablePath in settings.json (or MEL_EXECUTABLE), then click Retry.`,
+        bundledPayload,
+        uvDirs,
+      };
+    }
+    return {
+      status: "missing",
+      melPath: null,
+      installedVersion: null,
+      requiredVersion,
+      installSource: null,
+      canAutoInstall: Boolean(bundledPayload),
+      mode: "install",
+      manualReason: bundledPayload ? null : `Install Mel manually with:\n${MANUAL_INSTALL_COMMAND}`,
+      bundledPayload,
+      uvDirs,
+    };
+  }
+
+  const probed = probe(melPath, searchEnv);
+  return finalizeInspection({
+    melPath,
+    configuredExecutablePath: options.configuredExecutablePath,
+    requiredVersion,
+    bundledPayload,
+    uvDirs,
+    probed,
+  });
+}
+
+function listMatchingEntriesNewestFirst(dir: string, prefix: string): string[] {
+  try {
+    if (!fs.existsSync(dir)) return [];
+    const names = fs.readdirSync(dir).filter((name) => name.startsWith(prefix));
+    const entries = names.map((name) => {
+      const fullPath = path.join(dir, name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = fs.lstatSync(fullPath).mtimeMs;
+      } catch {
+        // ignore
+      }
+      return { fullPath, name, mtimeMs };
+    });
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+    return entries.map((e) => e.fullPath);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * F198: Recover or clean up leftover `.maverick-harness.bak-*`, `.mel.bak-*`,
+ * `.maverick-harness.bak-*` (bin), and `.mel-install-stage-*` artifacts from an
+ * interrupted prior install/update (e.g. power loss or SIGKILL).
+ *
+ * - Always deletes leftover `.mel-install-stage-*` staging directories.
+ * - If `mel` is missing and a leftover backup exists, restores the newest backup.
+ * - Otherwise (when `mel` is present, or after restoring the newest backup), deletes
+ *   all leftover `.bak-*` files and directories.
+ */
+export function recoverOrCleanupLeftoverInstallArtifacts(
+  uvDirs: ResolvedUvDirs,
+  logger?: ServerLogger,
+): { restored: boolean; cleaned: string[] } {
+  const cleaned: string[] = [];
+  let restored = false;
+
+  // 1. Always remove leftover staging directories.
+  for (const stagePath of listMatchingEntriesNewestFirst(uvDirs.toolDir, ".mel-install-stage-")) {
+    safeRemove(stagePath);
+    cleaned.push(stagePath);
+  }
+
+  const toolBackups = listMatchingEntriesNewestFirst(uvDirs.toolDir, ".maverick-harness.bak-");
+  const melBinBackups = listMatchingEntriesNewestFirst(uvDirs.toolBinDir, ".mel.bak-");
+  const mavBinBackups = listMatchingEntriesNewestFirst(uvDirs.toolBinDir, ".maverick-harness.bak-");
+
+  const realToolEnvDir = path.join(uvDirs.toolDir, "maverick-harness");
+  const realToolMelBin = path.join(realToolEnvDir, "bin", "mel");
+  const realMelBin = path.join(uvDirs.toolBinDir, "mel");
+  const realMavBin = path.join(uvDirs.toolBinDir, "maverick-harness");
+
+  const melWorking = fs.existsSync(realMelBin) && fs.existsSync(realToolMelBin);
+
+  // 2. If mel is missing/broken and a leftover backup exists, restore the newest backup.
+  if (!melWorking && (toolBackups.length > 0 || melBinBackups.length > 0)) {
+    const newestToolBak = toolBackups.shift();
+    const newestMelBak = melBinBackups.shift();
+    const newestMavBak = mavBinBackups.shift();
+
+    try {
+      if (newestToolBak) {
+        safeRemove(realToolEnvDir);
+        fs.renameSync(newestToolBak, realToolEnvDir);
+        restored = true;
+      }
+      if (newestMelBak) {
+        safeRemove(realMelBin);
+        fs.renameSync(newestMelBak, realMelBin);
+        restored = true;
+      } else if (newestToolBak && fs.existsSync(realToolMelBin)) {
+        safeRemove(realMelBin);
+        fs.mkdirSync(uvDirs.toolBinDir, { recursive: true });
+        fs.symlinkSync(realToolMelBin, realMelBin);
+        restored = true;
+      }
+      if (newestMavBak) {
+        safeRemove(realMavBin);
+        fs.renameSync(newestMavBak, realMavBin);
+      }
+      if (restored) {
+        logger?.info(
+          "Recovered previous Mel installation from leftover update backup after interrupted install.",
+        );
+      }
+    } catch (err) {
+      logger?.error(
+        `Failed to restore leftover Mel backup: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // 3. Delete all remaining leftover backups.
+  for (const leftover of [...toolBackups, ...melBinBackups, ...mavBinBackups]) {
+    safeRemove(leftover);
+    cleaned.push(leftover);
+  }
+
+  if (cleaned.length > 0) {
+    logger?.info(`Cleaned up ${cleaned.length} leftover Mel installer file(s).`);
+  }
+
+  return { restored, cleaned };
 }
 
 /**
@@ -605,15 +1108,22 @@ export function parseRunningMelProcesses(
 
 /**
  * Check whether another Mel server or CLI process is currently running.
- * Used before installing/updating so we never replace `mel` while it is in use.
+ * Fail-closed: if `ps` fails, returns `{ ok: false, error }` instead of assuming nothing is running.
  */
-export function findRunningMelProcesses(options: {
+export function findRunningMelProcessesSafe(options: {
   uvDirs: ResolvedUvDirs;
   ignorePids?: ReadonlySet<number>;
   scopeToTargetPaths?: boolean;
-  listProcessesFn?: () => string;
-}): RunningMelProcess[] {
-  const realUserHome = safeRealpath(os.homedir());
+  listProcessesFn?: () => { ok: true; stdout: string } | { ok: false; error: string };
+}): RunningMelProcessCheckResult {
+  let loginHome = os.homedir();
+  try {
+    const infoHome = os.userInfo().homedir;
+    if (infoHome) loginHome = infoHome;
+  } catch {
+    // Fall back to os.homedir() if userInfo() is unavailable.
+  }
+  const realUserHome = safeRealpath(loginHome);
   const targetHome = safeRealpath(options.uvDirs.homeDir);
   const scopeToTargetPaths =
     options.scopeToTargetPaths ?? targetHome !== realUserHome;
@@ -621,7 +1131,11 @@ export function findRunningMelProcesses(options: {
   const ignore = new Set<number>([process.pid, ...(options.ignorePids ?? [])]);
   let psOut = "";
   if (options.listProcessesFn) {
-    psOut = options.listProcessesFn();
+    const res = options.listProcessesFn();
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    psOut = res.stdout;
   } else {
     try {
       const args =
@@ -632,16 +1146,52 @@ export function findRunningMelProcesses(options: {
         encoding: "utf-8",
         timeout: 3_000,
       });
+      if (res.error) {
+        return { ok: false, error: `ps failed: ${res.error.message}` };
+      }
+      if (res.status !== 0) {
+        const detail = (res.stderr ?? "").trim() || `exit code ${res.status ?? "null"}`;
+        return { ok: false, error: `ps failed (${detail})` };
+      }
       psOut = res.stdout ?? "";
-    } catch {
-      return [];
+    } catch (err) {
+      return {
+        ok: false,
+        error: `ps failed: ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   }
-  return parseRunningMelProcesses(psOut, {
-    ignorePids: ignore,
+  return {
+    ok: true,
+    processes: parseRunningMelProcesses(psOut, {
+      ignorePids: ignore,
+      uvDirs: options.uvDirs,
+      scopeToTargetPaths,
+    }),
+  };
+}
+
+/**
+ * Convenience wrapper returning running Mel processes (throws if `ps` failed).
+ */
+export function findRunningMelProcesses(options: {
+  uvDirs: ResolvedUvDirs;
+  ignorePids?: ReadonlySet<number>;
+  scopeToTargetPaths?: boolean;
+  listProcessesFn?: () => string;
+}): RunningMelProcess[] {
+  const res = findRunningMelProcessesSafe({
     uvDirs: options.uvDirs,
-    scopeToTargetPaths,
+    ignorePids: options.ignorePids,
+    scopeToTargetPaths: options.scopeToTargetPaths,
+    listProcessesFn: options.listProcessesFn
+      ? () => ({ ok: true, stdout: options.listProcessesFn!() })
+      : undefined,
   });
+  if (!res.ok) {
+    throw new Error(res.error);
+  }
+  return res.processes;
 }
 
 /**
@@ -807,9 +1357,7 @@ function runUvCommand(options: {
 }
 
 function safeMoveIfExists(src: string, dst: string): boolean {
-  try {
-    fs.lstatSync(src);
-  } catch {
+  if (!pathExistsIncludingBrokenSymlink(src)) {
     return false;
   }
   fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -825,6 +1373,15 @@ function safeRemove(target: string): void {
   }
 }
 
+function normalizeProcessCheck(
+  raw: RunningMelProcess[] | RunningMelProcessCheckResult,
+): RunningMelProcessCheckResult {
+  if (Array.isArray(raw)) {
+    return { ok: true, processes: raw };
+  }
+  return raw;
+}
+
 /**
  * Safely install or update `mel` using the bundled, checksum-verified `uv` binary,
  * Mel wheel, and tested constraints file.
@@ -833,10 +1390,11 @@ function safeRemove(target: string): void {
  * 1. Stage/prefetch into a temporary tool directory on the same filesystem so all
  *    downloads (Python + PyPI wheels) and disk-space checks finish WITHOUT touching
  *    any existing `mel` installation.
- * 2. Back up any existing `maverick-harness` tool dir & entrypoints, perform an
- *    `--offline` install into the real `UV_TOOL_DIR` / `UV_TOOL_BIN_DIR`, verify
- *    `mel --version`, and restore the backup automatically if anything fails or is
- *    cancelled.
+ * 2. Re-check running Mel processes right before swapping, back up any existing
+ *    `maverick-harness` tool dir & entrypoints, perform an `--offline` install into
+ *    the real `UV_TOOL_DIR` / `UV_TOOL_BIN_DIR`, verify `mel --version`, and roll back
+ *    (removing partial fresh files when there was no earlier Mel — F195) if anything
+ *    fails or is cancelled.
  */
 export function startMelInstall(options: {
   payload: BundledInstallerPayload;
@@ -844,9 +1402,12 @@ export function startMelInstall(options: {
   env?: NodeJS.ProcessEnv;
   logger: ServerLogger;
   onProgress?: (ev: InstallProgressEvent) => void;
-  checkRunningProcessesFn?: () => RunningMelProcess[];
+  checkRunningProcessesFn?: () => RunningMelProcess[] | RunningMelProcessCheckResult;
   spawnFn?: typeof childProcess.spawn;
-  probeVersionFn?: (melPath: string, env: NodeJS.ProcessEnv) => { version: string | null; rawOutput: string };
+  probeVersionFn?: (
+    melPath: string,
+    env: NodeJS.ProcessEnv,
+  ) => VersionProbeResult | Promise<VersionProbeResult>;
   /** Internal test seam: simulate an error during Phase 2 swap to verify rollback. */
   simulatePhase2Failure?: boolean;
 }): InstallHandle {
@@ -893,10 +1454,52 @@ export function startMelInstall(options: {
     }
   };
 
+  const checkNotRunning = (phaseLabel: string): InstallOutcome | null => {
+    const check = options.checkRunningProcessesFn
+      ? normalizeProcessCheck(options.checkRunningProcessesFn())
+      : findRunningMelProcessesSafe({ uvDirs: options.uvDirs });
+
+    if (!check.ok) {
+      options.logger.error(
+        `Refusing to install/update mel (${phaseLabel}): could not check running processes (${check.error}).`,
+      );
+      return {
+        ok: false,
+        failureCode: "mel_running",
+        message:
+          "Could not verify whether another Mel window or server is running. Close all other Mel windows and servers, then click Retry.",
+        detail: check.error,
+      };
+    }
+
+    if (check.processes.length > 0) {
+      const summary = check.processes
+        .slice(0, 3)
+        .map((p) => `PID ${p.pid}`)
+        .join(", ");
+      options.logger.error(
+        `Refusing to update mel (${phaseLabel}) while other Mel process(es) are running: ${summary}`,
+      );
+      return {
+        ok: false,
+        failureCode: "mel_running",
+        message:
+          "Another Mel window or server is currently running. Close all other Mel windows, VS Code panels, Zed sessions, or terminal `mel` servers, then click Retry.",
+        detail: `Running Mel process(es): ${summary}`,
+        runningProcesses: check.processes,
+      };
+    }
+
+    return null;
+  };
+
   const run = async (): Promise<InstallOutcome> => {
     const baseEnv = options.env ?? process.env;
     const spawnFn = options.spawnFn ?? childProcess.spawn;
-    const probeFn = options.probeVersionFn ?? probeMelVersion;
+    const probeFn =
+      options.probeVersionFn ??
+      ((p: string, e: NodeJS.ProcessEnv) =>
+        probeMelVersionAsync(p, e, { bypassCache: true }));
     const { payload, uvDirs } = options;
 
     emitProgress("verifying", "Verifying installer files…", "Checking bundled package checksums.");
@@ -906,7 +1509,8 @@ export function startMelInstall(options: {
       return {
         ok: false,
         failureCode: "checksum_mismatch",
-        message: "The bundled installer files failed integrity verification. Re-download Mel.app from GitHub Releases.",
+        message:
+          "The bundled installer files failed integrity verification. Re-download Mel.app from GitHub Releases.",
         detail: verified.reason,
       };
     }
@@ -916,30 +1520,16 @@ export function startMelInstall(options: {
       "Checking for running Mel instances…",
       "Making sure no other Mel window or server is using mel.",
     );
-    const running = options.checkRunningProcessesFn
-      ? options.checkRunningProcessesFn()
-      : findRunningMelProcesses({ uvDirs });
-    if (running.length > 0) {
-      const summary = running
-        .slice(0, 3)
-        .map((p) => `PID ${p.pid}`)
-        .join(", ");
-      options.logger.error(`Refusing to update mel while other Mel process(es) are running: ${summary}`);
-      return {
-        ok: false,
-        failureCode: "mel_running",
-        message:
-          "Another Mel window or server is currently running. Close all other Mel windows, VS Code panels, Zed sessions, or terminal `mel` servers, then click Retry.",
-        detail: `Running Mel process(es): ${summary}`,
-        runningProcesses: running,
-      };
-    }
+    const blockedBeforeStage = checkNotRunning("before Phase 1");
+    if (blockedBeforeStage) return blockedBeforeStage;
 
     // Ensure target parent directories exist before staging on the same filesystem.
     try {
       fs.mkdirSync(uvDirs.toolDir, { recursive: true });
       fs.mkdirSync(uvDirs.toolBinDir, { recursive: true });
-      fs.mkdirSync(uvDirs.cacheDir, { recursive: true });
+      if (uvDirs.cacheDir) {
+        fs.mkdirSync(uvDirs.cacheDir, { recursive: true });
+      }
       fs.mkdirSync(uvDirs.pythonInstallDir, { recursive: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -953,13 +1543,19 @@ export function startMelInstall(options: {
     const stageToolDir = path.join(stagingDir, "tools");
     const stageBinDir = path.join(stagingDir, "bin");
 
+    // F196: Only pass UV_CACHE_DIR when explicitly configured; otherwise let bundled uv
+    // use its own native default (~/.cache/uv).
     const commonUvEnv: NodeJS.ProcessEnv = {
       ...baseEnv,
       HOME: uvDirs.homeDir,
-      UV_CACHE_DIR: uvDirs.cacheDir,
       UV_PYTHON_INSTALL_DIR: uvDirs.pythonInstallDir,
       UV_NO_PROGRESS: "1",
     };
+    if (uvDirs.cacheDir) {
+      commonUvEnv["UV_CACHE_DIR"] = uvDirs.cacheDir;
+    } else {
+      delete commonUvEnv["UV_CACHE_DIR"];
+    }
 
     const baseArgs = [
       "tool",
@@ -1023,6 +1619,20 @@ export function startMelInstall(options: {
         };
       }
 
+      // Fix 3: Re-check for running Mel processes right before moving old files!
+      emitProgress(
+        "checking_processes",
+        "Checking for running Mel instances…",
+        "Verifying no Mel process started during download before swapping.",
+      );
+      const blockedBeforeSwap = checkNotRunning("before Phase 2 swap");
+      if (blockedBeforeSwap) return blockedBeforeSwap;
+
+      if (cancelled) {
+        const classified = classifyInstallFailure("", true);
+        return { ok: false, failureCode: classified.code, message: classified.message };
+      }
+
       // Phase 2: Back up any existing installation, install offline from cache into
       // real UV_TOOL_DIR / UV_TOOL_BIN_DIR, verify `mel --version`, and roll back on any failure.
       const realToolEnvDir = path.join(uvDirs.toolDir, "maverick-harness");
@@ -1037,9 +1647,14 @@ export function startMelInstall(options: {
       let backedUpMel = false;
       let backedUpMav = false;
 
-      const restoreBackups = () => {
+      // F195: Always remove everything created in Phase 2 first (even when there was NO
+      // earlier Mel!), then restore any backups that existed before Phase 2.
+      const rollbackPhase2 = () => {
+        safeRemove(realToolEnvDir);
+        safeRemove(realMelBin);
+        safeRemove(realMavBin);
+
         if (backedUpTool) {
-          safeRemove(realToolEnvDir);
           try {
             fs.renameSync(backupToolEnvDir, realToolEnvDir);
           } catch (err) {
@@ -1049,7 +1664,6 @@ export function startMelInstall(options: {
           }
         }
         if (backedUpMel) {
-          safeRemove(realMelBin);
           try {
             fs.renameSync(backupMelBin, realMelBin);
           } catch {
@@ -1057,7 +1671,6 @@ export function startMelInstall(options: {
           }
         }
         if (backedUpMav) {
-          safeRemove(realMavBin);
           try {
             fs.renameSync(backupMavBin, realMavBin);
           } catch {
@@ -1122,10 +1735,10 @@ export function startMelInstall(options: {
         });
 
         if (cancelled || swapResult.code !== 0) {
-          restoreBackups();
+          rollbackPhase2();
           const classified = classifyInstallFailure(swapResult.output, cancelled);
           options.logger.error(
-            `Mel install Phase 2 failed (${classified.code}); previous installation restored.`,
+            `Mel install Phase 2 failed (${classified.code}); rolled back cleanly.`,
           );
           return {
             ok: false,
@@ -1141,14 +1754,14 @@ export function startMelInstall(options: {
           `Checking ${realMelBin} --version`,
         );
         const verifyEnv: NodeJS.ProcessEnv = { ...baseEnv, HOME: uvDirs.homeDir };
-        const probed = probeFn(realMelBin, verifyEnv);
+        const probed = await probeFn(realMelBin, verifyEnv);
         if (
           !probed.version ||
           compareSemver(probed.version, payload.manifest.version) !== 0
         ) {
-          restoreBackups();
+          rollbackPhase2();
           const detail = `Expected Mel ${payload.manifest.version}, got ${probed.version ?? "unreadable version"} (${probed.rawOutput || "no output"}).`;
-          options.logger.error(`Installed Mel verification failed: ${detail}; restored backup.`);
+          options.logger.error(`Installed Mel verification failed: ${detail}; rolled back cleanly.`);
           return {
             ok: false,
             failureCode: "install_failed",
@@ -1159,19 +1772,18 @@ export function startMelInstall(options: {
         }
 
         cleanupBackups();
-        options.logger.info(
-          `Successfully installed Mel ${probed.version} at ${realMelBin}.`,
-        );
+        clearMelVersionCache();
+        options.logger.info(`Successfully installed Mel ${probed.version} at ${realMelBin}.`);
         return {
           ok: true,
           installedPath: realMelBin,
           installedVersion: probed.version,
         };
       } catch (err) {
-        restoreBackups();
+        rollbackPhase2();
         const msg = err instanceof Error ? err.message : String(err);
         const classified = classifyInstallFailure(msg, cancelled);
-        options.logger.error(`Mel install Phase 2 error: ${msg}; previous installation restored.`);
+        options.logger.error(`Mel install Phase 2 error: ${msg}; rolled back cleanly.`);
         return {
           ok: false,
           failureCode: classified.code,

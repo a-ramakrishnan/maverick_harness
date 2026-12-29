@@ -16,11 +16,14 @@ import {
 } from "./errors";
 import {
   buildInstallDisclosure,
+  recoverOrCleanupLeftoverInstallArtifacts,
+  resolveUvDirs,
   startMelInstall,
   type InstallHandle,
   type InstallProgressEvent,
   type MelInspectionResult,
   type RunningMelProcess,
+  type RunningMelProcessCheckResult,
 } from "./installer";
 import type { DesktopLogger } from "./logger";
 import {
@@ -114,12 +117,12 @@ export interface DesktopAppControllerOptions {
   onWorkspaceSelected?: (workspaceRoot: string) => void;
   /** Called whenever a preferred port is loaded or saved so launcher config reuses it. */
   onPreferredPortChange?: (port: number | null) => void;
-  /** Optional pre-start inspection of the installed `mel` binary (M46 PR 4B). */
-  inspectMel?: () => MelInspectionResult;
+  /** Optional pre-start inspection of the installed `mel` binary (M46 PR 4B, async/non-blocking per F200). */
+  inspectMel?: () => MelInspectionResult | Promise<MelInspectionResult>;
   /** Optional installer runner override (defaults to `startMelInstall`). */
   startMelInstallFn?: typeof startMelInstall;
   /** Optional running-process checker override for tests. */
-  checkRunningMelProcessesFn?: () => RunningMelProcess[];
+  checkRunningMelProcessesFn?: () => RunningMelProcess[] | RunningMelProcessCheckResult;
   /** Optional GitHub Releases URL opened by "Check for Updates…". */
   releasesUrl?: string;
   /** Optional environment passed to the bundled installer. */
@@ -164,9 +167,11 @@ export class DesktopAppController {
   private readonly confirmQuitWithActiveTasks: (activeCount: number) => Promise<boolean>;
   private readonly onWorkspaceSelected?: (workspaceRoot: string) => void;
   private readonly onPreferredPortChange?: (port: number | null) => void;
-  private readonly inspectMelFn?: () => MelInspectionResult;
+  private readonly inspectMelFn?: () => MelInspectionResult | Promise<MelInspectionResult>;
   private readonly startMelInstallFn: typeof startMelInstall;
-  private readonly checkRunningMelProcessesFn?: () => RunningMelProcess[];
+  private readonly checkRunningMelProcessesFn?: () =>
+    | RunningMelProcess[]
+    | RunningMelProcessCheckResult;
   private readonly releasesUrl: string;
   private readonly installerEnv?: NodeJS.ProcessEnv;
   private readonly fetchImpl: FetchLike;
@@ -195,7 +200,10 @@ export class DesktopAppController {
   private initialUiResolved = false;
   private pendingInstallInspection: MelInspectionResult | null = null;
   private activeInstallHandle: InstallHandle | null = null;
+  private lastInstallProgress: InstallProgressEvent | null = null;
   private lastProgressRenderMs = 0;
+  private terminationPromise: Promise<void> | null = null;
+  private startupCleanupDone = false;
 
   constructor(options: DesktopAppControllerOptions) {
     this.launcher = options.launcher;
@@ -395,7 +403,7 @@ export class DesktopAppController {
     this.currentScreenError = null;
     this.pendingInstallInspection = null;
 
-    if (!this.checkMelInstallReadyBeforeStart()) {
+    if (!(await this.checkMelInstallReadyBeforeStart())) {
       return;
     }
 
@@ -462,14 +470,15 @@ export class DesktopAppController {
     this.loadedUiOrigin = null;
     this.initialUiResolved = false;
 
-    if (!this.checkMelInstallReadyBeforeStart()) {
-      return;
-    }
-
     const win = this.getWindow();
     if (win) {
       void win.loadURL(buildStartingPageDataUrl());
     }
+
+    if (!(await this.checkMelInstallReadyBeforeStart())) {
+      return;
+    }
+
     if (!this.activeWorkspace) {
       await this.ensureWorkspaceAndStart();
       return;
@@ -789,7 +798,16 @@ export class DesktopAppController {
     const snap = this.launcher.getState();
     const token = this.launcher.getToken();
     if (!options?.skipInitialLoad) {
-      if (this.pendingInstallInspection) {
+      if (this.activeInstallHandle) {
+        // F197: Reopening the window during an install shows live progress and Cancel.
+        const progress: InstallProgressEvent = this.lastInstallProgress ?? {
+          stage: "downloading",
+          headline: "Installing Mel…",
+          detail: "Installation is in progress.",
+          recentLines: [],
+        };
+        this.renderInstallProgressPage(progress, true, win);
+      } else if (this.pendingInstallInspection) {
         this.renderInstallPromptPage(win, this.pendingInstallInspection);
       } else if (this.currentScreenError) {
         this.renderErrorPage(win, this.currentScreenError.kind, this.currentScreenError.message);
@@ -849,9 +867,15 @@ export class DesktopAppController {
     }
 
     this.quitting = true;
-    if (this.activeInstallHandle) {
-      this.activeInstallHandle.cancel();
+    const activeInstall = this.activeInstallHandle;
+    if (activeInstall) {
+      activeInstall.cancel();
       this.activeInstallHandle = null;
+      this.lastInstallProgress = null;
+      await Promise.race([
+        activeInstall.promise.catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
+      ]);
     }
     this.notificationWatcher.stop();
     this.unsubscribeLauncher?.();
@@ -859,6 +883,35 @@ export class DesktopAppController {
     this.logger.info("Quitting Mel desktop app; stopping managed server.");
     await this.launcher.stop();
     return true;
+  }
+
+  /**
+   * F199: Handle SIGTERM / SIGINT cleanly without blocking on confirmation dialogs,
+   * both when idle and while an installation or server is running.
+   */
+  handleTerminationSignal(signal: string): Promise<void> {
+    if (this.terminationPromise) {
+      return this.terminationPromise;
+    }
+    this.quitting = true;
+    this.logger.info(`Received ${signal}; shutting down Mel desktop app cleanly.`);
+    this.terminationPromise = (async () => {
+      const activeInstall = this.activeInstallHandle;
+      if (activeInstall) {
+        activeInstall.cancel();
+        this.activeInstallHandle = null;
+        this.lastInstallProgress = null;
+        await Promise.race([
+          activeInstall.promise.catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 4_000)),
+        ]);
+      }
+      this.notificationWatcher.stop();
+      this.unsubscribeLauncher?.();
+      this.unsubscribeLauncher = null;
+      await this.launcher.stop().catch(() => {});
+    })();
+    return this.terminationPromise;
   }
 
   private async handleWindowDidFinishLoad(win: ManagedWindow): Promise<void> {
@@ -924,26 +977,58 @@ export class DesktopAppController {
   }
 
   /**
-   * Check installed `mel` version and provenance before starting the server.
+   * Check installed `mel` version and provenance asynchronously before starting the server.
    * Returns `true` if startup should proceed, or `false` if an install/update or
-   * manual-instructions screen was rendered instead.
+   * manual-instructions/error screen was rendered instead.
    */
-  private checkMelInstallReadyBeforeStart(): boolean {
+  private async checkMelInstallReadyBeforeStart(): Promise<boolean> {
     if (!this.inspectMelFn) return true;
-    const inspection = this.inspectMelFn();
 
-    // `ok`, `newer` (never downgrade!), and `unknown_version` proceed to normal startup.
-    if (
-      inspection.status === "ok" ||
-      inspection.status === "newer" ||
-      inspection.status === "unknown_version"
-    ) {
+    // F198: Recover a leftover backup if mel is missing, or clean up leftover backups/staging dirs.
+    if (!this.startupCleanupDone) {
+      this.startupCleanupDone = true;
+      const uvDirs = resolveUvDirs(this.installerEnv ?? process.env, this.homeDir);
+      recoverOrCleanupLeftoverInstallArtifacts(uvDirs, this.logger);
+    }
+
+    const inspection = await this.inspectMelFn();
+    if (this.quitting) return false;
+
+    // `ok` and `newer` (never downgrade!) proceed to normal startup.
+    if (inspection.status === "ok" || inspection.status === "newer") {
       if (inspection.status === "newer") {
         this.logger.info(
           `Found newer Mel ${inspection.installedVersion} (>= ${inspection.requiredVersion}); keeping existing installation.`,
         );
       }
       return true;
+    }
+
+    // Fix 2: If `mel --version` could not be read (e.g. timed out or broken binary),
+    // NEVER blindly start the old Mel — show a clear screen with Retry and Show Logs.
+    if (inspection.status === "unknown_version") {
+      const detail =
+        inspection.manualReason ??
+        `Could not determine the version of Mel at ${inspection.melPath ?? "mel"}.`;
+      this.currentScreenError = { kind: "outdated_mel", message: detail };
+      const win = this.getWindow();
+      if (win) {
+        this.loadedUiOrigin = null;
+        void win.loadURL(
+          buildStartingPageDataUrl({
+            heading: "Could not check Mel version",
+            subtitle:
+              "Mel did not report its version in time, so Mel.app did not start it automatically.",
+            error: detail,
+            showSpinner: false,
+            actionLabel: "Retry",
+            actionHref: "mel-action://retry",
+            secondaryActionLabel: "Show Logs",
+            secondaryActionHref: "mel-action://show-logs",
+          }),
+        );
+      }
+      return false;
     }
 
     if (inspection.canAutoInstall && inspection.bundledPayload && inspection.mode) {
@@ -999,8 +1084,13 @@ export class DesktopAppController {
     );
   }
 
-  private renderInstallProgressPage(ev: InstallProgressEvent, force = false): void {
-    const win = this.getWindow();
+  private renderInstallProgressPage(
+    ev: InstallProgressEvent,
+    force = false,
+    targetWin?: ManagedWindow,
+  ): void {
+    this.lastInstallProgress = ev;
+    const win = targetWin ?? this.getWindow();
     if (!win) return;
     const now = Date.now();
     if (!force && now - this.lastProgressRenderMs < 350) {
@@ -1032,12 +1122,24 @@ export class DesktopAppController {
       return;
     }
 
+    const mode = inspection.mode ?? "install";
+    const targetVersion = inspection.bundledPayload.manifest.version;
+    // F201: Log each Install/Update button press that starts an install.
+    const buttonLabel = mode === "update" ? "Update" : "Install";
+    this.logger.info(
+      `User pressed ${buttonLabel} button to ${mode} Mel ${targetVersion} (installed=${inspection.installedVersion ?? "none"}).`,
+    );
+
     // Make sure our own managed server is stopped before touching the mel installation.
     await this.launcher.stop();
 
-    const mode = inspection.mode ?? "install";
-    const targetVersion = inspection.bundledPayload.manifest.version;
     let lastStage: string | null = null;
+    this.lastInstallProgress = {
+      stage: "verifying",
+      headline: mode === "update" ? `Updating Mel to ${targetVersion}…` : `Installing Mel ${targetVersion}…`,
+      detail: "Preparing installer…",
+      recentLines: [],
+    };
 
     const handle = this.startMelInstallFn({
       payload: inspection.bundledPayload,
@@ -1056,6 +1158,7 @@ export class DesktopAppController {
     const outcome = await handle.promise;
     if (this.activeInstallHandle === handle) {
       this.activeInstallHandle = null;
+      this.lastInstallProgress = null;
     }
 
     if (this.quitting) return;
@@ -1078,6 +1181,7 @@ export class DesktopAppController {
     }
 
     // Install failed, was cancelled, or refused because another Mel is running.
+    this.pendingInstallInspection = null;
     const win = this.getWindow();
     if (!win) return;
     const heading =
