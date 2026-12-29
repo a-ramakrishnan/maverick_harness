@@ -163,6 +163,7 @@ class HumanInputBridge:
     on_plan_mode_changed: Callable[[bool], None] | None = None
     on_stopped_helper_progress: Callable[[Any], None] | None = None
     sleep_budget: Any = None
+    web_turn_state: Any = None
     pending_unattended: AwaitingHumanInput | None = field(default=None, init=False)
     pending_subagent_question: SubagentQuestionRaised | None = field(
         default=None, init=False

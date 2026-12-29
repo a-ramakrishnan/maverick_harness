@@ -132,3 +132,26 @@ def test_release_workflow_supports_practice_run_and_gates_publish() -> None:
     # F204: avoid Node 20 deprecated v4 artifact actions.
     assert "actions/upload-artifact@v4" not in wf
     assert "actions/download-artifact@v4" not in wf
+
+
+def test_f205_release_bundle_artifact_names_match() -> None:
+    wf = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "release-bundle-v" not in wf
+
+    # Extract the assemble-and-checksum upload name and publish download name and verify they match.
+    assemble_match = re.search(
+        r"Upload complete release bundle[^\n]*\n\s+uses:\s+actions/upload-artifact@[^\n]+\n\s+with:\n\s+name:\s*([^\n]+)",
+        wf,
+    )
+    publish_match = re.search(
+        r"Download assembled release bundle[^\n]*\n\s+uses:\s+actions/download-artifact@[^\n]+\n\s+with:\n\s+name:\s*([^\n]+)",
+        wf,
+    )
+    assert assemble_match is not None, "Missing assemble upload artifact step"
+    assert publish_match is not None, "Missing publish download artifact step"
+    uploaded_name = assemble_match.group(1).strip()
+    downloaded_name = publish_match.group(1).strip()
+    assert uploaded_name == "mel-release-v${{ needs.verify-versions.outputs.version }}"
+    assert downloaded_name == uploaded_name
