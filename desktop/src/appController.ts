@@ -16,7 +16,7 @@ import {
 } from "./errors";
 import {
   buildInstallDisclosure,
-  recoverOrCleanupLeftoverInstallArtifacts,
+  recoverOrCleanupLeftoverInstallArtifactsAsync,
   resolveUvDirs,
   startMelInstall,
   type InstallHandle,
@@ -203,7 +203,6 @@ export class DesktopAppController {
   private lastInstallProgress: InstallProgressEvent | null = null;
   private lastProgressRenderMs = 0;
   private terminationPromise: Promise<void> | null = null;
-  private startupCleanupDone = false;
 
   constructor(options: DesktopAppControllerOptions) {
     this.launcher = options.launcher;
@@ -984,12 +983,11 @@ export class DesktopAppController {
   private async checkMelInstallReadyBeforeStart(): Promise<boolean> {
     if (!this.inspectMelFn) return true;
 
-    // F198: Recover a leftover backup if mel is missing, or clean up leftover backups/staging dirs.
-    if (!this.startupCleanupDone) {
-      this.startupCleanupDone = true;
-      const uvDirs = resolveUvDirs(this.installerEnv ?? process.env, this.homeDir);
-      recoverOrCleanupLeftoverInstallArtifacts(uvDirs, this.logger);
-    }
+    // F198 & F202: Stop any leftover bundled uv from a force-killed swap, restore a
+    // leftover backup if mel is missing, or clean up leftover backups/staging dirs.
+    // Runs on startup AND on Retry so a transient restore error can recover on Retry.
+    const uvDirs = resolveUvDirs(this.installerEnv ?? process.env, this.homeDir);
+    await recoverOrCleanupLeftoverInstallArtifactsAsync(uvDirs, this.logger);
 
     const inspection = await this.inspectMelFn();
     if (this.quitting) return false;

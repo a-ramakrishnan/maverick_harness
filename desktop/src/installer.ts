@@ -643,6 +643,13 @@ export function classifyMelInstallation(options: {
           reason: `Mel at ${options.melPath} is an editable developer install and won't be replaced automatically.`,
         };
       }
+      // `uv tool install /local/folder` writes `directory = "/local/folder"` in uv-receipt.toml.
+      if (/(?:^|[\s,{])directory\s*=/i.test(reqBlock)) {
+        return {
+          source: "developer",
+          reason: `Mel at ${options.melPath} was installed from a local source folder and won't be replaced automatically.`,
+        };
+      }
       // A local `path = "..."` (or `'...'`) pointing to a source directory (not a `.whl` archive)
       // is a developer install from a local checkout — never overwrite it.
       const pathMatches = [
@@ -954,20 +961,165 @@ function listMatchingEntriesNewestFirst(dir: string, prefix: string): string[] {
   }
 }
 
+const INSTALLER_UV_PID_FILENAME = ".mel-install-uv.pid";
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return !isPidAlive(pid);
+}
+
+function findLeftoverInstallerUvPids(uvDirs: ResolvedUvDirs): number[] {
+  const pids = new Set<number>();
+  const pidFile = path.join(uvDirs.toolDir, INSTALLER_UV_PID_FILENAME);
+
+  // 1. Check recorded installer uv PID file (verify PID is alive and not recycled for an unrelated process).
+  try {
+    if (fs.existsSync(pidFile)) {
+      const raw = JSON.parse(fs.readFileSync(pidFile, "utf-8")) as { pid?: unknown };
+      const pid = typeof raw?.pid === "number" ? raw.pid : NaN;
+      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && isPidAlive(pid)) {
+        const psCheck = childProcess.spawnSync("ps", ["-p", String(pid), "-o", "args="], {
+          encoding: "utf-8",
+          timeout: 2_000,
+        });
+        const cmd = (psCheck.stdout ?? "").trim();
+        // Match real uv (`tool install`) or test fake-uv scripts referencing our installer/wheel/uv.
+        if (
+          cmd &&
+          (/\buv\b/i.test(cmd) ||
+            cmd.includes("tool install") ||
+            cmd.includes("maverick_harness") ||
+            cmd.includes("maverick-harness") ||
+            cmd.includes(uvDirs.toolDir))
+        ) {
+          pids.add(pid);
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed PID file.
+  }
+
+  // 2. Also scan user processes for any leftover `uv tool install ... maverick_harness` targeting this install.
+  try {
+    const args =
+      typeof process.getuid === "function"
+        ? ["-u", String(process.getuid()), "-o", "pid=,args="]
+        : ["-ax", "-o", "pid=,args="];
+    const res = childProcess.spawnSync("ps", args, {
+      encoding: "utf-8",
+      timeout: 3_000,
+    });
+    if (res.status === 0 && res.stdout) {
+      const realToolDir = safeRealpath(uvDirs.toolDir);
+      for (const rawLine of res.stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        const m = /^(\d+)\s+(.+)$/.exec(line);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        const cmd = (m[2] ?? "").trim();
+        if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+        const isBundledUvSwap =
+          cmd.includes("tool install") &&
+          (cmd.includes("maverick_harness") || cmd.includes("maverick-harness")) &&
+          (cmd.includes("installer/uv") ||
+            cmd.includes(uvDirs.toolDir) ||
+            cmd.includes(realToolDir));
+        if (isBundledUvSwap) {
+          pids.add(pid);
+        }
+      }
+    }
+  } catch {
+    // Best-effort scan.
+  }
+
+  return [...pids];
+}
+
 /**
- * F198: Recover or clean up leftover `.maverick-harness.bak-*`, `.mel.bak-*`,
- * `.maverick-harness.bak-*` (bin), and `.mel-install-stage-*` artifacts from an
- * interrupted prior install/update (e.g. power loss or SIGKILL).
- *
- * - Always deletes leftover `.mel-install-stage-*` staging directories.
- * - If `mel` is missing and a leftover backup exists, restores the newest backup.
- * - Otherwise (when `mel` is present, or after restoring the newest backup), deletes
- *   all leftover `.bak-*` files and directories.
+ * F202: Stop and wait for any leftover bundled `uv` child process that kept running
+ * briefly after a force-kill (SIGKILL) during a Phase 2 swap.
  */
-export function recoverOrCleanupLeftoverInstallArtifacts(
+export async function stopLeftoverInstallerUv(
   uvDirs: ResolvedUvDirs,
   logger?: ServerLogger,
-): { restored: boolean; cleaned: string[] } {
+): Promise<number[]> {
+  const pids = findLeftoverInstallerUvPids(uvDirs);
+  for (const pid of pids) {
+    logger?.info(`Stopping leftover installer uv process (PID ${pid}) before restoring backup.`);
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // already exited
+    }
+    const exitedAfterTerm = await waitForPidExit(pid, 1_500);
+    if (!exitedAfterTerm) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // ignore
+      }
+      await waitForPidExit(pid, 2_000);
+    }
+  }
+  safeRemove(path.join(uvDirs.toolDir, INSTALLER_UV_PID_FILENAME));
+  return pids;
+}
+
+async function renameWithEmptyRetry(
+  src: string,
+  dst: string,
+  maxAttempts = 5,
+): Promise<void> {
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      safeRemove(dst);
+      fs.renameSync(src, dst);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === "ENOTEMPTY" || code === "EEXIST" || code === "EBUSY") && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 100));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * F198 & F202: Async recovery/cleanup on startup and Retry:
+ * - Stops and waits for any leftover bundled `uv` from a force-killed Phase 2 swap (F202).
+ * - Always deletes leftover `.mel-install-stage-*` staging directories.
+ * - If `mel` is missing and a leftover backup exists, restores the newest backup (retrying
+ *   if a lingering writer briefly causes `ENOTEMPTY`, and keeping backups intact on failure so
+ *   Retry can try again).
+ * - Otherwise (when `mel` is present, or after a successful restore), deletes all leftover
+ *   `.bak-*` files and directories.
+ */
+export async function recoverOrCleanupLeftoverInstallArtifactsAsync(
+  uvDirs: ResolvedUvDirs,
+  logger?: ServerLogger,
+): Promise<{ restored: boolean; cleaned: string[]; stoppedPids: number[] }> {
+  const stoppedPids = await stopLeftoverInstallerUv(uvDirs, logger);
   const cleaned: string[] = [];
   let restored = false;
 
@@ -989,20 +1141,104 @@ export function recoverOrCleanupLeftoverInstallArtifacts(
   const melWorking = fs.existsSync(realMelBin) && fs.existsSync(realToolMelBin);
 
   // 2. If mel is missing/broken and a leftover backup exists, restore the newest backup.
+  let restoreFailed = false;
   if (!melWorking && (toolBackups.length > 0 || melBinBackups.length > 0)) {
-    const newestToolBak = toolBackups.shift();
-    const newestMelBak = melBinBackups.shift();
-    const newestMavBak = mavBinBackups.shift();
+    const newestToolBak = toolBackups[0];
+    const newestMelBak = melBinBackups[0];
+    const newestMavBak = mavBinBackups[0];
+
+    try {
+      if (newestToolBak) {
+        await renameWithEmptyRetry(newestToolBak, realToolEnvDir);
+        toolBackups.shift();
+        restored = true;
+      }
+      if (newestMelBak) {
+        await renameWithEmptyRetry(newestMelBak, realMelBin);
+        melBinBackups.shift();
+        restored = true;
+      } else if (newestToolBak && fs.existsSync(realToolMelBin)) {
+        safeRemove(realMelBin);
+        fs.mkdirSync(uvDirs.toolBinDir, { recursive: true });
+        fs.symlinkSync(realToolMelBin, realMelBin);
+        restored = true;
+      }
+      if (newestMavBak) {
+        await renameWithEmptyRetry(newestMavBak, realMavBin);
+        mavBinBackups.shift();
+      }
+      if (restored) {
+        logger?.info(
+          "Recovered previous Mel installation from leftover update backup after interrupted install.",
+        );
+      }
+    } catch (err) {
+      restoreFailed = true;
+      logger?.error(
+        `Failed to restore leftover Mel backup: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // 3. Delete remaining leftover backups ONLY when we didn't fail a needed restore.
+  if (!restoreFailed) {
+    for (const leftover of [...toolBackups, ...melBinBackups, ...mavBinBackups]) {
+      safeRemove(leftover);
+      cleaned.push(leftover);
+    }
+  }
+
+  if (cleaned.length > 0) {
+    logger?.info(`Cleaned up ${cleaned.length} leftover Mel installer file(s).`);
+  }
+
+  return { restored, cleaned, stoppedPids };
+}
+
+/**
+ * Synchronous wrapper for unit tests that don't have a live leftover `uv` process.
+ */
+export function recoverOrCleanupLeftoverInstallArtifacts(
+  uvDirs: ResolvedUvDirs,
+  logger?: ServerLogger,
+): { restored: boolean; cleaned: string[] } {
+  const cleaned: string[] = [];
+  let restored = false;
+
+  for (const stagePath of listMatchingEntriesNewestFirst(uvDirs.toolDir, ".mel-install-stage-")) {
+    safeRemove(stagePath);
+    cleaned.push(stagePath);
+  }
+  safeRemove(path.join(uvDirs.toolDir, INSTALLER_UV_PID_FILENAME));
+
+  const toolBackups = listMatchingEntriesNewestFirst(uvDirs.toolDir, ".maverick-harness.bak-");
+  const melBinBackups = listMatchingEntriesNewestFirst(uvDirs.toolBinDir, ".mel.bak-");
+  const mavBinBackups = listMatchingEntriesNewestFirst(uvDirs.toolBinDir, ".maverick-harness.bak-");
+
+  const realToolEnvDir = path.join(uvDirs.toolDir, "maverick-harness");
+  const realToolMelBin = path.join(realToolEnvDir, "bin", "mel");
+  const realMelBin = path.join(uvDirs.toolBinDir, "mel");
+  const realMavBin = path.join(uvDirs.toolBinDir, "maverick-harness");
+
+  const melWorking = fs.existsSync(realMelBin) && fs.existsSync(realToolMelBin);
+
+  let restoreFailed = false;
+  if (!melWorking && (toolBackups.length > 0 || melBinBackups.length > 0)) {
+    const newestToolBak = toolBackups[0];
+    const newestMelBak = melBinBackups[0];
+    const newestMavBak = mavBinBackups[0];
 
     try {
       if (newestToolBak) {
         safeRemove(realToolEnvDir);
         fs.renameSync(newestToolBak, realToolEnvDir);
+        toolBackups.shift();
         restored = true;
       }
       if (newestMelBak) {
         safeRemove(realMelBin);
         fs.renameSync(newestMelBak, realMelBin);
+        melBinBackups.shift();
         restored = true;
       } else if (newestToolBak && fs.existsSync(realToolMelBin)) {
         safeRemove(realMelBin);
@@ -1013,6 +1249,7 @@ export function recoverOrCleanupLeftoverInstallArtifacts(
       if (newestMavBak) {
         safeRemove(realMavBin);
         fs.renameSync(newestMavBak, realMavBin);
+        mavBinBackups.shift();
       }
       if (restored) {
         logger?.info(
@@ -1020,16 +1257,18 @@ export function recoverOrCleanupLeftoverInstallArtifacts(
         );
       }
     } catch (err) {
+      restoreFailed = true;
       logger?.error(
         `Failed to restore leftover Mel backup: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
 
-  // 3. Delete all remaining leftover backups.
-  for (const leftover of [...toolBackups, ...melBinBackups, ...mavBinBackups]) {
-    safeRemove(leftover);
-    cleaned.push(leftover);
+  if (!restoreFailed) {
+    for (const leftover of [...toolBackups, ...melBinBackups, ...mavBinBackups]) {
+      safeRemove(leftover);
+      cleaned.push(leftover);
+    }
   }
 
   if (cleaned.length > 0) {
@@ -1304,6 +1543,7 @@ function runUvCommand(options: {
   onLine: (line: string) => void;
   setActiveChild: (proc: childProcess.ChildProcess | null) => void;
   isCancelled: () => boolean;
+  pidFilePath?: string | null;
 }): Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string }> {
   return new Promise((resolve, reject) => {
     if (options.isCancelled()) {
@@ -1323,6 +1563,24 @@ function runUvCommand(options: {
     }
 
     options.setActiveChild(proc);
+    if (options.pidFilePath && typeof proc.pid === "number" && proc.pid > 0) {
+      try {
+        fs.mkdirSync(path.dirname(options.pidFilePath), { recursive: true });
+        fs.writeFileSync(
+          options.pidFilePath,
+          JSON.stringify({ pid: proc.pid, startedAt: Date.now() }) + "\n",
+          { mode: 0o600 },
+        );
+      } catch {
+        // Non-fatal.
+      }
+    }
+    const clearPidFile = () => {
+      if (options.pidFilePath) {
+        safeRemove(options.pidFilePath);
+      }
+    };
+
     let output = "";
     let buf = "";
 
@@ -1342,11 +1600,13 @@ function runUvCommand(options: {
     proc.stderr?.on("data", handleChunk);
 
     proc.once("error", (err) => {
+      clearPidFile();
       options.setActiveChild(null);
       reject(err);
     });
 
     proc.once("exit", (code, signal) => {
+      clearPidFile();
       options.setActiveChild(null);
       if (buf.trim()) {
         options.onLine(buf.trim());
@@ -1356,12 +1616,16 @@ function runUvCommand(options: {
   });
 }
 
-function safeMoveIfExists(src: string, dst: string): boolean {
+function safeMoveIfExists(
+  src: string,
+  dst: string,
+  renameSyncFn: typeof fs.renameSync = fs.renameSync,
+): boolean {
   if (!pathExistsIncludingBrokenSymlink(src)) {
     return false;
   }
   fs.mkdirSync(path.dirname(dst), { recursive: true });
-  fs.renameSync(src, dst);
+  renameSyncFn(src, dst);
   return true;
 }
 
@@ -1408,6 +1672,8 @@ export function startMelInstall(options: {
     melPath: string,
     env: NodeJS.ProcessEnv,
   ) => VersionProbeResult | Promise<VersionProbeResult>;
+  /** Optional rename override for testing backup move failures cleanly. */
+  renameSyncFn?: typeof fs.renameSync;
   /** Internal test seam: simulate an error during Phase 2 swap to verify rollback. */
   simulatePhase2Failure?: boolean;
 }): InstallHandle {
@@ -1642,17 +1908,30 @@ export function startMelInstall(options: {
       const backupToolEnvDir = path.join(uvDirs.toolDir, `.maverick-harness.bak-${nonce}`);
       const backupMelBin = path.join(uvDirs.toolBinDir, `.mel.bak-${nonce}`);
       const backupMavBin = path.join(uvDirs.toolBinDir, `.maverick-harness.bak-${nonce}`);
+      const renameFn = options.renameSyncFn ?? fs.renameSync;
+
+      // Record which paths originally existed BEFORE moving anything so rollback NEVER
+      // deletes an original Mel that failed to move to a backup!
+      const hadOriginalTool = pathExistsIncludingBrokenSymlink(realToolEnvDir);
+      const hadOriginalMel = pathExistsIncludingBrokenSymlink(realMelBin);
+      const hadOriginalMav = pathExistsIncludingBrokenSymlink(realMavBin);
 
       let backedUpTool = false;
       let backedUpMel = false;
       let backedUpMav = false;
 
-      // F195: Always remove everything created in Phase 2 first (even when there was NO
-      // earlier Mel!), then restore any backups that existed before Phase 2.
+      // Fix 1 & F195: Remove a target path ONLY if its original was moved to a backup OR
+      // nothing existed there before Phase 2; then restore every backup that was made.
       const rollbackPhase2 = () => {
-        safeRemove(realToolEnvDir);
-        safeRemove(realMelBin);
-        safeRemove(realMavBin);
+        if (backedUpTool || !hadOriginalTool) {
+          safeRemove(realToolEnvDir);
+        }
+        if (backedUpMel || !hadOriginalMel) {
+          safeRemove(realMelBin);
+        }
+        if (backedUpMav || !hadOriginalMav) {
+          safeRemove(realMavBin);
+        }
 
         if (backedUpTool) {
           try {
@@ -1693,9 +1972,9 @@ export function startMelInstall(options: {
       options.logger.info("Starting Mel install Phase 2 (offline swap into target tool directory).");
 
       try {
-        backedUpTool = safeMoveIfExists(realToolEnvDir, backupToolEnvDir);
-        backedUpMel = safeMoveIfExists(realMelBin, backupMelBin);
-        backedUpMav = safeMoveIfExists(realMavBin, backupMavBin);
+        backedUpTool = safeMoveIfExists(realToolEnvDir, backupToolEnvDir, renameFn);
+        backedUpMel = safeMoveIfExists(realMelBin, backupMelBin, renameFn);
+        backedUpMav = safeMoveIfExists(realMavBin, backupMavBin, renameFn);
 
         if (options.simulatePhase2Failure) {
           throw new Error("Simulated Phase 2 failure (ENOSPC: no space left on device)");
@@ -1723,6 +2002,7 @@ export function startMelInstall(options: {
             UV_TOOL_BIN_DIR: uvDirs.toolBinDir,
           },
           spawnFn,
+          pidFilePath: path.join(uvDirs.toolDir, INSTALLER_UV_PID_FILENAME),
           onLine: (line) => {
             options.logger.info(`[uv] ${line}`);
             pushLine(line);

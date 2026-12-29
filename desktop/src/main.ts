@@ -587,7 +587,10 @@ if (controller.acquireSingleInstance()) {
       .then((shouldQuit) => {
         if (shouldQuit) {
           cleanExitComplete = true;
-          app.quit();
+          // F199: Always end the process cleanly once cleanup finishes (including when
+          // macOS Electron's own SIGTERM/SIGINT handler triggers before-quit while idle
+          // on the Install/Update screen).
+          app.exit(0);
         }
       })
       .catch((err) => {
@@ -595,7 +598,7 @@ if (controller.acquireSingleInstance()) {
           `Error stopping Mel on quit: ${err instanceof Error ? err.message : String(err)}`,
         );
         cleanExitComplete = true;
-        app.quit();
+        app.exit(0);
       })
       .finally(() => {
         quitCheckInFlight = false;

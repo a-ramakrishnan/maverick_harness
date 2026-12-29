@@ -1090,6 +1090,103 @@ exports.run = async ({ controller }) => {
             } catch {}
           }
         }
+
+        // Case 3 (PR #138 F199): SIGTERM and SIGINT while sitting idle on the Update screen
+        // must fully exit the real Electron app cleanly!
+        for (const sig of ["SIGTERM", "SIGINT"] as const) {
+          const updHome = path.join(tmpRoot, `upd-home-${sig}`);
+          const updUd = path.join(tmpRoot, `upd-ud-${sig}`);
+          const updWs = path.join(tmpRoot, `upd-ws-${sig}`);
+          const toolDir = path.join(updHome, ".local", "share", "uv", "tools", "maverick-harness");
+          const binDir = path.join(updHome, ".local", "bin");
+          fs.mkdirSync(path.join(toolDir, "bin"), { recursive: true });
+          fs.mkdirSync(binDir, { recursive: true });
+          fs.mkdirSync(updUd, { recursive: true });
+          fs.mkdirSync(updWs, { recursive: true });
+
+          const oldMel = path.join(toolDir, "bin", "mel");
+          fs.writeFileSync(
+            oldMel,
+            '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "mel, version 0.12.0"; exit 0; fi\nexit 0\n',
+            { mode: 0o755 },
+          );
+          fs.writeFileSync(
+            path.join(toolDir, "uv-receipt.toml"),
+            `[tool]\nrequirements = [{ name = "maverick-harness", git = "https://github.com/a-ramakrishnan/maverick_harness?rev=v0.12.0" }]\nentrypoints = [{ name = "mel", install-path = "${path.join(binDir, "mel")}", from = "maverick-harness" }]\n`,
+          );
+          fs.symlinkSync(oldMel, path.join(binDir, "mel"));
+
+          const shownMarker = path.join(tmpRoot, `upd-shown-${sig}.txt`);
+          const updSmoke = path.join(tmpRoot, `upd-smoke-${sig}.cjs`);
+          fs.writeFileSync(
+            updSmoke,
+            `
+const fs = require("node:fs");
+exports.run = async ({ BrowserWindow }) => {
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    const bw = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+    if (bw) {
+      const url = bw.webContents.getURL();
+      if (url.startsWith("data:text/html;charset=utf-8,")) {
+        const html = decodeURIComponent(url.slice("data:text/html;charset=utf-8,".length));
+        if (html.includes("Update Mel to 0.13.0") && html.includes("mel-action://install-mel")) {
+          fs.writeFileSync(${JSON.stringify(shownMarker)}, "shown");
+          return;
+        }
+      }
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("Timed out waiting for Update screen");
+};
+`,
+          );
+
+          const updProc = childProcess.spawn(electronBin!, [desktopDir], {
+            cwd: desktopDir,
+            env: {
+              ...process.env,
+              HOME: updHome,
+              PATH: "/usr/bin:/bin",
+              MEL_WORKSPACE: updWs,
+              MEL_DESKTOP_USER_DATA: updUd,
+              MEL_BUNDLED_INSTALLER_DIR: payloadDir,
+              MEL_DESKTOP_SMOKE_TEST_SCRIPT: updSmoke,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+          try {
+            const deadline = Date.now() + 25_000;
+            while (!fs.existsSync(shownMarker) && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            expect(fs.existsSync(shownMarker), sig).toBe(true);
+
+            const exitCode = await new Promise<number | null>((resolve, reject) => {
+              const t = setTimeout(() => {
+                try {
+                  updProc.kill("SIGKILL");
+                } catch {}
+                reject(new Error(`Electron app did not exit on ${sig} while idle on Update screen`));
+              }, 10_000);
+              updProc.once("exit", (code) => {
+                clearTimeout(t);
+                resolve(code);
+              });
+              updProc.kill(sig);
+            });
+
+            expect(exitCode, sig).toBe(0);
+          } finally {
+            if (updProc.exitCode === null) {
+              try {
+                updProc.kill("SIGKILL");
+              } catch {}
+            }
+          }
+        }
       } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
