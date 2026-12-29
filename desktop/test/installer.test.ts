@@ -1232,6 +1232,112 @@ done
       }
     }
   });
+
+  it("F203: opening the app in another HOME never stops an in-progress bundled uv install in the first HOME", async () => {
+    const homeA = makeTempDir("mel-f203-homeA-");
+    const homeB = makeTempDir("mel-f203-homeB-");
+    const userDataB = makeTempDir("mel-f203-udB-");
+    const workspaceB = makeTempDir("mel-f203-wsB-");
+    const payloadParent = makeTempDir("mel-f203-bundle-");
+    // Place fake uv at `.../installer/uv` to mirror Mel.app/Contents/Resources/installer/uv.
+    const payloadDir = path.join(payloadParent, "installer");
+    const phase2StartedMarker = path.join(homeA, "phase2-started.txt");
+
+    const uvScript = `#!/bin/sh
+set -e
+IS_OFFLINE=0
+for arg in "$@"; do
+  if [ "$arg" = "--offline" ]; then
+    IS_OFFLINE=1
+  fi
+done
+if [ "$IS_OFFLINE" = "1" ]; then
+  echo "started" > ${JSON.stringify(phase2StartedMarker)}
+  sleep 0.6
+fi
+TOOL_ROOT="$UV_TOOL_DIR/maverick-harness"
+mkdir -p "$TOOL_ROOT/bin" "$UV_TOOL_BIN_DIR"
+cat > "$TOOL_ROOT/bin/mel" <<'MEL'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "mel, version 0.13.0"
+  exit 0
+fi
+exit 0
+MEL
+chmod +x "$TOOL_ROOT/bin/mel"
+cat > "$TOOL_ROOT/uv-receipt.toml" <<RECEIPT
+[tool]
+requirements = [{ name = "maverick-harness", path = "/Applications/Mel.app/Contents/Resources/installer/maverick_harness-0.13.0-py3-none-any.whl" }]
+entrypoints = [
+    { name = "mel", install-path = "$UV_TOOL_BIN_DIR/mel", from = "maverick-harness" },
+]
+RECEIPT
+ln -sf "$TOOL_ROOT/bin/mel" "$UV_TOOL_BIN_DIR/mel"
+`;
+
+    const payload = makeBundledPayload({
+      dir: payloadDir,
+      version: "0.13.0",
+      uvScriptBody: uvScript,
+    });
+    const uvDirsA = resolveUvDirs({}, homeA);
+    const loggerA = new DesktopLogger({ sink: () => {} });
+
+    // 1. Start an install in homeA.
+    const installA = startMelInstall({
+      payload,
+      uvDirs: uvDirsA,
+      env: { HOME: homeA, PATH: "/usr/bin:/bin" },
+      logger: loggerA,
+      checkRunningProcessesFn: () => [],
+    });
+
+    // 2. Wait until homeA's bundled `installer/uv` is mid-Phase-2 swap.
+    const deadline = Date.now() + 5_000;
+    while (!fs.existsSync(phase2StartedMarker) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(fs.existsSync(phase2StartedMarker)).toBe(true);
+
+    // 3. Open the app in homeB while homeA's bundled `installer/uv` is still running.
+    const winB = new FakeWindow();
+    const fakeLauncherB = makeFakeLauncher();
+    const loggerB = new DesktopLogger({ sink: () => {} });
+    const controllerB = new DesktopAppController({
+      launcher: fakeLauncherB.launcher,
+      logger: loggerB,
+      userDataDir: userDataB,
+      homeDir: homeB,
+      configuredWorkspace: workspaceB,
+      installerEnv: { HOME: homeB, PATH: "/usr/bin:/bin" },
+      notificationPollIntervalMs: 0,
+      inspectMel: () =>
+        inspectInstalledMelAsync({
+          configuredExecutablePath: "",
+          env: { HOME: homeB, PATH: "/usr/bin:/bin" },
+          homeDir: homeB,
+          requiredVersion: "0.13.0",
+          bundledPayload: payload,
+        }),
+      requestSingleInstanceLock: () => true,
+      createWindow: () => winB,
+      openExternal: () => {},
+      quitApp: () => {},
+    });
+
+    await controllerB.onAppReady();
+
+    // 4. homeA's install MUST NOT have been stopped by homeB and must finish cleanly!
+    const outcomeA = await installA.promise;
+    expect(outcomeA.ok).toBe(true);
+    expect(outcomeA.installedVersion).toBe("0.13.0");
+    const verA = childProcess.spawnSync(path.join(uvDirsA.toolBinDir, "mel"), ["--version"], {
+      encoding: "utf-8",
+    });
+    expect(verA.status).toBe(0);
+    expect(verA.stdout).toContain("0.13.0");
+  });
 });
 
 describe("M46 PR 4B: DesktopAppController install UX, security, F197, F199, F201 & Check for Updates", () => {
