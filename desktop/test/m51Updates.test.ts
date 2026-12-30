@@ -359,11 +359,12 @@ describe("M51 PR 1: Ed25519 manifest signing and setup scripts", () => {
   it("setup-release-signing.mjs never prints private key and refuses backup paths inside the repo", () => {
     const tmp = makeTempDir("mel-m51-setup-");
     const safeBackup = path.join(tmp, "mel-backup.pem");
+    const tempPub = path.join(tmp, "pub.pem");
 
     // Dry-run with safe external backup succeeds and never prints any private key
     const resDry = spawnSync(
       process.execPath,
-      [setupScriptPath, "--dry-run", "--backup", safeBackup],
+      [setupScriptPath, "--dry-run", "--backup", safeBackup, "--public-key-out", tempPub],
       { encoding: "utf-8" },
     );
     expect(resDry.status).toBe(0);
@@ -374,7 +375,7 @@ describe("M51 PR 1: Ed25519 manifest signing and setup scripts", () => {
     const unsafeBackup = path.join(repoRoot, "desktop", "secret.pem");
     const resUnsafe = spawnSync(
       process.execPath,
-      [setupScriptPath, "--dry-run", "--backup", unsafeBackup],
+      [setupScriptPath, "--dry-run", "--backup", unsafeBackup, "--public-key-out", tempPub],
       { encoding: "utf-8" },
     );
     expect(resUnsafe.status).toBe(1);
@@ -732,6 +733,9 @@ describe("M51 PR 1: DesktopAppController update window & chat-link security", ()
           currentVersion: "0.13.0",
           latestVersion: "0.14.0",
           manifest: signed014,
+          downloadUrl:
+            "https://github.com/a-ramakrishnan/maverick_harness/releases/download/v0.14.0/Mel-0.14.0-macos-arm64.zip",
+          allowCustomHost: false,
           releaseUrl: "https://github.com/a-ramakrishnan/maverick_harness/releases/tag/v0.14.0",
           whatsNew: "- Signed updates",
         };
@@ -755,6 +759,9 @@ describe("M51 PR 1: DesktopAppController update window & chat-link security", ()
     for (const blockedUrl of [
       "mel-action://install-mel",
       "mel-action://download-update",
+      "mel-action://start-update",
+      "mel-action://cancel-update",
+      "mel-action://rollback-update",
       "mel-action://open-release-page",
       "mel-action://retry",
       "mel-action://choose-folder",

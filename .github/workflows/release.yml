@@ -179,7 +179,7 @@ jobs:
         working-directory: desktop
         run: |
           npm run typecheck
-          npm run build
+          node esbuild.mjs --strict-release
 
       - name: Build, sign, verify, and zip Mel.app
         env:
@@ -187,6 +187,7 @@ jobs:
         run: |
           WHEEL_PATH="$(ls -1 installer-inputs/maverick_harness-*.whl)"
           node desktop/scripts/build-mac-app.mjs \
+            --strict-release \
             --wheel "${WHEEL_PATH}" \
             --constraints installer-inputs/constraints.txt \
             --zip "dist/Mel-${APP_VERSION}-macos-arm64.zip"
@@ -206,6 +207,11 @@ jobs:
           for lic in MEL-LICENSE ELECTRON-LICENSE LICENSES.chromium.html UV-LICENSE-MIT UV-LICENSE-APACHE; do
             test -s "${APP}/Contents/Resources/licenses/${lic}"
           done
+          # Refuse any rehearsal/test-server build from ever shipping in a release (M51 PR 2).
+          test ! -e "${APP}/Contents/Resources/rehearsal-build.json"
+          ! grep -Fq "MEL_REHEARSAL_BUILD_MARKER" "${APP}/Contents/Resources/app/dist/main.js"
+          grep -Fq "MEL_RELEASE_BUILD_MARKER" "${APP}/Contents/Resources/app/dist/main.js"
+          cmp -s desktop/update-public-key.pem "${APP}/Contents/Resources/update-public-key.pem"
           uv run --no-sync python - "${APP}" "${APP_VERSION}" <<'PY'
           import hashlib, json, sys
           from pathlib import Path

@@ -230,3 +230,31 @@ def test_m51_pr1_release_signing_workflow_and_setup_script() -> None:
         )
         assert practice_res.returncode == 0
         assert "::warning::" in practice_res.stderr
+
+
+def test_m51_pr2_release_refuses_rehearsal_builds_and_f217_macos_ci_split() -> None:
+    wf = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    # Release workflow must build with --strict-release and reject any rehearsal marker/file.
+    assert "node esbuild.mjs --strict-release" in wf
+    assert "--strict-release" in wf
+    assert "rehearsal-build.json" in wf
+    assert "MEL_REHEARSAL_BUILD_MARKER" in wf
+    assert "MEL_RELEASE_BUILD_MARKER" in wf
+    assert "cmp -s desktop/update-public-key.pem" in wf
+
+    # F217: backend-macos must live in its own workflow (ci-macos.yml), not ci.yml,
+    # and must NOT use continue-on-error so real macOS test failures still fail clearly.
+    ci_wf = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "backend-macos:" not in ci_wf
+
+    macos_wf_path = REPO_ROOT / ".github" / "workflows" / "ci-macos.yml"
+    assert macos_wf_path.is_file()
+    macos_wf = macos_wf_path.read_text(encoding="utf-8")
+    assert "backend-macos:" in macos_wf
+    assert "runs-on: macos-latest" in macos_wf
+    assert "branches: [main, maverick-2.0]" in macos_wf
+    assert "workflow_dispatch:" in macos_wf
+    assert "uv run pytest -q -n auto" in macos_wf
+    assert "continue-on-error" not in macos_wf

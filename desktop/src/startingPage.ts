@@ -15,6 +15,7 @@ export type StartingPageActionHref =
   | "mel-action://open-anyway"
   | "mel-action://install-mel"
   | "mel-action://cancel-install"
+  | "mel-action://rollback-update"
   | "mel-action://show-logs";
 
 export interface StartingPageOptions {

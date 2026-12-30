@@ -1,3 +1,4 @@
+import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 
 import type { FetchLike } from "../../shared/mel-launcher";
@@ -9,8 +10,17 @@ import {
   type SignedUpdateManifest,
 } from "./updateSigning";
 
+declare const __MEL_BUILD_UPDATE_API_URL__: string | undefined;
+declare const __MEL_IS_REHEARSAL_BUILD__: boolean | undefined;
+
 export const DEFAULT_UPDATE_API_URL =
   "https://api.github.com/repos/a-ramakrishnan/maverick_harness/releases/latest";
+
+export const MEL_BUILD_UPDATE_API_URL: string =
+  typeof __MEL_BUILD_UPDATE_API_URL__ === "string" ? __MEL_BUILD_UPDATE_API_URL__.trim() : "";
+
+export const MEL_IS_REHEARSAL_BUILD: boolean =
+  typeof __MEL_IS_REHEARSAL_BUILD__ === "boolean" ? __MEL_IS_REHEARSAL_BUILD__ : false;
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024;
@@ -31,23 +41,27 @@ export interface UpdateFeedConfig {
 /**
  * Resolve the update API endpoint and Ed25519 public key.
  *
- * Security rule (M51 PR 1): In the packaged/released Mel.app (`isPackaged === true`),
- * test server URL and public key overrides are STRICTLY ignored so a test server
- * address or alternate key can never be injected into the released app.
+ * Security rule (M51 PR 1 & PR 2): In the packaged/released Mel.app (`isPackaged === true`),
+ * environment overrides (`MEL_UPDATE_API_URL`, `MEL_UPDATE_PUBLIC_KEY_FILE`) are STRICTLY
+ * ignored so a test server address or alternate key can never be injected at runtime.
+ * Local rehearsal builds may embed a build-time feed URL & key via `desktop/esbuild.mjs`,
+ * which `.github/workflows/release.yml` strictly refuses to publish.
  */
 export function resolveUpdateFeedConfig(options: {
   isPackaged: boolean;
   env?: NodeJS.ProcessEnv;
+  buildApiUrlOverride?: string;
 }): UpdateFeedConfig {
+  const buildApiUrl = (options.buildApiUrlOverride ?? MEL_BUILD_UPDATE_API_URL).trim();
   if (options.isPackaged) {
     return {
-      apiUrl: DEFAULT_UPDATE_API_URL,
+      apiUrl: buildApiUrl || DEFAULT_UPDATE_API_URL,
       publicKeyPem: MEL_UPDATE_PUBLIC_KEY,
-      allowCustomAssetHost: false,
+      allowCustomAssetHost: Boolean(buildApiUrl),
     };
   }
   const env = options.env ?? {};
-  const customApiUrl = env["MEL_UPDATE_API_URL"]?.trim() || "";
+  const customApiUrl = env["MEL_UPDATE_API_URL"]?.trim() || buildApiUrl;
   let publicKeyPem = MEL_UPDATE_PUBLIC_KEY;
   const customKeyFile = env["MEL_UPDATE_PUBLIC_KEY_FILE"]?.trim() || "";
   if (customKeyFile) {
@@ -64,6 +78,49 @@ export function resolveUpdateFeedConfig(options: {
   };
 }
 
+/**
+ * Parse and compare dot-separated macOS version strings (e.g. `13.5`, `14.0.1`, `15`).
+ * Returns -1 if `a < b`, 0 if equal, 1 if `a > b`, or `null` if either is unreadable (F214).
+ */
+export function compareMacOSVersion(a: string, b: string): number | null {
+  const parse = (raw: string): number[] | null => {
+    const clean = raw.trim();
+    if (!/^\d+(?:\.\d+){0,2}$/.test(clean)) return null;
+    const parts = clean.split(".").map((n) => Number.parseInt(n, 10));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    while (parts.length < 3) parts.push(0);
+    return parts;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i]! < pb[i]!) return -1;
+    if (pa[i]! > pb[i]!) return 1;
+  }
+  return 0;
+}
+
+/**
+ * Detect the running macOS product version (e.g. `14.6.1`). Returns `null` off macOS.
+ */
+export function detectCurrentMacOSVersion(): string | null {
+  if (process.platform !== "darwin") return null;
+  try {
+    const out = childProcess.execFileSync("/usr/bin/sw_vers", ["-productVersion"], {
+      encoding: "utf-8",
+      timeout: 3_000,
+    });
+    const clean = out.trim();
+    if (/^\d+(?:\.\d+){0,2}$/.test(clean)) {
+      return clean;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export type UpdateCheckResult =
   | {
       status: "up_to_date";
@@ -73,10 +130,21 @@ export type UpdateCheckResult =
       manifest: SignedUpdateManifest;
     }
   | {
+      status: "macos_too_old";
+      currentVersion: string;
+      latestVersion: string;
+      currentMacOS: string;
+      requiredMacOS: string;
+      manifest: SignedUpdateManifest;
+      whatsNew: string;
+    }
+  | {
       status: "update_available";
       currentVersion: string;
       latestVersion: string;
       manifest: SignedUpdateManifest;
+      downloadUrl: string;
+      allowCustomHost: boolean;
       releaseUrl: string;
       whatsNew: string;
     }
@@ -99,6 +167,7 @@ export type UpdateCheckResult =
 
 export interface CheckForMelUpdateOptions {
   currentVersion?: string;
+  currentMacOSVersion?: string | null;
   isPackaged: boolean;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: FetchLike;
@@ -118,7 +187,7 @@ interface GitHubReleasePayload {
   assets?: unknown;
 }
 
-function isAllowedManifestDownloadUrl(url: string, allowCustomHost: boolean): boolean {
+export function isAllowedGitHubDownloadUrl(url: string, allowCustomHost: boolean): boolean {
   try {
     const parsed = new URL(url);
     if (allowCustomHost) {
@@ -130,11 +199,16 @@ function isAllowedManifestDownloadUrl(url: string, allowCustomHost: boolean): bo
       host === "github.com" ||
       host === "api.github.com" ||
       host === "objects.githubusercontent.com" ||
-      host === "release-assets.githubusercontent.com"
+      host === "release-assets.githubusercontent.com" ||
+      host === "github-releases.githubusercontent.com"
     );
   } catch {
     return false;
   }
+}
+
+function isAllowedManifestDownloadUrl(url: string, allowCustomHost: boolean): boolean {
+  return isAllowedGitHubDownloadUrl(url, allowCustomHost);
 }
 
 export function sanitizeReleasePageUrl(raw: unknown): string {
@@ -481,11 +555,44 @@ export async function checkForMelUpdate(
     };
   }
 
+  // F214: Check whether this Mac meets the signed manifest's minimum macOS version.
+  const currentMacOS =
+    options.currentMacOSVersion !== undefined
+      ? options.currentMacOSVersion
+      : detectCurrentMacOSVersion();
+  if (currentMacOS) {
+    const osCmp = compareMacOSVersion(currentMacOS, manifest.minMacOS);
+    if (osCmp !== null && osCmp < 0) {
+      return {
+        status: "macos_too_old",
+        currentVersion,
+        latestVersion: manifest.version,
+        currentMacOS,
+        requiredMacOS: manifest.minMacOS,
+        manifest,
+        whatsNew: formatWhatsNew(releaseJson.body),
+      };
+    }
+  }
+
+  const rawDownloadUrl =
+    typeof appAsset.browser_download_url === "string" ? appAsset.browser_download_url.trim() : "";
+  if (!rawDownloadUrl || !isAllowedGitHubDownloadUrl(rawDownloadUrl, feed.allowCustomAssetHost)) {
+    return {
+      status: "bad_signature",
+      currentVersion,
+      message: "Update refused — invalid app download address.",
+      detail: `The download URL for ${manifest.filename} is missing or not a trusted GitHub HTTPS address.`,
+    };
+  }
+
   return {
     status: "update_available",
     currentVersion,
     latestVersion: manifest.version,
     manifest,
+    downloadUrl: rawDownloadUrl,
+    allowCustomHost: feed.allowCustomAssetHost,
     releaseUrl: sanitizeReleasePageUrl(releaseJson.html_url),
     whatsNew: formatWhatsNew(releaseJson.body),
   };

@@ -572,6 +572,7 @@ const controller = new DesktopAppController({
   createUpdateWindow: createElectronUpdateWindow,
   isPackaged: app.isPackaged,
   appVersion: MEL_APP_VERSION,
+  appExecPath: process.execPath,
   checkForUpdateFn: () =>
     checkForMelUpdate({
       currentVersion: MEL_APP_VERSION,
@@ -580,6 +581,10 @@ const controller = new DesktopAppController({
     }),
   openExternal: (url: string) => shell.openExternal(url),
   quitApp: () => app.quit(),
+  exitForUpdateFn: () => {
+    cleanExitComplete = true;
+    app.exit(0);
+  },
 });
 
 // Phase 8: macOS can emit `open-file` BEFORE `app.whenReady()` when a folder is

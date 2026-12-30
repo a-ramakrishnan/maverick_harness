@@ -1,3 +1,6 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
 import {
   fetchActiveHealthTasksCount,
   fetchActiveSessionsSummary,
@@ -17,6 +20,7 @@ import {
 } from "./errors";
 import {
   buildInstallDisclosure,
+  findRunningMelProcessesSafe,
   recoverOrCleanupLeftoverInstallArtifactsAsync,
   resolveUvDirs,
   startMelInstall,
@@ -53,8 +57,25 @@ import {
 } from "./state";
 import {
   checkForMelUpdate,
+  MEL_IS_REHEARSAL_BUILD,
   type UpdateCheckResult,
 } from "./updateChecker";
+import {
+  buildRehearsalPassthroughEnv,
+  clearPendingUpdate,
+  inspectAppInstallLocation,
+  pendingUpdateFilePath,
+  reconcilePendingUpdateOnStartup,
+  removeDirectorySafe,
+  savePendingUpdate,
+  spawnRollbackHelper,
+  spawnSwapHelper,
+  startDownloadAndVerifyUpdate,
+  updatesRootDir,
+  type DownloadAndVerifyHandle,
+  type PendingUpdateState,
+  type UpdateDownloadProgress,
+} from "./updateInstaller";
 import { buildUpdateWindowDataUrl } from "./updateWindowPage";
 import {
   resolveRestoredWindowBounds,
@@ -154,6 +175,18 @@ export interface DesktopAppControllerOptions {
   checkForUpdateFn?: () => Promise<UpdateCheckResult>;
   /** Optional factory for the standalone "Mel Updates" dialog window (M51 PR 1). */
   createUpdateWindow?: () => ManagedUpdateWindow;
+  /** Running executable path for app-location checks (defaults to `process.execPath`). */
+  appExecPath?: string;
+  /** Optional extra Applications dir allowed only in rehearsal builds/tests. */
+  allowedTestApplicationsDir?: string | null;
+  /** Whether this build is a local rehearsal build (propagates isolated test env to helper). */
+  isRehearsalBuild?: boolean;
+  /** Optional overrides for M51 PR 2 download, location check, swap/rollback helpers, and update exit. */
+  checkAppLocationFn?: typeof inspectAppInstallLocation;
+  downloadAndVerifyUpdateFn?: typeof startDownloadAndVerifyUpdate;
+  spawnSwapHelperFn?: typeof spawnSwapHelper;
+  spawnRollbackHelperFn?: typeof spawnRollbackHelper;
+  exitForUpdateFn?: () => void;
   /** Optional environment passed to the bundled installer. */
   installerEnv?: NodeJS.ProcessEnv;
   fetchImpl?: FetchLike;
@@ -206,6 +239,14 @@ export class DesktopAppController {
   private readonly appVersion: string;
   private readonly checkForUpdateFn?: () => Promise<UpdateCheckResult>;
   private readonly createUpdateWindow?: () => ManagedUpdateWindow;
+  private readonly appExecPath: string;
+  private readonly allowedTestApplicationsDir?: string | null;
+  private readonly isRehearsalBuild: boolean;
+  private readonly checkAppLocationFn: typeof inspectAppInstallLocation;
+  private readonly downloadAndVerifyUpdateFn: typeof startDownloadAndVerifyUpdate;
+  private readonly spawnSwapHelperFn: typeof spawnSwapHelper;
+  private readonly spawnRollbackHelperFn: typeof spawnRollbackHelper;
+  private readonly exitForUpdateFn: () => void;
   private readonly installerEnv?: NodeJS.ProcessEnv;
   private readonly fetchImpl: FetchLike;
   private readonly requestSingleInstanceLock: () => boolean;
@@ -221,6 +262,11 @@ export class DesktopAppController {
   private updateWindow: ManagedUpdateWindow | null = null;
   private updateCheckInFlight: Promise<UpdateCheckResult> | null = null;
   private lastUpdateCheckResult: UpdateCheckResult | null = null;
+  private activeUpdateDownloadHandle: DownloadAndVerifyHandle | null = null;
+  private updateDownloadInFlight = false;
+  private lastUpdateProgressRenderMs = 0;
+  private activePendingUpdate: PendingUpdateState | null = null;
+  private engineOrChatsTouchedByNewVersion = false;
   private allowedOrigin: string | null = null;
   private activeWorkspace: string | null = null;
   private lastKnownHealthActiveTasks = 0;
@@ -265,6 +311,15 @@ export class DesktopAppController {
     this.appVersion = options.appVersion ?? MEL_APP_VERSION;
     this.checkForUpdateFn = options.checkForUpdateFn;
     this.createUpdateWindow = options.createUpdateWindow;
+    this.appExecPath = options.appExecPath ?? process.execPath;
+    this.allowedTestApplicationsDir = options.allowedTestApplicationsDir;
+    this.isRehearsalBuild = options.isRehearsalBuild ?? MEL_IS_REHEARSAL_BUILD;
+    this.checkAppLocationFn = options.checkAppLocationFn ?? inspectAppInstallLocation;
+    this.downloadAndVerifyUpdateFn =
+      options.downloadAndVerifyUpdateFn ?? startDownloadAndVerifyUpdate;
+    this.spawnSwapHelperFn = options.spawnSwapHelperFn ?? spawnSwapHelper;
+    this.spawnRollbackHelperFn = options.spawnRollbackHelperFn ?? spawnRollbackHelper;
+    this.exitForUpdateFn = options.exitForUpdateFn ?? options.quitApp;
     this.installerEnv = options.installerEnv;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.requestSingleInstanceLock = options.requestSingleInstanceLock;
@@ -448,6 +503,10 @@ export class DesktopAppController {
       if (this.updateWindow === uwin) {
         this.updateWindow = null;
       }
+      if (this.activeUpdateDownloadHandle) {
+        this.logger.info("Update window closed during download; cancelling and removing partial files.");
+        this.activeUpdateDownloadHandle.cancel();
+      }
     });
 
     uwin.onWillNavigate((url, preventDefault) => {
@@ -476,6 +535,9 @@ export class DesktopAppController {
       return;
     }
     if (url === "mel-action://close-update-window") {
+      if (this.activeUpdateDownloadHandle) {
+        this.activeUpdateDownloadHandle.cancel();
+      }
       if (!uwin.isDestroyed()) uwin.close();
       return;
     }
@@ -483,18 +545,484 @@ export class DesktopAppController {
       void this.checkForUpdates();
       return;
     }
+    if (url === "mel-action://start-update") {
+      void this.startAppUpdate();
+      return;
+    }
+    if (url === "mel-action://cancel-update") {
+      this.cancelAppUpdateDownload();
+      return;
+    }
     if (url === "mel-action://open-release-page") {
-      // Until PR 2, "Update Mel to X" opens the verified release page in the user's browser.
       const res = this.lastUpdateCheckResult;
-      if (res && res.status === "update_available") {
-        this.logger.info(`Opening Mel release page: ${res.releaseUrl}`);
-        void this.openExternal(res.releaseUrl);
-      } else {
-        this.logger.error("Ignored open-release-page action without a verified available update.");
-      }
+      const targetUrl =
+        res && res.status === "update_available" ? res.releaseUrl : this.releasesUrl;
+      this.logger.info(`Opening Mel release page: ${targetUrl}`);
+      void this.openExternal(targetUrl);
       return;
     }
     this.logger.error(`Blocked unknown update window action: ${url}`);
+  }
+
+  getActivePendingUpdate(): PendingUpdateState | null {
+    return this.activePendingUpdate ? { ...this.activePendingUpdate } : null;
+  }
+
+  cancelAppUpdateDownload(): void {
+    if (!this.activeUpdateDownloadHandle) return;
+    this.logger.info("User cancelled app update download.");
+    this.activeUpdateDownloadHandle.cancel();
+  }
+
+  private renderUpdateDownloadProgress(
+    targetVersion: string,
+    progress: UpdateDownloadProgress,
+    force = false,
+  ): void {
+    const uwin = this.getUpdateWindow();
+    if (!uwin || uwin.isDestroyed()) return;
+    const now = Date.now();
+    if (!force && now - this.lastUpdateProgressRenderMs < 250) return;
+    this.lastUpdateProgressRenderMs = now;
+    void uwin.loadURL(
+      buildUpdateWindowDataUrl({
+        status: "downloading",
+        currentVersion: this.appVersion,
+        targetVersion,
+        progress,
+      }),
+    );
+  }
+
+  private checkOtherRunningMelProcesses(ignorePids: number[] = []): RunningMelProcessCheckResult {
+    if (this.checkRunningMelProcessesFn) {
+      const raw = this.checkRunningMelProcessesFn();
+      if (Array.isArray(raw)) {
+        const ignoreSet = new Set(ignorePids.filter((p) => Number.isInteger(p) && p > 0));
+        return {
+          ok: true,
+          processes: raw.filter((proc) => !ignoreSet.has(proc.pid)),
+        };
+      }
+      if (!raw.ok) return raw;
+      const ignoreSet = new Set(ignorePids.filter((p) => Number.isInteger(p) && p > 0));
+      return {
+        ok: true,
+        processes: raw.processes.filter((proc) => !ignoreSet.has(proc.pid)),
+      };
+    }
+    const uvDirs = resolveUvDirs(this.installerEnv ?? process.env, this.homeDir);
+    return findRunningMelProcessesSafe({
+      uvDirs,
+      ignorePids: new Set(ignorePids.filter((p) => Number.isInteger(p) && p > 0)),
+    });
+  }
+
+  private renderUpdateBlocked(options: {
+    targetVersion: string;
+    heading: string;
+    message: string;
+    steps: string[];
+    releaseUrl: string;
+  }): void {
+    this.logger.info(`App update blocked: ${options.heading} — ${options.message}`);
+    const uwin = this.getUpdateWindow();
+    if (uwin && !uwin.isDestroyed()) {
+      void uwin.loadURL(
+        buildUpdateWindowDataUrl({
+          status: "blocked",
+          currentVersion: this.appVersion,
+          targetVersion: options.targetVersion,
+          heading: options.heading,
+          message: options.message,
+          steps: options.steps,
+          releaseUrl: options.releaseUrl,
+        }),
+      );
+    }
+  }
+
+  /**
+   * Run pre-replace safety checks:
+   * - App location & permissions (Applications, not AppTranslocation, not disk image, writable)
+   * - Zero active tasks (never cancel a task!)
+   * - No other Mel processes (VS Code, Terminal, Zed, another mel --serve)
+   */
+  private async runPreReplaceChecks(options: {
+    targetVersion: string;
+    releaseUrl: string;
+    ignoreOwnServerPid: boolean;
+  }): Promise<{ ok: true; appPath: string; parentDir: string } | { ok: false }> {
+    const loc = this.checkAppLocationFn({
+      execPath: this.appExecPath,
+      homeDir: this.homeDir,
+      allowedTestApplicationsDir: this.allowedTestApplicationsDir,
+    });
+    if (!loc.ok) {
+      this.renderUpdateBlocked({
+        targetVersion: options.targetVersion,
+        heading: loc.heading,
+        message: loc.message,
+        steps: loc.steps,
+        releaseUrl: options.releaseUrl,
+      });
+      return { ok: false };
+    }
+
+    const activeTasks = await this.getActiveTaskCount();
+    if (activeTasks > 0) {
+      const plural = activeTasks === 1 ? "1 task is" : `${activeTasks} tasks are`;
+      this.renderUpdateBlocked({
+        targetVersion: options.targetVersion,
+        heading: "Wait for the running task to finish",
+        message: `${plural} currently running in Mel. Mel will never cancel a running task to update.`,
+        steps: [
+          "Wait for your running task, swarm, or eval to finish (or stop it yourself in Mel).",
+          "Click Try Again once Mel is idle, or download the update manually from GitHub Releases.",
+        ],
+        releaseUrl: options.releaseUrl,
+      });
+      return { ok: false };
+    }
+
+    const ownPid = options.ignoreOwnServerPid ? this.launcher.getState().pid : null;
+    const ignorePids = ownPid ? [ownPid] : [];
+    const procCheck = this.checkOtherRunningMelProcesses(ignorePids);
+    if (!procCheck.ok) {
+      this.renderUpdateBlocked({
+        targetVersion: options.targetVersion,
+        heading: "Could not check for other running Mel windows",
+        message: procCheck.error,
+        steps: [
+          "Make sure no other Mel windows, VS Code Mel panels, Zed Mel sessions, or terminal `mel` processes are running.",
+          "Click Try Again, or download and replace Mel.app manually from GitHub Releases.",
+        ],
+        releaseUrl: options.releaseUrl,
+      });
+      return { ok: false };
+    }
+    if (procCheck.processes.length > 0) {
+      this.renderUpdateBlocked({
+        targetVersion: options.targetVersion,
+        heading: "Close other Mel sessions first",
+        message:
+          "Another Mel process is currently running (for example in VS Code, Terminal, or Zed). Updating while another Mel is open could interrupt its work or corrupt its files.",
+        steps: [
+          "Close Mel in VS Code, Terminal, Zed, and any other Mel window.",
+          "Click Try Again here, or download the update manually from GitHub Releases.",
+        ],
+        releaseUrl: options.releaseUrl,
+      });
+      return { ok: false };
+    }
+
+    return { ok: true, appPath: loc.appPath, parentDir: loc.parentDir };
+  }
+
+  /**
+   * M51 PR 2: Download, verify, pre-check, replace Mel.app via detached helper, and quit.
+   * ONLY callable from the standalone Update window (`mel-action://start-update`).
+   */
+  async startAppUpdate(): Promise<void> {
+    if (this.updateDownloadInFlight || this.activeUpdateDownloadHandle) return;
+    const res = this.lastUpdateCheckResult;
+    if (!res || res.status !== "update_available") {
+      this.logger.error("Ignored start-update request without a verified available update.");
+      return;
+    }
+
+    const uwin = this.ensureUpdateWindow();
+    if (uwin) {
+      uwin.show();
+      uwin.focus();
+    }
+
+    this.updateDownloadInFlight = true;
+    const targetVersion = res.latestVersion;
+    const releaseUrl = res.releaseUrl;
+    const updateId = `${targetVersion}-${Date.now()}`;
+    const stagingDir = path.join(updatesRootDir(this.userDataDir), `stage-${updateId}`);
+    const bootAckPath = path.join(updatesRootDir(this.userDataDir), `boot-ack-${updateId}.json`);
+    const helperLogDir = this.logger.getLogDir() ?? updatesRootDir(this.userDataDir);
+    const helperLogPath = path.join(helperLogDir, `update-helper-${updateId}.log`);
+
+    this.logger.info(
+      `User started in-app update from v${this.appVersion} to v${targetVersion}.`,
+    );
+
+    try {
+      // 1. Pre-flight safety checks BEFORE downloading.
+      const preCheck = await this.runPreReplaceChecks({
+        targetVersion,
+        releaseUrl,
+        ignoreOwnServerPid: true,
+      });
+      if (!preCheck.ok) return;
+
+      const backupAppPath = path.join(preCheck.parentDir, `.Mel.app.old-${updateId}`);
+      const pendingDownloading: PendingUpdateState = {
+        schemaVersion: 1,
+        id: updateId,
+        phase: "downloading",
+        fromVersion: this.appVersion,
+        toVersion: targetVersion,
+        appPath: preCheck.appPath,
+        backupAppPath,
+        stagingDir,
+        stagedAppPath: path.join(stagingDir, "extracted", "Mel.app"),
+        bootAckPath,
+        helperLogPath,
+        startedAt: new Date().toISOString(),
+        canGoBack: true,
+      };
+      savePendingUpdate(this.userDataDir, pendingDownloading);
+
+      // 2. Download & verify zip size, SHA-256, codesign, bundle ID, executable, and version.
+      let lastStage: string | null = null;
+      const handle = this.downloadAndVerifyUpdateFn({
+        manifest: res.manifest,
+        downloadUrl: res.downloadUrl,
+        allowCustomHost: res.allowCustomHost,
+        currentVersion: this.appVersion,
+        stagingDir,
+        targetParentDir: preCheck.parentDir,
+        fetchImpl: this.fetchImpl,
+        logger: this.logger,
+        onProgress: (ev) => {
+          const stageChanged = ev.stage !== lastStage;
+          lastStage = ev.stage;
+          this.renderUpdateDownloadProgress(targetVersion, ev, stageChanged);
+        },
+      });
+      this.activeUpdateDownloadHandle = handle;
+      const dlOutcome = await handle.promise;
+      if (this.activeUpdateDownloadHandle === handle) {
+        this.activeUpdateDownloadHandle = null;
+      }
+
+      if (this.quitting) {
+        removeDirectorySafe(stagingDir);
+        clearPendingUpdate(this.userDataDir);
+        return;
+      }
+
+      if (!dlOutcome.ok) {
+        clearPendingUpdate(this.userDataDir);
+        this.logger.error(
+          `App update download/verify failed (${dlOutcome.code}): ${dlOutcome.message}`,
+        );
+        const curWin = this.getUpdateWindow();
+        if (curWin && !curWin.isDestroyed()) {
+          if (dlOutcome.code === "cancelled") {
+            void curWin.loadURL(buildUpdateWindowDataUrl(res));
+          } else {
+            const headingByCode: Record<string, string> = {
+              disk_full: "Not enough free disk space",
+              no_internet: "Could not reach GitHub",
+              stalled: "Download stalled",
+              disallowed_redirect: "Update refused — untrusted redirect",
+              size_exceeded: "Update refused — file size exceeded",
+              checksum_mismatch: "Update refused — checksum mismatch",
+              bad_signature: "Update refused — invalid app signature",
+              bad_identity: "Update refused — app identity mismatch",
+              bad_version: "Update refused — version mismatch",
+              extract_failed: "Could not unpack update",
+            };
+            void curWin.loadURL(
+              buildUpdateWindowDataUrl({
+                status: "download_error",
+                currentVersion: this.appVersion,
+                targetVersion,
+                heading: headingByCode[dlOutcome.code] ?? "Could not download update",
+                message: dlOutcome.message,
+                detail: dlOutcome.detail ?? null,
+                releaseUrl,
+              }),
+            );
+          }
+        }
+        return;
+      }
+
+      // 3. Re-check EVERYTHING right before replacing (a task or another Mel may have started during download!).
+      const postDlCheck = await this.runPreReplaceChecks({
+        targetVersion,
+        releaseUrl,
+        ignoreOwnServerPid: true,
+      });
+      if (!postDlCheck.ok) {
+        removeDirectorySafe(stagingDir);
+        clearPendingUpdate(this.userDataDir);
+        return;
+      }
+
+      const curWin = this.getUpdateWindow();
+      if (curWin && !curWin.isDestroyed()) {
+        void curWin.loadURL(
+          buildUpdateWindowDataUrl({
+            status: "preparing_replace",
+            currentVersion: this.appVersion,
+            targetVersion,
+            detail: "Saving your session and preparing to replace Mel.app…",
+          }),
+        );
+      }
+
+      // 4. Snapshot last chat, window bounds, and settings before stopping our server.
+      await this.snapshotWindowStorage();
+
+      // 5. Final active-task check JUST BEFORE stopping Mel's engine & quitting — NEVER cancel a task!
+      const finalActiveTasks = await this.getActiveTaskCount();
+      if (finalActiveTasks > 0) {
+        removeDirectorySafe(stagingDir);
+        clearPendingUpdate(this.userDataDir);
+        this.renderUpdateBlocked({
+          targetVersion,
+          heading: "Wait for the running task to finish",
+          message:
+            "A task started in Mel before the update could finish. Mel did not stop your task.",
+          steps: [
+            "Wait for the task to finish (or stop it yourself).",
+            "Click Try Again once Mel is idle, or download the update manually from GitHub Releases.",
+          ],
+          releaseUrl,
+        });
+        return;
+      }
+
+      // 6. Stop our own managed Mel server cleanly and confirm zero other Mel processes exist.
+      this.notificationWatcher.stop();
+      await this.launcher.stop();
+
+      const afterStopCheck = this.checkOtherRunningMelProcesses([]);
+      if (!afterStopCheck.ok || afterStopCheck.processes.length > 0) {
+        removeDirectorySafe(stagingDir);
+        clearPendingUpdate(this.userDataDir);
+        this.renderUpdateBlocked({
+          targetVersion,
+          heading: "Close other Mel sessions first",
+          message: afterStopCheck.ok
+            ? "Another Mel process is still running (VS Code, Terminal, or Zed)."
+            : afterStopCheck.error,
+          steps: [
+            "Close any other running Mel windows or editor panels.",
+            "Click Try Again, or download the update manually from GitHub Releases.",
+          ],
+          releaseUrl,
+        });
+        // Restart our own managed server so the user can continue using Mel normally.
+        void this.launcher.start().catch(() => {});
+        return;
+      }
+
+      // 7. Persist "replacing" state and spawn detached swap helper, then quit immediately.
+      const pendingReplacing: PendingUpdateState = {
+        ...pendingDownloading,
+        phase: "replacing",
+        appPath: postDlCheck.appPath,
+        backupAppPath: path.join(postDlCheck.parentDir, `.Mel.app.old-${updateId}`),
+        stagedAppPath: dlOutcome.stagedAppPath,
+        canGoBack: true,
+      };
+      savePendingUpdate(this.userDataDir, pendingReplacing);
+
+      this.logger.info(
+        `Spawning detached update helper to replace ${pendingReplacing.appPath} (v${this.appVersion} -> v${targetVersion}).`,
+      );
+      this.spawnSwapHelperFn({
+        oldPid: process.pid,
+        pending: pendingReplacing,
+        pendingJsonPath: pendingUpdateFilePath(this.userDataDir),
+        rehearsalEnv: buildRehearsalPassthroughEnv(
+          this.installerEnv ?? process.env,
+          this.isRehearsalBuild,
+        ),
+      });
+
+      this.quitting = true;
+      this.closeUpdateWindowIfOpen();
+      this.exitForUpdateFn();
+    } finally {
+      this.updateDownloadInFlight = false;
+    }
+  }
+
+  /**
+   * Finalize an app update ONLY AFTER the Mel engine update has succeeded:
+   * mark Go Back disabled, remove the backup of the old Mel.app, and clear pending state.
+   */
+  private finalizeCompletedAppUpdate(): void {
+    const pending = this.activePendingUpdate;
+    if (!pending) return;
+    this.engineOrChatsTouchedByNewVersion = true;
+    this.activePendingUpdate = null;
+    this.logger.info(
+      `Mel v${this.appVersion} engine update verified; removing previous app backup at ${pending.backupAppPath}.`,
+    );
+    removeDirectorySafe(pending.backupAppPath);
+    removeDirectorySafe(pending.stagingDir);
+    try {
+      fs.rmSync(pending.bootAckPath, { force: true });
+    } catch {
+      // ignore
+    }
+    clearPendingUpdate(this.userDataDir);
+  }
+
+  /**
+   * Return true ONLY when it is safe to offer "Go Back" to the previous Mel.app:
+   * the backup exists, `canGoBack` is still true, and neither the new Mel engine
+   * nor `~/.maverick` chats have been touched by the new version.
+   */
+  canOfferGoBack(inspection?: MelInspectionResult | null): boolean {
+    const pending = this.activePendingUpdate;
+    if (!pending || !pending.canGoBack || this.engineOrChatsTouchedByNewVersion) {
+      return false;
+    }
+    if (!fs.existsSync(pending.backupAppPath)) {
+      return false;
+    }
+    if (this.launcher.getState().state === "ready") {
+      return false;
+    }
+    if (inspection && inspection.installedVersion === pending.toVersion) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * User clicked "Go Back to Mel vX" after an engine update failed while old engine
+   * and chats are still unchanged. Spawns the detached rollback helper and exits.
+   */
+  async rollbackPendingAppUpdate(): Promise<void> {
+    const pending = this.activePendingUpdate;
+    if (!pending || !this.canOfferGoBack()) {
+      this.logger.error(
+        "Refused Go Back request because the previous app backup is unavailable or the new engine/chats were already modified.",
+      );
+      return;
+    }
+
+    this.logger.info(
+      `User chose Go Back to Mel v${pending.fromVersion}; restoring ${pending.backupAppPath}.`,
+    );
+    this.notificationWatcher.stop();
+    await this.launcher.stop();
+
+    this.spawnRollbackHelperFn({
+      currentPid: process.pid,
+      pending,
+      pendingJsonPath: pendingUpdateFilePath(this.userDataDir),
+      rehearsalEnv: buildRehearsalPassthroughEnv(
+        this.installerEnv ?? process.env,
+        this.isRehearsalBuild,
+      ),
+    });
+
+    this.quitting = true;
+    this.closeUpdateWindowIfOpen();
+    this.exitForUpdateFn();
   }
 
   private closeUpdateWindowIfOpen(): void {
@@ -572,6 +1100,19 @@ export class DesktopAppController {
 
   async onAppReady(): Promise<void> {
     this.logger.recordStartupStep("app_ready");
+
+    // M51 PR 2: Reconcile any pending/interrupted app update before touching the engine or chats.
+    const recovery = reconcilePendingUpdateOnStartup({
+      userDataDir: this.userDataDir,
+      currentVersion: this.appVersion,
+      logger: this.logger,
+    });
+    if (recovery.action === "continue_engine_update" && recovery.pending) {
+      this.activePendingUpdate = recovery.pending;
+    } else if (recovery.action === "rollback_completed" && recovery.notice) {
+      void this.showWarningMessageImpl?.("Previous version of Mel restored", recovery.notice);
+    }
+
     this.unsubscribeLauncher = this.launcher.onStateChange((snap) => {
       this.handleServerStateChange(snap);
     });
@@ -1052,6 +1593,10 @@ export class DesktopAppController {
     }
 
     this.quitting = true;
+    if (this.activeUpdateDownloadHandle) {
+      this.activeUpdateDownloadHandle.cancel();
+      this.activeUpdateDownloadHandle = null;
+    }
     this.closeUpdateWindowIfOpen();
     const activeInstall = this.activeInstallHandle;
     if (activeInstall) {
@@ -1080,6 +1625,10 @@ export class DesktopAppController {
       return this.terminationPromise;
     }
     this.quitting = true;
+    if (this.activeUpdateDownloadHandle) {
+      this.activeUpdateDownloadHandle.cancel();
+      this.activeUpdateDownloadHandle = null;
+    }
     this.closeUpdateWindowIfOpen();
     this.logger.info(`Received ${signal}; shutting down Mel desktop app cleanly.`);
     this.terminationPromise = (async () => {
@@ -1172,6 +1721,10 @@ export class DesktopAppController {
       this.cancelActiveInstall();
       return true;
     }
+    if (url === "mel-action://rollback-update") {
+      void this.rollbackPendingAppUpdate();
+      return true;
+    }
     if (url === "mel-action://show-logs") {
       void this.showLogs();
       return true;
@@ -1203,17 +1756,23 @@ export class DesktopAppController {
           `Found newer Mel ${inspection.installedVersion} (>= ${inspection.requiredVersion}); keeping existing installation.`,
         );
       }
+      if (this.activePendingUpdate) {
+        this.finalizeCompletedAppUpdate();
+      }
       return true;
     }
 
     // Fix 2: If `mel --version` could not be read (e.g. timed out or broken binary),
-    // NEVER blindly start the old Mel — show a clear screen with Retry and Show Logs.
+    // NEVER blindly start the old Mel — show a clear screen with Retry and Show Logs
+    // (plus Go Back when recovering from an app update with untouched old engine/chats).
     if (inspection.status === "unknown_version") {
       const detail =
         inspection.manualReason ??
         `Could not determine the version of Mel at ${inspection.melPath ?? "mel"}.`;
       this.currentScreenError = { kind: "outdated_mel", message: detail };
       const win = this.getWindow();
+      const offerGoBack = this.canOfferGoBack(inspection);
+      const pending = this.activePendingUpdate;
       if (win) {
         this.loadedUiOrigin = null;
         void win.loadURL(
@@ -1223,10 +1782,14 @@ export class DesktopAppController {
               "Mel did not report its version in time, so Mel.app did not start it automatically.",
             error: detail,
             showSpinner: false,
-            actionLabel: "Retry",
+            actionLabel: "Try Again",
             actionHref: "mel-action://retry",
-            secondaryActionLabel: "Show Logs",
-            secondaryActionHref: "mel-action://show-logs",
+            secondaryActionLabel:
+              offerGoBack && pending ? `Go Back to Mel v${pending.fromVersion}` : "Show Logs",
+            secondaryActionHref:
+              offerGoBack && pending ? "mel-action://rollback-update" : "mel-action://show-logs",
+            tertiaryActionLabel: offerGoBack && pending ? "Show Logs" : null,
+            tertiaryActionHref: offerGoBack && pending ? "mel-action://show-logs" : null,
           }),
         );
       }
@@ -1242,6 +1805,14 @@ export class DesktopAppController {
             ? `Installed Mel ${inspection.installedVersion ?? "older"} is older than ${inspection.requiredVersion}.`
             : "Mel is not installed yet.",
       };
+      // M51 PR 2: After an in-app update, update Mel's engine automatically without asking again!
+      if (this.activePendingUpdate) {
+        this.logger.info(
+          `Post-update launch detected; updating Mel engine to v${inspection.bundledPayload.manifest.version} automatically.`,
+        );
+        void this.runPendingMelInstall({ automaticPostUpdate: true });
+        return false;
+      }
       const win = this.getWindow();
       if (win) {
         this.renderInstallPromptPage(win, inspection);
@@ -1249,7 +1820,8 @@ export class DesktopAppController {
       return false;
     }
 
-    // Never replace custom, developer/editable, or non-uv installations — show manual steps.
+    // Never replace custom, developer/editable, or non-uv installations — show manual steps
+    // (plus Go Back if an in-app update is pending and old engine & chats are untouched).
     const errKind: DesktopErrorKind =
       inspection.status === "outdated" ? "outdated_mel" : "missing_mel";
     const reason =
@@ -1257,6 +1829,30 @@ export class DesktopAppController {
       (inspection.status === "outdated"
         ? `Installed Mel ${inspection.installedVersion ?? ""} is older than ${inspection.requiredVersion}.`
         : "Mel is not installed.");
+    if (this.activePendingUpdate && this.canOfferGoBack(inspection)) {
+      const pending = this.activePendingUpdate;
+      this.currentScreenError = { kind: errKind, message: reason };
+      const win = this.getWindow();
+      if (win) {
+        this.loadedUiOrigin = null;
+        void win.loadURL(
+          buildStartingPageDataUrl({
+            heading: "Manual engine update required",
+            subtitle:
+              "Mel.app updated, but your Mel CLI installation cannot be updated automatically.",
+            error: reason,
+            showSpinner: false,
+            actionLabel: "Try Again",
+            actionHref: "mel-action://retry",
+            secondaryActionLabel: `Go Back to Mel v${pending.fromVersion}`,
+            secondaryActionHref: "mel-action://rollback-update",
+            tertiaryActionLabel: "Show Logs",
+            tertiaryActionHref: "mel-action://show-logs",
+          }),
+        );
+      }
+      return false;
+    }
     this.showErrorInWindow(errKind, reason);
     return false;
   }
@@ -1316,7 +1912,7 @@ export class DesktopAppController {
     );
   }
 
-  async runPendingMelInstall(): Promise<void> {
+  async runPendingMelInstall(options?: { automaticPostUpdate?: boolean }): Promise<void> {
     if (this.activeInstallHandle) return;
     const inspection = this.pendingInstallInspection;
     if (!inspection || !inspection.canAutoInstall || !inspection.bundledPayload) {
@@ -1326,22 +1922,35 @@ export class DesktopAppController {
 
     const mode = inspection.mode ?? "install";
     const targetVersion = inspection.bundledPayload.manifest.version;
-    // F201: Log each Install/Update button press that starts an install.
-    const buttonLabel = mode === "update" ? "Update" : "Install";
-    this.logger.info(
-      `User pressed ${buttonLabel} button to ${mode} Mel ${targetVersion} (installed=${inspection.installedVersion ?? "none"}).`,
-    );
+    if (options?.automaticPostUpdate) {
+      this.logger.info(
+        `Automatically updating Mel engine to ${targetVersion} after app update (installed=${inspection.installedVersion ?? "none"}).`,
+      );
+    } else {
+      // F201: Log each Install/Update button press that starts an install.
+      const buttonLabel = mode === "update" ? "Update" : "Install";
+      this.logger.info(
+        `User pressed ${buttonLabel} button to ${mode} Mel ${targetVersion} (installed=${inspection.installedVersion ?? "none"}).`,
+      );
+    }
 
     // Make sure our own managed server is stopped before touching the mel installation.
     await this.launcher.stop();
 
     let lastStage: string | null = null;
-    this.lastInstallProgress = {
+    const initialProgress: InstallProgressEvent = {
       stage: "verifying",
-      headline: mode === "update" ? `Updating Mel to ${targetVersion}…` : `Installing Mel ${targetVersion}…`,
+      headline:
+        mode === "update"
+          ? `Updating Mel engine to ${targetVersion}…`
+          : `Installing Mel ${targetVersion}…`,
       detail: "Preparing installer…",
       recentLines: [],
     };
+    this.lastInstallProgress = initialProgress;
+    if (options?.automaticPostUpdate) {
+      this.renderInstallProgressPage(initialProgress, true);
+    }
 
     const handle = this.startMelInstallFn({
       payload: inspection.bundledPayload,
@@ -1368,6 +1977,10 @@ export class DesktopAppController {
     if (outcome.ok) {
       this.pendingInstallInspection = null;
       this.currentScreenError = null;
+      // Engine update succeeded -> delete old Mel.app backup & finalize update!
+      if (this.activePendingUpdate) {
+        this.finalizeCompletedAppUpdate();
+      }
       const win = this.getWindow();
       if (win) {
         void win.loadURL(
@@ -1392,22 +2005,28 @@ export class DesktopAppController {
         : outcome.failureCode === "mel_running"
           ? "Close other Mel windows first"
           : mode === "update"
-            ? "Could not update Mel"
+            ? "Could not update Mel engine"
             : "Could not install Mel";
     this.currentScreenError = {
       kind: outcome.failureCode === "mel_running" ? "db_locked" : "missing_mel",
       message: outcome.message ?? "Mel installation failed.",
     };
+    const pending = this.activePendingUpdate;
+    const offerGoBack = Boolean(pending && this.canOfferGoBack());
     void win.loadURL(
       buildStartingPageDataUrl({
         heading,
         subtitle: outcome.message ?? "Mel installation did not complete.",
         error: outcome.detail ?? null,
         showSpinner: false,
-        actionLabel: "Retry",
+        actionLabel: pending ? "Try Again" : "Retry",
         actionHref: "mel-action://retry",
-        secondaryActionLabel: "Show Logs",
-        secondaryActionHref: "mel-action://show-logs",
+        secondaryActionLabel:
+          offerGoBack && pending ? `Go Back to Mel v${pending.fromVersion}` : "Show Logs",
+        secondaryActionHref:
+          offerGoBack && pending ? "mel-action://rollback-update" : "mel-action://show-logs",
+        tertiaryActionLabel: offerGoBack && pending ? "Show Logs" : null,
+        tertiaryActionHref: offerGoBack && pending ? "mel-action://show-logs" : null,
       }),
     );
   }
