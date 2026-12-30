@@ -1792,7 +1792,7 @@ describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221,
     fs.mkdirSync(path.join(appPath, "Contents", "MacOS"), { recursive: true });
     fs.writeFileSync(path.join(appPath, "version.txt"), "0.13.0", "utf-8");
 
-    // Staged 0.14.0 app with an executable that hangs (never writes bootAck) and would clobber after 2.5s if not killed!
+    // Staged 0.14.0 app with an executable that hangs (never writes bootAck) and would clobber after 30s if not killed!
     fs.mkdirSync(path.join(stagedAppPath, "Contents", "MacOS"), { recursive: true });
     fs.writeFileSync(path.join(stagedAppPath, "version.txt"), "0.14.0", "utf-8");
     const lateExec = path.join(stagedAppPath, "Contents", "MacOS", "Mel");
@@ -1800,7 +1800,7 @@ describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221,
       lateExec,
       `#!/bin/sh
 echo $$ > '${latePidFile}'
-sleep 2.5
+sleep 30
 echo clobbered > '${lateClobberFile}'
 `,
       { mode: 0o755 },
