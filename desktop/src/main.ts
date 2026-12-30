@@ -32,6 +32,10 @@ import { DESKTOP_WEB_PREFERENCES } from "./security";
 import type { WindowBounds } from "./state";
 import { checkForMelUpdate } from "./updateChecker";
 import {
+  presentWarningDialogAttachedToMainWindow,
+  type WarningParentWindowLike,
+} from "./warningDialog";
+import {
   DEFAULT_WINDOW_HEIGHT,
   DEFAULT_WINDOW_WIDTH,
   MIN_WINDOW_HEIGHT,
@@ -98,6 +102,7 @@ const logger = new DesktopLogger({
 let selectedWorkspaceRoot: string | null = null;
 let preferredPort: number | null = null;
 let cleanExitComplete = false;
+let mainBrowserWindow: BrowserWindow | null = null;
 const activeNotifications = new Set<Notification>();
 
 const initialSettings = loadDesktopSettings({
@@ -193,6 +198,12 @@ function createElectronWindow(initialBounds?: ResolvedWindowBounds): ManagedWind
     webPreferences: {
       ...DESKTOP_WEB_PREFERENCES,
     },
+  });
+  mainBrowserWindow = bw;
+  bw.on("closed", () => {
+    if (mainBrowserWindow === bw) {
+      mainBrowserWindow = null;
+    }
   });
 
   const readSafeBounds = (): WindowBounds | null => {
@@ -515,16 +526,50 @@ const controller = new DesktopAppController({
     }
   },
   showWarningMessage: async (title, detail) => {
-    if (!app.isReady()) {
-      await app.whenReady();
-    }
-    await dialog.showMessageBox({
-      type: "warning",
+    // F227: Attach warning dialogs to the main window after the page has loaded so
+    // they present as a window sheet instead of blocking app startup until OK is pressed.
+    await presentWarningDialogAttachedToMainWindow({
       title,
-      message: title,
       detail,
-      buttons: ["OK"],
-      defaultId: 0,
+      ensureAppReady: async () => {
+        if (!app.isReady()) {
+          await app.whenReady();
+        }
+      },
+      getMainWindow: (): (WarningParentWindowLike & { bw: BrowserWindow }) | null => {
+        const bw = mainBrowserWindow;
+        if (!bw || bw.isDestroyed()) return null;
+        return {
+          bw,
+          isDestroyed: () => bw.isDestroyed(),
+          isLoading: () => bw.isDestroyed() || bw.webContents.isLoading(),
+          getURL: () => (bw.isDestroyed() ? "" : bw.webContents.getURL()),
+          onDidFinishLoad: (cb) => {
+            if (bw.isDestroyed()) return () => {};
+            bw.webContents.on("did-finish-load", cb);
+            return () => {
+              if (!bw.isDestroyed()) {
+                bw.webContents.removeListener("did-finish-load", cb);
+              }
+            };
+          },
+          onClosed: (cb) => {
+            if (bw.isDestroyed()) return () => {};
+            bw.on("closed", cb);
+            return () => {
+              if (!bw.isDestroyed()) {
+                bw.removeListener("closed", cb);
+              }
+            };
+          },
+        };
+      },
+      showAttached: async (parent, opts) => {
+        await dialog.showMessageBox(parent.bw, opts);
+      },
+      showUnattached: async (opts) => {
+        await dialog.showMessageBox(opts);
+      },
     });
   },
   getDisplays: () => {

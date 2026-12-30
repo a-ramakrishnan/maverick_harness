@@ -1253,18 +1253,25 @@ export class DesktopAppController {
       this.quitApp();
       return;
     }
+    let startupWarning: { title: string; detail: string } | null = null;
     if (recovery.action === "continue_engine_update" && recovery.pending) {
       this.activePendingUpdate = recovery.pending;
       if (recovery.notice) {
-        void this.showWarningMessageImpl?.(
-          "Could not restore previous version of Mel",
-          recovery.notice,
-        );
+        startupWarning = {
+          title: "Could not restore previous version of Mel",
+          detail: recovery.notice,
+        };
       }
     } else if (recovery.action === "rollback_completed" && recovery.notice) {
-      void this.showWarningMessageImpl?.("Previous version of Mel restored", recovery.notice);
+      startupWarning = {
+        title: "Previous version of Mel restored",
+        detail: recovery.notice,
+      };
     } else if (recovery.action === "update_failed" && recovery.notice) {
-      void this.showWarningMessageImpl?.("Mel could not be updated", recovery.notice);
+      startupWarning = {
+        title: "Mel could not be updated",
+        detail: recovery.notice,
+      };
     }
 
     this.unsubscribeLauncher = this.launcher.onStateChange((snap) => {
@@ -1272,6 +1279,10 @@ export class DesktopAppController {
     });
 
     this.showOrCreateWindow();
+    if (startupWarning) {
+      // F227: Invoke after creating the main window so the dialog attaches to it once loaded.
+      void this.showWarningMessageImpl?.(startupWarning.title, startupWarning.detail);
+    }
     await this.ensureWorkspaceAndStart();
   }
 

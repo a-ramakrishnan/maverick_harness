@@ -62,13 +62,38 @@ class _PtyDriver:
             "", self.captured[start_pos:].decode("utf-8", errors="replace")
         )
 
+    def _match_end_byte_pos(self, needle: str, start_pos: int) -> int | None:
+        """Return the exact byte offset in `self.captured` immediately after `needle`
+        (matching on ANSI-stripped text), or None if `needle` has not appeared yet."""
+        raw_text = bytes(self.captured[start_pos:]).decode("utf-8", errors="replace")
+        clean_chars: list[str] = []
+        raw_end_for_clean: list[int] = []
+        idx = 0
+        for m in _ANSI_RE.finditer(raw_text):
+            for c_idx in range(idx, m.start()):
+                clean_chars.append(raw_text[c_idx])
+                raw_end_for_clean.append(c_idx + 1)
+            idx = m.end()
+        for c_idx in range(idx, len(raw_text)):
+            clean_chars.append(raw_text[c_idx])
+            raw_end_for_clean.append(c_idx + 1)
+        clean_text = "".join(clean_chars)
+        found = clean_text.find(needle)
+        if found == -1:
+            return None
+        if not needle:
+            return start_pos
+        raw_end_char = raw_end_for_clean[found + len(needle) - 1]
+        return start_pos + len(raw_text[:raw_end_char].encode("utf-8"))
+
     def read_until(
         self, needle: str, *, start_pos: int = 0, timeout: float = 20.0
     ) -> int:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if needle in self.clean_slice(start_pos):
-                return len(self.captured)
+            match_end = self._match_end_byte_pos(needle, start_pos)
+            if match_end is not None:
+                return match_end
             if self.proc.poll() is not None:
                 # Drain any remaining bytes on exit
                 while True:
@@ -82,8 +107,9 @@ class _PtyDriver:
                     if not chunk:
                         break
                     self.captured.extend(chunk)
-                if needle in self.clean_slice(start_pos):
-                    return len(self.captured)
+                match_end = self._match_end_byte_pos(needle, start_pos)
+                if match_end is not None:
+                    return match_end
                 break
             r, _, _ = select.select([self._master_fd], [], [], 0.05)
             if r:
@@ -608,15 +634,16 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
 
         # Still able to type a steer on the same live input line before the error hits.
         # F141: wait explicitly for the crash message and returned-message notice before
-        # waiting for the idle prompt (don't race on an earlier prompt redraw).
+        # waiting for the idle prompt (read_until returns the position right after each
+        # match so lines arriving in the same PTY chunk are never skipped).
         err_start = pos
         pty_drv.send(b"save-this-steer\r")
-        pos = pty_drv.read_until("simulated model crash", start_pos=err_start)
+        crash_pos = pty_drv.read_until("simulated model crash", start_pos=err_start)
         returned_pos = pty_drv.read_until(
-            "Returned 1 waiting message(s) to the input box.", start_pos=pos
+            "Returned 1 waiting message(s) to the input box.", start_pos=crash_pos
         )
-        pty_drv.read_until("you >", start_pos=returned_pos)
-        pos = pty_drv.read_until("save-this-steer", start_pos=returned_pos)
+        prompt_pos = pty_drv.read_until("you >", start_pos=returned_pos)
+        pos = pty_drv.read_until("save-this-steer", start_pos=prompt_pos)
         err_seg = pty_drv.clean_slice(err_start)
         assert "simulated model crash" in err_seg
         assert "Returned 1 waiting message(s) to the input box." in err_seg
@@ -624,8 +651,10 @@ def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
         # Pre-filled idle prompt has rendered the returned steer text; pressing Enter submits it
         submit_start = pos
         pty_drv.send(b"\r")
-        pty_drv.read_until("RECOVERED_ERR:save-this-steer", start_pos=submit_start)
-        pos = pty_drv.read_until("you >", start_pos=submit_start)
+        recovered_pos = pty_drv.read_until(
+            "RECOVERED_ERR:save-this-steer", start_pos=submit_start
+        )
+        pos = pty_drv.read_until("you >", start_pos=recovered_pos)
 
         pty_drv.send(b"/exit\r")
         pty_drv.proc.wait(timeout=10)

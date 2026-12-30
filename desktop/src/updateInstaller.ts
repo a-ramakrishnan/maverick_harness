@@ -336,8 +336,9 @@ export function inspectAppInstallLocation(options: {
 }
 
 export function requiredFreeBytesForUpdate(zipSize: number): number {
-  // Need room for zip + extracted app bundle (~2.5x zip) + safety buffer.
-  return Math.max(zipSize * 3 + 64 * 1024 * 1024, 250 * 1024 * 1024);
+  // F226: Need room for the downloaded zip (~1x), unpacked app in staging (~2.5x),
+  // and the sibling copy next to Mel.app before the atomic swap (~2.5x), plus safety buffer.
+  return Math.max(zipSize * 6 + 64 * 1024 * 1024, 250 * 1024 * 1024);
 }
 
 export function formatMegabytes(bytes: number): string {

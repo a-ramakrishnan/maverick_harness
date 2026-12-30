@@ -264,3 +264,12 @@ def test_m51_pr2_release_refuses_rehearsal_builds_and_f217_macos_ci_split() -> N
     assert "workflow_dispatch:" in macos_wf
     assert "uv run pytest -q -n auto" in macos_wf
     assert "continue-on-error" not in macos_wf
+
+    # F225: ci-macos.yml also runs the desktop test suite on a real Mac (with Electron).
+    assert "desktop-macos:" in macos_wf
+    desktop_section = macos_wf[macos_wf.index("desktop-macos:") :]
+    assert "runs-on: macos-latest" in desktop_section
+    assert "working-directory: desktop" in desktop_section
+    assert "npm test" in desktop_section
+    assert "MEL_TEST_BIN:" in desktop_section
+    assert "ELECTRON_SKIP_BINARY_DOWNLOAD" not in desktop_section

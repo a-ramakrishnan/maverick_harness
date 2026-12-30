@@ -30,6 +30,7 @@ import {
   loadPendingUpdate,
   pendingUpdateFilePath,
   reconcilePendingUpdateOnStartup,
+  requiredFreeBytesForUpdate,
   savePendingUpdate,
   spawnRollbackHelper,
   spawnSwapHelper,
@@ -42,6 +43,13 @@ import {
 } from "../src/updateInstaller";
 import { signUpdateManifest, UPDATE_MANIFEST_FILENAME } from "../src/updateSigning";
 import { buildUpdateWindowDataUrl } from "../src/updateWindowPage";
+import { buildStartingPageDataUrl } from "../src/startingPage";
+import {
+  isTransientStartingSpinnerUrl,
+  presentWarningDialogAttachedToMainWindow,
+  type WarningDialogOptions,
+  type WarningParentWindowLike,
+} from "../src/warningDialog";
 
 const desktopDir = path.resolve(__dirname, "..");
 const tempDirs: string[] = [];
@@ -881,7 +889,9 @@ describe("M51 PR 2: pre-replace guards (location, running task, another Mel, cha
 });
 
 describe("M51 PR 2: swap helper rollback on startup crash, auto engine update, Go Back, and crash recovery", () => {
-  it("swap-helper restores the previous app ONCE (no loop) when the new app crashes at start without confirming boot", async () => {
+  it.skipIf(process.platform !== "darwin")(
+    "swap-helper restores the previous app ONCE (no loop) when the new app crashes at start without confirming boot",
+    async () => {
     const tmp = makeTempDir("mel-pr2-helper-crash-");
     const appsDir = path.join(tmp, "Applications");
     const userDataDir = path.join(tmp, "ud");
@@ -1738,7 +1748,9 @@ describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221,
     }
   });
 
-  it("F220: stops a slow process running from the new app's path before restoring old app, and prevents a late-starting new version from overwriting pending-update.json", async () => {
+  it.skipIf(process.platform !== "darwin")(
+    "F220: stops a slow process running from the new app's path before restoring old app, and prevents a late-starting new version from overwriting pending-update.json",
+    async () => {
     const tmp = makeTempDir("mel-f220-");
     const appsDir = path.join(tmp, "Applications");
     const userDataDir = path.join(tmp, "ud");
@@ -2089,5 +2101,107 @@ echo clobbered > '${lateClobberFile}'
     });
     expect(recMissing.action).toBe("cleaned_stale_replace");
     expect(fs.existsSync(backupAppPath)).toBe(true);
+  });
+
+  it("F226: requiredFreeBytesForUpdate reserves ~6x the zip size to cover zip, extracted app, and sibling copy", () => {
+    const zipSize = 150 * 1024 * 1024; // 150 MB
+    const required = requiredFreeBytesForUpdate(zipSize);
+    expect(required).toBeGreaterThanOrEqual(zipSize * 6);
+    expect(required).toBe(zipSize * 6 + 64 * 1024 * 1024);
+
+    // 5x zip size is not enough; 7x passes.
+    const tooSmall = checkFreeSpaceForUpdate({
+      dirs: ["/tmp"],
+      zipSize,
+      getFreeBytesFn: () => zipSize * 5,
+    });
+    expect(tooSmall.ok).toBe(false);
+
+    const enough = checkFreeSpaceForUpdate({
+      dirs: ["/tmp"],
+      zipSize,
+      getFreeBytesFn: () => zipSize * 7,
+    });
+    expect(enough.ok).toBe(true);
+  });
+
+  it("F227: presentWarningDialogAttachedToMainWindow waits for the main window page to load past the starting spinner, then attaches to it", async () => {
+    const spinnerUrl = buildStartingPageDataUrl();
+    const errorPageUrl = buildStartingPageDataUrl({
+      heading: "Install Mel",
+      subtitle: "Ready",
+      showSpinner: false,
+    });
+    expect(isTransientStartingSpinnerUrl(spinnerUrl)).toBe(true);
+    expect(isTransientStartingSpinnerUrl(errorPageUrl)).toBe(false);
+    expect(isTransientStartingSpinnerUrl("http://127.0.0.1:45678/")).toBe(false);
+
+    // 1. Main window is initially showing the transient "Starting Mel…" spinner -> warning waits until Web UI loads, then attaches!
+    let curUrl = spinnerUrl;
+    let loading = true;
+    const loadListeners = new Set<() => void>();
+    const closeListeners = new Set<() => void>();
+    const fakeWin: WarningParentWindowLike = {
+      isDestroyed: () => false,
+      isLoading: () => loading,
+      getURL: () => curUrl,
+      onDidFinishLoad: (cb) => {
+        loadListeners.add(cb);
+        return () => loadListeners.delete(cb);
+      },
+      onClosed: (cb) => {
+        closeListeners.add(cb);
+        return () => closeListeners.delete(cb);
+      },
+    };
+
+    const attachedCalls: Array<{ win: WarningParentWindowLike; opts: WarningDialogOptions }> = [];
+    const unattachedCalls: WarningDialogOptions[] = [];
+
+    const dlgPromise = presentWarningDialogAttachedToMainWindow({
+      title: "Previous version of Mel restored",
+      detail: "Mel v0.14.0 did not open cleanly.",
+      ensureAppReady: async () => {},
+      getMainWindow: () => fakeWin,
+      showAttached: async (w, opts) => {
+        attachedCalls.push({ win: w, opts });
+      },
+      showUnattached: async (opts) => {
+        unattachedCalls.push(opts);
+      },
+      waitForLoadMs: 2_000,
+    });
+
+    // Spinner finishes loading -> must STILL wait for the actual page!
+    await new Promise((r) => setTimeout(r, 20));
+    loading = false;
+    for (const cb of [...loadListeners]) cb();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(attachedCalls).toHaveLength(0);
+    expect(unattachedCalls).toHaveLength(0);
+
+    // Now the actual Web UI loads -> dialog immediately attaches to fakeWin!
+    curUrl = "http://127.0.0.1:45678/";
+    for (const cb of [...loadListeners]) cb();
+    await dlgPromise;
+
+    expect(attachedCalls).toHaveLength(1);
+    expect(attachedCalls[0]!.win).toBe(fakeWin);
+    expect(attachedCalls[0]!.opts.title).toBe("Previous version of Mel restored");
+    expect(unattachedCalls).toHaveLength(0);
+
+    // 2. When the main window is already loaded, attaches immediately without waiting.
+    const immediateAttached: WarningDialogOptions[] = [];
+    await presentWarningDialogAttachedToMainWindow({
+      title: "Cannot open folder in Mel",
+      detail: "Home folder is not allowed.",
+      ensureAppReady: async () => {},
+      getMainWindow: () => fakeWin,
+      showAttached: async (_w, opts) => {
+        immediateAttached.push(opts);
+      },
+      showUnattached: async () => {},
+    });
+    expect(immediateAttached).toHaveLength(1);
   });
 });
