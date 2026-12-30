@@ -25,6 +25,7 @@ export type UpdateWindowState =
       currentVersion: string;
       targetVersion: string;
       detail: string;
+      cancellable?: boolean;
     }
   | {
       status: "blocked";
@@ -141,7 +142,13 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
     subtitle = state.detail;
     bodyHtml = `<p class="hint">Mel will close briefly, replace the app, update its engine, and reopen your last chat.</p>`;
     primaryButton = null;
-    secondaryButton = null;
+    secondaryButton =
+      state.cancellable === false
+        ? null
+        : {
+            label: "Cancel",
+            href: "mel-action://cancel-update",
+          };
   } else if (state.status === "blocked") {
     heading = state.heading;
     subtitle = state.message;

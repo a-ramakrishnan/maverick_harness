@@ -20,9 +20,12 @@ import {
   resolveUpdateFeedConfig,
 } from "../src/updateChecker";
 import {
+  buildRollbackHelperScript,
   buildSwapHelperScript,
   checkFreeSpaceForUpdate,
   EXPECTED_APP_BUNDLE_ID,
+  extractZipWithDittoAsync,
+  incomingAppPathForPending,
   inspectAppInstallLocation,
   loadPendingUpdate,
   pendingUpdateFilePath,
@@ -33,6 +36,7 @@ import {
   startDownloadAndVerifyUpdate,
   updatesRootDir,
   verifyExtractedAppBundle,
+  verifyExtractedAppBundleAsync,
   writeBootAck,
   type PendingUpdateState,
 } from "../src/updateInstaller";
@@ -59,6 +63,14 @@ function generateKeypair() {
 function decodeDataUrl(url: string): string {
   if (!url.startsWith(STARTING_PAGE_DATA_PREFIX)) return url;
   return decodeURIComponent(url.slice(STARTING_PAGE_DATA_PREFIX.length));
+}
+
+function readLinesIfPresent(filePath: string): string[] {
+  try {
+    return fs.readFileSync(filePath, "utf-8").trim().split("\n").filter(Boolean);
+  } catch {
+    return [];
+  }
 }
 
 function sha256Buffer(buf: Buffer): string {
@@ -927,6 +939,7 @@ describe("M51 PR 2: swap helper rollback on startup crash, auto engine update, G
       () => {
         const state = loadPendingUpdate(userDataDir);
         expect(state?.rolledBack).toBe(true);
+        expect(readLinesIfPresent(launchLog).length).toBeGreaterThanOrEqual(2);
       },
       { timeout: 8_000, interval: 100 },
     );
@@ -934,8 +947,7 @@ describe("M51 PR 2: swap helper rollback on startup crash, auto engine update, G
     // Old 0.13.0 app is back in place; backup is gone; launches were [0.14.0-crasher, 0.13.0] — strictly ONCE, no loop!
     expect(fs.readFileSync(path.join(appPath, "version.txt"), "utf-8")).toBe("0.13.0");
     expect(fs.existsSync(backupAppPath)).toBe(false);
-    const launches = fs.readFileSync(launchLog, "utf-8").trim().split("\n");
-    expect(launches).toEqual(["0.14.0-crasher", "0.13.0"]);
+    expect(readLinesIfPresent(launchLog)).toEqual(["0.14.0-crasher", "0.13.0"]);
 
     // When restored 0.13.0 starts, reconcilePendingUpdateOnStartup clears pending state cleanly (no retry loop).
     const rec = reconcilePendingUpdateOnStartup({ userDataDir, currentVersion: "0.13.0" });
@@ -1186,5 +1198,896 @@ describe("M51 PR 2: swap helper rollback on startup crash, auto engine update, G
     expect(scriptText).toContain("rollback_once");
     expect(scriptText).toContain("/usr/bin/open -n");
     void writeBootAck;
+  });
+});
+
+describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221, F222, F224", () => {
+  function setupControllerForUpdateTests(overrides?: {
+    savePendingUpdateFn?: typeof savePendingUpdate;
+    spawnSwapHelperFn?: typeof spawnSwapHelper;
+    downloadAndVerifyUpdateFn?: typeof startDownloadAndVerifyUpdate;
+    captureLocalStorageFn?: () => Promise<Record<string, string>>;
+    onActiveTasksCheck?: () => void;
+  }) {
+    const tmp = makeTempDir("mel-pr2-fixes-");
+    const homeDir = path.join(tmp, "home");
+    const userDataDir = path.join(tmp, "ud");
+    const workspace = path.join(tmp, "ws");
+    const appsDir = path.join(homeDir, "Applications");
+    const appBundle = path.join(appsDir, "Mel.app");
+    fs.mkdirSync(path.join(appBundle, "Contents", "MacOS"), { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(workspace, { recursive: true });
+
+    const key = generateKeypair();
+    const manifest014 = signUpdateManifest(
+      {
+        schemaVersion: 1,
+        version: "0.14.0",
+        filename: "Mel-0.14.0-macos-arm64.zip",
+        size: 128,
+        sha256: "f".repeat(64),
+        minMacOS: "13.0",
+      },
+      key.privateKeyPem,
+    );
+
+    let startCalls = 0;
+    let stopCalls = 0;
+    let state: "idle" | "ready" = "ready";
+    let tokenSeq = 1;
+    const launcher = {
+      onStateChange: () => () => {},
+      setTurnActiveChecker: () => {},
+      getState: () => ({
+        state,
+        baseUrl: state === "ready" ? "http://127.0.0.1:45678" : null,
+        error: null,
+        errorKind: null,
+        pid: 5555,
+      }),
+      getToken: () => `tok-${tokenSeq}`,
+      getLastHealth: () => ({ ok: true, active_turns: 0 }),
+      start: async () => {
+        startCalls += 1;
+        tokenSeq += 1;
+        state = "ready";
+        return "http://127.0.0.1:45678";
+      },
+      stop: async () => {
+        stopCalls += 1;
+        state = "idle";
+      },
+      restart: async () => "http://127.0.0.1:45678",
+    } as unknown as MelServerLauncher<SimpleHealthClient>;
+
+    const mainWin = new FakeMainWindow();
+    if (overrides?.captureLocalStorageFn) {
+      mainWin.captureLocalStorage = overrides.captureLocalStorageFn;
+    }
+    const updateWins: FakeUpdateWindow[] = [];
+    let exitCalls = 0;
+
+    const controller = new DesktopAppController({
+      launcher,
+      logger: new DesktopLogger({ logDir: path.join(userDataDir, "logs") }),
+      userDataDir,
+      homeDir,
+      configuredWorkspace: workspace,
+      appExecPath: path.join(appBundle, "Contents", "MacOS", "Mel"),
+      notificationPollIntervalMs: 0,
+      fetchImpl: (async (url: string) => {
+        if (String(url).includes("/api/health")) {
+          overrides?.onActiveTasksCheck?.();
+          return new Response(JSON.stringify({ ok: true, active_turns: 0 }), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), { status: 200 });
+      }) as unknown as typeof fetch,
+      checkRunningMelProcessesFn: () =>
+        state === "ready" ? [{ pid: 5555, command: "mel --serve" }] : [],
+      requestSingleInstanceLock: () => true,
+      createWindow: () => mainWin,
+      createUpdateWindow: () => {
+        const uw = new FakeUpdateWindow();
+        updateWins.push(uw);
+        return uw;
+      },
+      checkForUpdateFn: async () => ({
+        status: "update_available",
+        currentVersion: "0.13.0",
+        latestVersion: "0.14.0",
+        manifest: manifest014,
+        downloadUrl:
+          "https://github.com/a-ramakrishnan/maverick_harness/releases/download/v0.14.0/Mel-0.14.0-macos-arm64.zip",
+        allowCustomHost: false,
+        releaseUrl: "https://github.com/a-ramakrishnan/maverick_harness/releases/tag/v0.14.0",
+        whatsNew: "- Fixes",
+      }),
+      downloadAndVerifyUpdateFn:
+        overrides?.downloadAndVerifyUpdateFn ??
+        ((opts) => ({
+          cancel: () => {},
+          promise: (async () => {
+            fs.mkdirSync(path.join(opts.stagingDir, "extracted", "Mel.app"), { recursive: true });
+            return {
+              ok: true,
+              stagingDir: opts.stagingDir,
+              zipPath: path.join(opts.stagingDir, "Mel.zip"),
+              stagedAppPath: path.join(opts.stagingDir, "extracted", "Mel.app"),
+              version: "0.14.0",
+            };
+          })(),
+        })),
+      savePendingUpdateFn: overrides?.savePendingUpdateFn,
+      spawnSwapHelperFn:
+        overrides?.spawnSwapHelperFn ??
+        (() => {
+          return "/tmp/swap.sh";
+        }),
+      exitForUpdateFn: () => {
+        exitCalls += 1;
+      },
+      openExternal: vi.fn(),
+      quitApp: () => {},
+    });
+
+    return {
+      tmp,
+      userDataDir,
+      controller,
+      mainWin,
+      updateWins,
+      getStartCalls: () => startCalls,
+      getStopCalls: () => stopCalls,
+      getExitCalls: () => exitCalls,
+      getLauncherState: () => state,
+    };
+  }
+
+  it("startAppUpdate catches errors BEFORE the engine stops, cleans staging/pending state, and shows Try Again / Download manually / Close", async () => {
+    const enospc = Object.assign(new Error("ENOSPC: no space left on device, write"), {
+      code: "ENOSPC",
+    });
+    const ctx = setupControllerForUpdateTests({
+      savePendingUpdateFn: () => {
+        throw enospc;
+      },
+    });
+    await ctx.controller.onAppReady();
+    await ctx.controller.checkForUpdates();
+    const initialStartCalls = ctx.getStartCalls();
+
+    await ctx.controller.startAppUpdate();
+
+    expect(ctx.getStopCalls()).toBe(0);
+    expect(ctx.getStartCalls()).toBe(initialStartCalls);
+    expect(ctx.getExitCalls()).toBe(0);
+    expect(loadPendingUpdate(ctx.userDataDir)).toBeNull();
+    expect(fs.existsSync(updatesRootDir(ctx.userDataDir))).toBe(false);
+
+    const html = ctx.updateWins[0]!.lastDecodedHtml();
+    expect(html).toContain("Could not install update");
+    expect(html).toContain("ENOSPC");
+    expect(html).toContain("Try Again");
+    expect(html).toContain("Download manually");
+    expect(html).toContain("Close");
+  });
+
+  it("startAppUpdate catches errors AFTER the engine stops (savePendingUpdate ENOSPC and spawnSwapHelper throw), cleans up, restarts engine, reloads chat page, and shows error buttons", async () => {
+    // Case A: ENOSPC on the 2nd savePendingUpdate (phase: "replacing", AFTER launcher.stop())
+    let saveCount = 0;
+    const ctxA = setupControllerForUpdateTests({
+      savePendingUpdateFn: (dir, st) => {
+        saveCount += 1;
+        if (saveCount === 2) {
+          throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+        }
+        savePendingUpdate(dir, st);
+      },
+    });
+    await ctxA.controller.onAppReady();
+    (ctxA.controller as unknown as { setAllowedOrigin(o: string): void }).setAllowedOrigin(
+      "http://127.0.0.1:45678",
+    );
+    ctxA.mainWin.loadURL("http://127.0.0.1:45678/#token=tok-1");
+    await ctxA.controller.checkForUpdates();
+    const startsBeforeA = ctxA.getStartCalls();
+    const mainUrlsBeforeA = ctxA.mainWin.urls.length;
+
+    await ctxA.controller.startAppUpdate();
+
+    expect(ctxA.getStopCalls()).toBe(1);
+    expect(ctxA.getStartCalls()).toBe(startsBeforeA + 1);
+    expect(ctxA.getLauncherState()).toBe("ready");
+    expect(ctxA.getExitCalls()).toBe(0);
+    expect(loadPendingUpdate(ctxA.userDataDir)).toBeNull();
+    // Staging directory cleaned up
+    let remainingStagesA: string[] = [];
+    try {
+      remainingStagesA = fs
+        .readdirSync(updatesRootDir(ctxA.userDataDir))
+        .filter((e) => e.startsWith("stage-"));
+    } catch {
+      remainingStagesA = [];
+    }
+    expect(remainingStagesA).toEqual([]);
+    // Chat page reloaded with fresh server token!
+    expect(ctxA.mainWin.urls.length).toBeGreaterThan(mainUrlsBeforeA);
+    expect(ctxA.mainWin.getURL()).toContain("http://127.0.0.1:45678/");
+    expect(ctxA.mainWin.getURL()).not.toContain("tok-1");
+    // Error screen has Try Again, Download manually, Close (NOT stuck on "Installing…")
+    const htmlA = ctxA.updateWins[0]!.lastDecodedHtml();
+    expect(htmlA).not.toContain("Installing Mel");
+    expect(htmlA).toContain("Could not install update");
+    expect(htmlA).toContain("ENOSPC");
+    expect(htmlA).toContain("Try Again");
+    expect(htmlA).toContain("Download manually");
+    expect(htmlA).toContain("Close");
+
+    // Case B: spawnSwapHelper throws AFTER launcher.stop()
+    const ctxB = setupControllerForUpdateTests({
+      spawnSwapHelperFn: () => {
+        throw new Error("EACCES: cannot spawn swap helper");
+      },
+    });
+    await ctxB.controller.onAppReady();
+    ctxB.mainWin.loadURL("http://127.0.0.1:45678/#token=tok-1");
+    await ctxB.controller.checkForUpdates();
+    const startsBeforeB = ctxB.getStartCalls();
+    const mainUrlsBeforeB = ctxB.mainWin.urls.length;
+
+    await ctxB.controller.startAppUpdate();
+
+    expect(ctxB.getStopCalls()).toBe(1);
+    expect(ctxB.getStartCalls()).toBe(startsBeforeB + 1);
+    expect(ctxB.getLauncherState()).toBe("ready");
+    expect(ctxB.getExitCalls()).toBe(0);
+    expect(loadPendingUpdate(ctxB.userDataDir)).toBeNull();
+    expect(ctxB.mainWin.urls.length).toBeGreaterThan(mainUrlsBeforeB);
+    const htmlB = ctxB.updateWins[0]!.lastDecodedHtml();
+    expect(htmlB).toContain("EACCES: cannot spawn swap helper");
+    expect(htmlB).toContain("Try Again");
+    expect(htmlB).toContain("Download manually");
+    expect(htmlB).toContain("Close");
+  });
+
+  it("buildSwapHelperScript reopens installed old app once and records reason on all three failure exits (timeout after old process exits, staged app missing, old app unmovable) and uses F222 copy-then-two-renames", async () => {
+    const tmp = makeTempDir("mel-pr2-swap-exits-");
+
+    const makeCase = (name: string) => {
+      const root = path.join(tmp, name);
+      const appsDir = path.join(root, "Applications");
+      const userDataDir = path.join(root, "ud");
+      const stagingDir = path.join(updatesRootDir(userDataDir), `stage-${name}`);
+      fs.mkdirSync(appsDir, { recursive: true });
+      fs.mkdirSync(stagingDir, { recursive: true });
+      const appPath = path.join(appsDir, "Mel.app");
+      const backupAppPath = path.join(appsDir, `.Mel.app.old-${name}`);
+      const stagedAppPath = path.join(stagingDir, "extracted", "Mel.app");
+      fs.mkdirSync(appPath, { recursive: true });
+      fs.writeFileSync(path.join(appPath, "version.txt"), "0.13.0", "utf-8");
+      const launchLog = path.join(root, "launches.log");
+      const pending: PendingUpdateState = {
+        schemaVersion: 1,
+        id: name,
+        phase: "replacing",
+        fromVersion: "0.13.0",
+        toVersion: "0.14.0",
+        appPath,
+        backupAppPath,
+        stagingDir,
+        stagedAppPath,
+        bootAckPath: path.join(updatesRootDir(userDataDir), `ack-${name}.json`),
+        helperLogPath: path.join(userDataDir, `${name}.log`),
+        startedAt: new Date().toISOString(),
+        canGoBack: true,
+      };
+      savePendingUpdate(userDataDir, pending);
+      return { root, appsDir, userDataDir, appPath, backupAppPath, stagedAppPath, launchLog, pending };
+    };
+
+    // F222 static check: copy to sibling incoming path happens BEFORE moving old app aside, then two renames.
+    const cCheck = makeCase("f222-order");
+    const swapScript = buildSwapHelperScript({
+      oldPid: 99999,
+      pending: cCheck.pending,
+      pendingJsonPath: pendingUpdateFilePath(cCheck.userDataDir),
+    });
+    const copyIdx = swapScript.indexOf('/usr/bin/ditto "$STAGED_APP" "$INCOMING_PATH"');
+    const mvOldIdx = swapScript.indexOf('mv "$APP_PATH" "$BACKUP_PATH"');
+    const mvNewIdx = swapScript.indexOf('mv "$INCOMING_PATH" "$APP_PATH"');
+    expect(copyIdx).toBeGreaterThan(-1);
+    expect(mvOldIdx).toBeGreaterThan(copyIdx);
+    expect(mvNewIdx).toBeGreaterThan(mvOldIdx);
+
+    // Exit 1: Old process didn't quit in time -> must NOT reopen while alive, then reopens ONCE after old process exits!
+    const c1 = makeCase("timeout");
+    fs.mkdirSync(c1.stagedAppPath, { recursive: true });
+    fs.writeFileSync(path.join(c1.stagedAppPath, "version.txt"), "0.14.0", "utf-8");
+    const slowOldProc = childProcess.spawn(process.execPath, ["-e", "setTimeout(() => {}, 1600)"], {
+      stdio: "ignore",
+    });
+    spawnSwapHelper({
+      oldPid: slowOldProc.pid!,
+      pending: c1.pending,
+      pendingJsonPath: pendingUpdateFilePath(c1.userDataDir),
+      exitTimeoutSec: 1,
+      postTimeoutWaitSec: 5,
+      launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${c1.launchLog}'`,
+    });
+    // Wait until timeout fires (~1.1s), while slowOldProc (1.6s) is STILL alive:
+    await vi.waitFor(
+      () => {
+        expect(loadPendingUpdate(c1.userDataDir)?.phase).toBe("failed");
+      },
+      { timeout: 3_000, interval: 50 },
+    );
+    // Old process is still alive -> MUST NOT have reopened yet!
+    expect(readLinesIfPresent(c1.launchLog)).toEqual([]);
+    // Once slowOldProc finishes exiting, helper reopens installed 0.13.0 ONCE!
+    await vi.waitFor(
+      () => {
+        expect(readLinesIfPresent(c1.launchLog)).toEqual(["0.13.0"]);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
+    expect(fs.readFileSync(path.join(c1.appPath, "version.txt"), "utf-8")).toBe("0.13.0");
+    const rec1 = reconcilePendingUpdateOnStartup({
+      userDataDir: c1.userDataDir,
+      currentVersion: "0.13.0",
+    });
+    expect(rec1.action).toBe("update_failed");
+    expect(rec1.notice).toMatch(/did not finish quitting in time/i);
+
+    // Exit 2: Staged app missing -> records reason and reopens old app ONCE.
+    const c2 = makeCase("missing-staged");
+    // (intentionally do NOT create c2.stagedAppPath)
+    const fastProc2 = childProcess.spawn(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: "ignore",
+    });
+    spawnSwapHelper({
+      oldPid: fastProc2.pid!,
+      pending: c2.pending,
+      pendingJsonPath: pendingUpdateFilePath(c2.userDataDir),
+      exitTimeoutSec: 5,
+      launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${c2.launchLog}'`,
+    });
+    await vi.waitFor(
+      () => {
+        expect(readLinesIfPresent(c2.launchLog)).toEqual(["0.13.0"]);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
+    const rec2 = reconcilePendingUpdateOnStartup({
+      userDataDir: c2.userDataDir,
+      currentVersion: "0.13.0",
+    });
+    expect(rec2.action).toBe("update_failed");
+    expect(rec2.notice).toMatch(/missing before installation/i);
+
+    // Exit 3: Old app couldn't be moved (macOS uchg immutable flag on Mel.app) -> incoming copy cleaned, old app untouched, reopened ONCE!
+    if (process.platform === "darwin") {
+      const c3 = makeCase("unmovable-old");
+      fs.mkdirSync(c3.stagedAppPath, { recursive: true });
+      fs.writeFileSync(path.join(c3.stagedAppPath, "version.txt"), "0.14.0", "utf-8");
+      childProcess.execFileSync("chflags", ["uchg", c3.appPath]);
+      try {
+        const fastProc3 = childProcess.spawn(process.execPath, ["-e", "process.exit(0)"], {
+          stdio: "ignore",
+        });
+        spawnSwapHelper({
+          oldPid: fastProc3.pid!,
+          pending: c3.pending,
+          pendingJsonPath: pendingUpdateFilePath(c3.userDataDir),
+          exitTimeoutSec: 5,
+          launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${c3.launchLog}'`,
+        });
+        await vi.waitFor(
+          () => {
+            expect(readLinesIfPresent(c3.launchLog)).toEqual(["0.13.0"]);
+          },
+          { timeout: 5_000, interval: 50 },
+        );
+        expect(fs.existsSync(incomingAppPathForPending(c3.pending))).toBe(false);
+        expect(fs.existsSync(c3.backupAppPath)).toBe(false);
+        const rec3 = reconcilePendingUpdateOnStartup({
+          userDataDir: c3.userDataDir,
+          currentVersion: "0.13.0",
+        });
+        expect(rec3.action).toBe("update_failed");
+        expect(rec3.notice).toMatch(/Could not move the existing Mel\.app/i);
+      } finally {
+        childProcess.execFileSync("chflags", ["nouchg", c3.appPath]);
+      }
+    }
+  });
+
+  it("buildRollbackHelperScript reopens installed app once with failure reason on timeout, missing backup, and unmovable app", async () => {
+    const tmp = makeTempDir("mel-pr2-rb-exits-");
+
+    const makeRbCase = (name: string) => {
+      const root = path.join(tmp, name);
+      const appsDir = path.join(root, "Applications");
+      const userDataDir = path.join(root, "ud");
+      fs.mkdirSync(appsDir, { recursive: true });
+      fs.mkdirSync(userDataDir, { recursive: true });
+      const appPath = path.join(appsDir, "Mel.app");
+      const backupAppPath = path.join(appsDir, `.Mel.app.old-${name}`);
+      fs.mkdirSync(appPath, { recursive: true });
+      fs.writeFileSync(path.join(appPath, "version.txt"), "0.14.0", "utf-8");
+      const launchLog = path.join(root, "launches.log");
+      const pending: PendingUpdateState = {
+        schemaVersion: 1,
+        id: name,
+        phase: "awaiting_engine",
+        fromVersion: "0.13.0",
+        toVersion: "0.14.0",
+        appPath,
+        backupAppPath,
+        stagingDir: path.join(updatesRootDir(userDataDir), `stage-${name}`),
+        stagedAppPath: path.join(updatesRootDir(userDataDir), `stage-${name}`, "extracted", "Mel.app"),
+        bootAckPath: path.join(updatesRootDir(userDataDir), `ack-${name}.json`),
+        helperLogPath: path.join(userDataDir, `${name}.log`),
+        startedAt: new Date().toISOString(),
+        canGoBack: true,
+      };
+      savePendingUpdate(userDataDir, pending);
+      return { root, appsDir, userDataDir, appPath, backupAppPath, launchLog, pending };
+    };
+
+    // Static check: rollback helper stops processes from new app path (F220) and reopens on error.
+    const rbScript = buildRollbackHelperScript({
+      currentPid: 123,
+      pending: makeRbCase("static").pending,
+      pendingJsonPath: "/tmp/pending.json",
+    });
+    expect(rbScript).toContain("stop_processes_from_path");
+    expect(rbScript).toContain("reopen_installed_once");
+
+    // 1. Rollback timeout: waits until curProc exits, then reopens 0.14.0 once with failureReason
+    const r1 = makeRbCase("rb-timeout");
+    fs.mkdirSync(r1.backupAppPath, { recursive: true });
+    const slowCur = childProcess.spawn(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
+      stdio: "ignore",
+    });
+    spawnRollbackHelper({
+      currentPid: slowCur.pid!,
+      pending: r1.pending,
+      pendingJsonPath: pendingUpdateFilePath(r1.userDataDir),
+      exitTimeoutSec: 1,
+      postTimeoutWaitSec: 5,
+      launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${r1.launchLog}'`,
+    });
+    await vi.waitFor(
+      () => {
+        expect(loadPendingUpdate(r1.userDataDir)?.failureReason).toMatch(/did not finish quitting/i);
+      },
+      { timeout: 3_000, interval: 50 },
+    );
+    expect(readLinesIfPresent(r1.launchLog)).toEqual([]);
+    await vi.waitFor(
+      () => {
+        expect(readLinesIfPresent(r1.launchLog)).toEqual(["0.14.0"]);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
+    const recR1 = reconcilePendingUpdateOnStartup({
+      userDataDir: r1.userDataDir,
+      currentVersion: "0.14.0",
+    });
+    expect(recR1.action).toBe("continue_engine_update");
+    expect(recR1.notice).toMatch(/did not finish quitting/i);
+
+    // 2. Rollback missing backup: reopens 0.14.0 once and sets canGoBack: false + failureReason
+    const r2 = makeRbCase("rb-missing-backup");
+    const fast2 = childProcess.spawn(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: "ignore",
+    });
+    spawnRollbackHelper({
+      currentPid: fast2.pid!,
+      pending: r2.pending,
+      pendingJsonPath: pendingUpdateFilePath(r2.userDataDir),
+      exitTimeoutSec: 5,
+      launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${r2.launchLog}'`,
+    });
+    await vi.waitFor(
+      () => {
+        expect(readLinesIfPresent(r2.launchLog)).toEqual(["0.14.0"]);
+      },
+      { timeout: 4_000, interval: 50 },
+    );
+    expect(loadPendingUpdate(r2.userDataDir)?.canGoBack).toBe(false);
+    const recR2 = reconcilePendingUpdateOnStartup({
+      userDataDir: r2.userDataDir,
+      currentVersion: "0.14.0",
+    });
+    expect(recR2.action).toBe("continue_engine_update");
+    expect(recR2.notice).toMatch(/backup.*missing/i);
+
+    // 3. Rollback move failed (uchg on appPath): reopens 0.14.0 once with failureReason
+    if (process.platform === "darwin") {
+      const r3 = makeRbCase("rb-move-failed");
+      fs.mkdirSync(r3.backupAppPath, { recursive: true });
+      childProcess.execFileSync("chflags", ["uchg", r3.appPath]);
+      try {
+        const fast3 = childProcess.spawn(process.execPath, ["-e", "process.exit(0)"], {
+          stdio: "ignore",
+        });
+        spawnRollbackHelper({
+          currentPid: fast3.pid!,
+          pending: r3.pending,
+          pendingJsonPath: pendingUpdateFilePath(r3.userDataDir),
+          exitTimeoutSec: 5,
+          launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${r3.launchLog}'`,
+        });
+        await vi.waitFor(
+          () => {
+            expect(readLinesIfPresent(r3.launchLog)).toEqual(["0.14.0"]);
+          },
+          { timeout: 4_000, interval: 50 },
+        );
+        const recR3 = reconcilePendingUpdateOnStartup({
+          userDataDir: r3.userDataDir,
+          currentVersion: "0.14.0",
+        });
+        expect(recR3.action).toBe("continue_engine_update");
+        expect(recR3.notice).toMatch(/Could not restore Mel/i);
+      } finally {
+        childProcess.execFileSync("chflags", ["nouchg", r3.appPath]);
+      }
+    }
+  });
+
+  it("F220: stops a slow process running from the new app's path before restoring old app, and prevents a late-starting new version from overwriting pending-update.json", async () => {
+    const tmp = makeTempDir("mel-f220-");
+    const appsDir = path.join(tmp, "Applications");
+    const userDataDir = path.join(tmp, "ud");
+    const stagingDir = path.join(updatesRootDir(userDataDir), "stage-f220");
+    fs.mkdirSync(appsDir, { recursive: true });
+    fs.mkdirSync(stagingDir, { recursive: true });
+
+    const appPath = path.join(appsDir, "Mel.app");
+    const backupAppPath = path.join(appsDir, ".Mel.app.old-f220");
+    const stagedAppPath = path.join(stagingDir, "extracted", "Mel.app");
+    const latePidFile = path.join(tmp, "late-new.pid");
+    const lateClobberFile = path.join(tmp, "late-clobbered.txt");
+    const launchLog = path.join(tmp, "launches.log");
+
+    // Old 0.13.0 app
+    fs.mkdirSync(path.join(appPath, "Contents", "MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(appPath, "version.txt"), "0.13.0", "utf-8");
+
+    // Staged 0.14.0 app with an executable that hangs (never writes bootAck) and would clobber after 2.5s if not killed!
+    fs.mkdirSync(path.join(stagedAppPath, "Contents", "MacOS"), { recursive: true });
+    fs.writeFileSync(path.join(stagedAppPath, "version.txt"), "0.14.0", "utf-8");
+    const lateExec = path.join(stagedAppPath, "Contents", "MacOS", "Mel");
+    fs.writeFileSync(
+      lateExec,
+      `#!/bin/sh
+echo $$ > '${latePidFile}'
+sleep 2.5
+echo clobbered > '${lateClobberFile}'
+`,
+      { mode: 0o755 },
+    );
+
+    const pending: PendingUpdateState = {
+      schemaVersion: 1,
+      id: "f220",
+      phase: "replacing",
+      fromVersion: "0.13.0",
+      toVersion: "0.14.0",
+      appPath,
+      backupAppPath,
+      stagingDir,
+      stagedAppPath,
+      bootAckPath: path.join(updatesRootDir(userDataDir), "ack-f220.json"),
+      helperLogPath: path.join(userDataDir, "f220.log"),
+      startedAt: new Date().toISOString(),
+      canGoBack: true,
+    };
+    savePendingUpdate(userDataDir, pending);
+
+    const oldProc = childProcess.spawn(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: "ignore",
+    });
+
+    // When launching 0.14.0, spawn its executable in background; when launching restored 0.13.0, just log it.
+    const launchCmd = `VER="$(cat "$APP_PATH/version.txt")"; printf '%s\\n' "$VER" >> '${launchLog}'; if [ "$VER" = "0.14.0" ]; then "$APP_PATH/Contents/MacOS/Mel" </dev/null >/dev/null 2>&1 & fi`;
+    spawnSwapHelper({
+      oldPid: oldProc.pid!,
+      pending,
+      pendingJsonPath: pendingUpdateFilePath(userDataDir),
+      bootTimeoutSec: 1,
+      exitTimeoutSec: 5,
+      launchCmdOverride: launchCmd,
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(loadPendingUpdate(userDataDir)?.rolledBack).toBe(true);
+      },
+      { timeout: 8_000, interval: 100 },
+    );
+
+    // Late-starting 0.14.0 process was started and then KILLED by the helper before restoring 0.13.0!
+    const latePid = Number(fs.readFileSync(latePidFile, "utf-8").trim());
+    expect(Number.isInteger(latePid) && latePid > 0).toBe(true);
+    let stillAlive = false;
+    try {
+      process.kill(latePid, 0);
+      stillAlive = true;
+    } catch {
+      stillAlive = false;
+    }
+    expect(stillAlive).toBe(false);
+    expect(fs.existsSync(lateClobberFile)).toBe(false);
+    expect(fs.readFileSync(path.join(appPath, "version.txt"), "utf-8")).toBe("0.13.0");
+
+    // Layer B: Even if a late-starting 0.14.0 calls reconcilePendingUpdateOnStartup after rollback,
+    // it MUST NOT overwrite or clear pending-update.json!
+    const beforeRaw = fs.readFileSync(pendingUpdateFilePath(userDataDir), "utf-8");
+    const lateRec = reconcilePendingUpdateOnStartup({
+      userDataDir,
+      currentVersion: "0.14.0",
+    });
+    expect(lateRec.action).toBe("abort_late_new_version");
+    expect(fs.readFileSync(pendingUpdateFilePath(userDataDir), "utf-8")).toBe(beforeRaw);
+
+    // And when the restored 0.13.0 starts next, it still gets the rollback notice!
+    const oldRec = reconcilePendingUpdateOnStartup({
+      userDataDir,
+      currentVersion: "0.13.0",
+    });
+    expect(oldRec.action).toBe("rollback_completed");
+    expect(oldRec.notice).toMatch(/restored v0\.13\.0/i);
+
+    // Layer B2: If Mel.app/Contents/Info.plist on disk was already restored to 0.13.0 while pending is still "replacing",
+    // late-starting 0.14.0 also refuses to overwrite pending-update.json.
+    if (process.platform === "darwin") {
+      const bundleDir = path.join(tmp, "disk-check");
+      const diskApp = makeMinimalMacAppBundle({
+        parentDir: bundleDir,
+        version: "0.13.0",
+        sign: false,
+      });
+      const ud2 = path.join(tmp, "ud2");
+      const pending2: PendingUpdateState = {
+        ...pending,
+        id: "f220-disk",
+        appPath: diskApp,
+        phase: "replacing",
+        rolledBack: false,
+      };
+      savePendingUpdate(ud2, pending2);
+      const before2 = fs.readFileSync(pendingUpdateFilePath(ud2), "utf-8");
+      const rec2 = reconcilePendingUpdateOnStartup({
+        userDataDir: ud2,
+        currentVersion: "0.14.0",
+      });
+      expect(rec2.action).toBe("abort_late_new_version");
+      expect(fs.readFileSync(pendingUpdateFilePath(ud2), "utf-8")).toBe(before2);
+    }
+  });
+
+  it("F221: runs ditto and codesign asynchronously and honours Cancel and closing the update window until the engine stops", async () => {
+    const tmp = makeTempDir("mel-f221-");
+    const key = generateKeypair();
+    const validZipBytes = Buffer.from("PK\x03\x04async-cancel-test");
+    const manifest = signUpdateManifest(
+      {
+        schemaVersion: 1,
+        version: "0.14.0",
+        filename: "Mel-0.14.0-macos-arm64.zip",
+        size: validZipBytes.byteLength,
+        sha256: sha256Buffer(validZipBytes),
+        minMacOS: "13.0",
+      },
+      key.privateKeyPem,
+    );
+
+    // 1. Pre-aborted AbortSignal cancels extractZipWithDittoAsync and verifyExtractedAppBundleAsync immediately.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      extractZipWithDittoAsync(path.join(tmp, "a.zip"), path.join(tmp, "out"), preAborted.signal),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    await expect(
+      verifyExtractedAppBundleAsync({
+        stagedAppPath: path.join(tmp, "Mel.app"),
+        expectedVersion: "0.14.0",
+        currentVersion: "0.13.0",
+        signal: preAborted.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+
+    // 2. Cancelling mid-extract (async) inside startDownloadAndVerifyUpdate aborts and cleans up staging.
+    const stageExtract = path.join(tmp, "stage-cancel-extract");
+    let extractSignalAborted = false;
+    const handleExtract = startDownloadAndVerifyUpdate({
+      manifest,
+      downloadUrl: "https://github.com/a-ramakrishnan/maverick_harness/releases/download/v0.14.0/Mel-0.14.0-macos-arm64.zip",
+      allowCustomHost: false,
+      currentVersion: "0.13.0",
+      stagingDir: stageExtract,
+      requiredFreeBytesOverride: 1024,
+      getFreeBytesFn: () => 10 * 1024 * 1024,
+      fetchImpl: (async () => new Response(validZipBytes, { status: 200 })) as unknown as typeof fetch,
+      extractZipFn: async (_zip, _dir, signal) => {
+        await new Promise<void>((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              extractSignalAborted = true;
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            },
+            { once: true },
+          );
+          setTimeout(() => handleExtract.cancel(), 30);
+        });
+      },
+    });
+    const outExtract = await handleExtract.promise;
+    expect(extractSignalAborted).toBe(true);
+    expect(outExtract.ok).toBe(false);
+    if (!outExtract.ok) expect(outExtract.code).toBe("cancelled");
+    expect(fs.existsSync(stageExtract)).toBe(false);
+
+    // 3. Cancelling mid-verify (async codesign step) aborts and cleans up staging.
+    const stageVerify = path.join(tmp, "stage-cancel-verify");
+    let verifySignalAborted = false;
+    const handleVerify = startDownloadAndVerifyUpdate({
+      manifest,
+      downloadUrl: "https://github.com/a-ramakrishnan/maverick_harness/releases/download/v0.14.0/Mel-0.14.0-macos-arm64.zip",
+      allowCustomHost: false,
+      currentVersion: "0.13.0",
+      stagingDir: stageVerify,
+      requiredFreeBytesOverride: 1024,
+      getFreeBytesFn: () => 10 * 1024 * 1024,
+      fetchImpl: (async () => new Response(validZipBytes, { status: 200 })) as unknown as typeof fetch,
+      extractZipFn: async (_zip, dir) => {
+        fs.mkdirSync(path.join(dir, "Mel.app"), { recursive: true });
+      },
+      verifyAppBundleFn: async ({ signal }) => {
+        return await new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              verifySignalAborted = true;
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            },
+            { once: true },
+          );
+          setTimeout(() => handleVerify.cancel(), 30);
+        });
+      },
+    });
+    const outVerify = await handleVerify.promise;
+    expect(verifySignalAborted).toBe(true);
+    expect(outVerify.ok).toBe(false);
+    if (!outVerify.ok) expect(outVerify.code).toBe("cancelled");
+    expect(fs.existsSync(stageVerify)).toBe(false);
+
+    // 4. In DesktopAppController.startAppUpdate: clicking Cancel during snapshotWindowStorage (AFTER download, BEFORE engine stops)
+    //    aborts without stopping engine, cleans staging & pending state, and restores the available-update screen!
+    let resolveSnap!: () => void;
+    const snapStarted = new Promise<void>((r) => {
+      resolveSnap = r;
+    });
+    let releaseSnap!: () => void;
+    const ctxCancel = setupControllerForUpdateTests({
+      captureLocalStorageFn: async () => {
+        resolveSnap();
+        await new Promise<void>((r) => {
+          releaseSnap = r;
+        });
+        return {};
+      },
+    });
+    await ctxCancel.controller.onAppReady();
+    (ctxCancel.controller as unknown as { setAllowedOrigin(o: string): void }).setAllowedOrigin(
+      "http://127.0.0.1:45678",
+    );
+    ctxCancel.mainWin.loadURL("http://127.0.0.1:45678/");
+    await ctxCancel.controller.checkForUpdates();
+
+    const updatePromise = ctxCancel.controller.startAppUpdate();
+    await snapStarted;
+    // Preparing screen STILL offers Cancel before engine stops!
+    expect(ctxCancel.updateWins[0]!.lastDecodedHtml()).toContain("mel-action://cancel-update");
+    ctxCancel.updateWins[0]!.simulateNavigate("mel-action://cancel-update");
+    releaseSnap();
+    await updatePromise;
+
+    expect(ctxCancel.getStopCalls()).toBe(0);
+    expect(ctxCancel.getExitCalls()).toBe(0);
+    expect(loadPendingUpdate(ctxCancel.userDataDir)).toBeNull();
+    expect(ctxCancel.updateWins[0]!.lastDecodedHtml()).toContain("mel-action://start-update");
+
+    // 5. Closing the update window during snapshotWindowStorage (BEFORE engine stops) also cancels without stopping engine!
+    let resolveSnap2!: () => void;
+    const snapStarted2 = new Promise<void>((r) => {
+      resolveSnap2 = r;
+    });
+    let releaseSnap2!: () => void;
+    const ctxClose = setupControllerForUpdateTests({
+      captureLocalStorageFn: async () => {
+        resolveSnap2();
+        await new Promise<void>((r) => {
+          releaseSnap2 = r;
+        });
+        return {};
+      },
+    });
+    await ctxClose.controller.onAppReady();
+    (ctxClose.controller as unknown as { setAllowedOrigin(o: string): void }).setAllowedOrigin(
+      "http://127.0.0.1:45678",
+    );
+    ctxClose.mainWin.loadURL("http://127.0.0.1:45678/");
+    await ctxClose.controller.checkForUpdates();
+
+    const updatePromise2 = ctxClose.controller.startAppUpdate();
+    await snapStarted2;
+    ctxClose.updateWins[0]!.close();
+    releaseSnap2();
+    await updatePromise2;
+
+    expect(ctxClose.getStopCalls()).toBe(0);
+    expect(ctxClose.getExitCalls()).toBe(0);
+    expect(loadPendingUpdate(ctxClose.userDataDir)).toBeNull();
+  });
+
+  it("F224: reconcilePendingUpdateOnStartup case 4 deletes backup when running version is neither old nor new and Mel.app exists (and keeps backup if Mel.app is missing)", () => {
+    const tmp = makeTempDir("mel-f224-");
+    const appsDir = path.join(tmp, "Applications");
+    const userDataDir = path.join(tmp, "ud");
+    fs.mkdirSync(appsDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    const appPath = path.join(appsDir, "Mel.app");
+    const backupAppPath = path.join(appsDir, ".Mel.app.old-f224");
+    fs.mkdirSync(appPath, { recursive: true });
+    fs.mkdirSync(backupAppPath, { recursive: true });
+
+    const basePending: PendingUpdateState = {
+      schemaVersion: 1,
+      id: "f224",
+      phase: "awaiting_engine",
+      fromVersion: "0.13.0",
+      toVersion: "0.14.0",
+      appPath,
+      backupAppPath,
+      stagingDir: path.join(updatesRootDir(userDataDir), "stage-f224"),
+      stagedAppPath: path.join(updatesRootDir(userDataDir), "stage-f224", "extracted", "Mel.app"),
+      bootAckPath: path.join(updatesRootDir(userDataDir), "ack-f224.json"),
+      helperLogPath: path.join(userDataDir, "f224.log"),
+      startedAt: new Date().toISOString(),
+      canGoBack: true,
+    };
+    savePendingUpdate(userDataDir, basePending);
+
+    // Running version 0.15.0 (neither 0.13.0 nor 0.14.0) with Mel.app present -> deletes backup!
+    const rec = reconcilePendingUpdateOnStartup({
+      userDataDir,
+      currentVersion: "0.15.0",
+    });
+    expect(rec.action).toBe("cleaned_stale_replace");
+    expect(fs.existsSync(backupAppPath)).toBe(false);
+    expect(loadPendingUpdate(userDataDir)).toBeNull();
+
+    // If Mel.app is missing, backup is NOT deleted!
+    fs.rmSync(appPath, { recursive: true, force: true });
+    fs.mkdirSync(backupAppPath, { recursive: true });
+    savePendingUpdate(userDataDir, basePending);
+    const recMissing = reconcilePendingUpdateOnStartup({
+      userDataDir,
+      currentVersion: "0.15.0",
+    });
+    expect(recMissing.action).toBe("cleaned_stale_replace");
+    expect(fs.existsSync(backupAppPath)).toBe(true);
   });
 });

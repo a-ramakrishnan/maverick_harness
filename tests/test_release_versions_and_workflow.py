@@ -243,6 +243,12 @@ def test_m51_pr2_release_refuses_rehearsal_builds_and_f217_macos_ci_split() -> N
     assert "MEL_REHEARSAL_BUILD_MARKER" in wf
     assert "MEL_RELEASE_BUILD_MARKER" in wf
     assert "cmp -s desktop/update-public-key.pem" in wf
+    # F223: never use `! grep` inside a `bash -e` step (negated pipelines suppress errexit).
+    assert "! grep" not in wf
+    assert (
+        'if grep -Fq "MEL_REHEARSAL_BUILD_MARKER" "${APP}/Contents/Resources/app/dist/main.js"; then'
+        in wf
+    )
 
     # F217: backend-macos must live in its own workflow (ci-macos.yml), not ci.yml,
     # and must NOT use continue-on-error so real macOS test failures still fail clearly.

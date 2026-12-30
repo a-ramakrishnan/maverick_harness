@@ -63,6 +63,7 @@ import {
 import {
   buildRehearsalPassthroughEnv,
   clearPendingUpdate,
+  incomingAppPathForPending,
   inspectAppInstallLocation,
   pendingUpdateFilePath,
   reconcilePendingUpdateOnStartup,
@@ -184,6 +185,7 @@ export interface DesktopAppControllerOptions {
   /** Optional overrides for M51 PR 2 download, location check, swap/rollback helpers, and update exit. */
   checkAppLocationFn?: typeof inspectAppInstallLocation;
   downloadAndVerifyUpdateFn?: typeof startDownloadAndVerifyUpdate;
+  savePendingUpdateFn?: typeof savePendingUpdate;
   spawnSwapHelperFn?: typeof spawnSwapHelper;
   spawnRollbackHelperFn?: typeof spawnRollbackHelper;
   exitForUpdateFn?: () => void;
@@ -244,6 +246,7 @@ export class DesktopAppController {
   private readonly isRehearsalBuild: boolean;
   private readonly checkAppLocationFn: typeof inspectAppInstallLocation;
   private readonly downloadAndVerifyUpdateFn: typeof startDownloadAndVerifyUpdate;
+  private readonly savePendingUpdateFn: typeof savePendingUpdate;
   private readonly spawnSwapHelperFn: typeof spawnSwapHelper;
   private readonly spawnRollbackHelperFn: typeof spawnRollbackHelper;
   private readonly exitForUpdateFn: () => void;
@@ -264,6 +267,8 @@ export class DesktopAppController {
   private lastUpdateCheckResult: UpdateCheckResult | null = null;
   private activeUpdateDownloadHandle: DownloadAndVerifyHandle | null = null;
   private updateDownloadInFlight = false;
+  private updateCancelRequested = false;
+  private updateEngineStopping = false;
   private lastUpdateProgressRenderMs = 0;
   private activePendingUpdate: PendingUpdateState | null = null;
   private engineOrChatsTouchedByNewVersion = false;
@@ -317,6 +322,7 @@ export class DesktopAppController {
     this.checkAppLocationFn = options.checkAppLocationFn ?? inspectAppInstallLocation;
     this.downloadAndVerifyUpdateFn =
       options.downloadAndVerifyUpdateFn ?? startDownloadAndVerifyUpdate;
+    this.savePendingUpdateFn = options.savePendingUpdateFn ?? savePendingUpdate;
     this.spawnSwapHelperFn = options.spawnSwapHelperFn ?? spawnSwapHelper;
     this.spawnRollbackHelperFn = options.spawnRollbackHelperFn ?? spawnRollbackHelper;
     this.exitForUpdateFn = options.exitForUpdateFn ?? options.quitApp;
@@ -503,9 +509,12 @@ export class DesktopAppController {
       if (this.updateWindow === uwin) {
         this.updateWindow = null;
       }
-      if (this.activeUpdateDownloadHandle) {
-        this.logger.info("Update window closed during download; cancelling and removing partial files.");
-        this.activeUpdateDownloadHandle.cancel();
+      if (this.updateDownloadInFlight && !this.updateEngineStopping) {
+        this.updateCancelRequested = true;
+        this.logger.info("Update window closed before install; cancelling and removing partial files.");
+        if (this.activeUpdateDownloadHandle) {
+          this.activeUpdateDownloadHandle.cancel();
+        }
       }
     });
 
@@ -535,8 +544,11 @@ export class DesktopAppController {
       return;
     }
     if (url === "mel-action://close-update-window") {
-      if (this.activeUpdateDownloadHandle) {
-        this.activeUpdateDownloadHandle.cancel();
+      if (this.updateDownloadInFlight && !this.updateEngineStopping) {
+        this.updateCancelRequested = true;
+        if (this.activeUpdateDownloadHandle) {
+          this.activeUpdateDownloadHandle.cancel();
+        }
       }
       if (!uwin.isDestroyed()) uwin.close();
       return;
@@ -569,9 +581,42 @@ export class DesktopAppController {
   }
 
   cancelAppUpdateDownload(): void {
-    if (!this.activeUpdateDownloadHandle) return;
-    this.logger.info("User cancelled app update download.");
-    this.activeUpdateDownloadHandle.cancel();
+    if (!this.updateDownloadInFlight || this.updateEngineStopping) return;
+    this.updateCancelRequested = true;
+    this.logger.info("User cancelled app update.");
+    if (this.activeUpdateDownloadHandle) {
+      this.activeUpdateDownloadHandle.cancel();
+    }
+  }
+
+  /**
+   * Restart the managed Mel engine after an aborted update stop and force-reload
+   * the chat page so it picks up the restarted server's fresh token and URL.
+   */
+  private async restartEngineAndReloadChatPage(): Promise<void> {
+    this.loadedUiOrigin = null;
+    this.initialUiResolved = false;
+    this.notificationWatcher.resetBaseline();
+    try {
+      await this.launcher.start();
+      const snap = this.launcher.getState();
+      if (snap.state === "ready" && snap.baseUrl) {
+        const token = this.launcher.getToken() ?? "";
+        const origin = new URL(snap.baseUrl).origin;
+        this.notificationWatcher.start(snap.baseUrl, token);
+        if (!this.initialUiResolved || this.loadedUiOrigin !== origin) {
+          await this.loadInitialWebUiForReadyServer(snap.baseUrl, token);
+        }
+      }
+    } catch (restartErr) {
+      const msg = restartErr instanceof Error ? restartErr.message : String(restartErr);
+      const kind: DesktopErrorKind | null =
+        restartErr instanceof NonRetryableServerError
+          ? (restartErr.kind ?? null)
+          : (this.launcher.getState().errorKind ?? null);
+      this.logger.error(`Failed to restart Mel engine after aborted update: ${msg}`);
+      this.showErrorInWindow(kind, msg);
+    }
   }
 
   private renderUpdateDownloadProgress(
@@ -738,6 +783,9 @@ export class DesktopAppController {
     }
 
     this.updateDownloadInFlight = true;
+    this.updateCancelRequested = false;
+    this.updateEngineStopping = false;
+    let engineStopped = false;
     const targetVersion = res.latestVersion;
     const releaseUrl = res.releaseUrl;
     const updateId = `${targetVersion}-${Date.now()}`;
@@ -745,6 +793,18 @@ export class DesktopAppController {
     const bootAckPath = path.join(updatesRootDir(this.userDataDir), `boot-ack-${updateId}.json`);
     const helperLogDir = this.logger.getLogDir() ?? updatesRootDir(this.userDataDir);
     const helperLogPath = path.join(helperLogDir, `update-helper-${updateId}.log`);
+
+    const isUpdateCancelled = () =>
+      this.quitting || this.updateCancelRequested || (uwin !== null && uwin.isDestroyed());
+
+    const abortCancelledUpdate = () => {
+      removeDirectorySafe(stagingDir);
+      clearPendingUpdate(this.userDataDir);
+      const curWin = this.getUpdateWindow();
+      if (curWin && !curWin.isDestroyed() && !this.quitting) {
+        void curWin.loadURL(buildUpdateWindowDataUrl(res));
+      }
+    };
 
     this.logger.info(
       `User started in-app update from v${this.appVersion} to v${targetVersion}.`,
@@ -757,6 +817,10 @@ export class DesktopAppController {
         releaseUrl,
         ignoreOwnServerPid: true,
       });
+      if (isUpdateCancelled()) {
+        abortCancelledUpdate();
+        return;
+      }
       if (!preCheck.ok) return;
 
       const backupAppPath = path.join(preCheck.parentDir, `.Mel.app.old-${updateId}`);
@@ -775,9 +839,9 @@ export class DesktopAppController {
         startedAt: new Date().toISOString(),
         canGoBack: true,
       };
-      savePendingUpdate(this.userDataDir, pendingDownloading);
+      this.savePendingUpdateFn(this.userDataDir, pendingDownloading);
 
-      // 2. Download & verify zip size, SHA-256, codesign, bundle ID, executable, and version.
+      // 2. Download & verify zip size, SHA-256, codesign, bundle ID, executable, and version (async per F221).
       let lastStage: string | null = null;
       const handle = this.downloadAndVerifyUpdateFn({
         manifest: res.manifest,
@@ -795,18 +859,21 @@ export class DesktopAppController {
         },
       });
       this.activeUpdateDownloadHandle = handle;
+      if (isUpdateCancelled()) {
+        handle.cancel();
+      }
       const dlOutcome = await handle.promise;
       if (this.activeUpdateDownloadHandle === handle) {
         this.activeUpdateDownloadHandle = null;
       }
 
-      if (this.quitting) {
-        removeDirectorySafe(stagingDir);
-        clearPendingUpdate(this.userDataDir);
+      if (isUpdateCancelled()) {
+        abortCancelledUpdate();
         return;
       }
 
       if (!dlOutcome.ok) {
+        removeDirectorySafe(stagingDir);
         clearPendingUpdate(this.userDataDir);
         this.logger.error(
           `App update download/verify failed (${dlOutcome.code}): ${dlOutcome.message}`,
@@ -850,6 +917,10 @@ export class DesktopAppController {
         releaseUrl,
         ignoreOwnServerPid: true,
       });
+      if (isUpdateCancelled()) {
+        abortCancelledUpdate();
+        return;
+      }
       if (!postDlCheck.ok) {
         removeDirectorySafe(stagingDir);
         clearPendingUpdate(this.userDataDir);
@@ -864,15 +935,24 @@ export class DesktopAppController {
             currentVersion: this.appVersion,
             targetVersion,
             detail: "Saving your session and preparing to replace Mel.app…",
+            cancellable: true,
           }),
         );
       }
 
       // 4. Snapshot last chat, window bounds, and settings before stopping our server.
       await this.snapshotWindowStorage();
+      if (isUpdateCancelled()) {
+        abortCancelledUpdate();
+        return;
+      }
 
       // 5. Final active-task check JUST BEFORE stopping Mel's engine & quitting — NEVER cancel a task!
       const finalActiveTasks = await this.getActiveTaskCount();
+      if (isUpdateCancelled()) {
+        abortCancelledUpdate();
+        return;
+      }
       if (finalActiveTasks > 0) {
         removeDirectorySafe(stagingDir);
         clearPendingUpdate(this.userDataDir);
@@ -890,7 +970,21 @@ export class DesktopAppController {
         return;
       }
 
-      // 6. Stop our own managed Mel server cleanly and confirm zero other Mel processes exist.
+      // 6. Past the point of no cancel (F221): stop our own managed Mel server cleanly and confirm zero other Mel processes exist.
+      this.updateEngineStopping = true;
+      const stoppingWin = this.getUpdateWindow();
+      if (stoppingWin && !stoppingWin.isDestroyed()) {
+        void stoppingWin.loadURL(
+          buildUpdateWindowDataUrl({
+            status: "preparing_replace",
+            currentVersion: this.appVersion,
+            targetVersion,
+            detail: "Stopping Mel engine and installing the update…",
+            cancellable: false,
+          }),
+        );
+      }
+      engineStopped = true;
       this.notificationWatcher.stop();
       await this.launcher.stop();
 
@@ -898,6 +992,8 @@ export class DesktopAppController {
       if (!afterStopCheck.ok || afterStopCheck.processes.length > 0) {
         removeDirectorySafe(stagingDir);
         clearPendingUpdate(this.userDataDir);
+        // Restart our own managed server and reload the chat page so Mel keeps working normally.
+        await this.restartEngineAndReloadChatPage();
         this.renderUpdateBlocked({
           targetVersion,
           heading: "Close other Mel sessions first",
@@ -910,8 +1006,6 @@ export class DesktopAppController {
           ],
           releaseUrl,
         });
-        // Restart our own managed server so the user can continue using Mel normally.
-        void this.launcher.start().catch(() => {});
         return;
       }
 
@@ -924,7 +1018,7 @@ export class DesktopAppController {
         stagedAppPath: dlOutcome.stagedAppPath,
         canGoBack: true,
       };
-      savePendingUpdate(this.userDataDir, pendingReplacing);
+      this.savePendingUpdateFn(this.userDataDir, pendingReplacing);
 
       this.logger.info(
         `Spawning detached update helper to replace ${pendingReplacing.appPath} (v${this.appVersion} -> v${targetVersion}).`,
@@ -942,8 +1036,42 @@ export class DesktopAppController {
       this.quitting = true;
       this.closeUpdateWindowIfOpen();
       this.exitForUpdateFn();
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`App update failed unexpectedly: ${errMsg}`);
+      if (this.activeUpdateDownloadHandle) {
+        try {
+          this.activeUpdateDownloadHandle.cancel();
+        } catch {
+          // ignore
+        }
+        this.activeUpdateDownloadHandle = null;
+      }
+      removeDirectorySafe(stagingDir);
+      clearPendingUpdate(this.userDataDir);
+      this.quitting = false;
+      if (engineStopped) {
+        await this.restartEngineAndReloadChatPage();
+      }
+      const errWin = this.getUpdateWindow();
+      if (errWin && !errWin.isDestroyed()) {
+        void errWin.loadURL(
+          buildUpdateWindowDataUrl({
+            status: "download_error",
+            currentVersion: this.appVersion,
+            targetVersion,
+            heading: "Could not install update",
+            message:
+              "Mel could not start the update installer. Your current version of Mel was not changed.",
+            detail: errMsg,
+            releaseUrl,
+          }),
+        );
+      }
     } finally {
       this.updateDownloadInFlight = false;
+      this.updateCancelRequested = false;
+      this.updateEngineStopping = false;
     }
   }
 
@@ -961,6 +1089,7 @@ export class DesktopAppController {
     );
     removeDirectorySafe(pending.backupAppPath);
     removeDirectorySafe(pending.stagingDir);
+    removeDirectorySafe(incomingAppPathForPending(pending));
     try {
       fs.rmSync(pending.bootAckPath, { force: true });
     } catch {
@@ -1010,15 +1139,26 @@ export class DesktopAppController {
     this.notificationWatcher.stop();
     await this.launcher.stop();
 
-    this.spawnRollbackHelperFn({
-      currentPid: process.pid,
-      pending,
-      pendingJsonPath: pendingUpdateFilePath(this.userDataDir),
-      rehearsalEnv: buildRehearsalPassthroughEnv(
-        this.installerEnv ?? process.env,
-        this.isRehearsalBuild,
-      ),
-    });
+    try {
+      this.spawnRollbackHelperFn({
+        currentPid: process.pid,
+        pending,
+        pendingJsonPath: pendingUpdateFilePath(this.userDataDir),
+        rehearsalEnv: buildRehearsalPassthroughEnv(
+          this.installerEnv ?? process.env,
+          this.isRehearsalBuild,
+        ),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.error(`Failed to start rollback helper: ${msg}`);
+      this.quitting = false;
+      void this.showWarningMessageImpl?.(
+        "Could not restore previous version of Mel",
+        `Mel could not start the rollback helper (${msg}).`,
+      );
+      return;
+    }
 
     this.quitting = true;
     this.closeUpdateWindowIfOpen();
@@ -1107,10 +1247,24 @@ export class DesktopAppController {
       currentVersion: this.appVersion,
       logger: this.logger,
     });
+    if (recovery.action === "abort_late_new_version") {
+      // F220: Rollback already restored the previous version; exit cleanly without touching engine or chats.
+      this.quitting = true;
+      this.quitApp();
+      return;
+    }
     if (recovery.action === "continue_engine_update" && recovery.pending) {
       this.activePendingUpdate = recovery.pending;
+      if (recovery.notice) {
+        void this.showWarningMessageImpl?.(
+          "Could not restore previous version of Mel",
+          recovery.notice,
+        );
+      }
     } else if (recovery.action === "rollback_completed" && recovery.notice) {
       void this.showWarningMessageImpl?.("Previous version of Mel restored", recovery.notice);
+    } else if (recovery.action === "update_failed" && recovery.notice) {
+      void this.showWarningMessageImpl?.("Mel could not be updated", recovery.notice);
     }
 
     this.unsubscribeLauncher = this.launcher.onStateChange((snap) => {

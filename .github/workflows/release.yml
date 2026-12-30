@@ -209,7 +209,10 @@ jobs:
           done
           # Refuse any rehearsal/test-server build from ever shipping in a release (M51 PR 2).
           test ! -e "${APP}/Contents/Resources/rehearsal-build.json"
-          ! grep -Fq "MEL_REHEARSAL_BUILD_MARKER" "${APP}/Contents/Resources/app/dist/main.js"
+          if grep -Fq "MEL_REHEARSAL_BUILD_MARKER" "${APP}/Contents/Resources/app/dist/main.js"; then
+            echo "ERROR: Rehearsal build marker found in release bundle!" >&2
+            exit 1
+          fi
           grep -Fq "MEL_RELEASE_BUILD_MARKER" "${APP}/Contents/Resources/app/dist/main.js"
           cmp -s desktop/update-public-key.pem "${APP}/Contents/Resources/update-public-key.pem"
           uv run --no-sync python - "${APP}" "${APP_VERSION}" <<'PY'

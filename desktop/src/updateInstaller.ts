@@ -30,7 +30,8 @@ export type PendingUpdatePhase =
   | "downloading"
   | "replacing"
   | "awaiting_engine"
-  | "rolling_back";
+  | "rolling_back"
+  | "failed";
 
 export interface PendingUpdateState {
   schemaVersion: 1;
@@ -50,6 +51,8 @@ export interface PendingUpdateState {
   /** True once a rollback has already been performed (guarantees no rollback/retry loop). */
   rolledBack?: boolean;
   rollbackReason?: string | null;
+  /** Reason shown to the user when the swap or rollback helper had to abort and reopen Mel. */
+  failureReason?: string | null;
 }
 
 export interface BootAckPayload {
@@ -107,10 +110,18 @@ export function loadPendingUpdate(userDataDir: string): PendingUpdateState | nul
       canGoBack: Boolean(parsed.canGoBack),
       rolledBack: Boolean(parsed.rolledBack),
       rollbackReason: typeof parsed.rollbackReason === "string" ? parsed.rollbackReason : null,
+      failureReason: typeof parsed.failureReason === "string" ? parsed.failureReason : null,
     };
   } catch {
     return null;
   }
+}
+
+/** Sibling path next to the installed Mel.app used for atomic same-volume replacement (F222). */
+export function incomingAppPathForPending(
+  pending: Pick<PendingUpdateState, "appPath" | "id">,
+): string {
+  return path.join(path.dirname(pending.appPath), `.Mel.app.new-${pending.id}`);
 }
 
 export function savePendingUpdate(userDataDir: string, state: PendingUpdateState): void {
@@ -435,6 +446,135 @@ export type VerifyAppBundleOutcome =
       detail: string;
     };
 
+interface AsyncCommandResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  aborted: boolean;
+  timedOut: boolean;
+  error: Error | null;
+}
+
+/**
+ * Run a child command asynchronously without blocking the Electron main-process event loop,
+ * honouring `AbortSignal` and `timeoutMs` by terminating the subprocess promptly (F221).
+ */
+export function runCommandAsync(
+  command: string,
+  args: string[],
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<AsyncCommandResult> {
+  return new Promise((resolve) => {
+    if (options.signal?.aborted) {
+      resolve({
+        status: null,
+        stdout: "",
+        stderr: "",
+        aborted: true,
+        timedOut: false,
+        error: null,
+      });
+      return;
+    }
+
+    let child: childProcess.ChildProcess;
+    try {
+      child = childProcess.spawn(command, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      resolve({
+        status: null,
+        stdout: "",
+        stderr: "",
+        aborted: false,
+        timedOut: false,
+        error: err instanceof Error ? err : new Error(String(err)),
+      });
+      return;
+    }
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let aborted = false;
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const killChild = () => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }, 400);
+        killTimer.unref?.();
+      }
+    };
+
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const finish = (res: AsyncCommandResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(res);
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killChild();
+    };
+
+    if (options.signal) {
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        killChild();
+      }, options.timeoutMs);
+      timeoutTimer.unref?.();
+    }
+
+    child.stdout?.setEncoding("utf-8");
+    child.stderr?.setEncoding("utf-8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+
+    child.once("error", (err) => {
+      finish({ status: null, stdout, stderr, aborted, timedOut, error: err });
+    });
+    child.once("close", (code) => {
+      finish({ status: code, stdout, stderr, aborted, timedOut, error: null });
+    });
+  });
+}
+
 function readPlistString(plistPath: string, key: string): string | null {
   try {
     const out = childProcess.execFileSync(
@@ -446,6 +586,211 @@ function readPlistString(plistPath: string, key: string): string | null {
   } catch {
     return null;
   }
+}
+
+async function readPlistStringAsync(
+  plistPath: string,
+  key: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const res = await runCommandAsync(
+    "/usr/libexec/PlistBuddy",
+    ["-c", `Print :${key}`, plistPath],
+    { signal, timeoutMs: 5_000 },
+  );
+  if (res.aborted) {
+    const err = new Error("Verification cancelled.");
+    err.name = "AbortError";
+    throw err;
+  }
+  if (res.error || res.timedOut || res.status !== 0) return null;
+  return res.stdout.trim() || null;
+}
+
+function verifyBundledInstallerManifestVersion(
+  stagedAppPath: string,
+  expectedVersion: string,
+): VerifyAppBundleOutcome | null {
+  const instManifestPath = path.join(
+    stagedAppPath,
+    "Contents",
+    "Resources",
+    "installer",
+    "manifest.json",
+  );
+  let instRaw: string | null = null;
+  try {
+    instRaw = fs.readFileSync(instManifestPath, "utf-8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      return {
+        ok: false,
+        code: "bad_identity",
+        message: "Update refused — the bundled installer manifest is unreadable.",
+        detail: `Could not read ${instManifestPath}.`,
+      };
+    }
+  }
+  if (instRaw !== null) {
+    try {
+      const parsed = JSON.parse(instRaw) as { version?: unknown };
+      if (parsed.version !== expectedVersion) {
+        return {
+          ok: false,
+          code: "bad_version",
+          message:
+            "Update refused — the bundled Mel engine version does not match the app version.",
+          detail: `Expected installer version ${expectedVersion}, got ${String(parsed.version ?? "missing")}.`,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        code: "bad_identity",
+        message: "Update refused — the bundled installer manifest is unreadable.",
+        detail: `Could not parse ${instManifestPath}.`,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Asynchronous version of `verifyExtractedAppBundle` (F221): runs `codesign` and
+ * `PlistBuddy` asynchronously without blocking the Electron main process, and aborts
+ * promptly if the user cancels or closes the update window.
+ */
+export async function verifyExtractedAppBundleAsync(options: {
+  stagedAppPath: string;
+  expectedVersion: string;
+  currentVersion: string;
+  expectedBundleId?: string;
+  signal?: AbortSignal;
+}): Promise<VerifyAppBundleOutcome> {
+  const expectedBundleId = options.expectedBundleId ?? EXPECTED_APP_BUNDLE_ID;
+
+  if (options.signal?.aborted) {
+    const err = new Error("Verification cancelled.");
+    err.name = "AbortError";
+    throw err;
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(options.stagedAppPath);
+  } catch {
+    return {
+      ok: false,
+      code: "bad_identity",
+      message: "Downloaded archive does not contain Mel.app.",
+      detail: `Missing app bundle at ${options.stagedAppPath}.`,
+    };
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    return {
+      ok: false,
+      code: "bad_identity",
+      message: "Downloaded Mel.app is not a valid application bundle.",
+      detail: "Expected a real Mel.app directory (symlinks are refused).",
+    };
+  }
+
+  const infoPlist = path.join(options.stagedAppPath, "Contents", "Info.plist");
+  if (!fs.existsSync(infoPlist)) {
+    return {
+      ok: false,
+      code: "bad_identity",
+      message: "Downloaded Mel.app is missing Info.plist.",
+      detail: `Missing ${infoPlist}.`,
+    };
+  }
+
+  // 1. Check macOS app code signature asynchronously (F221).
+  const csRes = await runCommandAsync(
+    "codesign",
+    ["--verify", "--deep", "--strict", options.stagedAppPath],
+    { signal: options.signal, timeoutMs: 30_000 },
+  );
+  if (csRes.aborted) {
+    const err = new Error("Signature verification cancelled.");
+    err.name = "AbortError";
+    throw err;
+  }
+  if (csRes.error || csRes.timedOut || csRes.status !== 0) {
+    const detail = (
+      csRes.stderr ||
+      csRes.stdout ||
+      csRes.error?.message ||
+      (csRes.timedOut ? "codesign timed out" : "codesign failed")
+    ).trim();
+    return {
+      ok: false,
+      code: "bad_signature",
+      message: "Update refused — the downloaded app's signature is invalid.",
+      detail,
+    };
+  }
+
+  // 2. Check app identity (bundle ID + main executable).
+  const bundleId = await readPlistStringAsync(infoPlist, "CFBundleIdentifier", options.signal);
+  if (bundleId !== expectedBundleId) {
+    return {
+      ok: false,
+      code: "bad_identity",
+      message: "Update refused — the downloaded app is not Mel.",
+      detail: `Expected bundle identifier ${expectedBundleId}, got ${bundleId ?? "missing"}.`,
+    };
+  }
+
+  const bundleExec = await readPlistStringAsync(infoPlist, "CFBundleExecutable", options.signal);
+  const execFile = path.join(
+    options.stagedAppPath,
+    "Contents",
+    "MacOS",
+    bundleExec || EXPECTED_APP_EXECUTABLE,
+  );
+  if (bundleExec !== EXPECTED_APP_EXECUTABLE || !fs.existsSync(execFile)) {
+    return {
+      ok: false,
+      code: "bad_identity",
+      message: "Update refused — the downloaded app is missing the Mel executable.",
+      detail: `Expected executable ${EXPECTED_APP_EXECUTABLE}, got ${bundleExec ?? "missing"}.`,
+    };
+  }
+
+  // 3. Check app version matches the signed manifest and is strictly newer than currentVersion.
+  const bundleVersion = await readPlistStringAsync(
+    infoPlist,
+    "CFBundleShortVersionString",
+    options.signal,
+  );
+  if (!bundleVersion || bundleVersion !== options.expectedVersion) {
+    return {
+      ok: false,
+      code: "bad_version",
+      message: "Update refused — the downloaded app's version does not match the signed release.",
+      detail: `Expected version ${options.expectedVersion}, got ${bundleVersion ?? "missing"}.`,
+    };
+  }
+
+  const cmp = compareSemver(bundleVersion, options.currentVersion);
+  if (cmp === null || cmp <= 0) {
+    return {
+      ok: false,
+      code: "bad_version",
+      message: "Update refused — Mel will not replace itself with an older or same version.",
+      detail: `Downloaded version ${bundleVersion} is not newer than current version ${options.currentVersion}.`,
+    };
+  }
+
+  // 4. Cross-check bundled installer manifest version if present.
+  const instErr = verifyBundledInstallerManifestVersion(
+    options.stagedAppPath,
+    options.expectedVersion,
+  );
+  if (instErr) return instErr;
+
+  return { ok: true, version: bundleVersion, bundleId };
 }
 
 /**
@@ -616,6 +961,41 @@ export function extractZipWithDitto(zipPath: string, extractDir: string): void {
   }
 }
 
+/**
+ * Unpack the downloaded zip asynchronously with `ditto` so the Electron main process
+ * stays responsive and honours Cancel / window close immediately (F221).
+ */
+export async function extractZipWithDittoAsync(
+  zipPath: string,
+  extractDir: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) {
+    const err = new Error("Extraction cancelled.");
+    err.name = "AbortError";
+    throw err;
+  }
+  fs.mkdirSync(extractDir, { recursive: true });
+  const res = await runCommandAsync("ditto", ["-x", "-k", zipPath, extractDir], {
+    signal,
+    timeoutMs: 120_000,
+  });
+  if (res.aborted) {
+    const err = new Error("Extraction cancelled.");
+    err.name = "AbortError";
+    throw err;
+  }
+  if (res.error || res.timedOut || res.status !== 0) {
+    const detail = (
+      res.stderr ||
+      res.stdout ||
+      res.error?.message ||
+      (res.timedOut ? "ditto timed out" : "ditto failed")
+    ).trim();
+    throw new Error(`Could not unpack downloaded zip: ${detail}`);
+  }
+}
+
 export interface DownloadAndVerifyHandle {
   promise: Promise<UpdateDownloadOutcome>;
   cancel: () => void;
@@ -632,12 +1012,17 @@ export interface DownloadAndVerifyOptions {
   stallTimeoutMs?: number;
   fetchImpl?: FetchLike;
   getFreeBytesFn?: (dirPath: string) => number;
-  extractZipFn?: (zipPath: string, extractDir: string) => void;
+  extractZipFn?: (
+    zipPath: string,
+    extractDir: string,
+    signal?: AbortSignal,
+  ) => void | Promise<void>;
   verifyAppBundleFn?: (opts: {
     stagedAppPath: string;
     expectedVersion: string;
     currentVersion: string;
-  }) => VerifyAppBundleOutcome;
+    signal?: AbortSignal;
+  }) => VerifyAppBundleOutcome | Promise<VerifyAppBundleOutcome>;
   onProgress?: (ev: UpdateDownloadProgress) => void;
   logger?: ServerLogger;
 }
@@ -1071,7 +1456,7 @@ export function startDownloadAndVerifyUpdate(
         return { ok: false, code: "cancelled", message: "Update download cancelled." };
       }
 
-      // 6. Extract archive into staging directory.
+      // 6. Extract archive into staging directory asynchronously (F221).
       options.onProgress?.({
         stage: "extracting",
         headline: `Unpacking Mel v${manifest.version}…`,
@@ -1082,10 +1467,13 @@ export function startDownloadAndVerifyUpdate(
       });
 
       try {
-        const extractFn = options.extractZipFn ?? extractZipWithDitto;
-        extractFn(zipPath, extractDir);
+        const extractFn = options.extractZipFn ?? extractZipWithDittoAsync;
+        await extractFn(zipPath, extractDir, controller.signal);
       } catch (err) {
         cleanupStaging();
+        if (cancelled || (err instanceof Error && err.name === "AbortError")) {
+          return { ok: false, code: "cancelled", message: "Update download cancelled." };
+        }
         return {
           ok: false,
           code: "extract_failed",
@@ -1099,7 +1487,7 @@ export function startDownloadAndVerifyUpdate(
         return { ok: false, code: "cancelled", message: "Update download cancelled." };
       }
 
-      // 7. Verify app signature, identity, and version BEFORE touching the installed app!
+      // 7. Verify app signature, identity, and version asynchronously BEFORE touching the installed app (F221).
       options.onProgress?.({
         stage: "verifying_app",
         headline: `Verifying Mel v${manifest.version}…`,
@@ -1110,12 +1498,31 @@ export function startDownloadAndVerifyUpdate(
       });
 
       const stagedAppPath = path.join(extractDir, "Mel.app");
-      const verifyFn = options.verifyAppBundleFn ?? verifyExtractedAppBundle;
-      const appCheck = verifyFn({
-        stagedAppPath,
-        expectedVersion: manifest.version,
-        currentVersion: options.currentVersion,
-      });
+      const verifyFn = options.verifyAppBundleFn ?? verifyExtractedAppBundleAsync;
+      let appCheck: VerifyAppBundleOutcome;
+      try {
+        appCheck = await verifyFn({
+          stagedAppPath,
+          expectedVersion: manifest.version,
+          currentVersion: options.currentVersion,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        cleanupStaging();
+        if (cancelled || (err instanceof Error && err.name === "AbortError")) {
+          return { ok: false, code: "cancelled", message: "Update download cancelled." };
+        }
+        return {
+          ok: false,
+          code: "bad_signature",
+          message: "Update refused — could not verify the downloaded app.",
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+      if (cancelled) {
+        cleanupStaging();
+        return { ok: false, code: "cancelled", message: "Update download cancelled." };
+      }
       if (!appCheck.ok) {
         cleanupStaging();
         return {
@@ -1216,25 +1623,87 @@ export interface SwapHelperOptions {
   pendingJsonPath: string;
   bootTimeoutSec?: number;
   exitTimeoutSec?: number;
+  /** Max extra seconds to wait after exitTimeoutSec for the old process to finish quitting before reopening Mel once. */
+  postTimeoutWaitSec?: number;
   /** Only set during local rehearsal builds or unit tests. */
   rehearsalEnv?: NodeJS.ProcessEnv | null;
   /** Optional custom launch command override for unit tests. */
   launchCmdOverride?: string;
 }
 
+/** Shared `/bin/sh` helper function that terminates any running processes under `$1/` (F220). */
+function buildStopProcessesFromPathShellFn(): string {
+  return `stop_processes_from_path() {
+  TARGET_DIR="$1"
+  [ -n "$TARGET_DIR" ] || return 0
+  PIDS=$(ps -axww -o pid=,command= 2>/dev/null | MEL_STOP_PREFIX="${"${TARGET_DIR}"}/" awk -v self="$$" -v parent="$PPID" '
+    BEGIN { pfx = ENVIRON["MEL_STOP_PREFIX"] }
+    {
+      pid = $1
+      if (pid == self || pid == parent) next
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+      if (index($0, pfx) == 1 || index($0, " " pfx) > 0 || index($0, "\\t" pfx) > 0 || index($0, "\\"" pfx) > 0 || index($0, "\\047" pfx) > 0) {
+        print pid
+      }
+    }
+  ')
+  [ -n "$PIDS" ] || return 0
+  log "Stopping process(es) running from $TARGET_DIR: $(echo "$PIDS" | tr '\\n' ' ')"
+  for p in $PIDS; do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+  STOP_TICKS=0
+  while [ "$STOP_TICKS" -lt 30 ]; do
+    STILL=""
+    for p in $PIDS; do
+      if kill -0 "$p" 2>/dev/null; then
+        STILL="$STILL $p"
+      fi
+    done
+    [ -n "$STILL" ] || return 0
+    sleep 0.1
+    STOP_TICKS=$((STOP_TICKS + 1))
+  done
+  for p in $PIDS; do
+    if kill -0 "$p" 2>/dev/null; then
+      log "Force-killing lingering process $p under $TARGET_DIR"
+      kill -KILL "$p" 2>/dev/null || true
+    fi
+  done
+  KILL_TICKS=0
+  while [ "$KILL_TICKS" -lt 15 ]; do
+    STILL=""
+    for p in $PIDS; do
+      if kill -0 "$p" 2>/dev/null; then
+        STILL="$STILL $p"
+      fi
+    done
+    [ -n "$STILL" ] || return 0
+    sleep 0.1
+    KILL_TICKS=$((KILL_TICKS + 1))
+  done
+}`;
+}
+
 /**
  * Build the small detached `/bin/sh` helper script that:
- * 1. Waits for the old Mel process to exit cleanly.
- * 2. Moves the old Mel.app aside to `backupAppPath`.
- * 3. Moves the verified new Mel.app into `appPath` (with `ditto` cross-volume fallback).
- * 4. Launches the new Mel.app and waits for `bootAckPath` to confirm it opened.
- * 5. If the new app fails/crashes before confirming, restores `backupAppPath`, marks
- *    `pending-update.json` as `rolledBack: true`, and reopens the old app ONCE (no loop).
+ * 1. Waits for the old Mel process to exit cleanly. If it times out, aborts without modifying
+ *    Mel.app, records why, waits until the old process is actually gone, and reopens Mel once.
+ * 2. Verifies the staged app exists; if missing, records why and reopens the installed old app once.
+ * 3. Copies the verified new Mel.app next to the old one first (F222) while old Mel.app stays untouched.
+ * 4. Performs two quick atomic same-directory renames (`Mel.app -> backup`, `incoming -> Mel.app`).
+ *    If moving the old app fails, cleans up incoming, records why, and reopens the old app once.
+ * 5. Launches the new Mel.app and waits for `bootAckPath` to confirm it opened.
+ * 6. If the new app fails/crashes before confirming, stops any process running from the new app's
+ *    path first (F220), restores `backupAppPath`, marks `pending-update.json` as `rolledBack: true`,
+ *    and reopens the old app ONCE (no loop).
  */
 export function buildSwapHelperScript(options: SwapHelperOptions): string {
   const { pending, pendingJsonPath } = options;
   const bootTimeoutSec = options.bootTimeoutSec ?? DEFAULT_BOOT_ACK_TIMEOUT_SEC;
   const exitTimeoutSec = options.exitTimeoutSec ?? 20;
+  const postTimeoutWaitSec = options.postTimeoutWaitSec ?? 60;
+  const incomingAppPath = incomingAppPathForPending(pending);
   const launchNew =
     options.launchCmdOverride ??
     buildOpenAppCommandLine({
@@ -1248,12 +1717,37 @@ export function buildSwapHelperScript(options: SwapHelperOptions): string {
       rehearsalEnv: options.rehearsalEnv,
     });
 
+  const makeFailedStateJson = (reason: string) =>
+    JSON.stringify(
+      {
+        ...pending,
+        phase: "failed",
+        rolledBack: false,
+        failureReason: reason,
+      },
+      null,
+      2,
+    );
+
+  const timeoutFailedJson = makeFailedStateJson(
+    `Mel v${pending.fromVersion} did not finish quitting in time, so the update to v${pending.toVersion} did not run.`,
+  );
+  const missingStagedJson = makeFailedStateJson(
+    `The downloaded Mel v${pending.toVersion} bundle was missing before installation, so Mel stayed on v${pending.fromVersion}.`,
+  );
+  const copyIncomingFailedJson = makeFailedStateJson(
+    `Could not copy Mel v${pending.toVersion} into Applications before replacing, so Mel stayed on v${pending.fromVersion}.`,
+  );
+  const moveOldFailedJson = makeFailedStateJson(
+    `Could not move the existing Mel.app aside in Applications, so Mel stayed on v${pending.fromVersion}.`,
+  );
   const rolledBackJson = JSON.stringify(
     {
       ...pending,
       phase: "rolling_back",
       rolledBack: true,
       rollbackReason: `Mel v${pending.toVersion} did not open cleanly, so Mel restored v${pending.fromVersion}.`,
+      failureReason: null,
     },
     null,
     2,
@@ -1265,6 +1759,7 @@ set -u
 OLD_PID=${options.oldPid}
 APP_PATH=${shQuote(pending.appPath)}
 BACKUP_PATH=${shQuote(pending.backupAppPath)}
+INCOMING_PATH=${shQuote(incomingAppPath)}
 STAGED_APP=${shQuote(pending.stagedAppPath)}
 BOOT_ACK=${shQuote(pending.bootAckPath)}
 PENDING_JSON=${shQuote(pendingJsonPath)}
@@ -1277,16 +1772,34 @@ log() {
   printf '[%s] [update-helper] %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$LOG_FILE" 2>/dev/null || true
 }
 
+${buildStopProcessesFromPathShellFn()}
+
+write_json_state() {
+  cat > "${"${PENDING_JSON}"}.tmp-$$"
+  mv "${"${PENDING_JSON}"}.tmp-$$" "$PENDING_JSON" 2>/dev/null || true
+}
+
+reopen_old_once() {
+  if [ -d "$APP_PATH" ]; then
+    log "Reopening installed Mel.app once."
+    { ${launchOld}; } >> "$LOG_FILE" 2>&1 || true
+  else
+    log "ERROR: Installed app not found at $APP_PATH; cannot reopen."
+  fi
+}
+
 write_rollback_state() {
-  cat > "${"${PENDING_JSON}"}.tmp" <<'MEL_ROLLBACK_EOF'
+  write_json_state <<'MEL_ROLLBACK_EOF'
 ${rolledBackJson}
 MEL_ROLLBACK_EOF
-  mv "${"${PENDING_JSON}"}.tmp" "$PENDING_JSON" 2>/dev/null || true
 }
 
 rollback_once() {
   REASON="$1"
   log "Rollback triggered: $REASON"
+  # F220: stop any late-starting process running from the new app's path BEFORE restoring.
+  stop_processes_from_path "$APP_PATH"
+  rm -f "$BOOT_ACK" 2>/dev/null || true
   if [ -d "$BACKUP_PATH" ]; then
     FAILED_TMP="${"${APP_PATH}"}.failed-$$"
     if [ -e "$APP_PATH" ]; then
@@ -1294,14 +1807,21 @@ rollback_once() {
     fi
     if mv "$BACKUP_PATH" "$APP_PATH" 2>/dev/null; then
       rm -rf "$FAILED_TMP" 2>/dev/null || true
+      # Stop any straggler that spawned just before rename.
+      stop_processes_from_path "$FAILED_TMP"
       write_rollback_state
       log "Restored previous Mel.app from backup; launching once."
       { ${launchOld}; } >> "$LOG_FILE" 2>&1 || true
     else
       log "ERROR: Failed to move backup back into $APP_PATH."
+      if [ -d "$FAILED_TMP" ]; then
+        mv "$FAILED_TMP" "$APP_PATH" 2>/dev/null || true
+      fi
+      reopen_old_once
     fi
   else
     log "ERROR: Backup app not found at $BACKUP_PATH; cannot roll back."
+    reopen_old_once
   fi
 }
 
@@ -1313,6 +1833,22 @@ MAX_WAIT_TICKS=$((${exitTimeoutSec} * 10))
 while kill -0 "$OLD_PID" 2>/dev/null; do
   if [ "$WAITED" -ge "$MAX_WAIT_TICKS" ]; then
     log "Timed out waiting for old Mel process ($OLD_PID) to exit; aborting without modifying Mel.app."
+    write_json_state <<'MEL_TIMEOUT_EOF'
+${timeoutFailedJson}
+MEL_TIMEOUT_EOF
+    # Wait until the old process is actually gone before reopening Mel once.
+    POST_TICKS=0
+    MAX_POST_TICKS=$((${postTimeoutWaitSec} * 10))
+    while kill -0 "$OLD_PID" 2>/dev/null; do
+      if [ "$POST_TICKS" -ge "$MAX_POST_TICKS" ]; then
+        log "Old Mel process ($OLD_PID) remained running; not opening a second copy."
+        exit 1
+      fi
+      sleep 0.1
+      POST_TICKS=$((POST_TICKS + 1))
+    done
+    log "Old Mel process ($OLD_PID) exited after timeout; reopening installed Mel once."
+    reopen_old_once
     exit 1
   fi
   sleep 0.1
@@ -1322,28 +1858,47 @@ log "Old Mel process ($OLD_PID) exited."
 
 # 2. Verify staged app exists before touching the installed app.
 if [ ! -d "$STAGED_APP" ]; then
-  log "Staged app missing at $STAGED_APP; aborting."
+  log "Staged app missing at $STAGED_APP; aborting and reopening installed Mel once."
+  write_json_state <<'MEL_MISSING_STAGED_EOF'
+${missingStagedJson}
+MEL_MISSING_STAGED_EOF
+  reopen_old_once
   exit 1
 fi
 
-# 3. Move old app aside.
+# 3. F222: Copy the new app next to the old one FIRST while Mel.app remains untouched.
+rm -rf "$INCOMING_PATH" 2>/dev/null || true
+if ! /usr/bin/ditto "$STAGED_APP" "$INCOMING_PATH" 2>>"$LOG_FILE"; then
+  log "Failed to copy new Mel.app next to existing app at $INCOMING_PATH; aborting."
+  rm -rf "$INCOMING_PATH" 2>/dev/null || true
+  write_json_state <<'MEL_COPY_FAILED_EOF'
+${copyIncomingFailedJson}
+MEL_COPY_FAILED_EOF
+  reopen_old_once
+  exit 1
+fi
+log "Copied staged Mel.app v$TO_VERSION next to existing app at $INCOMING_PATH."
+
+# 4. F222: Perform two quick atomic same-directory renames.
 rm -rf "$BACKUP_PATH" 2>/dev/null || true
 if ! mv "$APP_PATH" "$BACKUP_PATH" 2>>"$LOG_FILE"; then
-  log "Failed to move existing app aside to $BACKUP_PATH; aborting."
+  log "Failed to move existing app aside to $BACKUP_PATH; cleaning incoming copy and reopening old app."
+  rm -rf "$INCOMING_PATH" 2>/dev/null || true
+  write_json_state <<'MEL_MOVE_OLD_FAILED_EOF'
+${moveOldFailedJson}
+MEL_MOVE_OLD_FAILED_EOF
+  reopen_old_once
   exit 1
 fi
 log "Moved previous Mel.app to $BACKUP_PATH."
 
-# 4. Put new app in place (atomic mv, or ditto fallback across volumes).
-if ! mv "$STAGED_APP" "$APP_PATH" 2>>"$LOG_FILE"; then
-  log "mv failed; falling back to ditto copy into $APP_PATH."
-  if ! /usr/bin/ditto "$STAGED_APP" "$APP_PATH" 2>>"$LOG_FILE"; then
-    log "Failed to place new Mel.app; restoring previous app."
-    rollback_once "Could not copy new Mel.app into Applications."
-    exit 1
-  fi
-  rm -rf "$STAGED_APP" 2>/dev/null || true
+if ! mv "$INCOMING_PATH" "$APP_PATH" 2>>"$LOG_FILE"; then
+  log "Failed atomic rename from $INCOMING_PATH to $APP_PATH; restoring previous app."
+  rm -rf "$INCOMING_PATH" 2>/dev/null || true
+  rollback_once "Could not move Mel v$TO_VERSION into place."
+  exit 1
 fi
+rm -rf "$STAGED_APP" 2>/dev/null || true
 log "Placed new Mel.app v$TO_VERSION at $APP_PATH."
 
 # 5. Remove stale boot ack and open new Mel.app.
@@ -1367,7 +1922,7 @@ while [ "$ACK_TICKS" -lt "$MAX_ACK_TICKS" ]; do
   ACK_TICKS=$((ACK_TICKS + 1))
 done
 
-# 7. New app did not confirm opening -> put old app back and open it ONCE, no loop.
+# 7. New app did not confirm opening -> stop new process (F220), restore old app, open ONCE.
 rollback_once "New Mel.app v$TO_VERSION did not report startup within ${bootTimeoutSec}s."
 exit 1
 `;
@@ -1394,6 +1949,7 @@ export interface RollbackHelperOptions {
   pending: PendingUpdateState;
   pendingJsonPath: string;
   exitTimeoutSec?: number;
+  postTimeoutWaitSec?: number;
   rehearsalEnv?: NodeJS.ProcessEnv | null;
   launchCmdOverride?: string;
 }
@@ -1401,11 +1957,14 @@ export interface RollbackHelperOptions {
 /**
  * Build a small detached helper for the user-initiated "Go Back" button when
  * the engine update fails while the old engine and chats are still untouched.
+ * If rollback cannot proceed (timeout, missing backup, move failed), records why
+ * and reopens the installed app once (waiting for CUR_PID to exit on timeout).
  */
 export function buildRollbackHelperScript(options: RollbackHelperOptions): string {
   const { pending, pendingJsonPath } = options;
   const exitTimeoutSec = options.exitTimeoutSec ?? 20;
-  const launchOld =
+  const postTimeoutWaitSec = options.postTimeoutWaitSec ?? 60;
+  const launchApp =
     options.launchCmdOverride ??
     buildOpenAppCommandLine({
       appPathVar: "APP_PATH",
@@ -1417,6 +1976,38 @@ export function buildRollbackHelperScript(options: RollbackHelperOptions): strin
       phase: "rolling_back",
       rolledBack: true,
       rollbackReason: `Restored Mel v${pending.fromVersion} after the Mel engine update did not complete.`,
+      failureReason: null,
+    },
+    null,
+    2,
+  );
+  const timeoutRollbackJson = JSON.stringify(
+    {
+      ...pending,
+      phase: "awaiting_engine",
+      rolledBack: false,
+      failureReason: `Mel v${pending.toVersion} did not finish quitting in time, so Mel could not switch back to v${pending.fromVersion}.`,
+    },
+    null,
+    2,
+  );
+  const missingBackupJson = JSON.stringify(
+    {
+      ...pending,
+      phase: "awaiting_engine",
+      canGoBack: false,
+      rolledBack: false,
+      failureReason: `The backup of Mel v${pending.fromVersion} was missing, so Mel could not go back.`,
+    },
+    null,
+    2,
+  );
+  const moveFailedJson = JSON.stringify(
+    {
+      ...pending,
+      phase: "awaiting_engine",
+      rolledBack: false,
+      failureReason: `Could not restore Mel v${pending.fromVersion} in Applications, so Mel kept v${pending.toVersion}.`,
     },
     null,
     2,
@@ -1437,6 +2028,22 @@ log() {
   printf '[%s] [rollback-helper] %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$LOG_FILE" 2>/dev/null || true
 }
 
+${buildStopProcessesFromPathShellFn()}
+
+write_json_state() {
+  cat > "${"${PENDING_JSON}"}.tmp-$$"
+  mv "${"${PENDING_JSON}"}.tmp-$$" "$PENDING_JSON" 2>/dev/null || true
+}
+
+reopen_installed_once() {
+  if [ -d "$APP_PATH" ]; then
+    log "Reopening installed Mel.app once."
+    { ${launchApp}; } >> "$LOG_FILE" 2>&1 || true
+  else
+    log "ERROR: Installed app not found at $APP_PATH; cannot reopen."
+  fi
+}
+
 log "Started Go-Back rollback helper (current_pid=$CUR_PID, target=$APP_PATH)"
 
 WAITED=0
@@ -1444,6 +2051,21 @@ MAX_WAIT_TICKS=$((${exitTimeoutSec} * 10))
 while kill -0 "$CUR_PID" 2>/dev/null; do
   if [ "$WAITED" -ge "$MAX_WAIT_TICKS" ]; then
     log "Timed out waiting for Mel ($CUR_PID) to exit; aborting rollback."
+    write_json_state <<'MEL_RB_TIMEOUT_EOF'
+${timeoutRollbackJson}
+MEL_RB_TIMEOUT_EOF
+    POST_TICKS=0
+    MAX_POST_TICKS=$((${postTimeoutWaitSec} * 10))
+    while kill -0 "$CUR_PID" 2>/dev/null; do
+      if [ "$POST_TICKS" -ge "$MAX_POST_TICKS" ]; then
+        log "Mel ($CUR_PID) remained running; not opening a second copy."
+        exit 1
+      fi
+      sleep 0.1
+      POST_TICKS=$((POST_TICKS + 1))
+    done
+    log "Mel ($CUR_PID) exited after rollback timeout; reopening installed Mel once."
+    reopen_installed_once
     exit 1
   fi
   sleep 0.1
@@ -1451,31 +2073,48 @@ while kill -0 "$CUR_PID" 2>/dev/null; do
 done
 
 if [ ! -d "$BACKUP_PATH" ]; then
-  log "ERROR: Backup app missing at $BACKUP_PATH."
+  log "ERROR: Backup app missing at $BACKUP_PATH; reopening installed Mel once."
+  write_json_state <<'MEL_RB_MISSING_EOF'
+${missingBackupJson}
+MEL_RB_MISSING_EOF
+  reopen_installed_once
   exit 1
 fi
 
+# F220: stop any remaining processes running from the new app's path before restoring backup.
+stop_processes_from_path "$APP_PATH"
+
 FAILED_TMP="${"${APP_PATH}"}.rollback-$$"
 if [ -e "$APP_PATH" ]; then
-  mv "$APP_PATH" "$FAILED_TMP" 2>/dev/null || rm -rf "$APP_PATH" 2>/dev/null || true
+  if ! mv "$APP_PATH" "$FAILED_TMP" 2>>"$LOG_FILE"; then
+    log "ERROR: Failed to move current app aside to $FAILED_TMP; reopening installed Mel once."
+    write_json_state <<'MEL_RB_MOVE_FAILED_EOF'
+${moveFailedJson}
+MEL_RB_MOVE_FAILED_EOF
+    reopen_installed_once
+    exit 1
+  fi
 fi
 
 if ! mv "$BACKUP_PATH" "$APP_PATH" 2>>"$LOG_FILE"; then
-  log "ERROR: Failed to move backup back to $APP_PATH."
+  log "ERROR: Failed to move backup back to $APP_PATH; restoring previous location and reopening."
   if [ -d "$FAILED_TMP" ]; then
     mv "$FAILED_TMP" "$APP_PATH" 2>/dev/null || true
   fi
+  write_json_state <<'MEL_RB_MOVE_FAILED2_EOF'
+${moveFailedJson}
+MEL_RB_MOVE_FAILED2_EOF
+  reopen_installed_once
   exit 1
 fi
 rm -rf "$FAILED_TMP" 2>/dev/null || true
 
-cat > "${"${PENDING_JSON}"}.tmp" <<'MEL_GOBACK_EOF'
+write_json_state <<'MEL_GOBACK_EOF'
 ${rolledBackJson}
 MEL_GOBACK_EOF
-mv "${"${PENDING_JSON}"}.tmp" "$PENDING_JSON" 2>/dev/null || true
 
 log "Restored previous Mel.app; opening once."
-{ ${launchOld}; } >> "$LOG_FILE" 2>&1 || true
+{ ${launchApp}; } >> "$LOG_FILE" 2>&1 || true
 exit 0
 `;
 }
@@ -1522,6 +2161,8 @@ export interface StartupUpdateRecoveryPlan {
     | "cleaned_interrupted_download"
     | "continue_engine_update"
     | "rollback_completed"
+    | "update_failed"
+    | "abort_late_new_version"
     | "cleaned_stale_replace";
   pending?: PendingUpdateState;
   notice?: string;
@@ -1529,7 +2170,7 @@ export interface StartupUpdateRecoveryPlan {
 
 /**
  * Inspect `pending-update.json` at app startup and decide how to recover cleanly
- * after a normal swap, a rollback, or a crash/power loss at any point.
+ * after a normal swap, a rollback, a failed swap/rollback, or a crash/power loss at any point.
  */
 export function reconcilePendingUpdateOnStartup(options: {
   userDataDir: string;
@@ -1551,23 +2192,35 @@ export function reconcilePendingUpdateOnStartup(options: {
     return { action: "none" };
   }
 
+  const incomingPath = incomingAppPathForPending(pending);
+
   // Case 1: Crash or power loss during download -> delete partial files and start normally.
   if (pending.phase === "downloading") {
     options.logger?.info(
       `Recovered from interrupted update download (v${pending.toVersion}); removing partial staging files.`,
     );
     removeDirectorySafe(pending.stagingDir);
+    removeDirectorySafe(incomingPath);
     clearPendingUpdate(options.userDataDir);
     return { action: "cleaned_interrupted_download" };
   }
 
   // Case 2: Rollback completed (helper or user Go Back restored the previous app).
   if (pending.phase === "rolling_back" || pending.rolledBack) {
+    // F220: A late-starting new version must NEVER overwrite or clear pending-update.json
+    // once rollback has already been triggered!
+    if (options.currentVersion === pending.toVersion) {
+      options.logger?.error(
+        `Late-starting Mel v${options.currentVersion} detected after rollback; leaving pending-update.json untouched and aborting.`,
+      );
+      return { action: "abort_late_new_version", pending };
+    }
     const notice =
       pending.rollbackReason ||
       `Restored Mel v${pending.fromVersion} after updating to v${pending.toVersion} did not complete.`;
     options.logger?.info(`Post-rollback startup: ${notice}`);
     removeDirectorySafe(pending.stagingDir);
+    removeDirectorySafe(incomingPath);
     try {
       fs.rmSync(pending.bootAckPath, { force: true });
     } catch {
@@ -1577,11 +2230,58 @@ export function reconcilePendingUpdateOnStartup(options: {
     return { action: "rollback_completed", pending, notice };
   }
 
+  // Case 2b: Swap helper aborted before replacing Mel.app and reopened the installed old app.
+  if (pending.phase === "failed") {
+    if (options.currentVersion === pending.toVersion) {
+      options.logger?.error(
+        `Late-starting Mel v${options.currentVersion} detected after failed swap; leaving pending-update.json untouched and aborting.`,
+      );
+      return { action: "abort_late_new_version", pending };
+    }
+    const notice =
+      pending.failureReason ||
+      `Mel could not install v${pending.toVersion}, so Mel stayed on v${pending.fromVersion}.`;
+    options.logger?.info(`Post-failed-update startup: ${notice}`);
+    removeDirectorySafe(pending.stagingDir);
+    removeDirectorySafe(incomingPath);
+    try {
+      fs.rmSync(pending.bootAckPath, { force: true });
+    } catch {
+      // ignore
+    }
+    clearPendingUpdate(options.userDataDir);
+    return { action: "update_failed", pending, notice };
+  }
+
   // Case 3: New app launched after replace OR restarted after crash during engine update!
   if (
     (pending.phase === "replacing" || pending.phase === "awaiting_engine") &&
     options.currentVersion === pending.toVersion
   ) {
+    // F220: Verify the installed app bundle on disk wasn't already rolled back to another version
+    // and that pending-update.json wasn't flipped to rolling_back/failed by the swap helper.
+    const installedPlist = path.join(pending.appPath, "Contents", "Info.plist");
+    const diskVer = readPlistString(installedPlist, "CFBundleShortVersionString");
+    if (diskVer && diskVer !== options.currentVersion) {
+      options.logger?.error(
+        `Late-starting Mel v${options.currentVersion} noticed ${pending.appPath} is now v${diskVer}; refusing to overwrite pending-update.json.`,
+      );
+      return { action: "abort_late_new_version", pending };
+    }
+    const latestPending = loadPendingUpdate(options.userDataDir);
+    if (
+      !latestPending ||
+      latestPending.id !== pending.id ||
+      latestPending.rolledBack ||
+      latestPending.phase === "rolling_back" ||
+      latestPending.phase === "failed"
+    ) {
+      options.logger?.error(
+        `Late-starting Mel v${options.currentVersion} detected rollback/failure state on disk; refusing to overwrite pending-update.json.`,
+      );
+      return { action: "abort_late_new_version", pending: latestPending ?? pending };
+    }
+
     // Confirm startup immediately so the swap helper knows we opened cleanly!
     try {
       writeBootAck(pending.bootAckPath, options.currentVersion);
@@ -1593,35 +2293,40 @@ export function reconcilePendingUpdateOnStartup(options: {
 
     // Staging zip/extract folder is no longer needed once the new app is running.
     removeDirectorySafe(pending.stagingDir);
+    removeDirectorySafe(incomingPath);
 
+    const rollbackFailureNotice = pending.failureReason ?? undefined;
     const updated: PendingUpdateState = {
       ...pending,
       phase: "awaiting_engine",
+      failureReason: null,
     };
     savePendingUpdate(options.userDataDir, updated);
     options.logger?.info(
       `New Mel v${options.currentVersion} opened after update (phase=${pending.phase} -> awaiting_engine, backup=${pending.backupAppPath}).`,
     );
-    return { action: "continue_engine_update", pending: updated };
+    return {
+      action: "continue_engine_update",
+      pending: updated,
+      ...(rollbackFailureNotice ? { notice: rollbackFailureNotice } : {}),
+    };
   }
 
-  // Case 4: Old app started while phase was "replacing" or "awaiting_engine"
-  // (e.g. crash/power loss before swap happened, or helper aborted before moving app).
+  // Case 4: Another version (old fromVersion or a third manually installed version) started
+  // while phase was "replacing" or "awaiting_engine".
   options.logger?.info(
     `Recovered stale update state (phase=${pending.phase}, current=v${options.currentVersion}, target=v${pending.toVersion}); cleaning staging files.`,
   );
   removeDirectorySafe(pending.stagingDir);
+  removeDirectorySafe(incomingPath);
   try {
     fs.rmSync(pending.bootAckPath, { force: true });
   } catch {
     // ignore
   }
-  // If an orphaned backup exists AND the current app is running cleanly as fromVersion, leave backup untouched only if appPath is missing; otherwise clean it safely.
-  if (
-    options.currentVersion === pending.fromVersion &&
-    fs.existsSync(pending.appPath) &&
-    fs.existsSync(pending.backupAppPath)
-  ) {
+  // F224: Delete any orphaned backup whenever Mel.app exists (both for fromVersion and when
+  // the running version is neither fromVersion nor toVersion).
+  if (fs.existsSync(pending.appPath) && fs.existsSync(pending.backupAppPath)) {
     removeDirectorySafe(pending.backupAppPath);
   }
   clearPendingUpdate(options.userDataDir);
