@@ -314,7 +314,17 @@ export function analyzeTrace(name: string, events: readonly HarnessEvent[]): Tra
         output_tokens: ev.output_tokens,
       };
     } else if (ev.event_type === "AssistantReply" || ev.event_type === "RunError") {
-      commitTurn(ev);
+      if (
+        ev.event_type === "RunError" &&
+        pendingTurn &&
+        ev.input_tokens === 0 &&
+        ev.output_tokens === 0 &&
+        ev.cache_read_tokens === 0
+      ) {
+        commitTurn(pendingTurn);
+      } else {
+        commitTurn(ev);
+      }
       if (ev.event_type === "AssistantReply" && ev.verify_status) {
         analysis.verify_status = ev.verify_status;
       }

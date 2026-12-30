@@ -412,16 +412,8 @@ export class HarnessStore {
     this.cancelReconnect(id);
     const baseEvents = loadedEvents ?? this.state.events[id] ?? [];
     const afterSeq = this.lastEventSeq(baseEvents);
-    const seed =
-      typeof api.computeOpenTurnTokenSeed === "function"
-        ? api.computeOpenTurnTokenSeed(baseEvents as HarnessEvent[])
-        : undefined;
     const controller = new AbortController();
-    void this.consume(
-      id,
-      api.streamSessionEvents(id, afterSeq, controller.signal, seed),
-      controller,
-    );
+    void this.consume(id, api.streamSessionEvents(id, afterSeq, controller.signal), controller);
   }
 
   private info(id: string) {

@@ -147,12 +147,7 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
     await store.refresh();
     await new Promise((r) => setTimeout(r, 20));
 
-    expect(mocks.streamSessionEvents).toHaveBeenCalledWith(
-      "sess-1",
-      2,
-      expect.any(AbortSignal),
-      expect.objectContaining({ prevIn: 0 }),
-    );
+    expect(mocks.streamSessionEvents).toHaveBeenCalledWith("sess-1", 2, expect.any(AbortSignal));
     const events = store.getState().events["sess-1"] ?? [];
     const seqs = events.map((e) => (e as { seq?: number }).seq);
     expect(seqs).toEqual([1, 2, 3, 4]);
@@ -300,12 +295,7 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
     await new Promise((r) => setTimeout(r, 60));
 
     expect(store.getState().reconnectingSessions?.["sess-1"]).toBeUndefined();
-    expect(mocks.streamSessionEvents).toHaveBeenCalledWith(
-      "sess-1",
-      4,
-      expect.any(AbortSignal),
-      expect.objectContaining({ prevIn: 0 }),
-    );
+    expect(mocks.streamSessionEvents).toHaveBeenCalledWith("sess-1", 4, expect.any(AbortSignal));
     const pendingIds = (store.getState().events["sess-1"] ?? [])
       .filter((e) => e.event_type === "ApprovalRequired")
       .map((e) => (e as { call_id: string }).call_id);
@@ -405,12 +395,7 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
     expect(store.getState().pendingRestore?.["sess-1"]).toBeUndefined();
     expect(mocks.toastError).not.toHaveBeenCalled();
     expect(mocks.streamTurn).toHaveBeenCalledTimes(1);
-    expect(mocks.streamSessionEvents).toHaveBeenCalledWith(
-      "sess-1",
-      1,
-      expect.any(AbortSignal),
-      expect.objectContaining({ prevIn: 0 }),
-    );
+    expect(mocks.streamSessionEvents).toHaveBeenCalledWith("sess-1", 1, expect.any(AbortSignal));
     expect(store.getState().sessions[0]?.status).toBe("idle");
   });
 });

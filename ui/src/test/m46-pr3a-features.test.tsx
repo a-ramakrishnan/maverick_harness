@@ -251,7 +251,6 @@ describe("M46 PR 3A UI: F133 helper progress, F144 rename order, F153 local time
       "sess-shared",
       expect.any(Number),
       expect.any(AbortSignal),
-      expect.anything(),
     );
     const evs = tab2.getState().events["sess-shared"] ?? [];
     expect(evs.some((e) => e.event_type === "ApprovalRequired" && e.call_id === "call_tab1")).toBe(

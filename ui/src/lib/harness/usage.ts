@@ -81,8 +81,21 @@ export function sumUsage(events: readonly TimelineEntry[]): Usage {
         cache_write_tokens: ev.cache_write_tokens ?? 0,
         requests: ev.requests,
       };
-    } else if (ev.event_type === "AssistantReply" || ev.event_type === "RunError") {
+    } else if (ev.event_type === "AssistantReply") {
       commitTurn(ev);
+    } else if (ev.event_type === "RunError") {
+      if (
+        pendingTurn &&
+        ev.input_tokens === 0 &&
+        ev.output_tokens === 0 &&
+        ev.cache_read_tokens === 0 &&
+        (ev.cache_write_tokens ?? 0) === 0 &&
+        ev.requests === 0
+      ) {
+        commitTurn(pendingTurn);
+      } else {
+        commitTurn(ev);
+      }
     } else if (ev.event_type === "TurnStopped") {
       if (pendingTurn) commitTurn(pendingTurn);
     }

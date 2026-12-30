@@ -240,6 +240,12 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
   const items: TimelineItem[] = [];
   let model: string | null = null;
   let turnStartMs: number | null = null;
+  let pendingTurnUsage: {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_write_tokens: number;
+  } | null = null;
 
   const stopRunning = () => {
     for (const item of items) {
@@ -261,6 +267,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         }
         if (ev.model_spec) model = ev.model_spec;
         turnStartMs = parseTsMs(ev.ts);
+        pendingTurnUsage = null;
         items.push({ kind: "user", id, ts: ev.ts, prompt: ev.prompt, agent_name: ev.agent_name });
         break;
       case "ToolCallStarted":
@@ -287,6 +294,12 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         }
         break;
       case "ToolCallFinished": {
+        pendingTurnUsage = {
+          input_tokens: ev.input_tokens,
+          output_tokens: ev.output_tokens,
+          cache_read_tokens: ev.cache_read_tokens,
+          cache_write_tokens: ev.cache_write_tokens ?? 0,
+        };
         const output = ev.full_output ?? ev.output_preview;
         const status: ToolStatus = isToolError(output) ? "error" : "ok";
         const open = items.find(
@@ -350,11 +363,26 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           ...(ev.verify_status ? { verify_status: ev.verify_status } : {}),
         });
         turnStartMs = null;
+        pendingTurnUsage = null;
         break;
       }
       case "RunError": {
         stopRunning();
         const duration_ms = resolveDurationMs(ev.duration_ms, turnStartMs, ev.ts);
+        const usePending =
+          pendingTurnUsage !== null &&
+          ev.input_tokens === 0 &&
+          ev.output_tokens === 0 &&
+          ev.cache_read_tokens === 0 &&
+          (ev.cache_write_tokens ?? 0) === 0;
+        const errIn = usePending ? pendingTurnUsage!.input_tokens : ev.input_tokens;
+        const errOut = usePending ? pendingTurnUsage!.output_tokens : ev.output_tokens;
+        const errCacheRead = usePending
+          ? pendingTurnUsage!.cache_read_tokens
+          : ev.cache_read_tokens;
+        const errCacheWrite = usePending
+          ? pendingTurnUsage!.cache_write_tokens
+          : (ev.cache_write_tokens ?? 0);
         items.push({
           kind: "error",
           id,
@@ -362,16 +390,15 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           failure: classifyFailure(ev.message, ev.kind),
           message: ev.message,
           model_spec: model,
-          ...(ev.input_tokens > 0 ? { input_tokens: ev.input_tokens } : {}),
-          ...(ev.output_tokens > 0 ? { output_tokens: ev.output_tokens } : {}),
-          ...(ev.cache_read_tokens > 0 ? { cache_read_tokens: ev.cache_read_tokens } : {}),
-          ...(ev.cache_write_tokens && ev.cache_write_tokens > 0
-            ? { cache_write_tokens: ev.cache_write_tokens }
-            : {}),
+          ...(errIn > 0 ? { input_tokens: errIn } : {}),
+          ...(errOut > 0 ? { output_tokens: errOut } : {}),
+          ...(errCacheRead > 0 ? { cache_read_tokens: errCacheRead } : {}),
+          ...(errCacheWrite > 0 ? { cache_write_tokens: errCacheWrite } : {}),
           ...(duration_ms !== undefined ? { duration_ms } : {}),
           ...(ev.verify_status ? { verify_status: ev.verify_status } : {}),
         });
         turnStartMs = null;
+        pendingTurnUsage = null;
         break;
       }
       case "RulePinned":
@@ -528,6 +555,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         break;
       case "TurnStopped":
         stopRunning();
+        pendingTurnUsage = null;
         items.push({
           kind: "stopped",
           id,
