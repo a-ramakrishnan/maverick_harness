@@ -184,17 +184,18 @@ You can run the Web UI in a standalone macOS desktop app (`Mel.app`) that starts
 
 **Install from GitHub Releases:**
 
-1. Download `Mel-0.13.0-macos-arm64.zip` (and optionally `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/a-ramakrishnan/maverick_harness/releases).
+1. Download `Mel-0.14.0-macos-arm64.zip` (and optionally `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/a-ramakrishnan/maverick_harness/releases).
 2. *(Optional)* Verify the download checksum in Terminal:
    ```bash
    shasum -a 256 -c SHA256SUMS.txt --ignore-missing
    ```
 3. Unzip the download and move `Mel.app` into `/Applications`.
 4. **First launch (unsigned app):** `Mel.app` is ad-hoc signed without an Apple Developer account, so macOS blocks it the first time you open it. Open **Mel.app** once, click **Done** on the macOS warning, then open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
-5. If `mel` isn't installed yet (or is older than `0.13.0`), `Mel.app` explains what will be installed, where (`~/.local/bin/mel`), and what will be downloaded — click **Install Mel** (or **Update Mel**) to set it up in one click.
+5. If `mel` isn't installed yet (or is older than `0.14.0`), `Mel.app` explains what will be installed, where (`~/.local/bin/mel`), and what will be downloaded — click **Install Mel** (or **Update Mel**) to set it up in one click.
 
 **Updating:**
 
+- **Upgrading from v0.13.0:** If you are currently on `v0.13.0`, install `v0.14.0` by hand once (download `Mel-0.14.0-macos-arm64.zip` from GitHub Releases and replace `/Applications/Mel.app`). From `v0.14.0` onward, all later updates use the in-app **Update Mel** button below.
 - Click **Check for updates** at the bottom of the sidebar (or choose **Mel → Check for Updates…**). `Mel.app` checks GitHub Releases only when you click, verifies the release's Ed25519 signature, checks that your Mac meets the minimum macOS version, and shows **What's new**.
 - Click **Update Mel to vX** inside the update window to download, verify (size, SHA-256 checksum, app signature, bundle identity, and version), replace `Mel.app`, reopen, automatically update the `mel` engine without asking again, and reopen your last chat with your saved settings and window size.
 - Mel refuses to replace itself while a task is running (never cancelling a task), while another Mel is open (VS Code, Terminal, or Zed), or if `Mel.app` is outside Applications, on a disk image, under `/AppTranslocation/`, or not writable — in those cases it shows plain steps and a manual download link.
