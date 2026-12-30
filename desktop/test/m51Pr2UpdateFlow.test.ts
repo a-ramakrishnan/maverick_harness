@@ -1517,40 +1517,49 @@ describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221,
     const c1 = makeCase("timeout");
     fs.mkdirSync(c1.stagedAppPath, { recursive: true });
     fs.writeFileSync(path.join(c1.stagedAppPath, "version.txt"), "0.14.0", "utf-8");
-    const slowOldProc = childProcess.spawn(process.execPath, ["-e", "setTimeout(() => {}, 1600)"], {
+    const slowOldProc = childProcess.spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
       stdio: "ignore",
     });
-    spawnSwapHelper({
-      oldPid: slowOldProc.pid!,
-      pending: c1.pending,
-      pendingJsonPath: pendingUpdateFilePath(c1.userDataDir),
-      exitTimeoutSec: 1,
-      postTimeoutWaitSec: 5,
-      launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${c1.launchLog}'`,
-    });
-    // Wait until timeout fires (~1.1s), while slowOldProc (1.6s) is STILL alive:
-    await vi.waitFor(
-      () => {
-        expect(loadPendingUpdate(c1.userDataDir)?.phase).toBe("failed");
-      },
-      { timeout: 3_000, interval: 50 },
-    );
-    // Old process is still alive -> MUST NOT have reopened yet!
-    expect(readLinesIfPresent(c1.launchLog)).toEqual([]);
-    // Once slowOldProc finishes exiting, helper reopens installed 0.13.0 ONCE!
-    await vi.waitFor(
-      () => {
-        expect(readLinesIfPresent(c1.launchLog)).toEqual(["0.13.0"]);
-      },
-      { timeout: 4_000, interval: 50 },
-    );
-    expect(fs.readFileSync(path.join(c1.appPath, "version.txt"), "utf-8")).toBe("0.13.0");
-    const rec1 = reconcilePendingUpdateOnStartup({
-      userDataDir: c1.userDataDir,
-      currentVersion: "0.13.0",
-    });
-    expect(rec1.action).toBe("update_failed");
-    expect(rec1.notice).toMatch(/did not finish quitting in time/i);
+    try {
+      spawnSwapHelper({
+        oldPid: slowOldProc.pid!,
+        pending: c1.pending,
+        pendingJsonPath: pendingUpdateFilePath(c1.userDataDir),
+        exitTimeoutSec: 1,
+        postTimeoutWaitSec: 5,
+        launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${c1.launchLog}'`,
+      });
+      // Wait until timeout fires while slowOldProc (30s) is STILL alive (F229):
+      await vi.waitFor(
+        () => {
+          expect(loadPendingUpdate(c1.userDataDir)?.phase).toBe("failed");
+        },
+        { timeout: 8_000, interval: 50 },
+      );
+      // Old process is still alive -> MUST NOT have reopened yet!
+      expect(readLinesIfPresent(c1.launchLog)).toEqual([]);
+      slowOldProc.kill("SIGKILL");
+      // Once slowOldProc finishes exiting, helper reopens installed 0.13.0 ONCE!
+      await vi.waitFor(
+        () => {
+          expect(readLinesIfPresent(c1.launchLog)).toEqual(["0.13.0"]);
+        },
+        { timeout: 4_000, interval: 50 },
+      );
+      expect(fs.readFileSync(path.join(c1.appPath, "version.txt"), "utf-8")).toBe("0.13.0");
+      const rec1 = reconcilePendingUpdateOnStartup({
+        userDataDir: c1.userDataDir,
+        currentVersion: "0.13.0",
+      });
+      expect(rec1.action).toBe("update_failed");
+      expect(rec1.notice).toMatch(/did not finish quitting in time/i);
+    } finally {
+      try {
+        slowOldProc.kill("SIGKILL");
+      } catch {
+        // ignore if already exited
+      }
+    }
 
     // Exit 2: Staged app missing -> records reason and reopens old app ONCE.
     const c2 = makeCase("missing-staged");
@@ -1613,7 +1622,7 @@ describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221,
         childProcess.execFileSync("chflags", ["nouchg", c3.appPath]);
       }
     }
-  });
+  }, 20_000);
 
   it("buildRollbackHelperScript reopens installed app once with failure reason on timeout, missing backup, and unmovable app", async () => {
     const tmp = makeTempDir("mel-pr2-rb-exits-");
@@ -1660,36 +1669,47 @@ describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221,
     // 1. Rollback timeout: waits until curProc exits, then reopens 0.14.0 once with failureReason
     const r1 = makeRbCase("rb-timeout");
     fs.mkdirSync(r1.backupAppPath, { recursive: true });
-    const slowCur = childProcess.spawn(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
+    const slowCur = childProcess.spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
       stdio: "ignore",
     });
-    spawnRollbackHelper({
-      currentPid: slowCur.pid!,
-      pending: r1.pending,
-      pendingJsonPath: pendingUpdateFilePath(r1.userDataDir),
-      exitTimeoutSec: 1,
-      postTimeoutWaitSec: 5,
-      launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${r1.launchLog}'`,
-    });
-    await vi.waitFor(
-      () => {
-        expect(loadPendingUpdate(r1.userDataDir)?.failureReason).toMatch(/did not finish quitting/i);
-      },
-      { timeout: 3_000, interval: 50 },
-    );
-    expect(readLinesIfPresent(r1.launchLog)).toEqual([]);
-    await vi.waitFor(
-      () => {
-        expect(readLinesIfPresent(r1.launchLog)).toEqual(["0.14.0"]);
-      },
-      { timeout: 4_000, interval: 50 },
-    );
-    const recR1 = reconcilePendingUpdateOnStartup({
-      userDataDir: r1.userDataDir,
-      currentVersion: "0.14.0",
-    });
-    expect(recR1.action).toBe("continue_engine_update");
-    expect(recR1.notice).toMatch(/did not finish quitting/i);
+    try {
+      spawnRollbackHelper({
+        currentPid: slowCur.pid!,
+        pending: r1.pending,
+        pendingJsonPath: pendingUpdateFilePath(r1.userDataDir),
+        exitTimeoutSec: 1,
+        postTimeoutWaitSec: 5,
+        launchCmdOverride: `printf '%s\\n' "$(cat "$APP_PATH/version.txt")" >> '${r1.launchLog}'`,
+      });
+      await vi.waitFor(
+        () => {
+          expect(loadPendingUpdate(r1.userDataDir)?.failureReason).toMatch(
+            /did not finish quitting/i,
+          );
+        },
+        { timeout: 8_000, interval: 50 },
+      );
+      expect(readLinesIfPresent(r1.launchLog)).toEqual([]);
+      slowCur.kill("SIGKILL");
+      await vi.waitFor(
+        () => {
+          expect(readLinesIfPresent(r1.launchLog)).toEqual(["0.14.0"]);
+        },
+        { timeout: 4_000, interval: 50 },
+      );
+      const recR1 = reconcilePendingUpdateOnStartup({
+        userDataDir: r1.userDataDir,
+        currentVersion: "0.14.0",
+      });
+      expect(recR1.action).toBe("continue_engine_update");
+      expect(recR1.notice).toMatch(/did not finish quitting/i);
+    } finally {
+      try {
+        slowCur.kill("SIGKILL");
+      } catch {
+        // ignore if already exited
+      }
+    }
 
     // 2. Rollback missing backup: reopens 0.14.0 once and sets canGoBack: false + failureReason
     const r2 = makeRbCase("rb-missing-backup");
@@ -1749,7 +1769,7 @@ describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221,
         childProcess.execFileSync("chflags", ["nouchg", r3.appPath]);
       }
     }
-  });
+  }, 20_000);
 
   it.skipIf(process.platform !== "darwin")(
     "F220: stops a slow process running from the new app's path before restoring old app, and prevents a late-starting new version from overwriting pending-update.json",
