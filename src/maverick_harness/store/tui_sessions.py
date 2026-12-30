@@ -43,6 +43,7 @@ from maverick_harness.agent.pydantic_adapter import (
 )
 from maverick_harness.context.compaction import (
     estimate_tokens,
+    is_date_note,
     is_mel_note,
     maybe_compact_with_report,
     redact_secrets,
@@ -127,6 +128,7 @@ def derive_title_from_history(
                     and isinstance(part.content, str)
                     and part.content.strip()
                     and not is_mel_note(part.content)
+                    and not is_date_note(part.content)
                 ):
                     return redact_session_title(part.content)
     return fallback
@@ -224,6 +226,8 @@ def build_ui_events_from_history(
                     and isinstance(part.content, str)
                     and part.content
                 ):
+                    if is_date_note(part.content):
+                        continue
                     if is_mel_note(part.content):
                         _emit(
                             {

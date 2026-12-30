@@ -7,6 +7,7 @@ import secrets
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager, suppress
@@ -49,6 +50,7 @@ from maverick_harness.agents.delegate import build_agent_from_spec
 from maverick_harness.agents.workers import load_worker_catalog
 from maverick_harness.context.compaction import (
     HistorySummarizer,
+    StreamingSecretRedactor,
     context_window_for_model,
     estimate_tokens,
     redact_structure,
@@ -94,9 +96,12 @@ from maverick_harness.harness.cache import (
     resolve_resumed_system_prompt,
 )
 from maverick_harness.harness.events import (
+    AssistantNote,
     AssistantReply,
+    AssistantTextDelta,
     BudgetWarning,
     ContextCompacted,
+    LiveTextReset,
     ModelRequestStats,
     PermissionDecision,
     PlanModeChanged,
@@ -104,6 +109,7 @@ from maverick_harness.harness.events import (
     RunError,
     SteerReturned,
     ToolCallFinished,
+    TurnStage,
 )
 from maverick_harness.harness.interaction import (
     HumanInputHandler,
@@ -362,6 +368,7 @@ class UpdateSessionRequest(BaseModel):
 
 class TurnRequest(BaseModel):
     prompt: str
+    include_live: bool = False
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -567,6 +574,14 @@ class _QueuedPrompt:
         }
 
 
+@dataclass(eq=False)
+class _EventSubscriber:
+    """One attached SSE subscriber queue with its live-event opt-in flag (M50 PR 1A)."""
+
+    queue: asyncio.Queue[dict[str, Any] | None]
+    include_live: bool = False
+
+
 @dataclass
 class _ManagedSession:
     session_id: str
@@ -609,7 +624,13 @@ class _ManagedSession:
     pending_input_requests: dict[str, HumanInputRequest] = field(default_factory=dict)
     resolved_input_ids: set[str] = field(default_factory=set)
     expired_input_ids: set[str] = field(default_factory=set)
-    subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
+    subscribers: set[_EventSubscriber] = field(default_factory=set)
+    live_seq: int = 0
+    live_stage: str = ""
+    live_stage_tool: str = ""
+    live_stage_since: str = ""
+    live_request_index: int = 0
+    live_text: str = ""
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
     active_turn_task: asyncio.Task[Any] | None = None
     producer_task: asyncio.Task[None] | None = None
@@ -624,14 +645,57 @@ class _ManagedSession:
     checks_enabled: bool = True
 
     def publish_event(self, event: dict[str, Any]) -> None:
-        """Broadcast ``event`` to every live SSE subscriber attached to this session (F146)."""
+        """Broadcast a saved ``event`` to every live SSE subscriber attached to this session (F146)."""
         for sub in list(self.subscribers):
-            sub.put_nowait(event)
+            sub.queue.put_nowait(event)
+
+    def publish_live_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Broadcast an ephemeral live event (no ``seq``, never persisted) to opt-in subscribers."""
+        self.live_seq += 1
+        payload = {**event, "live_seq": self.live_seq}
+        for sub in list(self.subscribers):
+            if sub.include_live:
+                sub.queue.put_nowait(payload)
+        return payload
+
+    def set_live_stage(
+        self,
+        stage: str,
+        *,
+        tool_name: str = "",
+        request_index: int | None = None,
+    ) -> None:
+        """Update in-memory live stage and notify opt-in live subscribers."""
+        req_idx = (
+            self.live_request_index if request_index is None else int(request_index)
+        )
+        if stage != self.live_stage or req_idx != self.live_request_index:
+            self.live_stage_since = _utc_now()
+        self.live_stage = stage
+        self.live_stage_tool = tool_name
+        self.live_request_index = req_idx
+        self.publish_live_event(
+            {
+                "ts": _utc_now(),
+                "event_type": "TurnStage",
+                "stage": stage,
+                "tool_name": tool_name,
+                "request_index": req_idx,
+                "since": self.live_stage_since,
+            }
+        )
+
+    def clear_live_state(self) -> None:
+        """Clear in-memory ephemeral streaming state between requests/turns."""
+        self.live_stage = ""
+        self.live_stage_tool = ""
+        self.live_stage_since = ""
+        self.live_text = ""
 
     def close_subscribers(self) -> None:
         """Signal end-of-stream to all attached SSE subscribers."""
         for sub in list(self.subscribers):
-            sub.put_nowait(None)
+            sub.queue.put_nowait(None)
         self.subscribers.clear()
 
     def queued_list(self) -> list[dict[str, str]]:
@@ -747,6 +811,7 @@ AgentBuilder = Callable[..., CodingAgent]
 
 
 DEFAULT_SSE_KEEPALIVE_SECONDS: float = 5.0
+DEFAULT_LIVE_TEXT_FLUSH_SECONDS: float = 0.1
 SSE_RESPONSE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
@@ -791,9 +856,11 @@ def create_app(
     cache_ttl: str | None = None,
     workspace_picker_fn: Callable[[Path | None], Any] | None = None,
     sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS,
+    live_text_flush_seconds: float = DEFAULT_LIVE_TEXT_FLUSH_SECONDS,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     keepalive_interval = max(0.01, float(sse_keepalive_seconds))
+    live_flush_interval = max(0.0, float(live_text_flush_seconds))
     sessions: dict[str, _ManagedSession] = {}
     active_swarm_runs = 0
     active_eval_runs = 0
@@ -1479,6 +1546,7 @@ def create_app(
                     record["preview"] = preview
             redacted_record = _record_and_persist_event(sess, record)
             sess.publish_event(redacted_record)
+            sess.set_live_stage("waiting", tool_name=tool_name)
             _persist_session(
                 sess,
                 conversation_override=(
@@ -1502,6 +1570,12 @@ def create_app(
                     sess.publish_event(redacted_resolved)
                 if sess.status == "awaiting_approval" and not sess.pending_approvals:
                     sess.status = "running"
+                if (
+                    sess.active_turn
+                    and not sess.pending_approvals
+                    and not sess.pending_inputs
+                ):
+                    sess.set_live_stage("running_step")
 
         return approve
 
@@ -1517,6 +1591,7 @@ def create_app(
             sess.pending_inputs[req.request_id] = fut
             sess.pending_input_requests[req.request_id] = req
             sess.status = "awaiting_input"
+            sess.set_live_stage("waiting")
             _persist_session(
                 sess,
                 conversation_override=(
@@ -1530,6 +1605,12 @@ def create_app(
                 sess.pending_input_requests.pop(req.request_id, None)
                 if sess.status == "awaiting_input":
                     sess.status = "running"
+                if (
+                    sess.active_turn
+                    and not sess.pending_approvals
+                    and not sess.pending_inputs
+                ):
+                    sess.set_live_stage("running_step")
 
         return handle_input
 
@@ -1684,6 +1765,8 @@ def create_app(
                 max_context_tokens=stored.max_context_tokens,
                 context_window=stored.context_window,
                 compaction_target_tokens=stored.compaction_target_tokens,
+                stream_text=True,
+                emit_live_stages=True,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
@@ -2190,12 +2273,14 @@ def create_app(
     async def follow_session_events(
         session_id: str,
         after_seq: int = Query(default=0, ge=0),
+        live: bool = Query(default=False),
     ) -> StreamingResponse:
         """Attach an independent live SSE subscriber from ``after_seq`` (F146).
 
         Replays any recorded events with ``seq > after_seq`` and then streams live
         events until the active server-owned turn finishes. Closing this stream
-        never cancels the running task.
+        never cancels the running task. Opt-in ``live=true`` also delivers ephemeral
+        stage updates and live assistant text deltas (M50 PR 1A).
         """
         sess = sessions.get(session_id)
         if sess is None:
@@ -2220,13 +2305,20 @@ def create_app(
             )
 
         sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        sub = _EventSubscriber(queue=sub_q, include_live=live)
         is_live = bool(
             sess.active_turn
             or (sess.producer_task is not None and not sess.producer_task.done())
         )
         if is_live:
-            sess.subscribers.add(sub_q)
+            sess.subscribers.add(sub)
         backlog = [e for e in sess.events if int(e.get("seq", 0)) > after_seq]
+        snap_live_seq = sess.live_seq
+        snap_stage = sess.live_stage
+        snap_stage_tool = sess.live_stage_tool
+        snap_stage_since = sess.live_stage_since
+        snap_req_idx = sess.live_request_index
+        snap_text = sess.live_text
 
         async def _follow_stream() -> AsyncIterator[str]:
             last_sent_seq = after_seq
@@ -2239,6 +2331,27 @@ def create_app(
                     yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                 if not is_live:
                     return
+                if live:
+                    if snap_stage:
+                        stage_snap = {
+                            "ts": _utc_now(),
+                            "event_type": "TurnStage",
+                            "stage": snap_stage,
+                            "tool_name": snap_stage_tool,
+                            "request_index": snap_req_idx,
+                            "since": snap_stage_since,
+                            "snapshot": True,
+                        }
+                        yield f"data: {json.dumps(stage_snap, ensure_ascii=False)}\n\n"
+                    if snap_text:
+                        text_snap = {
+                            "ts": _utc_now(),
+                            "event_type": "AssistantTextDelta",
+                            "text": snap_text,
+                            "request_index": snap_req_idx,
+                            "snapshot": True,
+                        }
+                        yield f"data: {json.dumps(text_snap, ensure_ascii=False)}\n\n"
                 while True:
                     try:
                         item = await asyncio.wait_for(
@@ -2249,13 +2362,18 @@ def create_app(
                         continue
                     if item is None:
                         break
-                    ev_seq = int(item.get("seq", 0))
-                    if ev_seq > 0 and ev_seq <= last_sent_seq:
-                        continue
-                    last_sent_seq = max(last_sent_seq, ev_seq)
+                    if "seq" in item:
+                        ev_seq = int(item.get("seq", 0))
+                        if ev_seq > 0 and ev_seq <= last_sent_seq:
+                            continue
+                        last_sent_seq = max(last_sent_seq, ev_seq)
+                    elif "live_seq" in item:
+                        ev_live_seq = int(item.get("live_seq", 0))
+                        if ev_live_seq > 0 and ev_live_seq <= snap_live_seq:
+                            continue
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             finally:
-                sess.subscribers.discard(sub_q)
+                sess.subscribers.discard(sub)
 
         return StreamingResponse(
             _follow_stream(),
@@ -2468,6 +2586,8 @@ def create_app(
                 max_context_tokens=effective_max_context,
                 context_window=effective_window,
                 compaction_target_tokens=effective_target,
+                stream_text=True,
+                emit_live_stages=True,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
@@ -2742,6 +2862,8 @@ def create_app(
                 max_context_tokens=effective_max_context,
                 context_window=effective_window,
                 compaction_target_tokens=effective_target,
+                stream_text=True,
+                emit_live_stages=True,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
@@ -4404,7 +4526,11 @@ def create_app(
         }
 
     @app.post("/api/sessions/{session_id}/turns")
-    async def stream_turn(session_id: str, req: TurnRequest) -> StreamingResponse:
+    async def stream_turn(
+        session_id: str,
+        req: TurnRequest,
+        live: bool = Query(default=False),
+    ) -> StreamingResponse:
         sess = await _get_session(session_id)
         if not sess.workspace_root.is_dir():
             raise HTTPException(
@@ -4434,8 +4560,9 @@ def create_app(
                 sess.title = auto_title
 
         sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        sub = _EventSubscriber(queue=sub_q, include_live=bool(req.include_live or live))
         sess.active_turn = True
-        sess.subscribers.add(sub_q)
+        sess.subscribers.add(sub)
         sess.status = "running"
         _persist_session(sess, touch_updated_at=True)
 
@@ -4658,6 +4785,65 @@ def create_app(
                 return False
             start_turn = turns_before + 1
             start_copy_task: asyncio.Task[bool] | None = None
+            turn_cancelled = False
+            live_redactor = StreamingSecretRedactor()
+            pending_live_text = ""
+            last_live_flush_at = 0.0
+            live_flush_timer: asyncio.Task[None] | None = None
+
+            def _cancel_live_timer() -> None:
+                nonlocal live_flush_timer
+                if live_flush_timer is not None and not live_flush_timer.done():
+                    live_flush_timer.cancel()
+                live_flush_timer = None
+
+            def _emit_live_text_now(*, flush_redactor: bool = False) -> None:
+                nonlocal pending_live_text, last_live_flush_at
+                _cancel_live_timer()
+                if flush_redactor:
+                    tail = live_redactor.flush()
+                    if tail:
+                        pending_live_text += tail
+                if not pending_live_text:
+                    return
+                chunk = pending_live_text
+                pending_live_text = ""
+                last_live_flush_at = time.monotonic()
+                sess.live_text += chunk
+                sess.publish_live_event(
+                    {
+                        "ts": _utc_now(),
+                        "event_type": "AssistantTextDelta",
+                        "text": chunk,
+                        "request_index": sess.live_request_index,
+                    }
+                )
+
+            def _schedule_live_flush() -> None:
+                nonlocal live_flush_timer
+                if live_flush_timer is not None and not live_flush_timer.done():
+                    return
+                delay = max(
+                    0.0,
+                    live_flush_interval - (time.monotonic() - last_live_flush_at),
+                )
+
+                async def _delayed_flush() -> None:
+                    await asyncio.sleep(delay)
+                    _emit_live_text_now(flush_redactor=False)
+
+                live_flush_timer = asyncio.create_task(_delayed_flush())
+
+            def _reset_live_text() -> None:
+                nonlocal pending_live_text
+                _cancel_live_timer()
+                live_redactor.reset()
+                pending_live_text = ""
+                sess.live_text = ""
+
+            sess.clear_live_state()
+            sess.live_request_index = 0
+
             try:
                 start_copy_task = asyncio.create_task(
                     _record_turn_start(sess, start_turn)
@@ -4665,17 +4851,60 @@ def create_app(
                 await asyncio.shield(start_copy_task)
                 async with aclosing(sess.runner.run_turn(prompt_text)) as turn_events:
                     async for event in turn_events:
+                        if isinstance(event, TurnStage):
+                            if (
+                                sess.live_stage == "writing"
+                                and event.stage != "writing"
+                            ):
+                                _emit_live_text_now(flush_redactor=True)
+                            sess.set_live_stage(
+                                event.stage,
+                                tool_name=event.tool_name,
+                                request_index=event.request_index,
+                            )
+                            continue
+                        if isinstance(event, AssistantTextDelta):
+                            if event.request_index:
+                                sess.live_request_index = event.request_index
+                            safe_chunk = live_redactor.feed(event.text)
+                            if safe_chunk:
+                                pending_live_text += safe_chunk
+                                if (
+                                    live_flush_interval <= 0.0
+                                    or (time.monotonic() - last_live_flush_at)
+                                    >= live_flush_interval
+                                ):
+                                    _emit_live_text_now(flush_redactor=False)
+                                else:
+                                    _schedule_live_flush()
+                            continue
+                        if isinstance(event, LiveTextReset):
+                            _reset_live_text()
+                            sess.publish_live_event(
+                                {
+                                    "ts": _utc_now(),
+                                    "event_type": "LiveTextReset",
+                                    **event.model_dump(),
+                                }
+                            )
+                            continue
                         if sess.tracer is not None:
                             sess.tracer.log_event(event)
                         if isinstance(event, (ProvenanceRecorded, ModelRequestStats)):
                             continue
-                        if isinstance(event, ContextCompacted):
+                        if isinstance(event, AssistantNote):
+                            _emit_live_text_now(flush_redactor=True)
+                            _reset_live_text()
+                        elif isinstance(event, ContextCompacted):
                             sess.compactions += 1
                         elif isinstance(event, PlanModeChanged):
                             _persist_session(sess)
                         elif isinstance(event, ToolCallFinished):
                             ran_tool = True
                         elif isinstance(event, AssistantReply):
+                            _emit_live_text_now(flush_redactor=True)
+                            _reset_live_text()
+                            sess.clear_live_state()
                             sess.turns += 1
                             sess.input_tokens += event.input_tokens
                             sess.output_tokens += event.output_tokens
@@ -4683,6 +4912,16 @@ def create_app(
                             sess.cache_write_tokens += event.cache_write_tokens
                             sess.requests += event.requests
                         elif isinstance(event, RunError):
+                            _reset_live_text()
+                            sess.clear_live_state()
+                            sess.publish_live_event(
+                                {
+                                    "ts": _utc_now(),
+                                    "event_type": "LiveTextReset",
+                                    "reason": "error",
+                                    "request_index": sess.live_request_index,
+                                }
+                            )
                             turn_had_error = True
                             sess.input_tokens += event.input_tokens
                             sess.output_tokens += event.output_tokens
@@ -4727,9 +4966,37 @@ def create_app(
                                     sess,
                                     conversation_override=snapshot,
                                 )
+            except asyncio.CancelledError:
+                turn_cancelled = True
+                raise
             finally:
                 sess.finalizing_turn = True
                 try:
+                    _cancel_live_timer()
+                    if turn_cancelled and not turn_had_error:
+                        tail = live_redactor.flush()
+                        partial_text = (
+                            sess.live_text + pending_live_text + tail
+                        ).strip()
+                        if partial_text:
+                            partial_note = AssistantNote(
+                                text=partial_text,
+                                request_index=sess.live_request_index,
+                                partial=True,
+                            )
+                            if sess.tracer is not None:
+                                sess.tracer.log_event(partial_note)
+                            note_rec = _record_and_persist_event(
+                                sess,
+                                {
+                                    "ts": _utc_now(),
+                                    "event_type": "AssistantNote",
+                                    **partial_note.model_dump(),
+                                },
+                            )
+                            sess.publish_event(note_rec)
+                    _reset_live_text()
+                    sess.clear_live_state()
                     # F133: persist any partial helper progress captured on Stop/cancel.
                     for stopped_hp in sess.runner.drain_stopped_helper_progress():
                         if sess.tracer is not None:
@@ -4895,7 +5162,7 @@ def create_app(
                         break
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             finally:
-                sess.subscribers.discard(sub_q)
+                sess.subscribers.discard(sub)
 
         return StreamingResponse(
             _event_stream(),

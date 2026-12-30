@@ -41,6 +41,7 @@ from maverick_harness.commands import TUI_COMMANDS
 from maverick_harness.context.compaction import (
     estimate_tokens,
     extract_pinned_instructions,
+    is_date_note,
     is_mel_note,
 )
 from maverick_harness.context.output_store import (
@@ -1608,6 +1609,8 @@ class MelAcpAgent:
                         and isinstance(part.content, str)
                         and part.content
                     ):
+                        if is_date_note(part.content):
+                            continue
                         if is_mel_note(part.content):
                             await self._send_update(
                                 session_id,

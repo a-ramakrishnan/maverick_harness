@@ -71,6 +71,41 @@ class AssistantTextDelta(BaseModel):
     """A piece of the assistant's reply text, streamed as it is generated."""
 
     text: str
+    request_index: int = 0
+    snapshot: bool = False
+
+
+class AssistantNote(BaseModel):
+    """Saved intermediate assistant text emitted before tool steps or kept on Stop (M50 PR 1A)."""
+
+    text: str
+    request_index: int = 0
+    partial: bool = False
+
+
+TurnStageKind = Literal[
+    "reading",
+    "thinking",
+    "writing",
+    "preparing_step",
+    "running_step",
+    "waiting",
+]
+
+
+class TurnStage(BaseModel):
+    """Ephemeral live stage update emitted while a turn is working (M50 PR 1A)."""
+
+    stage: TurnStageKind
+    tool_name: str = ""
+    request_index: int = 0
+
+
+class LiveTextReset(BaseModel):
+    """Ephemeral live signal to discard buffered text after model switch or failure (M50 PR 1A)."""
+
+    reason: Literal["model_switch", "error", "note", "reply"] = "model_switch"
+    request_index: int = 0
 
 
 class AssistantReply(BaseModel):
@@ -380,6 +415,9 @@ HarnessEvent = (
     | ModelRequestStats
     | CacheBreak
     | AssistantTextDelta
+    | AssistantNote
+    | TurnStage
+    | LiveTextReset
     | AssistantReply
     | ContextCompacted
     | ModelSwitch

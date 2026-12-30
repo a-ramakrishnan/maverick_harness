@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from maverick_harness.agent.factory import default_traces_dir
-from maverick_harness.context.compaction import is_mel_note
+from maverick_harness.context.compaction import is_date_note, is_mel_note
 from maverick_harness.evals.replay import analyze_trace, load_trace
 from maverick_harness.evals.runner import EvalCase, EvalKind, TraceSource
 from maverick_harness.evals.workspace import _validate_setup_rel_path
@@ -81,6 +81,7 @@ def extract_trace_turns(events: list[dict[str, Any]]) -> tuple[list[str], str]:
             isinstance(raw_prompt, str)
             and raw_prompt.strip()
             and not is_mel_note(raw_prompt)
+            and not is_date_note(raw_prompt)
         ):
             prompts.append(raw_prompt)
         if not agent_name:

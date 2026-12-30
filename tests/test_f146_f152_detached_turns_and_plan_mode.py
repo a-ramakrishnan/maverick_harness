@@ -33,6 +33,7 @@ from maverick_harness.acp.server import MelAcpAgent
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.prompts import build_system_prompt
 from maverick_harness.agents.delegate import build_agent_from_spec
+from maverick_harness.context.compaction import is_date_note
 from maverick_harness.harness.events import (
     AssistantReply,
     PlanModeChanged,
@@ -509,18 +510,22 @@ def test_f146_reload_while_text_is_streaming_no_gaps_or_duplicates(
                 )
             ).json()["session_id"]
 
-            # Disconnect right after first text delta
+            # Disconnect right after first live text delta
             async for ev in _stream_asgi(
-                app, "POST", f"/api/sessions/{sid}/turns", payload={"prompt": "Stream"}
+                app,
+                "POST",
+                f"/api/sessions/{sid}/turns",
+                payload={"prompt": "Stream", "include_live": True},
             ):
                 if ev["event_type"] == "AssistantTextDelta":
                     break
 
             await asyncio.sleep(0.05)
             loaded = (await client.get(f"/api/sessions/{sid}/events")).json()
+            assert not any(e["event_type"] == "AssistantTextDelta" for e in loaded)
             last_seq = max(int(e["seq"]) for e in loaded)
 
-            # Unblock remaining deltas right as we reconnect
+            # Unblock remaining deltas right as we reconnect with live=true
             async def _unblock() -> None:
                 await asyncio.sleep(0.03)
                 continue_deltas.set()
@@ -531,7 +536,7 @@ def test_f146_reload_while_text_is_streaming_no_gaps_or_duplicates(
                 app,
                 "GET",
                 f"/api/sessions/{sid}/stream",
-                query_string=f"after_seq={last_seq}".encode(),
+                query_string=f"after_seq={last_seq}&live=true".encode(),
             ):
                 followed.append(ev)
             await t
@@ -539,7 +544,7 @@ def test_f146_reload_while_text_is_streaming_no_gaps_or_duplicates(
 
     try:
         combined = asyncio.run(_run())
-        _assert_no_missing_or_duplicate_seqs(combined)
+        _assert_no_missing_or_duplicate_seqs([e for e in combined if "seq" in e])
         deltas = "".join(
             e["text"] for e in combined if e["event_type"] == "AssistantTextDelta"
         )
@@ -778,7 +783,7 @@ def test_f146_queued_messages_run_with_no_page_open_and_steer_works_after_reconn
                 for m in messages
                 if isinstance(m, ModelRequest)
                 for p in m.parts
-                if isinstance(p, UserPromptPart)
+                if isinstance(p, UserPromptPart) and not is_date_note(str(p.content))
             ]
             last_user = user_texts[-1] if user_texts else ""
             # Check if we already ran wait_gate in this turn

@@ -6,6 +6,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import Any
 
 from maverick_harness.context.output_store import OutputStore
@@ -59,11 +60,24 @@ PIN_KEYWORD = "!PIN"
 MAX_PINNED_RULES = 20
 MAX_PIN_LENGTH = 300
 MEL_NOTE_PREFIX = "[Mel note:"
+DATE_NOTE_PREFIX = "[Current date:"
 
 
 def is_mel_note(text: str) -> bool:
     """Return True if ``text`` is an internal Mel harness note stored in history."""
     return text.lstrip().startswith(MEL_NOTE_PREFIX)
+
+
+def format_date_note(today: date | None = None) -> str:
+    """Format a short local-date note attached to each new user message (F233)."""
+    d = today if today is not None else datetime.now().astimezone().date()
+    return f"{DATE_NOTE_PREFIX} {d.isoformat()}]"
+
+
+def is_date_note(text: str) -> bool:
+    """Return True if ``text`` is a Mel per-message local-date note (F233)."""
+    s = text.strip()
+    return s.startswith(DATE_NOTE_PREFIX) and s.endswith("]") and len(s) <= 40
 
 
 PINNED_HEADER = "[PINNED MEMORY — NEVER COMPACT — READ BEFORE ANY ACTION]"
@@ -572,6 +586,107 @@ def redact_secrets(text: str) -> str:
     return out
 
 
+_STREAM_UNCLOSED_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]{0,8}(["']|\[)"""
+)
+_STREAM_TRAILING_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]*$"""
+)
+_STREAM_TRAILING_AUTH_RE = re.compile(
+    r"""(?i)(?:(?:\b(?:Proxy-Authorization|Authorization)[ \t]{0,4}:[ \t]{0,4})?\b(?:Bearer|Basic|Token|Digest|ApiKey))[ \t]+$"""
+)
+_STREAM_TRAILING_WORD_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]+$"""
+)
+
+
+def _safe_stream_tail_cut(tail: str) -> int:
+    """Return the largest prefix length of a newline-free tail safe to redact and emit."""
+    last_ws = max(tail.rfind(" "), tail.rfind("\t"))
+    if last_ws < 0:
+        return 0
+    cut = last_ws + 1
+
+    # 1. Never cut inside an unclosed quoted/list value of a secret assignment.
+    for m in _STREAM_UNCLOSED_ASSIGN_RE.finditer(tail, 0, cut):
+        if not _is_secret_key(m.group(2)):
+            continue
+        opener = m.group(3)
+        closer = "]" if opener == "[" else opener
+        if closer not in tail[m.end() : cut]:
+            cut = min(cut, m.start())
+            break
+
+    # 2. Never cut right after an incomplete auth scheme, `secret_key = `, or bare `secret_key `.
+    while cut > 0:
+        prefix = tail[:cut]
+        shrunk = False
+        m_auth = _STREAM_TRAILING_AUTH_RE.search(prefix)
+        if m_auth is not None:
+            cut = m_auth.start()
+            shrunk = True
+        else:
+            m_assign = _STREAM_TRAILING_ASSIGN_RE.search(prefix)
+            if m_assign is not None and _is_secret_key(m_assign.group(2)):
+                cut = m_assign.start()
+                shrunk = True
+            else:
+                m_word = _STREAM_TRAILING_WORD_RE.search(prefix)
+                if m_word is not None and _is_secret_key(m_word.group(2)):
+                    cut = m_word.start()
+                    shrunk = True
+        if not shrunk:
+            break
+
+    return cut
+
+
+class StreamingSecretRedactor:
+    """Incrementally redact secrets from streamed text chunks without leaking split secrets.
+
+    Complete lines are redacted and released immediately. On an unfinished line,
+    the trailing incomplete token and any open secret assignment or auth prefix
+    are held back until a safe word/line boundary or ``flush()``.
+    """
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+
+    def feed(self, chunk: str) -> str:
+        """Append ``chunk`` and return the newly safe, redacted prefix (may be empty)."""
+        if not chunk:
+            return ""
+        self._buf += chunk
+        emitted_parts: list[str] = []
+
+        last_nl = self._buf.rfind("\n")
+        if last_nl != -1:
+            complete_lines = self._buf[: last_nl + 1]
+            self._buf = self._buf[last_nl + 1 :]
+            emitted_parts.append(redact_secrets(complete_lines))
+
+        if self._buf:
+            cut = _safe_stream_tail_cut(self._buf)
+            if cut > 0:
+                safe_prefix = self._buf[:cut]
+                self._buf = self._buf[cut:]
+                emitted_parts.append(redact_secrets(safe_prefix))
+
+        return "".join(emitted_parts)
+
+    def flush(self) -> str:
+        """Redact and release any remaining buffered text."""
+        if not self._buf:
+            return ""
+        out = redact_secrets(self._buf)
+        self._buf = ""
+        return out
+
+    def reset(self) -> None:
+        """Discard any buffered text without releasing it (e.g. on model fallback/error)."""
+        self._buf = ""
+
+
 def redact_structure(value: Any) -> Any:
     """Recursively redact secrets in dicts, lists, and JSON-encoded strings.
 
@@ -887,7 +1002,7 @@ def extract_pinned_instructions(messages: list[TranscriptMessage]) -> list[str]:
             if not isinstance(part, TextItem):
                 continue
             part_text = str(part.content)
-            if is_mel_note(part_text):
+            if is_mel_note(part_text) or is_date_note(part_text):
                 continue
             for directive in extract_pins_from_text(part_text):
                 if directive not in pinned:
@@ -1470,7 +1585,7 @@ def _extract_user_prompts(messages: list[TranscriptMessage]) -> list[str]:
         for part in msg.parts:
             if isinstance(part, TextItem):
                 text = str(part.content).strip()
-                if text and not _is_summary_block(text):
+                if text and not _is_summary_block(text) and not is_date_note(text):
                     prompts.append(text)
     return prompts
 
@@ -1491,7 +1606,9 @@ def compact_messages(
     first_text = ""
     if messages[0].role == "request":
         first_text = "\n".join(
-            str(p.content) for p in messages[0].parts if isinstance(p, TextItem)
+            str(p.content)
+            for p in messages[0].parts
+            if isinstance(p, TextItem) and not is_date_note(str(p.content))
         ).strip()
     prev_summary = parse_summary_block(first_text)
 

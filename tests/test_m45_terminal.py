@@ -177,6 +177,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from rich.console import Console
 
 from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.context.compaction import is_date_note
 from maverick_harness.harness.runner import HarnessRunner
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.sandbox.local import LocalSandbox
@@ -193,7 +194,11 @@ def _user_prompts(messages: list[ModelMessage]) -> list[str]:
     for msg in messages:
         if isinstance(msg, ModelRequest):
             for part in msg.parts:
-                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                if (
+                    isinstance(part, UserPromptPart)
+                    and isinstance(part.content, str)
+                    and not is_date_note(part.content)
+                ):
                     out.append(part.content)
     return out
 
