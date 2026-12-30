@@ -4,6 +4,7 @@ import inspect
 import json
 import os
 import secrets
+import subprocess
 import sys
 import threading
 import uuid
@@ -219,7 +220,9 @@ from maverick_harness.vcs.checkpoints import (
     CheckpointNotFoundError,
     OutsideChangesError,
     create_checkpoint,
+    create_turn_start,
     delete_session_checkpoints,
+    delete_turn_start,
     git_repo_root,
     revert_to_checkpoint,
 )
@@ -1275,7 +1278,7 @@ def create_app(
             cp = await asyncio.to_thread(
                 create_checkpoint, sess.workspace_root, sess.session_id, turn
             )
-        except (CheckpointError, ValueError):
+        except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
             return
         if cp is None:
             return
@@ -1294,6 +1297,23 @@ def create_app(
             )
         )
         sess.checkpoints = [c.turn for c in store.list_checkpoints(sess.session_id)]
+
+    async def _record_turn_start(sess: _ManagedSession, turn: int) -> bool:
+        try:
+            cp = await asyncio.to_thread(
+                create_turn_start, sess.workspace_root, sess.session_id, turn
+            )
+        except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
+            return False
+        return cp is not None
+
+    async def _delete_turn_start_safe(sess: _ManagedSession, turn: int) -> None:
+        try:
+            await asyncio.to_thread(
+                delete_turn_start, sess.workspace_root, sess.session_id, turn
+            )
+        except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
+            pass
 
     def _effective_stored_mode(stored: StoredSession) -> PermissionMode:
         if stored.permission_mode == "full_access" or stored.auto_approve:
@@ -3135,7 +3155,7 @@ def create_app(
         if ref_cleanup_root.is_dir():
             try:
                 delete_session_checkpoints(ref_cleanup_root, session_id)
-            except (CheckpointError, ValueError):
+            except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
                 pass
 
         if sess is not None:
@@ -3204,8 +3224,11 @@ def create_app(
                 status_code=400,
                 detail=f"Workspace directory no longer exists: {ws_root}",
             )
+        turn_active = bool(live is not None and live.active_turn)
         try:
-            diff = compute_session_diff(ws_root, session_id, scope)
+            diff = compute_session_diff(
+                ws_root, session_id, scope, turn_active=turn_active
+            )
         except (CheckpointError, ValueError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return diff.to_dict()
@@ -3477,7 +3500,7 @@ def create_app(
         store.clear_events(session_id)
         try:
             delete_session_checkpoints(sess.workspace_root, session_id)
-        except (CheckpointError, ValueError):
+        except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
             pass
         store.clear_checkpoints(session_id)
         sess.checkpoints.clear()
@@ -4633,7 +4656,9 @@ def create_app(
                 finally:
                     _persist_session(sess)
                 return False
+            start_turn = turns_before + 1
             try:
+                await _record_turn_start(sess, start_turn)
                 async with aclosing(sess.runner.run_turn(prompt_text)) as turn_events:
                     async for event in turn_events:
                         if sess.tracer is not None:
@@ -4718,6 +4743,8 @@ def create_app(
                         sess.turns += 1
                     if sess.turns > turns_before:
                         await _record_checkpoint(sess, sess.turns)
+                    else:
+                        await _delete_turn_start_safe(sess, start_turn)
                     _persist_session(sess, touch_updated_at=True)
                 finally:
                     sess.finalizing_turn = False

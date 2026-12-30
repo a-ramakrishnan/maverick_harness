@@ -16,6 +16,7 @@ export type ChangesTreeItem =
       kind: "file";
       file: FileDiff;
       baseObject: string;
+      headObject: string;
       sessionId: string;
       repoRoot: string;
     }
@@ -248,10 +249,12 @@ export class MelChangesTreeProvider implements vscode.TreeDataProvider<ChangesTr
       }
       const effectiveRoot = this.diff.repo_root || this.workspaceRoot || "";
       const baseObject = this.diff.base_object || this.diff.base_ref || "HEAD";
+      const headObject = this.diff.head_object || "";
       return this.diff.files.map((file) => ({
         kind: "file" as const,
         file,
         baseObject,
+        headObject,
         sessionId: this.sessionId!,
         repoRoot: effectiveRoot,
       }));
@@ -296,7 +299,44 @@ export class MelChangesTreeProvider implements vscode.TreeDataProvider<ChangesTr
     });
     this.diffProvider.setContent(leftUri, baseText);
 
-    if (item.file.status === "deleted" || !fs.existsSync(absPath)) {
+    if (item.file.status === "deleted") {
+      const emptyRight = vscode.Uri.from({
+        scheme: MEL_DIFF_SCHEME,
+        path: `/deleted/${item.sessionId}/${item.file.path}`,
+      });
+      this.diffProvider.setContent(emptyRight, "");
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        leftUri,
+        emptyRight,
+        `${item.file.path} (deleted)`,
+        { preview: true },
+      );
+      return;
+    }
+
+    if (item.headObject) {
+      const headText = await readGitFileAtRef(
+        item.repoRoot,
+        item.headObject,
+        item.file.path,
+      );
+      const headUri = vscode.Uri.from({
+        scheme: MEL_DIFF_SCHEME,
+        path: `/head/${item.sessionId}/${item.file.path}`,
+      });
+      this.diffProvider.setContent(headUri, headText);
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        leftUri,
+        headUri,
+        `${item.file.path} (${this.scope})`,
+        { preview: true },
+      );
+      return;
+    }
+
+    if (!fs.existsSync(absPath)) {
       const emptyRight = vscode.Uri.from({
         scheme: MEL_DIFF_SCHEME,
         path: `/deleted/${item.sessionId}/${item.file.path}`,

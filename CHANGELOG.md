@@ -4,6 +4,9 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **"This turn" diff shows only Mel's changes (F231):** Saved per-turn start snapshots under `refs/mel/turn-starts/<session>/<turn>` so "This turn" compares start-to-end for finished turns and start-to-working-tree while a turn is running (returning no files before any turn runs and preserving legacy behaviour for older turns without start copies), added `head_object` for the VS Code diff right side, formatted the Web UI base label as `start of turn N`, and cleaned up turn-start refs on uncounted turns, revert, clear, and delete.
+
 ## [0.14.0] - 2026-12-30
 
 ### Added

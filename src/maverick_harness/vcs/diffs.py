@@ -28,6 +28,7 @@ from maverick_harness.vcs.checkpoints import (
     _snapshot_worktree_tree_sha,
     git_repo_root,
     list_checkpoints,
+    list_turn_starts,
 )
 
 DiffScope = Literal["turn", "uncommitted", "branch"]
@@ -114,6 +115,7 @@ class SessionDiff:
     is_git_repo: bool
     base_ref: str
     base_object: str = ""
+    head_object: str = ""
     repo_root: str = ""
     truncated: bool = False
     files: list[FileDiff] = field(default_factory=list)
@@ -583,6 +585,7 @@ def compute_session_diff(
     session_id: str,
     scope: DiffScope,
     *,
+    turn_active: bool = False,
     max_file_chars: int = MAX_FILE_DIFF_CHARS,
     max_file_lines: int = MAX_FILE_DIFF_LINES,
     max_total_chars: int = MAX_TOTAL_HUNK_CHARS,
@@ -595,37 +598,78 @@ def compute_session_diff(
     if repo_root is None:
         return SessionDiff(scope=scope, is_git_repo=False, base_ref="")
 
-    current_tree = _snapshot_worktree_tree_sha(repo_root)
+    head_object = ""
 
     if scope == "turn":
         cps = list_checkpoints(repo_root, session_id)
-        if not cps:
-            return SessionDiff(
-                scope=scope,
-                is_git_repo=True,
-                base_ref="",
-                base_object="",
-                repo_root=str(repo_root),
-            )
-        latest = cps[-1]
-        if current_tree != latest.tree_sha:
-            left = latest.tree_sha
-            right = current_tree
-            base_ref = f"checkpoint:{latest.turn}"
-        elif len(cps) >= 2:
-            prev = cps[-2]
-            left = prev.tree_sha
-            right = latest.tree_sha
-            base_ref = f"checkpoint:{prev.turn}"
+        starts = list_turn_starts(repo_root, session_id)
+        starts_by_turn = {s.turn: s for s in starts}
+        latest_cp = cps[-1] if cps else None
+        latest_cp_turn = latest_cp.turn if latest_cp is not None else 0
+        latest_start = starts[-1] if starts else None
+
+        if turn_active:
+            current_tree = _snapshot_worktree_tree_sha(repo_root)
+            if latest_start is not None and latest_start.turn > latest_cp_turn:
+                left = latest_start.tree_sha
+                right = current_tree
+                base_ref = latest_start.ref
+                head_object = ""
+            elif latest_cp is not None:
+                left = latest_cp.tree_sha
+                right = current_tree
+                base_ref = f"checkpoint:{latest_cp.turn}"
+                head_object = ""
+            else:
+                return SessionDiff(
+                    scope=scope,
+                    is_git_repo=True,
+                    base_ref="",
+                    base_object="",
+                    head_object="",
+                    repo_root=str(repo_root),
+                )
         else:
-            return SessionDiff(
-                scope=scope,
-                is_git_repo=True,
-                base_ref=f"checkpoint:{latest.turn}",
-                base_object=latest.tree_sha,
-                repo_root=str(repo_root),
-            )
+            if latest_cp is None or latest_cp.turn == 0:
+                return SessionDiff(
+                    scope=scope,
+                    is_git_repo=True,
+                    base_ref="",
+                    base_object="",
+                    head_object="",
+                    repo_root=str(repo_root),
+                )
+            start_cp = starts_by_turn.get(latest_cp.turn)
+            if start_cp is not None:
+                left = start_cp.tree_sha
+                right = latest_cp.tree_sha
+                base_ref = start_cp.ref
+                head_object = latest_cp.tree_sha
+            else:
+                # Legacy turns without a start copy keep the previous checkpoint comparison.
+                current_tree = _snapshot_worktree_tree_sha(repo_root)
+                if current_tree != latest_cp.tree_sha:
+                    left = latest_cp.tree_sha
+                    right = current_tree
+                    base_ref = f"checkpoint:{latest_cp.turn}"
+                    head_object = ""
+                elif len(cps) >= 2:
+                    prev = cps[-2]
+                    left = prev.tree_sha
+                    right = latest_cp.tree_sha
+                    base_ref = f"checkpoint:{prev.turn}"
+                    head_object = latest_cp.tree_sha
+                else:
+                    return SessionDiff(
+                        scope=scope,
+                        is_git_repo=True,
+                        base_ref=f"checkpoint:{latest_cp.turn}",
+                        base_object=latest_cp.tree_sha,
+                        head_object=latest_cp.tree_sha,
+                        repo_root=str(repo_root),
+                    )
     elif scope == "uncommitted":
+        current_tree = _snapshot_worktree_tree_sha(repo_root)
         head_sha = _resolve_ref(repo_root, "HEAD")
         if head_sha is not None:
             left = head_sha
@@ -635,6 +679,7 @@ def compute_session_diff(
             base_ref = "(empty)"
         right = current_tree
     else:  # scope == "branch"
+        current_tree = _snapshot_worktree_tree_sha(repo_root)
         head_sha = _resolve_ref(repo_root, "HEAD")
         branch_base = resolve_branch_base(repo_root)
         if branch_base is not None and head_sha is not None:
@@ -672,6 +717,7 @@ def compute_session_diff(
         is_git_repo=True,
         base_ref=base_ref,
         base_object=left,
+        head_object=head_object,
         repo_root=str(repo_root),
         truncated=truncated,
         files=files,
