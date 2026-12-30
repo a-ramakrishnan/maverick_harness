@@ -781,6 +781,7 @@ describe("M51 PR 2: pre-replace guards (location, running task, another Mel, cha
       userDataDir,
       homeDir,
       configuredWorkspace: workspace,
+      appVersion: "0.13.0",
       appExecPath: path.join(appBundle, "Contents", "MacOS", "Mel"),
       notificationPollIntervalMs: 0,
       fetchImpl: (async (url: string) => {
@@ -1192,12 +1193,13 @@ describe("M51 PR 2: swap helper rollback on startup crash, auto engine update, G
     await vi.waitFor(
       () => {
         expect(loadPendingUpdate(gbUserData)?.rolledBack).toBe(true);
+        expect(readLinesIfPresent(gbLaunchLog)).toEqual(["0.13.0"]);
       },
       { timeout: 6_000, interval: 100 },
     );
     expect(fs.readFileSync(path.join(gbApp, "version.txt"), "utf-8")).toBe("0.13.0");
     expect(fs.existsSync(gbBackup)).toBe(false);
-    expect(fs.readFileSync(gbLaunchLog, "utf-8").trim()).toBe("0.13.0");
+    expect(readLinesIfPresent(gbLaunchLog)).toEqual(["0.13.0"]);
 
     // Verify swap helper script quotes paths safely even with spaces/quotes.
     const scriptText = buildSwapHelperScript({
@@ -1284,6 +1286,7 @@ describe("M51 PR 2 review fixes: startAppUpdate catch, helper exits, F220, F221,
       userDataDir,
       homeDir,
       configuredWorkspace: workspace,
+      appVersion: "0.13.0",
       appExecPath: path.join(appBundle, "Contents", "MacOS", "Mel"),
       notificationPollIntervalMs: 0,
       fetchImpl: (async (url: string) => {
@@ -1818,6 +1821,7 @@ echo clobbered > '${lateClobberFile}'
     await vi.waitFor(
       () => {
         expect(loadPendingUpdate(userDataDir)?.rolledBack).toBe(true);
+        expect(readLinesIfPresent(launchLog)).toEqual(["0.14.0", "0.13.0"]);
       },
       { timeout: 8_000, interval: 100 },
     );

@@ -40,7 +40,7 @@ def _make_fake_repo(
     return tmp_path
 
 
-def test_repo_versions_match_0_13_0_and_changelog_extracts(tmp_path: Path) -> None:
+def test_repo_versions_match_0_14_0_and_changelog_extracts(tmp_path: Path) -> None:
     notes_out = tmp_path / "notes.md"
     res = subprocess.run(
         [
@@ -49,7 +49,7 @@ def test_repo_versions_match_0_13_0_and_changelog_extracts(tmp_path: Path) -> No
             "--repo-root",
             str(REPO_ROOT),
             "--tag",
-            "v0.13.0",
+            "v0.14.0",
             "--extract-notes",
             str(notes_out),
         ],
@@ -58,10 +58,10 @@ def test_repo_versions_match_0_13_0_and_changelog_extracts(tmp_path: Path) -> No
         check=False,
     )
     assert res.returncode == 0, res.stderr
-    assert "0.13.0" in res.stdout
+    assert "0.14.0" in res.stdout
     notes = notes_out.read_text(encoding="utf-8")
-    assert "Mel macOS Desktop App" in notes
-    assert "Smart Shell Permissions" in notes
+    assert "In-app signed updates" in notes
+    assert "Update Mel" in notes
 
 
 @pytest.mark.parametrize(

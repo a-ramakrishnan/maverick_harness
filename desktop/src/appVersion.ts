@@ -16,7 +16,7 @@ function readPackageVersionFallback(): string {
   } catch {
     // ignore
   }
-  return "0.13.0";
+  return "0.14.0";
 }
 
 export const MEL_APP_VERSION: string =
