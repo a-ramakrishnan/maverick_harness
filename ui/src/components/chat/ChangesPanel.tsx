@@ -152,6 +152,14 @@ function FileDiffCard({
   );
 }
 
+const TURN_START_REF_RE = /^refs\/mel\/turn-starts\/[^/]+\/(\d+)$/;
+
+function formatDiffBaseRef(baseRef: string): string {
+  const m = TURN_START_REF_RE.exec(baseRef);
+  if (m) return `start of turn ${m[1]}`;
+  return baseRef;
+}
+
 export function ChangesPanel({
   sessionId,
   refreshKey,
@@ -260,7 +268,7 @@ export function ChangesPanel({
           <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
             <span>
               {diff.files.length} {diff.files.length === 1 ? "file" : "files"}
-              {diff.base_ref ? ` · base ${diff.base_ref}` : ""}
+              {diff.base_ref ? ` · base ${formatDiffBaseRef(diff.base_ref)}` : ""}
             </span>
             <span>
               <span className="text-success">+{totalAdd}</span>{" "}

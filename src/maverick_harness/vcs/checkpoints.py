@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CHECKPOINT_REF_PREFIX = "refs/mel/checkpoints"
+TURN_START_REF_PREFIX = "refs/mel/turn-starts"
 PRE_REVERT_REF_PREFIX = "refs/mel/pre-revert"
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _GIT_TIMEOUT_SECONDS = 30
@@ -83,6 +84,14 @@ def _checkpoint_ref(session_id: str, turn: int) -> str:
     sid = _validate_session_id(session_id)
     t = _validate_turn(turn)
     return f"{CHECKPOINT_REF_PREFIX}/{sid}/{t}"
+
+
+def _turn_start_ref(session_id: str, turn: int) -> str:
+    sid = _validate_session_id(session_id)
+    t = _validate_turn(turn)
+    if t < 1:
+        raise ValueError(f"Turn-start turn must be a positive int, got {turn!r}")
+    return f"{TURN_START_REF_PREFIX}/{sid}/{t}"
 
 
 def _run_git(
@@ -234,6 +243,97 @@ def list_checkpoints(workspace_root: Path, session_id: str) -> list[CheckpointIn
         )
     items.sort(key=lambda c: c.turn)
     return items
+
+
+def create_turn_start(
+    workspace_root: Path,
+    session_id: str,
+    turn: int,
+) -> CheckpointInfo | None:
+    """Snapshot workspace_root to refs/mel/turn-starts/<session_id>/<turn> before a turn runs.
+
+    Stored separately from ``refs/mel/checkpoints`` so Revert and outside-change
+    detection continue to compare only against completed turn checkpoints.
+    Returns None gracefully when workspace_root is not inside a git repository.
+    """
+    ref = _turn_start_ref(session_id, turn)
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        return None
+
+    tree_sha = _snapshot_worktree_tree_sha(repo_root)
+    identity_env = {
+        "GIT_AUTHOR_NAME": os.environ.get("GIT_AUTHOR_NAME", "Mel Harness"),
+        "GIT_AUTHOR_EMAIL": os.environ.get("GIT_AUTHOR_EMAIL", "mel@local"),
+        "GIT_COMMITTER_NAME": os.environ.get("GIT_COMMITTER_NAME", "Mel Harness"),
+        "GIT_COMMITTER_EMAIL": os.environ.get("GIT_COMMITTER_EMAIL", "mel@local"),
+    }
+    commit_sha = _run_git(
+        ["commit-tree", tree_sha, "-m", f"mel turn start {session_id} turn {turn}"],
+        cwd=repo_root,
+        env=identity_env,
+    ).stdout.strip()
+    _run_git(["update-ref", ref, commit_sha], cwd=repo_root)
+    return CheckpointInfo(
+        session_id=session_id,
+        turn=turn,
+        ref=ref,
+        commit_sha=commit_sha,
+        tree_sha=tree_sha,
+    )
+
+
+def list_turn_starts(workspace_root: Path, session_id: str) -> list[CheckpointInfo]:
+    """List existing git turn-start refs for a session ordered by turn ascending."""
+    sid = _validate_session_id(session_id)
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        return []
+
+    prefix = f"{TURN_START_REF_PREFIX}/{sid}/"
+    proc = _run_git(
+        [
+            "--no-optional-locks",
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(tree)",
+            prefix,
+        ],
+        cwd=repo_root,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+
+    items: list[CheckpointInfo] = []
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 3:
+            continue
+        ref_name, commit_sha, tree_sha = parts[0], parts[1], parts[2]
+        turn_str = ref_name.removeprefix(prefix)
+        if not turn_str.isdigit():
+            continue
+        items.append(
+            CheckpointInfo(
+                session_id=sid,
+                turn=int(turn_str),
+                ref=ref_name,
+                commit_sha=commit_sha,
+                tree_sha=tree_sha,
+            )
+        )
+    items.sort(key=lambda c: c.turn)
+    return items
+
+
+def delete_turn_start(workspace_root: Path, session_id: str, turn: int) -> bool:
+    """Delete refs/mel/turn-starts/<session_id>/<turn> if it exists."""
+    ref = _turn_start_ref(session_id, turn)
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        return False
+    proc = _run_git(["update-ref", "-d", ref], cwd=repo_root, check=False)
+    return proc.returncode == 0
 
 
 def _parse_diff_tree_name_status_z(raw: str) -> list[tuple[str, str]]:
@@ -471,6 +571,9 @@ def revert_to_checkpoint(
         if cp.turn > turn:
             _run_git(["update-ref", "-d", cp.ref], cwd=repo_root)
             removed_refs += 1
+    for ts_cp in list_turn_starts(repo_root, sid):
+        if ts_cp.turn > turn:
+            _run_git(["update-ref", "-d", ts_cp.ref], cwd=repo_root, check=False)
 
     return RevertResult(
         session_id=sid,
@@ -483,7 +586,7 @@ def revert_to_checkpoint(
 
 
 def delete_session_checkpoints(workspace_root: Path, session_id: str) -> int:
-    """Delete all refs/mel/checkpoints/<session_id>/* and refs/mel/pre-revert/<session_id>/* refs."""
+    """Delete all refs/mel/checkpoints, refs/mel/turn-starts, and refs/mel/pre-revert refs for a session."""
     sid = _validate_session_id(session_id)
     repo_root = git_repo_root(workspace_root)
     if repo_root is None:
@@ -492,6 +595,10 @@ def delete_session_checkpoints(workspace_root: Path, session_id: str) -> int:
     deleted = 0
     for cp in existing:
         proc = _run_git(["update-ref", "-d", cp.ref], cwd=repo_root, check=False)
+        if proc.returncode == 0:
+            deleted += 1
+    for ts_cp in list_turn_starts(repo_root, sid):
+        proc = _run_git(["update-ref", "-d", ts_cp.ref], cwd=repo_root, check=False)
         if proc.returncode == 0:
             deleted += 1
     pre_prefix = f"{PRE_REVERT_REF_PREFIX}/{sid}/"

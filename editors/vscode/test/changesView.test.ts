@@ -240,4 +240,98 @@ describe("MelChangesTreeProvider", () => {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it("F231: shows head_object end-of-turn snapshot on the right side instead of later disk edits", async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "mel-changes-f231-"));
+    try {
+      const git = (args: string[]) =>
+        childProcess.execFileSync("git", args, {
+          cwd: repo,
+          encoding: "utf-8",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        }).trim();
+
+      git(["init"]);
+      const filePath = path.join(repo, "app.py");
+      fs.writeFileSync(filePath, "a = 1\nb = 1\n", "utf-8");
+      git(["add", "."]);
+      git(["commit", "-m", "start"]);
+      const startTreeSha = git(["rev-parse", "HEAD^{tree}"]);
+
+      // Mel's finished turn edit
+      fs.writeFileSync(filePath, "a = 1\nb = 2  # mel\n", "utf-8");
+      git(["add", "."]);
+      git(["commit", "-m", "end of turn"]);
+      const endTreeSha = git(["rev-parse", "HEAD^{tree}"]);
+
+      // User edits the same file AFTER Mel's turn finished (must NOT show on right side!)
+      fs.writeFileSync(filePath, "a = 1\nb = 2  # mel\nc = 3  # user later\n", "utf-8");
+
+      const fetchImpl = async (url: string): Promise<Response> => {
+        if (url.includes("/diff")) {
+          return new Response(
+            JSON.stringify({
+              scope: "turn",
+              is_git_repo: true,
+              base_ref: "refs/mel/turn-starts/sess-f231/1",
+              base_object: startTreeSha,
+              head_object: endTreeSha,
+              repo_root: repo,
+              truncated: false,
+              raw_diff: "",
+              files: [
+                {
+                  path: "app.py",
+                  old_path: "app.py",
+                  status: "modified",
+                  binary: false,
+                  additions: 1,
+                  deletions: 1,
+                  hunks: [],
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      const client = new MelApiClient("http://127.0.0.1:8420", "tok", fetchImpl);
+      const diffProvider = new MelDiffContentProvider();
+      const tree = new MelChangesTreeProvider(diffProvider);
+
+      tree.setContext(client, "sess-f231", repo);
+      await tree.refresh();
+
+      const sections = tree.getChildren();
+      const files = tree.getChildren(sections[0]);
+      expect(files).toHaveLength(1);
+      const fileItem = files[0]!;
+      expect(fileItem.kind).toBe("file");
+
+      if (fileItem.kind === "file") {
+        await tree.openChangedFileDiff(fileItem);
+      }
+
+      expect(executeCommandMock).toHaveBeenCalledTimes(1);
+      const [cmd, leftUri, rightUri] = executeCommandMock.mock.calls[0]!;
+      expect(cmd).toBe("vscode.diff");
+      expect(diffProvider.provideTextDocumentContent(leftUri)).toBe("a = 1\nb = 1\n");
+      // Right side uses the virtual end-of-turn snapshot, NOT the later disk file!
+      expect(rightUri.scheme).toBe("mel-diff");
+      expect(diffProvider.provideTextDocumentContent(rightUri)).toBe("a = 1\nb = 2  # mel\n");
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

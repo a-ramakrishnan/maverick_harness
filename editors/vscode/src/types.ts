@@ -308,6 +308,7 @@ export interface SessionDiff {
   is_git_repo: boolean;
   base_ref: string;
   base_object?: string;
+  head_object?: string;
   repo_root?: string;
   truncated: boolean;
   files: FileDiff[];

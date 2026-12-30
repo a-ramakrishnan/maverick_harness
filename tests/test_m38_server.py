@@ -1001,7 +1001,7 @@ def test_session_diff_returns_base_object_and_repo_root_from_subfolder(
     tmp_path: Path,
 ) -> None:
     """M38 Changes view: turn diff exposes real git base_object and repo_root for subfolders."""
-    from maverick_harness.vcs.checkpoints import create_checkpoint
+    from maverick_harness.vcs.checkpoints import create_checkpoint, create_turn_start
     from maverick_harness.vcs.diffs import compute_session_diff
 
     repo = tmp_path / "repo"
@@ -1028,13 +1028,15 @@ def test_session_diff_returns_base_object_and_repo_root_from_subfolder(
     )
 
     create_checkpoint(sub, "sess-sub-diff", turn=0)
+    create_turn_start(sub, "sess-sub-diff", turn=1)
     target.write_text("value = 2\n", encoding="utf-8")
 
-    diff = compute_session_diff(sub, "sess-sub-diff", "turn")
+    diff = compute_session_diff(sub, "sess-sub-diff", "turn", turn_active=True)
     assert diff.is_git_repo is True
-    assert diff.base_ref == "checkpoint:0"
+    assert diff.base_ref == "refs/mel/turn-starts/sess-sub-diff/1"
     assert diff.base_object != ""
-    assert diff.base_object != "checkpoint:0"
+    assert diff.base_object != diff.base_ref
+    assert diff.head_object == ""
     assert Path(diff.repo_root).resolve() == repo.resolve()
     assert len(diff.files) == 1
     assert diff.files[0].path == "packages/app/main.py"
