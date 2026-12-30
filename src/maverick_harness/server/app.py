@@ -4657,8 +4657,12 @@ def create_app(
                     _persist_session(sess)
                 return False
             start_turn = turns_before + 1
+            start_copy_task: asyncio.Task[bool] | None = None
             try:
-                await _record_turn_start(sess, start_turn)
+                start_copy_task = asyncio.create_task(
+                    _record_turn_start(sess, start_turn)
+                )
+                await asyncio.shield(start_copy_task)
                 async with aclosing(sess.runner.run_turn(prompt_text)) as turn_events:
                     async for event in turn_events:
                         if sess.tracer is not None:
@@ -4739,6 +4743,11 @@ def create_app(
                             },
                         )
                         sess.publish_event(hp_rec)
+                    # F234: if Stop landed while the start copy was still running,
+                    # wait for it to finish before deleting or keeping its ref.
+                    if start_copy_task is not None and not start_copy_task.done():
+                        with suppress(Exception):
+                            await start_copy_task
                     if sess.turns == turns_before and ran_tool:
                         sess.turns += 1
                     if sess.turns > turns_before:

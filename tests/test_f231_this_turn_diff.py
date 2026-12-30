@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import threading
+import time
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -16,6 +20,7 @@ from maverick_harness.server.app import create_app
 from maverick_harness.vcs.checkpoints import (
     CheckpointError,
     create_checkpoint,
+    create_turn_start,
     list_checkpoints,
     list_turn_starts,
 )
@@ -499,3 +504,249 @@ def test_f231_legacy_chat_without_turn_starts_keeps_existing_behaviour(
     assert diff_dirty.base_object == cp1.tree_sha
     assert diff_dirty.head_object == ""
     assert [f.path for f in diff_dirty.files] == ["after_legacy.py"]
+
+
+def test_f231_turn_diff_after_checkpoint_before_turn_marked_finished(
+    tmp_path: Path,
+) -> None:
+    """Asking for scope='turn' after the end checkpoint is saved while active_turn is still True
+    (e.g. during post-turn index_and_check_trace_safe) must still list Mel's edited file."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if any(
+            getattr(part, "part_kind", "") == "tool-return"
+            for msg in messages[-1:]
+            for part in getattr(msg, "parts", ())
+        ):
+            return ModelResponse(parts=[TextPart(content="done")])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="write_file",
+                    args={"path": "mel_finished.py", "content": "ok = True\n"},
+                    tool_call_id="c-fin",
+                )
+            ]
+        )
+
+    entered_post_check = threading.Event()
+    release_post_check = threading.Event()
+
+    def slow_index_and_check(*_args: Any, **_kwargs: Any) -> list[Any]:
+        entered_post_check.set()
+        assert release_post_check.wait(timeout=10), (
+            "Timed out waiting to inspect mid-finalization diff"
+        )
+        return []
+
+    with (
+        patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(model_fn),
+        ),
+        patch(
+            "maverick_harness.server.app.index_and_check_trace_safe",
+            side_effect=slow_index_and_check,
+        ),
+    ):
+        client, headers = _make_client(tmp_path, repo)
+        with client:
+            sid = _create_session(client, headers)
+            turn_err: list[BaseException] = []
+
+            def _bg_turn() -> None:
+                try:
+                    _run_turn(client, headers, sid, "edit file")
+                except BaseException as exc:  # noqa: BLE001
+                    turn_err.append(exc)
+
+            t = threading.Thread(target=_bg_turn, daemon=True)
+            t.start()
+            assert entered_post_check.wait(timeout=10), (
+                "Turn did not reach index_and_check_trace_safe"
+            )
+            try:
+                # Confirm the turn is still marked running while checkpoint 1 is already saved.
+                sess_resp = client.get(f"/api/sessions/{sid}", headers=headers)
+                assert sess_resp.status_code == 200
+                assert sess_resp.json()["status"] == "running"
+                assert [c.turn for c in list_checkpoints(repo, sid)] == [0, 1]
+
+                mid_diff = _get_turn_diff(client, headers, sid)
+                assert mid_diff["base_ref"] == f"refs/mel/turn-starts/{sid}/1"
+                assert mid_diff["head_object"] != ""
+                assert [f["path"] for f in mid_diff["files"]] == ["mel_finished.py"]
+            finally:
+                release_post_check.set()
+            t.join(timeout=10)
+            assert not turn_err
+
+
+def test_f231_slash_command_running_after_user_edit_shows_only_mels_last_turn(
+    tmp_path: Path,
+) -> None:
+    """While a slash command runs (active_turn=True, no new start copy) after the user edited
+    a file, 'This turn' must still show only Mel's last turn and not the user's edit."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if any(
+            getattr(part, "part_kind", "") == "tool-return"
+            for msg in messages[-1:]
+            for part in getattr(msg, "parts", ())
+        ):
+            return ModelResponse(parts=[TextPart(content="mel edited")])
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    tool_name="write_file",
+                    args={"path": "mel_only.py", "content": "mel = 1\n"},
+                    tool_call_id="c-mel",
+                )
+            ]
+        )
+
+    in_slash = threading.Event()
+    release_slash = threading.Event()
+
+    async def slow_run_verify_now(_self: Any) -> AsyncIterator[Any]:
+        in_slash.set()
+        await asyncio.to_thread(release_slash.wait, 10)
+        if False:  # pragma: no cover
+            yield None
+
+    with (
+        patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(model_fn),
+        ),
+        patch(
+            "maverick_harness.harness.runner.HarnessRunner.run_verify_now",
+            new=slow_run_verify_now,
+        ),
+    ):
+        client, headers = _make_client(tmp_path, repo)
+        with client:
+            sid = _create_session(client, headers)
+            _run_turn(client, headers, sid, "create mel_only.py")
+
+            # User edits a file outside Mel after turn 1.
+            (repo / "user_outside.py").write_text("user = 1\n", encoding="utf-8")
+
+            slash_err: list[BaseException] = []
+
+            def _bg_slash() -> None:
+                try:
+                    _run_turn(client, headers, sid, "/verify now")
+                except BaseException as exc:  # noqa: BLE001
+                    slash_err.append(exc)
+
+            t = threading.Thread(target=_bg_slash, daemon=True)
+            t.start()
+            assert in_slash.wait(timeout=10), "Slash command did not start"
+            try:
+                sess_resp = client.get(f"/api/sessions/{sid}", headers=headers)
+                assert sess_resp.status_code == 200
+                assert sess_resp.json()["status"] == "running"
+
+                during_slash = _get_turn_diff(client, headers, sid)
+                assert during_slash["base_ref"] == f"refs/mel/turn-starts/{sid}/1"
+                assert during_slash["head_object"] != ""
+                assert [f["path"] for f in during_slash["files"]] == ["mel_only.py"]
+            finally:
+                release_slash.set()
+            t.join(timeout=10)
+            assert not slash_err
+
+            after_slash = _get_turn_diff(client, headers, sid)
+            assert [f["path"] for f in after_slash["files"]] == ["mel_only.py"]
+
+
+def test_f234_stop_during_slow_start_copy_waits_and_deletes_ref(
+    tmp_path: Path,
+) -> None:
+    """F234: if Stop is pressed while the start copy is being made, Mel waits for the copy
+    to finish and then deletes it, leaving no refs/mel/turn-starts/ for the chat."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    model_called: list[bool] = []
+
+    def model_fn(_messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        model_called.append(True)
+        return ModelResponse(parts=[TextPart(content="should not run")])
+
+    in_start_copy = threading.Event()
+    release_start_copy = threading.Event()
+    copy_finished = threading.Event()
+
+    def slow_create_turn_start(workspace_root: Path, session_id: str, turn: int) -> Any:
+        in_start_copy.set()
+        assert release_start_copy.wait(timeout=10), (
+            "Timed out waiting to release slow start copy"
+        )
+        cp = create_turn_start(workspace_root, session_id, turn)
+        copy_finished.set()
+        return cp
+
+    with (
+        patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(model_fn),
+        ),
+        patch(
+            "maverick_harness.server.app.create_turn_start",
+            side_effect=slow_create_turn_start,
+        ),
+    ):
+        client, headers = _make_client(tmp_path, repo)
+        with client:
+            sid = _create_session(client, headers)
+            turn_err: list[BaseException] = []
+
+            def _bg_turn() -> None:
+                try:
+                    _run_turn(client, headers, sid, "stopped during start copy")
+                except BaseException as exc:  # noqa: BLE001
+                    turn_err.append(exc)
+
+            t = threading.Thread(target=_bg_turn, daemon=True)
+            t.start()
+            assert in_start_copy.wait(timeout=10), "Did not enter create_turn_start"
+            try:
+                cancel_resp = client.post(
+                    f"/api/sessions/{sid}/cancel", headers=headers
+                )
+                assert cancel_resp.status_code == 200, cancel_resp.text
+                # Give cancel time to reach _run_single_turn while start copy is still blocked.
+                time.sleep(0.1)
+                assert not copy_finished.is_set()
+            finally:
+                release_start_copy.set()
+
+            t.join(timeout=10)
+            assert not turn_err
+
+            # Wait briefly for the background producer task to finish its finally block if needed.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                s = client.get(f"/api/sessions/{sid}", headers=headers).json()
+                if s["status"] != "running":
+                    break
+                time.sleep(0.05)
+
+            assert copy_finished.is_set(), (
+                "Expected slow start copy to finish before cleanup"
+            )
+            assert model_called == []
+            assert list_turn_starts(repo, sid) == []
+            assert not any(
+                r.startswith(f"refs/mel/turn-starts/{sid}/")
+                for r in _list_all_mel_refs(repo)
+            )
+            assert (
+                client.get(f"/api/sessions/{sid}", headers=headers).json()["turns"] == 0
+            )

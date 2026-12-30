@@ -608,27 +608,16 @@ def compute_session_diff(
         latest_cp_turn = latest_cp.turn if latest_cp is not None else 0
         latest_start = starts[-1] if starts else None
 
-        if turn_active:
+        if (
+            turn_active
+            and latest_start is not None
+            and latest_start.turn > latest_cp_turn
+        ):
             current_tree = _snapshot_worktree_tree_sha(repo_root)
-            if latest_start is not None and latest_start.turn > latest_cp_turn:
-                left = latest_start.tree_sha
-                right = current_tree
-                base_ref = latest_start.ref
-                head_object = ""
-            elif latest_cp is not None:
-                left = latest_cp.tree_sha
-                right = current_tree
-                base_ref = f"checkpoint:{latest_cp.turn}"
-                head_object = ""
-            else:
-                return SessionDiff(
-                    scope=scope,
-                    is_git_repo=True,
-                    base_ref="",
-                    base_object="",
-                    head_object="",
-                    repo_root=str(repo_root),
-                )
+            left = latest_start.tree_sha
+            right = current_tree
+            base_ref = latest_start.ref
+            head_object = ""
         else:
             if latest_cp is None or latest_cp.turn == 0:
                 return SessionDiff(
