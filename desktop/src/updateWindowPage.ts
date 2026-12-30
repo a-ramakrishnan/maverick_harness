@@ -1,5 +1,6 @@
 import { STARTING_PAGE_DATA_PREFIX } from "./security";
 import type { UpdateCheckResult } from "./updateChecker";
+import type { UpdateDownloadProgress } from "./updateInstaller";
 
 function escapeHtml(text: string): string {
   return text
@@ -12,11 +13,42 @@ function escapeHtml(text: string): string {
 
 export type UpdateWindowState =
   | { status: "checking"; currentVersion: string }
-  | UpdateCheckResult;
+  | UpdateCheckResult
+  | {
+      status: "downloading";
+      currentVersion: string;
+      targetVersion: string;
+      progress: UpdateDownloadProgress;
+    }
+  | {
+      status: "preparing_replace";
+      currentVersion: string;
+      targetVersion: string;
+      detail: string;
+      cancellable?: boolean;
+    }
+  | {
+      status: "blocked";
+      currentVersion: string;
+      targetVersion: string;
+      heading: string;
+      message: string;
+      steps: string[];
+      releaseUrl: string;
+    }
+  | {
+      status: "download_error";
+      currentVersion: string;
+      targetVersion: string;
+      heading: string;
+      message: string;
+      detail?: string | null;
+      releaseUrl: string;
+    };
 
 /**
  * Render the standalone "Mel Updates" dialog page as a self-contained inline data URL.
- * Zero external requests, zero scripts, and all release notes are strictly HTML-escaped.
+ * Zero external requests, zero scripts, and all release notes / errors are strictly HTML-escaped.
  */
 export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
   let heading = "Checking for updates…";
@@ -28,6 +60,7 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
     label: "Close",
     href: "mel-action://close-update-window",
   };
+  let tertiaryButton: { label: string; href: string } | null = null;
 
   if (state.status === "checking") {
     showSpinner = true;
@@ -38,6 +71,26 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
     subtitle = state.olderRefused
       ? `Mel v${state.currentVersion} is newer than the latest release (v${state.latestVersion}). Mel never offers older versions.`
       : `Mel v${state.currentVersion} is up to date.`;
+    primaryButton = {
+      label: "Close",
+      href: "mel-action://close-update-window",
+    };
+    secondaryButton = {
+      label: "Check Again",
+      href: "mel-action://check-updates-again",
+    };
+  } else if (state.status === "macos_too_old") {
+    // F214: state which macOS version is required and show NO Update button.
+    heading = `Mel v${state.latestVersion} requires macOS ${state.requiredMacOS} or newer`;
+    subtitle = `This Mac is running macOS ${state.currentMacOS}. Update macOS before updating Mel.`;
+    if (state.whatsNew.trim()) {
+      bodyHtml = `
+        <div class="notes-section">
+          <div class="notes-label">What's new in v${escapeHtml(state.latestVersion)}</div>
+          <pre class="notes">${escapeHtml(state.whatsNew.trim())}</pre>
+        </div>
+      `;
+    }
     primaryButton = {
       label: "Close",
       href: "mel-action://close-update-window",
@@ -58,9 +111,80 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
     `;
     primaryButton = {
       label: `Update Mel to v${state.latestVersion}`,
-      href: "mel-action://open-release-page",
+      href: "mel-action://start-update",
     };
     secondaryButton = {
+      label: "Close",
+      href: "mel-action://close-update-window",
+    };
+  } else if (state.status === "downloading") {
+    showSpinner = true;
+    heading = state.progress.headline;
+    subtitle = state.progress.detail;
+    const pct = state.progress.percent;
+    bodyHtml =
+      pct !== null
+        ? `
+          <div class="progress-wrap" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-bar" style="width:${Math.max(0, Math.min(100, pct))}%"></div>
+          </div>
+          <p class="hint">Mel will verify the download before replacing anything.</p>
+        `
+        : `<p class="hint">Mel will verify the download before replacing anything.</p>`;
+    primaryButton = null;
+    secondaryButton = {
+      label: "Cancel",
+      href: "mel-action://cancel-update",
+    };
+  } else if (state.status === "preparing_replace") {
+    showSpinner = true;
+    heading = `Installing Mel v${state.targetVersion}…`;
+    subtitle = state.detail;
+    bodyHtml = `<p class="hint">Mel will close briefly, replace the app, update its engine, and reopen your last chat.</p>`;
+    primaryButton = null;
+    secondaryButton =
+      state.cancellable === false
+        ? null
+        : {
+            label: "Cancel",
+            href: "mel-action://cancel-update",
+          };
+  } else if (state.status === "blocked") {
+    heading = state.heading;
+    subtitle = state.message;
+    const stepItems = state.steps
+      .filter((s) => s.trim().length > 0)
+      .map((s) => `<li>${escapeHtml(s)}</li>`)
+      .join("");
+    bodyHtml = stepItems ? `<ol class="steps">${stepItems}</ol>` : "";
+    primaryButton = {
+      label: "Try Again",
+      href: "mel-action://start-update",
+    };
+    secondaryButton = {
+      label: "Download manually",
+      href: "mel-action://open-release-page",
+    };
+    tertiaryButton = {
+      label: "Close",
+      href: "mel-action://close-update-window",
+    };
+  } else if (state.status === "download_error") {
+    heading = state.heading;
+    subtitle = state.message;
+    bodyHtml =
+      state.detail && state.detail.trim()
+        ? `<pre class="err">${escapeHtml(state.detail.trim())}</pre>`
+        : "";
+    primaryButton = {
+      label: "Try Again",
+      href: "mel-action://start-update",
+    };
+    secondaryButton = {
+      label: "Download manually",
+      href: "mel-action://open-release-page",
+    };
+    tertiaryButton = {
       label: "Close",
       href: "mel-action://close-update-window",
     };
@@ -96,6 +220,9 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
     secondaryButton
       ? `<a class="btn btn-secondary" href="${escapeHtml(secondaryButton.href)}">${escapeHtml(secondaryButton.label)}</a>`
       : "",
+    tertiaryButton
+      ? `<a class="btn btn-secondary" href="${escapeHtml(tertiaryButton.href)}">${escapeHtml(tertiaryButton.label)}</a>`
+      : "",
   ]
     .filter(Boolean)
     .join("");
@@ -105,6 +232,7 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
   <title>Mel Updates</title>
   <style>
     :root { color-scheme: light dark; }
@@ -123,9 +251,11 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
     }
     @media (prefers-color-scheme: dark) {
       html, body { background: #18181b; color: #f4f4f5; }
-      .sub { color: #a1a1aa; }
-      .notes { background: rgba(255,255,255,0.05); border-color: rgba(255,255,255,0.12); color: #e4e4e7; }
+      .sub, .hint { color: #a1a1aa; }
+      .notes, .steps { background: rgba(255,255,255,0.05); border-color: rgba(255,255,255,0.12); color: #e4e4e7; }
       .notes-label { color: #a1a1aa; }
+      .progress-wrap { background: rgba(255,255,255,0.12); }
+      .progress-bar { background: #f4f4f5; }
       .err { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.35); color: #fecaca; }
       .spinner { border-color: rgba(255,255,255,0.16); border-top-color: #f4f4f5; }
       .btn { background: #f4f4f5; color: #18181b; }
@@ -168,6 +298,39 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
       font-size: 12.5px;
       color: #52525b;
       line-height: 1.45;
+    }
+    .hint {
+      margin: 4px 0 0;
+      font-size: 12px;
+      color: #71717a;
+      line-height: 1.45;
+    }
+    .progress-wrap {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(24,24,27,0.1);
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .progress-bar {
+      height: 100%;
+      border-radius: 999px;
+      background: #18181b;
+      transition: width 150ms ease-out;
+    }
+    .steps {
+      margin: 4px 0 0;
+      padding: 12px 14px 12px 28px;
+      border-radius: 8px;
+      border: 1px solid rgba(24,24,27,0.12);
+      background: #ffffff;
+      font-size: 12px;
+      line-height: 1.55;
+      color: #27272a;
+    }
+    .steps li + li {
+      margin-top: 4px;
     }
     .notes-section {
       flex: 1;
@@ -216,6 +379,7 @@ export function buildUpdateWindowDataUrl(state: UpdateWindowState): string {
       margin-top: auto;
       display: flex;
       justify-content: flex-end;
+      flex-wrap: wrap;
       gap: 8px;
       padding-top: 6px;
     }

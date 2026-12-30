@@ -15,7 +15,11 @@ function parseArgs(argv) {
     wheel: null,
     constraints: null,
     zipOut: null,
+    outDir: null,
+    versionOverride: null,
+    publicKeyFile: null,
     skipInstaller: false,
+    strictRelease: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -27,8 +31,16 @@ function parseArgs(argv) {
       out.constraints = path.resolve(argv[++i]);
     } else if (arg === "--zip" && argv[i + 1]) {
       out.zipOut = path.resolve(argv[++i]);
+    } else if (arg === "--out-dir" && argv[i + 1]) {
+      out.outDir = path.resolve(argv[++i]);
+    } else if (arg === "--version" && argv[i + 1]) {
+      out.versionOverride = String(argv[++i]).trim();
+    } else if (arg === "--public-key" && argv[i + 1]) {
+      out.publicKeyFile = path.resolve(argv[++i]);
     } else if (arg === "--skip-installer") {
       out.skipInstaller = true;
+    } else if (arg === "--strict-release") {
+      out.strictRelease = true;
     }
   }
   return out;
@@ -41,8 +53,34 @@ function sha256File(filePath) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+const strictRelease =
+  args.strictRelease ||
+  process.env["GITHUB_ACTIONS"] === "true" ||
+  process.env["MEL_RELEASE_BUILD"] === "1";
+
+const hasRehearsalEnv = Boolean(
+  (process.env["MEL_BUILD_UPDATE_API_URL"] ?? "").trim() ||
+    (process.env["MEL_BUILD_UPDATE_PUBLIC_KEY_FILE"] ?? "").trim() ||
+    (process.env["MEL_BUILD_ALLOW_TEST_APPLICATIONS_DIR"] ?? "").trim() ||
+    (process.env["MEL_BUILD_VERSION_OVERRIDE"] ?? "").trim(),
+);
+const isRehearsalBuild = Boolean(
+  hasRehearsalEnv || args.versionOverride || args.publicKeyFile,
+);
+
+if (strictRelease && isRehearsalBuild) {
+  console.error(
+    "ERROR: Refusing to package a release Mel.app with rehearsal overrides " +
+      "(MEL_BUILD_* env vars, --version, or --public-key).",
+  );
+  process.exit(1);
+}
+
 const pkg = JSON.parse(fs.readFileSync(path.join(desktopDir, "package.json"), "utf-8"));
-const version = String(pkg.version || "").trim();
+const version =
+  args.versionOverride ||
+  (process.env["MEL_BUILD_VERSION_OVERRIDE"] ?? "").trim() ||
+  String(pkg.version || "").trim();
 if (!version) {
   console.error("desktop/package.json is missing a valid version.");
   process.exit(1);
@@ -89,6 +127,15 @@ if (!fs.existsSync(electronApp)) {
 }
 if (!fs.existsSync(distMain)) {
   console.error(`Compiled bundle not found at ${distMain}. Run \`npm run build\` first.`);
+  process.exit(1);
+}
+const distMainSource = fs.readFileSync(distMain, "utf-8");
+const distHasRehearsalMarker = distMainSource.includes("MEL_REHEARSAL_BUILD_MARKER");
+if (strictRelease && distHasRehearsalMarker) {
+  console.error(
+    "ERROR: dist/main.js was built with rehearsal overrides (MEL_REHEARSAL_BUILD_MARKER). " +
+      "Refusing to package a release Mel.app.",
+  );
   process.exit(1);
 }
 if (!fs.existsSync(iconIcns)) {
@@ -235,7 +282,7 @@ function buildOrCopyConstraints(destInstallerDir) {
   return { constraintsFilename, destConstraints };
 }
 
-const outDir = path.join(desktopDir, "out");
+const outDir = args.outDir ?? path.join(desktopDir, "out");
 const appBundle = path.join(outDir, "Mel.app");
 const contentsDir = path.join(appBundle, "Contents");
 const macOsDir = path.join(contentsDir, "MacOS");
@@ -279,9 +326,19 @@ fs.writeFileSync(
 
 // Install Mel icon and update-verification public key.
 fs.copyFileSync(iconIcns, path.join(resourcesDir, "icon.icns"));
-const updatePubKeySrc = path.join(desktopDir, "update-public-key.pem");
+const updatePubKeySrc =
+  args.publicKeyFile ??
+  ((process.env["MEL_BUILD_UPDATE_PUBLIC_KEY_FILE"] ?? "").trim()
+    ? path.resolve(process.env["MEL_BUILD_UPDATE_PUBLIC_KEY_FILE"].trim())
+    : path.join(desktopDir, "update-public-key.pem"));
 if (fs.existsSync(updatePubKeySrc)) {
   fs.copyFileSync(updatePubKeySrc, path.join(resourcesDir, "update-public-key.pem"));
+}
+if (isRehearsalBuild || distHasRehearsalMarker) {
+  fs.writeFileSync(
+    path.join(resourcesDir, "rehearsal-build.json"),
+    JSON.stringify({ isRehearsalBuild: true, version }, null, 2) + "\n",
+  );
 }
 
 // Copy Mel, Electron, Chromium, and uv licences into Contents/Resources/licenses/.

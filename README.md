@@ -195,10 +195,11 @@ You can run the Web UI in a standalone macOS desktop app (`Mel.app`) that starts
 
 **Updating:**
 
-- Choose **Mel → Check for Updates…** to open the GitHub Releases page in your browser (`Mel.app` never contacts GitHub on its own).
-- Download the new `Mel-<version>-macos-arm64.zip`, replace `/Applications/Mel.app`, close any other running Mel windows, VS Code panels, Zed sessions, or terminal `mel` servers, and open `Mel.app` to click **Update Mel**.
-- Because each release is ad-hoc signed, macOS may ask you to click **Open Anyway** and re-allow **System Settings → Notifications** after replacing `Mel.app`.
-- `Mel.app` never replaces a newer `mel`, a custom `executablePath`, a developer/editable install, or a `mel` installed outside `uv` — in those cases it shows the manual update command instead.
+- Click **Check for updates** at the bottom of the sidebar (or choose **Mel → Check for Updates…**). `Mel.app` checks GitHub Releases only when you click, verifies the release's Ed25519 signature, checks that your Mac meets the minimum macOS version, and shows **What's new**.
+- Click **Update Mel to vX** inside the update window to download, verify (size, SHA-256 checksum, app signature, bundle identity, and version), replace `Mel.app`, reopen, automatically update the `mel` engine without asking again, and reopen your last chat with your saved settings and window size.
+- Mel refuses to replace itself while a task is running (never cancelling a task), while another Mel is open (VS Code, Terminal, or Zed), or if `Mel.app` is outside Applications, on a disk image, under `/AppTranslocation/`, or not writable — in those cases it shows plain steps and a manual download link.
+- If the new version fails to open, Mel automatically restores the previous `Mel.app` once; if the engine update fails while the old engine and chats are untouched, Mel offers **Try Again** and **Go Back**. The backup of the old `Mel.app` is deleted only after the engine update succeeds.
+- `Mel.app` never replaces a newer `mel`, a custom `executablePath`, a developer/editable install, or a `mel` installed outside `uv` — in those cases it shows the manual update command (and **Go Back** while unchanged).
 
 **Removing:**
 

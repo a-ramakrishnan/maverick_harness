@@ -1569,102 +1569,11 @@ const post = <T>(path: string, body?: unknown, signal?: AbortSignal) =>
     ...(signal ? { signal } : {}),
   });
 
-export interface OpenTurnTokenSeed {
-  prevIn: number;
-  prevOut: number;
-  prevCache: number;
-  prevReqs: number;
-}
-
-export function computeOpenTurnTokenSeed(
-  events: readonly {
-    event_type: string;
-    input_tokens?: number;
-    output_tokens?: number;
-    cache_read_tokens?: number;
-    requests?: number;
-  }[],
-): OpenTurnTokenSeed {
-  let startIdx = -1;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const ev = events[i];
-    if (!ev) continue;
-    if (
-      ev.event_type === "AssistantReply" ||
-      ev.event_type === "RunError" ||
-      ev.event_type === "TurnStopped"
-    ) {
-      break;
-    }
-    if (ev.event_type === "TurnStarted") {
-      startIdx = i;
-      break;
-    }
-  }
-  if (startIdx === -1) {
-    return { prevIn: 0, prevOut: 0, prevCache: 0, prevReqs: 0 };
-  }
-  let prevIn = 0;
-  let prevOut = 0;
-  let prevCache = 0;
-  let prevReqs = 0;
-  for (let i = startIdx + 1; i < events.length; i++) {
-    const ev = events[i];
-    if (!ev) continue;
-    if (ev.event_type === "ToolCallFinished") {
-      prevIn += ev.input_tokens ?? 0;
-      prevOut += ev.output_tokens ?? 0;
-      prevCache += ev.cache_read_tokens ?? 0;
-      prevReqs += ev.requests ?? 0;
-    }
-  }
-  return { prevIn, prevOut, prevCache, prevReqs };
-}
-
-function makeDeltaConverter(initial?: Partial<OpenTurnTokenSeed>) {
-  let prevIn = initial?.prevIn ?? 0;
-  let prevOut = initial?.prevOut ?? 0;
-  let prevCache = initial?.prevCache ?? 0;
-  let prevReqs = initial?.prevReqs ?? 0;
-  return (ev: HarnessEvent): HarnessEvent => {
-    if (ev.event_type === "TurnStarted") {
-      prevIn = prevOut = prevCache = prevReqs = 0;
-      return ev;
-    }
-    if (
-      ev.event_type === "ToolCallFinished" ||
-      ev.event_type === "AssistantReply" ||
-      ev.event_type === "RunError"
-    ) {
-      const dIn = Math.max(0, (ev.input_tokens ?? 0) - prevIn);
-      const dOut = Math.max(0, (ev.output_tokens ?? 0) - prevOut);
-      const dCache = Math.max(0, (ev.cache_read_tokens ?? 0) - prevCache);
-      const dReqs = Math.max(0, (ev.requests ?? 0) - prevReqs);
-      prevIn = Math.max(prevIn, ev.input_tokens ?? 0);
-      prevOut = Math.max(prevOut, ev.output_tokens ?? 0);
-      prevCache = Math.max(prevCache, ev.cache_read_tokens ?? 0);
-      prevReqs = Math.max(prevReqs, ev.requests ?? 0);
-      return {
-        ...ev,
-        input_tokens: dIn,
-        output_tokens: dOut,
-        cache_read_tokens: dCache,
-        requests: dReqs,
-      };
-    }
-    return ev;
-  };
-}
-
-async function* readSseResponse(
-  res: Response,
-  initialSeed?: Partial<OpenTurnTokenSeed>,
-): AsyncGenerator<HarnessEvent> {
+async function* readSseResponse(res: Response): AsyncGenerator<HarnessEvent> {
   if (!res.body) return;
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  const toDelta = makeDeltaConverter(initialSeed);
 
   try {
     for (;;) {
@@ -1680,7 +1589,7 @@ async function* readSseResponse(
           .map((line) => line.slice(5).trim())
           .join("\n");
         if (!data) continue;
-        yield toDelta(JSON.parse(data) as HarnessEvent);
+        yield JSON.parse(data) as HarnessEvent;
       }
     }
   } finally {
@@ -1705,11 +1614,7 @@ async function* sse(
   yield* readSseResponse(res);
 }
 
-async function* sseGet(
-  path: string,
-  signal: AbortSignal,
-  initialSeed?: Partial<OpenTurnTokenSeed>,
-): AsyncGenerator<HarnessEvent> {
+async function* sseGet(path: string, signal: AbortSignal): AsyncGenerator<HarnessEvent> {
   const res = await fetch(`${BASE_URL}${path}`, {
     method: "GET",
     headers: authHeaders({ Accept: "text/event-stream" }),
@@ -1718,7 +1623,7 @@ async function* sseGet(
   if (!res.ok || !res.body) {
     throw new HttpError(res.status, `GET ${path} failed with ${res.status}`);
   }
-  yield* readSseResponse(res, initialSeed);
+  yield* readSseResponse(res);
 }
 
 // ---- Health & Sessions ----
@@ -1752,9 +1657,7 @@ export const deleteTerminalSession = (id: string): Promise<{ deleted: string }> 
 
 export async function getSessionEvents(id: string): Promise<HarnessEvent[]> {
   if (USE_MOCK_DATA) return [];
-  const raw = await http<HarnessEvent[]>(`/api/sessions/${id}/events`);
-  const toDelta = makeDeltaConverter();
-  return raw.map(toDelta);
+  return http<HarnessEvent[]>(`/api/sessions/${id}/events`);
 }
 
 export const createSession = (req: CreateSessionRequest): Promise<SessionInfo> =>
@@ -1780,7 +1683,6 @@ export const streamSessionEvents = (
   id: string,
   afterSeq: number,
   signal: AbortSignal,
-  initialSeed?: Partial<OpenTurnTokenSeed>,
 ): AsyncGenerator<HarnessEvent> =>
   USE_MOCK_DATA
     ? (async function* () {
@@ -1789,7 +1691,6 @@ export const streamSessionEvents = (
     : sseGet(
         `/api/sessions/${encodeURIComponent(id)}/stream?after_seq=${Math.max(0, Math.floor(afterSeq))}`,
         signal,
-        initialSeed,
       );
 
 export const submitApproval = (
@@ -1968,11 +1869,9 @@ export async function revertSession(
   if (USE_MOCK_DATA) {
     throw new Error("Checkpoints are only available against a live git workspace.");
   }
-  const res = await post<RevertResponse>(`/api/sessions/${id}/revert/${turn}`, {
+  return post<RevertResponse>(`/api/sessions/${id}/revert/${turn}`, {
     force: Boolean(opts?.force),
   });
-  const toDelta = makeDeltaConverter();
-  return { ...res, events: res.events.map(toDelta) };
 }
 
 export const getSessionDiff = (id: string, scope: DiffScope): Promise<SessionDiff> =>
