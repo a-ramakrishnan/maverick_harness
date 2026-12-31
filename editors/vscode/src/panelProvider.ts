@@ -11,16 +11,48 @@ import {
   ExtensionToWebviewMessage,
   HarnessEvent,
   HumanInputSubmitRequest,
+  LiveTurnState,
+  LiveTurnUpdate,
   PanelSnapshot,
   PermissionMode,
   QuestionAskedEvent,
   RoleResolutionInfo,
+  SavedThinkingEntry,
   ServerCapabilities,
   SessionInfo,
+  TurnStageKind,
   WebviewToExtensionMessage,
   WorkerInfo,
 } from "./types";
 import { resolveWorkspaceRealPath } from "./workspace";
+
+const MAX_LIVE_OUTPUT_CHARS = 16_384;
+
+function appendLiveOutputBounded(
+  existing: string | undefined,
+  chunk: string,
+  snapshot = false,
+): string {
+  const combined = snapshot ? chunk : `${existing ?? ""}${chunk}`;
+  if (combined.length <= MAX_LIVE_OUTPUT_CHARS) return combined;
+  let trimmed = combined.slice(-MAX_LIVE_OUTPUT_CHARS);
+  const nl = trimmed.indexOf("\n");
+  if (nl >= 0 && nl < Math.floor(MAX_LIVE_OUTPUT_CHARS / 4)) {
+    trimmed = trimmed.slice(nl + 1);
+  }
+  return trimmed;
+}
+
+function isTurnStageKind(val: unknown): val is TurnStageKind {
+  return (
+    val === "thinking" ||
+    val === "preparing_next_step" ||
+    val === "writing" ||
+    val === "running_step" ||
+    val === "waiting_approval" ||
+    val === "waiting_input"
+  );
+}
 
 function isApprovalRequired(ev: HarnessEvent): ev is ApprovalRequiredEvent {
   return ev.event_type === "ApprovalRequired";
@@ -112,6 +144,13 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private readOnly = false;
   private readOnlyReason: string | null = null;
   private events: HarnessEvent[] = [];
+  private thinking: SavedThinkingEntry[] = [];
+  private liveTurnState: LiveTurnState | null = null;
+  private pendingLiveUpdate: LiveTurnUpdate | null = null;
+  private pendingLiveSessionId: string | null = null;
+  private liveFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly liveFlushMs: number;
+  private missedNonLiveWhileHidden = false;
   private streaming = false;
   private streamingSessionId: string | null = null;
   private reconnectingSessionId: string | null = null;
@@ -165,6 +204,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     showLogs: () => void;
     reconnectDelaysMs?: readonly number[];
     backgroundReleasePollMs?: number;
+    liveFlushMs?: number;
   }) {
     this.extensionUri = options.extensionUri;
     this.serverManager = options.serverManager;
@@ -179,6 +219,10 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       typeof options.backgroundReleasePollMs === "number"
         ? options.backgroundReleasePollMs
         : 1500;
+    this.liveFlushMs =
+      typeof options.liveFlushMs === "number" && options.liveFlushMs >= 0
+        ? options.liveFlushMs
+        : 100;
     this.workspaceRoot = this.computeWorkspaceRoot();
 
     this.unsubscribeServerState = this.serverManager.onStateChange((snap) => {
@@ -406,9 +450,150 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     return maxSeq;
   }
 
+  private isViewVisible(): boolean {
+    return Boolean(this.view && this.view.visible !== false);
+  }
+
+  private cloneLiveTurnState(live: LiveTurnState | null): LiveTurnState | null {
+    if (!live) return null;
+    return {
+      ...live,
+      ...(live.toolOutputs ? { toolOutputs: { ...live.toolOutputs } } : {}),
+    };
+  }
+
+  private discardPendingLiveFlush(): void {
+    if (this.liveFlushTimer !== null) {
+      clearTimeout(this.liveFlushTimer);
+      this.liveFlushTimer = null;
+    }
+    this.pendingLiveUpdate = null;
+    this.pendingLiveSessionId = null;
+  }
+
+  private clearLiveTurnState(notifyWebview = false): void {
+    const hadLive = this.liveTurnState !== null || this.pendingLiveUpdate !== null;
+    this.discardPendingLiveFlush();
+    this.liveTurnState = null;
+    if (notifyWebview && hadLive) {
+      if (this.isViewVisible()) {
+        this.post({
+          type: "liveState",
+          sessionId: this.activeSessionId,
+          live: null,
+        });
+      }
+    }
+  }
+
+  private flushPendingLiveUpdate(): void {
+    if (this.liveFlushTimer !== null) {
+      clearTimeout(this.liveFlushTimer);
+      this.liveFlushTimer = null;
+    }
+    const update = this.pendingLiveUpdate;
+    const sid = this.pendingLiveSessionId;
+    this.pendingLiveUpdate = null;
+    this.pendingLiveSessionId = null;
+    if (!update || !sid || sid !== this.activeSessionId) return;
+    if (!this.isViewVisible()) return;
+    this.post({ type: "liveUpdate", sessionId: sid, update });
+  }
+
+  private queueLiveUpdate(sid: string, delta: LiveTurnUpdate): void {
+    if (sid !== this.activeSessionId) return;
+    // While the panel is hidden, keep only `this.liveTurnState` updated; when it
+    // becomes visible again we send one clean `liveState` snapshot without doubles.
+    if (!this.isViewVisible()) {
+      this.discardPendingLiveFlush();
+      return;
+    }
+    if (this.pendingLiveSessionId !== null && this.pendingLiveSessionId !== sid) {
+      this.discardPendingLiveFlush();
+    }
+    this.pendingLiveSessionId = sid;
+    const cur: LiveTurnUpdate = this.pendingLiveUpdate ?? {};
+
+    if (delta.stage !== undefined) cur.stage = delta.stage;
+    if (delta.stageSinceMs !== undefined) cur.stageSinceMs = delta.stageSinceMs;
+    if (delta.requestIndex !== undefined) cur.requestIndex = delta.requestIndex;
+    if (delta.toolName !== undefined) {
+      cur.toolName = delta.toolName;
+      delete cur.clearToolName;
+    } else if (delta.clearToolName) {
+      delete cur.toolName;
+      cur.clearToolName = true;
+    }
+
+    if (delta.textReset) {
+      delete cur.textDelta;
+      delete cur.textSnapshot;
+      cur.textReset = true;
+    } else if (delta.textSnapshot !== undefined) {
+      delete cur.textDelta;
+      delete cur.textReset;
+      cur.textSnapshot = delta.textSnapshot;
+    } else if (delta.textDelta) {
+      if (cur.textSnapshot !== undefined) {
+        cur.textSnapshot += delta.textDelta;
+      } else {
+        cur.textDelta = `${cur.textDelta ?? ""}${delta.textDelta}`;
+      }
+    }
+
+    if (delta.thinkingReset) {
+      delete cur.thinkingDelta;
+      delete cur.thinkingSnapshot;
+      cur.thinkingReset = true;
+    } else if (delta.thinkingSnapshot !== undefined) {
+      delete cur.thinkingDelta;
+      delete cur.thinkingReset;
+      cur.thinkingSnapshot = delta.thinkingSnapshot;
+    } else if (delta.thinkingDelta) {
+      if (cur.thinkingSnapshot !== undefined) {
+        cur.thinkingSnapshot += delta.thinkingDelta;
+      } else {
+        cur.thinkingDelta = `${cur.thinkingDelta ?? ""}${delta.thinkingDelta}`;
+      }
+    }
+
+    if (delta.toolOutputs) {
+      const nextOut = { ...(cur.toolOutputs ?? {}) };
+      for (const [callId, entry] of Object.entries(delta.toolOutputs)) {
+        const prevEntry = nextOut[callId];
+        if (entry.snapshot) {
+          nextOut[callId] = {
+            text: appendLiveOutputBounded(undefined, entry.text, true),
+            snapshot: true,
+          };
+        } else if (prevEntry) {
+          nextOut[callId] = {
+            text: appendLiveOutputBounded(prevEntry.text, entry.text, false),
+            ...(prevEntry.snapshot ? { snapshot: true } : {}),
+          };
+        } else {
+          nextOut[callId] = {
+            text: appendLiveOutputBounded(undefined, entry.text, false),
+          };
+        }
+      }
+      cur.toolOutputs = nextOut;
+    }
+
+    this.pendingLiveUpdate = cur;
+    if (this.liveFlushMs <= 0) {
+      this.flushPendingLiveUpdate();
+    } else if (this.liveFlushTimer === null) {
+      this.liveFlushTimer = setTimeout(() => {
+        this.flushPendingLiveUpdate();
+      }, this.liveFlushMs);
+    }
+  }
+
   private detachStream(): void {
     // Detach only the client-side SSE reader; the server-owned turn keeps running (F146).
     this.cancelReconnect();
+    this.clearLiveTurnState(false);
     if (this.streamAbort) {
       this.streamAbort.abort();
       this.streamAbort = null;
@@ -435,8 +620,27 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       void this.handleMessage(msg);
     });
 
+    if (typeof webviewView.onDidChangeVisibility === "function") {
+      webviewView.onDidChangeVisibility(() => {
+        if (this.view !== webviewView || !webviewView.visible) return;
+        this.discardPendingLiveFlush();
+        if (this.missedNonLiveWhileHidden) {
+          this.missedNonLiveWhileHidden = false;
+          this.pushState();
+        } else {
+          this.post({
+            type: "liveState",
+            sessionId: this.activeSessionId,
+            live: this.cloneLiveTurnState(this.liveTurnState),
+          });
+        }
+        this.flushUndeliveredRestores();
+      });
+    }
+
     webviewView.onDidDispose(() => {
       if (this.view === webviewView) {
+        this.discardPendingLiveFlush();
         this.view = null;
       }
     });
@@ -498,6 +702,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       readOnly: this.readOnly,
       readOnlyReason: this.readOnlyReason,
       events: this.events,
+      thinking: this.thinking,
+      liveTurnState: this.cloneLiveTurnState(this.liveTurnState),
       streaming: this.streaming,
       reconnecting:
         this.reconnectingSessionId !== null &&
@@ -520,6 +726,14 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private pushState(): void {
+    this.discardPendingLiveFlush();
+    if (!this.isViewVisible()) {
+      if (this.view) {
+        this.missedNonLiveWhileHidden = true;
+      }
+      return;
+    }
+    this.missedNonLiveWhileHidden = false;
     this.post({ type: "state", snapshot: this.getSnapshot() });
   }
 
@@ -617,6 +831,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         this.activeSessionId = null;
         this.activeSession = null;
         this.events = [];
+        this.thinking = [];
+        this.clearLiveTurnState(false);
         this.readOnly = false;
         this.readOnlyReason = null;
       }
@@ -646,13 +862,22 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   ): Promise<void> {
     try {
       const info = await client.getSession(sessionId);
-      const events = await client.getSessionEvents(sessionId);
+      const [events, thinking] = await Promise.all([
+        client.getSessionEvents(sessionId),
+        typeof client.getSessionThinking === "function"
+          ? client.getSessionThinking(sessionId).catch(() => [])
+          : Promise.resolve([]),
+      ]);
       this.activeSession = info;
       this.events = events;
+      this.thinking = thinking;
       this.readOnly = false;
       this.readOnlyReason = null;
       this.pendingApprovals = info.status === "idle" ? [] : findPendingApprovals(events);
       this.pendingQuestion = info.status === "idle" ? null : findLastPendingQuestion(events);
+      if (!MelPanelProvider.isActiveStatus(info.status) && !this.streaming) {
+        this.clearLiveTurnState(false);
+      }
       this.upsertSessionList(info);
       if (
         MelPanelProvider.isActiveStatus(info.status) &&
@@ -665,11 +890,18 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         // Session is locked by another VS Code window -> open read-only!
         const listEntry =
           this.sessions.find((s) => s.session_id === sessionId) ?? null;
-        const events = await client.getSessionEvents(sessionId).catch(() => []);
+        const [events, thinking] = await Promise.all([
+          client.getSessionEvents(sessionId).catch(() => []),
+          typeof client.getSessionThinking === "function"
+            ? client.getSessionThinking(sessionId).catch(() => [])
+            : Promise.resolve([]),
+        ]);
         this.activeSession = listEntry
           ? { ...listEntry, locked_by_other: true }
           : null;
         this.events = events;
+        this.thinking = thinking;
+        this.clearLiveTurnState(false);
         this.readOnly = true;
         this.readOnlyReason =
           err.detail || "This session is open in another window and is read-only here.";
@@ -730,6 +962,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.activeSessionId = created.session_id;
       this.activeSession = created;
       this.events = [];
+      this.thinking = [];
+      this.clearLiveTurnState(false);
       this.readOnly = false;
       this.readOnlyReason = null;
       this.pendingApprovals = [];
@@ -763,6 +997,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     }
     this.pendingBackgroundReleases.delete(sessionId);
     this.activeSessionId = sessionId;
+    this.thinking = [];
+    this.clearLiveTurnState(false);
     this.notice = null;
     try {
       await this.refreshActiveSession(client, sessionId);
@@ -843,11 +1079,26 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   }): void {
     this.activeSession = res.session;
     this.events = res.events;
+    this.thinking = [];
+    this.clearLiveTurnState(false);
     this.pendingApprovals = [];
     this.pendingQuestion = null;
     this.upsertSessionList(res.session);
     this.syncChangesView();
     this.pushState();
+    const client = this.serverManager.getClient();
+    if (client && typeof client.getSessionThinking === "function") {
+      const sid = res.session.session_id;
+      void client
+        .getSessionThinking(sid)
+        .then((loaded) => {
+          if (this.activeSessionId === sid) {
+            this.thinking = loaded;
+            this.pushState();
+          }
+        })
+        .catch(() => {});
+    }
     void vscode.window.showInformationMessage(
       `Reverted Mel session to turn ${res.reverted_to_turn}.`,
     );
@@ -1120,6 +1371,183 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       return;
     }
 
+    // F237: Ephemeral live events and saved AssistantThinking never enter `this.events`
+    // and never trigger a full `pushState()` snapshot.
+    if (ev.event_type === "TurnStage") {
+      if (isTurnStageKind(ev["stage"])) {
+        const rawSince =
+          typeof ev["since"] === "string"
+            ? ev["since"]
+            : typeof ev["since_ts"] === "string"
+              ? ev["since_ts"]
+              : ev.ts;
+        const parsedSince = Date.parse(rawSince);
+        const stageSinceMs = Number.isFinite(parsedSince) ? parsedSince : Date.now();
+        const toolName =
+          typeof ev["tool_name"] === "string" && ev["tool_name"]
+            ? ev["tool_name"]
+            : undefined;
+        const requestIndex =
+          typeof ev["request_index"] === "number" ? ev["request_index"] : undefined;
+        const prev = this.liveTurnState;
+        this.liveTurnState = {
+          stage: ev["stage"],
+          ...(toolName ? { toolName } : {}),
+          stageSinceMs,
+          ...(requestIndex !== undefined
+            ? { requestIndex }
+            : prev?.requestIndex !== undefined
+              ? { requestIndex: prev.requestIndex }
+              : {}),
+          text: prev?.text ?? "",
+          thinking: prev?.thinking ?? "",
+          toolOutputs: prev?.toolOutputs ?? {},
+        };
+        this.queueLiveUpdate(sid, {
+          stage: ev["stage"],
+          ...(toolName ? { toolName } : { clearToolName: true }),
+          stageSinceMs,
+          ...(requestIndex !== undefined ? { requestIndex } : {}),
+        });
+      }
+      return;
+    }
+
+    if (ev.event_type === "AssistantTextDelta") {
+      const piece = typeof ev["text"] === "string" ? ev["text"] : "";
+      const isSnap = Boolean(ev["snapshot"]);
+      const requestIndex =
+        typeof ev["request_index"] === "number" ? ev["request_index"] : undefined;
+      const prev = this.liveTurnState;
+      this.liveTurnState = {
+        stage: prev?.stage ?? "writing",
+        ...(prev?.toolName ? { toolName: prev.toolName } : {}),
+        stageSinceMs: prev?.stageSinceMs ?? Date.now(),
+        ...(requestIndex !== undefined
+          ? { requestIndex }
+          : prev?.requestIndex !== undefined
+            ? { requestIndex: prev.requestIndex }
+            : {}),
+        text: isSnap ? piece : `${prev?.text ?? ""}${piece}`,
+        thinking: prev?.thinking ?? "",
+        toolOutputs: prev?.toolOutputs ?? {},
+      };
+      this.queueLiveUpdate(sid, {
+        ...(isSnap ? { textSnapshot: piece } : { textDelta: piece }),
+        ...(requestIndex !== undefined ? { requestIndex } : {}),
+      });
+      return;
+    }
+
+    if (ev.event_type === "LiveTextReset") {
+      if (this.liveTurnState) {
+        this.liveTurnState = { ...this.liveTurnState, text: "" };
+      }
+      this.queueLiveUpdate(sid, { textReset: true });
+      return;
+    }
+
+    if (ev.event_type === "AssistantThinkingDelta") {
+      const piece = typeof ev["text"] === "string" ? ev["text"] : "";
+      const isSnap = Boolean(ev["snapshot"]);
+      const requestIndex =
+        typeof ev["request_index"] === "number" ? ev["request_index"] : undefined;
+      const prev = this.liveTurnState;
+      this.liveTurnState = {
+        stage: prev?.stage ?? "thinking",
+        ...(prev?.toolName ? { toolName: prev.toolName } : {}),
+        stageSinceMs: prev?.stageSinceMs ?? Date.now(),
+        ...(requestIndex !== undefined
+          ? { requestIndex }
+          : prev?.requestIndex !== undefined
+            ? { requestIndex: prev.requestIndex }
+            : {}),
+        text: prev?.text ?? "",
+        thinking: isSnap ? piece : `${prev?.thinking ?? ""}${piece}`,
+        toolOutputs: prev?.toolOutputs ?? {},
+      };
+      this.queueLiveUpdate(sid, {
+        ...(isSnap ? { thinkingSnapshot: piece } : { thinkingDelta: piece }),
+        ...(requestIndex !== undefined ? { requestIndex } : {}),
+      });
+      return;
+    }
+
+    if (ev.event_type === "LiveThinkingReset") {
+      if (this.liveTurnState) {
+        this.liveTurnState = { ...this.liveTurnState, thinking: "" };
+      }
+      this.queueLiveUpdate(sid, { thinkingReset: true });
+      return;
+    }
+
+    if (ev.event_type === "AssistantThinking") {
+      if (this.liveTurnState) {
+        this.liveTurnState = { ...this.liveTurnState, thinking: "" };
+      }
+      if (this.pendingLiveUpdate && this.pendingLiveSessionId === sid) {
+        delete this.pendingLiveUpdate.thinkingDelta;
+        delete this.pendingLiveUpdate.thinkingSnapshot;
+        delete this.pendingLiveUpdate.thinkingReset;
+      }
+      const text = typeof ev["text"] === "string" ? ev["text"] : "";
+      if (text.trim()) {
+        const entry: SavedThinkingEntry = {
+          id: typeof ev["id"] === "number" ? ev["id"] : Date.now(),
+          session_id: sid,
+          turn_index: typeof ev["turn_index"] === "number" ? ev["turn_index"] : 0,
+          after_seq: typeof ev["after_seq"] === "number" ? ev["after_seq"] : 0,
+          request_index:
+            typeof ev["request_index"] === "number" ? ev["request_index"] : 0,
+          text,
+          duration_ms: typeof ev["duration_ms"] === "number" ? ev["duration_ms"] : 0,
+          ...(ev["partial"] ? { partial: true } : {}),
+          ts: ev.ts,
+        };
+        if (!this.thinking.some((item) => item.id === entry.id)) {
+          this.thinking = [...this.thinking, entry];
+        }
+        if (this.isViewVisible()) {
+          this.post({ type: "thinking", sessionId: sid, entry });
+        } else if (this.view) {
+          this.missedNonLiveWhileHidden = true;
+        }
+      } else {
+        this.queueLiveUpdate(sid, { thinkingReset: true });
+      }
+      return;
+    }
+
+    if (ev.event_type === "ToolOutputDelta") {
+      const callId = typeof ev["tool_call_id"] === "string" ? ev["tool_call_id"] : "";
+      const piece = typeof ev["text"] === "string" ? ev["text"] : "";
+      const isSnap = Boolean(ev["snapshot"]);
+      if (callId && piece) {
+        const prev = this.liveTurnState;
+        const prevOutputs = prev?.toolOutputs ?? {};
+        this.liveTurnState = {
+          stage: prev?.stage ?? "running_step",
+          ...(prev?.toolName ? { toolName: prev.toolName } : { toolName: "run_bash" }),
+          stageSinceMs: prev?.stageSinceMs ?? Date.now(),
+          ...(prev?.requestIndex !== undefined
+            ? { requestIndex: prev.requestIndex }
+            : {}),
+          text: prev?.text ?? "",
+          thinking: prev?.thinking ?? "",
+          toolOutputs: {
+            ...prevOutputs,
+            [callId]: appendLiveOutputBounded(prevOutputs[callId], piece, isSnap),
+          },
+        };
+        this.queueLiveUpdate(sid, {
+          toolOutputs: {
+            [callId]: { text: piece, ...(isSnap ? { snapshot: true } : {}) },
+          },
+        });
+      }
+      return;
+    }
+
     const evSeq = (ev as { seq?: unknown }).seq;
     if (
       typeof evSeq === "number" &&
@@ -1140,6 +1568,30 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       // Already optimistically recorded locally; still update pendingApprovals below.
     } else if (ev.event_type !== "QueueUpdated") {
       this.events = [...this.events, ev];
+    }
+
+    if (ev.event_type === "AssistantNote") {
+      if (this.liveTurnState && this.liveTurnState.text) {
+        this.liveTurnState = { ...this.liveTurnState, text: "" };
+      }
+      if (this.pendingLiveUpdate && this.pendingLiveSessionId === sid) {
+        delete this.pendingLiveUpdate.textDelta;
+        delete this.pendingLiveUpdate.textSnapshot;
+        delete this.pendingLiveUpdate.textReset;
+      }
+    } else if (
+      ev.event_type === "ToolCallFinished" &&
+      typeof ev["tool_call_id"] === "string"
+    ) {
+      const cid = ev["tool_call_id"];
+      if (this.liveTurnState?.toolOutputs && cid in this.liveTurnState.toolOutputs) {
+        const nextOutputs = { ...this.liveTurnState.toolOutputs };
+        delete nextOutputs[cid];
+        this.liveTurnState = { ...this.liveTurnState, toolOutputs: nextOutputs };
+      }
+      if (this.pendingLiveUpdate?.toolOutputs && cid in this.pendingLiveUpdate.toolOutputs) {
+        delete this.pendingLiveUpdate.toolOutputs[cid];
+      }
     }
 
     if (isApprovalRequired(ev)) {
@@ -1243,6 +1695,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         };
       }
     } else if (ev.event_type === "TurnStopped") {
+      this.clearLiveTurnState(false);
       this.pendingApprovals = [];
       const reason = typeof ev["reason"] === "string" ? ev["reason"] : "";
       if (this.activeSession) {
@@ -1267,6 +1720,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         }
       }
     } else if (ev.event_type === "RunError") {
+      this.clearLiveTurnState(false);
       this.pendingApprovals = [];
       if (this.activeSession) {
         this.activeSession = {
@@ -1284,6 +1738,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         this.pushRestoreInput(sid, returned);
       }
     } else if (ev.event_type === "AssistantReply") {
+      this.clearLiveTurnState(false);
       this.pendingApprovals = [];
       if (this.activeSession) {
         this.activeSession = {
@@ -1292,7 +1747,11 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         };
       }
     }
-    this.post({ type: "event", sessionId: sid, event: ev });
+    if (this.isViewVisible()) {
+      this.post({ type: "event", sessionId: sid, event: ev });
+    } else if (this.view) {
+      this.missedNonLiveWhileHidden = true;
+    }
   }
 
   private async reconnectSessionStream(
@@ -1301,6 +1760,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     hasActiveTask = false,
   ): Promise<void> {
     this.cancelReconnect();
+    this.clearLiveTurnState(false);
     const abort = new AbortController();
     this.reconnectAbort = abort;
     this.reconnectingSessionId = sid;
@@ -1320,7 +1780,12 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         }
         try {
           const info = await client.getSession(sid);
-          const events = await client.getSessionEvents(sid);
+          const [events, thinking] = await Promise.all([
+            client.getSessionEvents(sid),
+            typeof client.getSessionThinking === "function"
+              ? client.getSessionThinking(sid).catch(() => [])
+              : Promise.resolve([]),
+          ]);
           if (abort.signal.aborted || this.activeSessionId !== sid) {
             return;
           }
@@ -1332,6 +1797,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
 
           this.activeSession = info;
           this.events = events;
+          this.thinking = thinking;
+          this.clearLiveTurnState(false);
           this.readOnly = false;
           this.readOnlyReason = null;
           this.pendingApprovals =
@@ -1433,6 +1900,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         if (shouldReconnect && !abort.signal.aborted && this.activeSessionId === sid) {
           void this.reconnectSessionStream(client, sid, true);
         } else if (!abort.signal.aborted && this.activeSessionId === sid) {
+          this.clearLiveTurnState(false);
           if (
             this.activeSession &&
             MelPanelProvider.isActiveStatus(this.activeSession.status)
@@ -1472,6 +1940,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     if (!sid) return;
 
     this.cancelReconnect();
+    this.clearLiveTurnState(false);
     this.pendingSend = {
       sessionId: sid,
       prompt,
@@ -1540,6 +2009,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         } else {
           if (this.pendingSend?.sessionId === sid) this.pendingSend = null;
           if (!abort.signal.aborted && this.activeSessionId === sid) {
+            this.clearLiveTurnState(false);
             if (this.activeSession && this.activeSession.status === "running") {
               this.activeSession = {
                 ...this.activeSession,
@@ -1667,6 +2137,7 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     if (!client || !sid) return;
     this.stopRequestedForSession.add(sid);
     this.stopRestoredCount.set(sid, 0);
+    this.clearLiveTurnState(true);
     try {
       const res = await client.cancelSession(sid);
       const returned = res.returned_messages ?? [];
@@ -1733,6 +2204,8 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       const updated = await client.resetSession(sid);
       this.activeSession = updated;
       this.events = [];
+      this.thinking = [];
+      this.clearLiveTurnState(false);
       this.pendingApprovals = [];
       this.pendingQuestion = null;
       this.upsertSessionList(updated);

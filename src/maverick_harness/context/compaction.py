@@ -262,16 +262,18 @@ def _redact_private_key_blocks(text: str) -> str:
     return "".join(parts)
 
 
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bsk-(?:ant-|or-|proj-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
-    (re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
-    (
-        re.compile(
-            r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
-        ),
-        "[REDACTED]",
+_TOKEN_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?<![A-DG-WYZa-rt-wyz0-9_])sk-(?:ant-|or-|proj-)?[A-Za-z0-9_-]{16,}\b"
     ),
+    re.compile(r"(?<![A-DG-WYZa-rt-wyz0-9_])(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"(?<![A-DG-WYZa-rt-wyz0-9_])AKIA[0-9A-Z]{16}\b"),
+    re.compile(
+        r"(?<![A-DG-WYZa-rt-wyz0-9_])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+    ),
+)
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?i)\b(Proxy-Authorization|Authorization)[ \t]{0,4}:[ \t]{0,4}(Bearer|Basic|Token|Digest|ApiKey)[ \t]{1,4}[^\s'\"`,;]+"
@@ -597,11 +599,27 @@ def _at_line_start_or_progress_marks(text: str, pos: int) -> bool:
     return _is_line_start_progress_marks(text, pos)
 
 
-def _has_valid_assign_boundary(text: str, start: int) -> bool:
-    """Return True when ``start`` is a normal boundary or follows line-start progress marks."""
+def _has_valid_assign_boundary(
+    text: str, start: int, *, allow_dot: bool = False
+) -> bool:
+    """Return True when ``start`` is a normal boundary, follows progress marks, or (F252) follows `.`."""
     if start <= 0 or text[start - 1] not in _ASSIGN_BOUNDARY_BLOCKED_CHARS:
         return True
+    if allow_dot and text[start - 1] == ".":
+        return True
     return _is_line_start_progress_marks(text, start)
+
+
+def _redact_token_secret_match(m: re.Match[str]) -> str:
+    """F251: redact token secrets at normal word boundaries or after line-start / `.py ` test marks."""
+    start = m.start()
+    if (
+        start > 0
+        and (m.string[start - 1].isalnum() or m.string[start - 1] == "_")
+        and not _is_line_start_progress_marks(m.string, start)
+    ):
+        return m.group(0)
+    return "[REDACTED]"
 
 
 def _match_secret_key_at(key: str, text: str, start: int) -> str | None:
@@ -701,9 +719,10 @@ def _redact_env_assign_match(m: re.Match[str]) -> str:
     key, sep = m.group(1), m.group(2)
     dq_val, sq_val, bare_val = m.group(3), m.group(4), m.group(5)
     next_char = m.string[m.end() : m.end() + 1]
+    allow_dot = dq_val is not None or sq_val is not None or key.isupper()
     matched_key = (
         _match_secret_key_at(key, m.string, m.start())
-        if _has_valid_assign_boundary(m.string, m.start())
+        if _has_valid_assign_boundary(m.string, m.start(), allow_dot=allow_dot)
         else None
     )
     if matched_key is None:
@@ -740,9 +759,10 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
         m.group(7),
     )
     next_char = m.string[m.end() : m.end() + 1]
+    allow_dot = dq_val is not None or sq_val is not None or key.isupper()
     matched_key = (
         _match_secret_key_at(key, m.string, m.start())
-        if _has_valid_assign_boundary(m.string, m.start())
+        if _has_valid_assign_boundary(m.string, m.start(), allow_dot=allow_dot)
         else None
     )
     if matched_key is None:
@@ -817,6 +837,8 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
 def redact_secrets(text: str) -> str:
     """Redact common API keys, Bearer/Basic tokens, URL credentials, query secrets, and key assignments."""
     out = _redact_private_key_blocks(text)
+    for token_pattern in _TOKEN_SECRET_PATTERNS:
+        out = token_pattern.sub(_redact_token_secret_match, out)
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
     if "://" in out:
@@ -850,6 +872,18 @@ _CMD_HARMLESS_PERCENT_WORD_RE = re.compile(r"^\d+(?:\.\d+)?%$")
 _CMD_HARMLESS_PYTEST_WORD_RE = re.compile(r"^[.FEsxX]+$")
 
 
+def _stream_hold_start(text: str, start: int) -> int:
+    """Return the index to hold back from so dotted/progress prefixes stay intact across stream cuts."""
+    if _is_line_start_progress_marks(text, start):
+        return 0
+    if start > 0 and text[start - 1] == ".":
+        i = start - 1
+        while i > 0 and text[i - 1] in _ASSIGN_BOUNDARY_BLOCKED_CHARS:
+            i -= 1
+        return i
+    return start
+
+
 def _safe_stream_tail_cut(tail: str, *, allow_cr: bool = False) -> int:
     """Return the largest prefix length of a newline-free tail safe to redact and emit."""
     last_ws = (
@@ -873,17 +907,15 @@ def _safe_stream_tail_cut(tail: str, *, allow_cr: bool = False) -> int:
         closer = "]" if opener == "[" else opener
         if closer in tail[m.end() : cut]:
             continue
+        allow_dot = opener in {'"', "'"} or m.group(2).isupper()
         is_secret = (
-            _has_valid_assign_boundary(tail, m.start())
+            _has_valid_assign_boundary(tail, m.start(), allow_dot=allow_dot)
             and _match_secret_key_at(m.group(2), tail, m.start()) is not None
         )
         if not is_secret and opener in {'"', "'"}:
             is_secret = _starts_with_secret_inner_assign(tail[m.end() : cut])
         if is_secret:
-            hold_from = (
-                0 if _is_line_start_progress_marks(tail, m.start()) else m.start()
-            )
-            cut = min(cut, hold_from)
+            cut = min(cut, _stream_hold_start(tail, m.start()))
             break
 
     # 2. Never cut right after an incomplete auth scheme, `secret_key = `, or bare `secret_key `.
@@ -898,29 +930,23 @@ def _safe_stream_tail_cut(tail: str, *, allow_cr: bool = False) -> int:
             m_assign = _STREAM_TRAILING_ASSIGN_RE.search(prefix)
             if (
                 m_assign is not None
-                and _has_valid_assign_boundary(prefix, m_assign.start())
+                and _has_valid_assign_boundary(prefix, m_assign.start(), allow_dot=True)
                 and _match_secret_key_at(m_assign.group(2), prefix, m_assign.start())
                 is not None
             ):
-                cut = (
-                    0
-                    if _is_line_start_progress_marks(prefix, m_assign.start())
-                    else m_assign.start()
-                )
+                cut = _stream_hold_start(prefix, m_assign.start())
                 shrunk = True
             else:
                 m_word = _STREAM_TRAILING_WORD_RE.search(prefix)
                 if (
                     m_word is not None
-                    and _has_valid_assign_boundary(prefix, m_word.start())
+                    and _has_valid_assign_boundary(
+                        prefix, m_word.start(), allow_dot=True
+                    )
                     and _match_secret_key_at(m_word.group(2), prefix, m_word.start())
                     is not None
                 ):
-                    cut = (
-                        0
-                        if _is_line_start_progress_marks(prefix, m_word.start())
-                        else m_word.start()
-                    )
+                    cut = _stream_hold_start(prefix, m_word.start())
                     shrunk = True
         if not shrunk:
             break

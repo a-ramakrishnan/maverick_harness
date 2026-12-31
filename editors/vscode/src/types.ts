@@ -12,6 +12,51 @@ export type PlanApprovalDecision = "approve" | "approve_auto_edits" | "reject";
 export type RiskClass = "read" | "write_local" | "exec" | "egress" | "external";
 export type DiffScope = "turn" | "uncommitted" | "branch";
 
+export type TurnStageKind =
+  | "thinking"
+  | "preparing_next_step"
+  | "writing"
+  | "running_step"
+  | "waiting_approval"
+  | "waiting_input";
+
+export interface SavedThinkingEntry {
+  id: number;
+  session_id?: string;
+  turn_index: number;
+  after_seq: number;
+  request_index: number;
+  text: string;
+  duration_ms: number;
+  partial?: boolean;
+  ts: string;
+}
+
+export interface LiveTurnState {
+  stage: TurnStageKind;
+  toolName?: string;
+  stageSinceMs: number;
+  requestIndex?: number;
+  text: string;
+  thinking?: string;
+  toolOutputs?: Record<string, string>;
+}
+
+export interface LiveTurnUpdate {
+  stage?: TurnStageKind;
+  toolName?: string;
+  clearToolName?: boolean;
+  stageSinceMs?: number;
+  requestIndex?: number;
+  textDelta?: string;
+  textSnapshot?: string;
+  textReset?: boolean;
+  thinkingDelta?: string;
+  thinkingSnapshot?: string;
+  thinkingReset?: boolean;
+  toolOutputs?: Record<string, { text: string; snapshot?: boolean }>;
+}
+
 export interface ServerCapabilities {
   interaction?: boolean;
   plan_mode?: boolean;
@@ -338,6 +383,8 @@ export interface PanelSnapshot {
   readOnly: boolean;
   readOnlyReason: string | null;
   events: HarnessEvent[];
+  thinking?: SavedThinkingEntry[];
+  liveTurnState?: LiveTurnState | null;
   streaming: boolean;
   reconnecting?: boolean;
   reconnectingHasActiveTask?: boolean;
@@ -385,5 +432,8 @@ export type WebviewToExtensionMessage =
 export type ExtensionToWebviewMessage =
   | { type: "state"; snapshot: PanelSnapshot }
   | { type: "event"; sessionId: string; event: HarnessEvent }
+  | { type: "liveUpdate"; sessionId: string; update: LiveTurnUpdate }
+  | { type: "liveState"; sessionId: string | null; live: LiveTurnState | null }
+  | { type: "thinking"; sessionId: string; entry: SavedThinkingEntry }
   | { type: "restoreInput"; sessionId: string; messages: string[]; token: string }
   | { type: "error"; message: string };

@@ -81,4 +81,40 @@ describe("MelApiClient", () => {
     const approval = received[1] as Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
     expect(approval.preview?.proposed).toBe("x=2\n");
   });
+
+  it("F237: requests live events in streamTurn and streamSessionEvents and degrades cleanly on older servers without /thinking", async () => {
+    const requests: Array<{ url: string; method: string; body?: string }> = [];
+    const client = new MelApiClient("http://127.0.0.1:8420", "tok", async (url, init) => {
+      requests.push({
+        url,
+        method: init?.method ?? "GET",
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      if (url.endsWith("/thinking")) {
+        return new Response(JSON.stringify({ detail: "Not Found" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("", {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    await client.streamTurn("s1", "hello", () => {});
+    await client.streamSessionEvents("s1", 12, () => {});
+    const thinking = await client.getSessionThinking("s1");
+
+    expect(thinking).toEqual([]);
+    expect(requests).toHaveLength(3);
+    expect(requests[0]!.url).toBe("http://127.0.0.1:8420/api/sessions/s1/turns");
+    expect(JSON.parse(requests[0]!.body ?? "{}")).toEqual({
+      prompt: "hello",
+      include_live: true,
+    });
+    expect(requests[1]!.url).toBe(
+      "http://127.0.0.1:8420/api/sessions/s1/stream?after_seq=12&live=true",
+    );
+  });
 });
