@@ -1340,3 +1340,86 @@ def test_f238_private_key_blocks_redacted_saved_and_live_at_every_split(
             assert len(replies) == 1
             assert replies[0]["text"] == "Here is the key:\n[REDACTED]\nDone."
             assert openssh_body not in json.dumps(saved)
+
+
+def test_f238_missing_end_keeps_normal_text_and_matches_saved_at_every_split() -> None:
+    """When END is missing, redact only key-data lines (headers, base64, blank lines
+    between them), keep normal prose, and match saved output identically at every split."""
+    rsa_body = "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1"
+    openssh_body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB"
+
+    cases = [
+        # 1. Mentioning the header inline in a sentence and continuing
+        (
+            (
+                "Look for -----BEGIN RSA PRIVATE KEY----- in your files and remove it.\n"
+                "Then rotate the credentials and rerun pytest."
+            ),
+            (
+                "Look for [REDACTED] in your files and remove it.\n"
+                "Then rotate the credentials and rerun pytest."
+            ),
+            [],
+        ),
+        # 2. Header on its own line followed immediately by normal prose
+        (
+            (
+                "Example header:\n-----BEGIN OPENSSH PRIVATE KEY-----\n"
+                "Never commit files that start with that line."
+            ),
+            (
+                "Example header:\n[REDACTED]\n"
+                "Never commit files that start with that line."
+            ),
+            [],
+        ),
+        # 3. Cut-off real key (key headers + blank line between them + base64) followed by prose
+        (
+            (
+                "Found a cut-off key:\n"
+                "-----BEGIN RSA PRIVATE KEY-----\n"
+                "Proc-Type: 4,ENCRYPTED\n"
+                "DEK-Info: AES-128-CBC,1234567890ABCDEF\n"
+                "\n"
+                f"{rsa_body}\n"
+                "morekeydata==\n"
+                "\n"
+                "Please rotate this key and delete the file."
+            ),
+            (
+                "Found a cut-off key:\n"
+                "[REDACTED]\n"
+                "\n"
+                "Please rotate this key and delete the file."
+            ),
+            [rsa_body, "DEK-Info", "morekeydata=="],
+        ),
+        # 4. Cut-off real key at end of message (no trailing prose)
+        (
+            f"Truncated:\n-----BEGIN OPENSSH PRIVATE KEY-----\n{openssh_body}\nmorekeydata==",
+            "Truncated:\n[REDACTED]",
+            [openssh_body, "morekeydata=="],
+        ),
+    ]
+
+    for raw, expected, forbidden in cases:
+        saved = redact_secrets(raw)
+        assert saved == expected
+        for secret in forbidden:
+            assert secret not in saved
+
+        # Live streaming output must equal saved output identically at EVERY split position,
+        # and never leak any key material in any intermediate chunk.
+        for pos in range(1, len(raw)):
+            redactor = StreamingSecretRedactor()
+            p1 = redactor.feed(raw[:pos])
+            p2 = redactor.feed(raw[pos:])
+            p3 = redactor.flush()
+            for piece in (p1, p2, p3):
+                for secret in forbidden:
+                    assert secret not in piece, (
+                        f"Leaked {secret!r} at split {pos}: {piece!r}"
+                    )
+            assert (p1 + p2 + p3) == saved, (
+                f"Live != saved at split {pos}: {(p1 + p2 + p3)!r} != {saved!r}"
+            )

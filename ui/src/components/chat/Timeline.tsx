@@ -199,7 +199,13 @@ function ToolCard({ item }: { item: Extract<TimelineItem, { kind: "tool" }> }) {
             {summarizeArgs(item.args)}
           </span>
           {item.status === "refused" && <Tag tone="danger">refused</Tag>}
-          {item.status === "error" && <Tag tone="danger">failed</Tag>}
+          {item.status === "error" && (
+            <Tag tone="danger">
+              {item.exitCode !== undefined && item.exitCode !== 0
+                ? `exit ${item.exitCode}`
+                : "failed"}
+            </Tag>
+          )}
           {hasDiagnostics && <Tag tone="warning">diagnostics</Tag>}
           {item.durationMs !== undefined && item.durationMs > 2000 && (
             <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
@@ -387,7 +393,7 @@ function AssistantCard({
           </>
         )}
         <span>
-          {item.steps} step{item.steps === 1 ? "" : "s"}
+          {item.steps} request{item.steps === 1 ? "" : "s"}
         </span>
         <span aria-hidden>·</span>
         <span>
@@ -1119,7 +1125,11 @@ function SingleStepRowView({ row }: { row: SingleStepRow }) {
           </span>
         )}
         {row.status === "refused" && <Tag tone="danger">refused</Tag>}
-        {row.status === "error" && <Tag tone="danger">failed</Tag>}
+        {row.status === "error" && (
+          <Tag tone="danger">
+            {row.exitCode !== undefined && row.exitCode !== 0 ? `exit ${row.exitCode}` : "failed"}
+          </Tag>
+        )}
         {row.status === "stopped" && <Tag tone="warning">stopped</Tag>}
         {hasDiagnostics && <Tag tone="warning">diagnostics</Tag>}
         {showDuration && (
@@ -1227,7 +1237,7 @@ export const TurnStepsGroup = memo(function TurnStepsGroup({
         <span
           className={cn("font-medium", hasAttention ? "text-foreground" : "text-muted-foreground")}
         >
-          {turn.inProgress
+          {turn.inProgress && turn.userItem
             ? `Working · ${turn.stepCount} ${turn.stepCount === 1 ? "step" : "steps"}`
             : summary}
         </span>

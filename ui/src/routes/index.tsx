@@ -70,29 +70,26 @@ interface TurnDiffSummary {
 
 function SlimProgressBar({
   label,
-  startedAtMs,
+  stageSinceMs,
   diffSummary,
   onJumpToStep,
 }: {
   label: string;
-  startedAtMs: number | null;
+  stageSinceMs: number | null;
   diffSummary: TurnDiffSummary | null;
   onJumpToStep: () => void;
 }) {
   const [fallbackStartMs] = useState(() => Date.now());
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const anchorMs = startedAtMs ?? fallbackStartMs;
+  const anchorMs = stageSinceMs ?? fallbackStartMs;
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    const id = window.setInterval(() => setNowMs(Date.now()), 100);
     return () => window.clearInterval(id);
   }, []);
 
   const elapsedMs = Math.max(0, nowMs - anchorMs);
-  const elapsedLabel =
-    elapsedMs >= 60_000
-      ? formatDuration(elapsedMs)
-      : `${Math.max(0, Math.round(elapsedMs / 1000))}s`;
+  const elapsedLabel = formatDuration(elapsedMs);
 
   return (
     <button
@@ -152,8 +149,26 @@ function ChatView() {
     });
   };
 
-  const turns = useMemo(() => buildChatTurns(events), [events]);
+  const reconnecting = Boolean(activeId && state.reconnectingSessions?.[activeId]);
+  const reconnectingHasActiveTask = Boolean(
+    activeId && state.reconnectingHasActiveTask?.[activeId],
+  );
+  const busy = Boolean(
+    session &&
+    (reconnecting ||
+      session.status === "running" ||
+      session.status === "awaiting_approval" ||
+      session.status === "awaiting_input"),
+  );
+
+  const turns = useMemo(() => buildChatTurns(events, { busy }), [events, busy]);
   const hasAnySteps = useMemo(() => turns.some((t) => t.stepRows.length > 0), [turns]);
+  const handleRevert = useCallback(
+    (turn: number) => {
+      if (activeId) void store.revert(activeId, turn);
+    },
+    [store, activeId],
+  );
   const approvals = useMemo(
     () => (session ? pendingApprovals(events, session.status) : []),
     [events, session],
@@ -280,18 +295,6 @@ function ChatView() {
     contentKey: `${events.length}:${turns.length}:${lastEventKey}:${liveState?.text.length ?? 0}:${liveState?.stage ?? ""}`,
     extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${session?.status ?? ""}`,
   });
-
-  const reconnecting = Boolean(activeId && state.reconnectingSessions?.[activeId]);
-  const reconnectingHasActiveTask = Boolean(
-    activeId && state.reconnectingHasActiveTask?.[activeId],
-  );
-  const busy = Boolean(
-    session &&
-    (reconnecting ||
-      session.status === "running" ||
-      session.status === "awaiting_approval" ||
-      session.status === "awaiting_input"),
-  );
 
   const handleTimelineScroll = useCallback(() => {
     handleAutoScroll();
@@ -496,7 +499,7 @@ function ChatView() {
                       turn={turn}
                       keepStepsOpen={keepStepsOpen}
                       checkpointTurn={checkpointTurn}
-                      onRevert={(t) => void store.revert(id, t)}
+                      onRevert={handleRevert}
                       liveText={turn.inProgress ? liveState?.text : undefined}
                     />
                   );
@@ -527,7 +530,7 @@ function ChatView() {
               {busy && statusOutOfView && (
                 <SlimProgressBar
                   label={slimStageLabel}
-                  startedAtMs={liveTurn.startedAtMs}
+                  stageSinceMs={liveState?.stageSinceMs ?? liveTurn.startedAtMs}
                   diffSummary={turnDiffSummary}
                   onJumpToStep={jumpToCurrentStep}
                 />

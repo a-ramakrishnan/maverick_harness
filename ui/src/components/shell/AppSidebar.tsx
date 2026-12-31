@@ -182,8 +182,8 @@ export function AppSidebar() {
     <aside
       aria-label="Primary"
       className={cn(
-        "flex h-full shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-200 motion-reduce:transition-none",
-        collapsed ? "w-14" : "w-56",
+        "flex h-full shrink-0 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar transition-[width] duration-200 motion-reduce:transition-none",
+        collapsed ? "w-14" : "w-60",
       )}
     >
       <div
@@ -194,12 +194,7 @@ export function AppSidebar() {
       >
         <Logo className="size-7 shrink-0" />
         {!collapsed && (
-          <div className="min-w-0">
-            <span className="text-sm font-bold tracking-tight">Mel</span>
-            <p className="mt-0.5 font-mono text-xs tracking-wide text-muted-foreground uppercase">
-              Coding workspace
-            </p>
-          </div>
+          <span className="min-w-0 truncate text-sm font-bold tracking-tight">Mel</span>
         )}
         <Button
           variant="ghost"
@@ -216,7 +211,7 @@ export function AppSidebar() {
         </Button>
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {!collapsed && (
           <div className="mx-3 flex shrink-0 items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-1.5 font-mono text-xs shadow-xs">
             <span
@@ -293,7 +288,7 @@ export function AppSidebar() {
           ))}
         </nav>
 
-        <div className="mt-3 flex min-h-32 flex-1 flex-col">
+        <div className="mt-3 flex min-h-0 flex-1 flex-col overflow-hidden">
           {onChat && !collapsed && (
             <>
               <div className="flex shrink-0 items-center justify-between px-4 pb-1.5">
@@ -314,7 +309,7 @@ export function AppSidebar() {
               </div>
               <div
                 aria-label="Sessions grouped by project"
-                className="mt-2 min-h-24 flex-1 space-y-2.5 overflow-y-auto px-3 pb-2"
+                className="mt-2 min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 pb-2"
               >
                 {sessionGroups.map((group) => (
                   <div key={group.key} className="space-y-1">
@@ -527,7 +522,7 @@ export function AppSidebar() {
             <ThemeToggle collapsed />
           </div>
         ) : (
-          <div className="shrink-0 space-y-2 border-t border-sidebar-border px-3.5 py-2.5">
+          <div className="max-h-[55%] shrink-0 space-y-2 overflow-y-auto border-t border-sidebar-border px-3.5 py-2.5">
             {(() => {
               const current = sessions.find((s) => s.session_id === activeSession) ?? sessions[0];
               if (!current) return null;
@@ -540,14 +535,12 @@ export function AppSidebar() {
                   aria-label="Session status"
                   className="space-y-1.5 rounded-lg border border-border/70 bg-card/70 px-2.5 py-2 font-mono text-xs"
                 >
-                  <div className="flex items-center justify-between gap-2 text-muted-foreground">
-                    <span className="truncate font-medium text-foreground">
-                      {shortModel(current.model_spec)}
-                    </span>
-                    <span className="shrink-0">
-                      {current.sandbox} ·{" "}
-                      {PERMISSION_MODE_META[resolvePermissionMode(current)].shortLabel}
-                    </span>
+                  <div className="truncate font-medium text-foreground" title={current.model_spec}>
+                    {shortModel(current.model_spec)}
+                  </div>
+                  <div className="text-muted-foreground">
+                    {current.sandbox} ·{" "}
+                    {PERMISSION_MODE_META[resolvePermissionMode(current)].shortLabel}
                   </div>
                   <div className="flex items-center justify-between text-muted-foreground">
                     <span>

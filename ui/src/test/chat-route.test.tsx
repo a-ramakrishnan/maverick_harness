@@ -705,7 +705,7 @@ describe("ChatView stale approval banner guard", () => {
     render(<ChatView />);
 
     expect(screen.getByText(/300 in \(120 cached\) \/ 70 out/)).toBeInTheDocument();
-    expect(screen.getAllByText("3 steps").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("3 requests").length).toBeGreaterThanOrEqual(1);
     const inputRow = screen.getByText("Input tokens").closest("div");
     expect(inputRow).toHaveTextContent("300");
     const stepsRow = screen.getByText("Total steps").closest("div");

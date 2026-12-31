@@ -36,6 +36,7 @@ export interface SingleStepRow {
   label: string;
   detail?: string;
   status: StepRowStatus;
+  exitCode?: number;
   durationMs?: number;
   collapsibleGroupKind?: "read_file" | "grep_search" | "glob_files";
   item: TimelineItem;
@@ -203,8 +204,9 @@ export function formatToolStepLabel(
     case "run_bash": {
       const cmd = argString(args, "command");
       const shortCmd = cmd ? truncateText(cmd, 56) : "command";
+      const ran = status === "ok" || status === "error";
       return {
-        label: `${past ? "Ran" : "Run"} ${shortCmd}`,
+        label: `${ran ? "Ran" : "Run"} ${shortCmd}`,
       };
     }
     case "grep_search": {
@@ -278,6 +280,7 @@ function itemToSingleStepRow(item: TimelineItem): SingleStepRow | null {
         label: info.label,
         ...(info.detail ? { detail: info.detail } : {}),
         status: item.status,
+        ...(item.exitCode !== undefined && item.exitCode !== 0 ? { exitCode: item.exitCode } : {}),
         ...(item.durationMs !== undefined ? { durationMs: item.durationMs } : {}),
         ...(info.collapsibleGroupKind ? { collapsibleGroupKind: info.collapsibleGroupKind } : {}),
         item,
@@ -498,6 +501,7 @@ function finalizeTurn(
     assistantTurnIndex?: number;
   },
   isLastTurn: boolean,
+  sessionBusy: boolean,
 ): ChatTurn {
   // Filter out PermissionDecision items that are already attached to a step in this turn,
   // and hide orphan automatic allows; orphan refusals are ALWAYS kept.
@@ -572,19 +576,32 @@ function finalizeTurn(
     ...(turn.reply ? { reply: turn.reply } : {}),
     ...(turn.error ? { error: turn.error } : {}),
     ...(turn.stopped ? { stopped: turn.stopped } : {}),
-    inProgress: !ended && isLastTurn,
+    // Only count a turn as in-progress when the session is busy AND the turn has a user message.
+    inProgress: !ended && isLastTurn && sessionBusy && Boolean(turn.userItem),
   };
+}
+
+export interface BuildChatTurnsOptions {
+  /** Whether the session is currently busy (running / awaiting approval / awaiting input). */
+  busy?: boolean;
 }
 
 /**
  * Group a session's timeline into structured turns with one shared step list per turn.
  * Used by both the Web UI chat, VS Code panel, and PR 3B's Activity tab.
  */
-export function buildChatTurns(events: readonly TimelineEntry[]): ChatTurn[] {
-  return buildChatTurnsFromItems(buildTimeline(events));
+export function buildChatTurns(
+  events: readonly TimelineEntry[],
+  options?: BuildChatTurnsOptions,
+): ChatTurn[] {
+  return buildChatTurnsFromItems(buildTimeline(events), options);
 }
 
-export function buildChatTurnsFromItems(items: readonly TimelineItem[]): ChatTurn[] {
+export function buildChatTurnsFromItems(
+  items: readonly TimelineItem[],
+  options?: BuildChatTurnsOptions,
+): ChatTurn[] {
+  const sessionBusy = options?.busy ?? true;
   type DraftTurn = {
     id: string;
     userItem?: Extract<TimelineItem, { kind: "user" }>;
@@ -602,20 +619,6 @@ export function buildChatTurnsFromItems(items: readonly TimelineItem[]): ChatTur
   let current: DraftTurn | null = null;
   let assistantTurnCounter = 0;
 
-  const ensureTurn = (fallbackId: string): DraftTurn => {
-    if (!current) {
-      current = {
-        id: `turn-${fallbackId}`,
-        chatNotices: [],
-        rawStepItems: [],
-        attachedDecisionCallIds: new Set(),
-        attachedToolNames: new Set(),
-      };
-      drafts.push(current);
-    }
-    return current;
-  };
-
   for (const item of items) {
     if (item.kind === "user") {
       current = {
@@ -630,7 +633,21 @@ export function buildChatTurnsFromItems(items: readonly TimelineItem[]): ChatTur
       continue;
     }
 
-    const turn = ensureTurn(item.id);
+    // Events that arrive outside a user turn (e.g. Compact, ModelSwitched, PlanModeChanged,
+    // ChecksNote after a finished answer) render as plain standalone lines — never as an
+    // in-progress "Working" turn.
+    if (!current) {
+      drafts.push({
+        id: `standalone-${item.id}`,
+        chatNotices: [item],
+        rawStepItems: [],
+        attachedDecisionCallIds: new Set(),
+        attachedToolNames: new Set(),
+      });
+      continue;
+    }
+
+    const turn = current;
 
     if (item.kind === "assistant") {
       assistantTurnCounter += 1;
@@ -663,17 +680,27 @@ export function buildChatTurnsFromItems(items: readonly TimelineItem[]): ChatTur
     turn.rawStepItems.push(item);
   }
 
-  return drafts.map((d, idx) => finalizeTurn(d, idx === drafts.length - 1));
+  return drafts.map((d, idx) => finalizeTurn(d, idx === drafts.length - 1, sessionBusy));
+}
+
+function formatWorkedDuration(ms: number): string {
+  const safe = Math.max(0, ms);
+  if (safe >= 60_000) {
+    let mins = Math.floor(safe / 60_000);
+    let secs = Math.round((safe % 60_000) / 1000);
+    if (secs === 60) {
+      mins += 1;
+      secs = 0;
+    }
+    return secs === 0 ? `${mins}m` : `${mins}m ${secs}s`;
+  }
+  return formatDuration(safe);
 }
 
 export function formatTurnStepSummary(turn: ChatTurn): string {
   const parts: string[] = [];
   if (turn.durationMs !== undefined && turn.durationMs > 0) {
-    const label =
-      turn.durationMs >= 60_000
-        ? `Worked for ${Math.round(turn.durationMs / 60_000)}m`
-        : `Worked for ${formatDuration(turn.durationMs)}`;
-    parts.push(label);
+    parts.push(`Worked for ${formatWorkedDuration(turn.durationMs)}`);
   }
   parts.push(`${turn.stepCount} ${turn.stepCount === 1 ? "step" : "steps"}`);
   if (turn.refusedCount > 0) {

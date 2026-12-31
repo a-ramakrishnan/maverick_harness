@@ -190,19 +190,118 @@ class SummarySections:
 
 _PEM_BEGIN_PRIVATE_RE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_END_PRIVATE_RE = re.compile(r"-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_ARMOR_HEADER_RE = re.compile(
+    r"^(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset|Cipher|KDF|Rounds|Salt|Armor)[ \t]*:[ \t]*\S",
+    re.IGNORECASE,
+)
+_PGP_CRC_RE = re.compile(r"^=[A-Za-z0-9+/]{4}$")
+_BASE64_PADDED_RE = re.compile(r"^[A-Za-z0-9+/]{2,}={1,2}$")
+_BASE64_UNPADDED_RE = re.compile(r"^[A-Za-z0-9+/]{8,}$")
+
+
+def _is_private_key_data_line(line: str) -> bool:
+    """Return True if a line (without trailing newline) looks like PEM/OpenSSH/PGP key data."""
+    s = line.strip()
+    if not s:
+        return False
+    if _PEM_ARMOR_HEADER_RE.match(s):
+        return True
+    if _PGP_CRC_RE.match(s):
+        return True
+    if len(s) >= 4 and _BASE64_PADDED_RE.match(s):
+        return True
+    if _BASE64_UNPADDED_RE.match(s):
+        if len(s) >= 32:
+            return True
+        if any(ch in "0123456789+/" for ch in s):
+            return True
+        # Mixed internal uppercase (e.g. MIIEpAIB) distinguishes base64 from English words.
+        if any("A" <= ch <= "Z" for ch in s[1:]):
+            return True
+    return False
+
+
+def _find_private_key_block_end(
+    text: str, begin_end: int, *, eof: bool
+) -> tuple[int, bool]:
+    """Find the end offset of a private-key block starting at a BEGIN marker.
+
+    Returns ``(end_idx, is_complete)`` where ``end_idx`` is the exclusive end offset
+    in ``text`` to replace with ``[REDACTED]``. When ``eof`` is False and more chunks
+    could still belong to the key block, returns ``(last_end, False)``.
+    """
+    n = len(text)
+    pos = begin_end
+    while pos < n and text[pos] in " \t":
+        pos += 1
+    if pos == n:
+        return begin_end, eof
+    if text[pos] == "\r":
+        if pos + 1 == n:
+            return begin_end, eof
+        if text[pos + 1] == "\n":
+            pos += 2
+        else:
+            pos += 1
+    elif text[pos] == "\n":
+        pos += 1
+    else:
+        # Inline non-whitespace text on the same line as BEGIN (e.g. mentioning the
+        # header in a sentence): redact only the BEGIN header and keep the sentence.
+        return begin_end, True
+
+    last_key_end = begin_end
+    while pos < n:
+        nl = text.find("\n", pos)
+        if nl == -1:
+            if not eof:
+                return last_key_end, False
+            line_end_with_nl = n
+            line_no_nl = text[pos:n].rstrip("\r")
+        else:
+            line_end_with_nl = nl + 1
+            line_no_nl = text[pos:nl].rstrip("\r")
+
+        m_end = _PEM_END_PRIVATE_RE.search(line_no_nl)
+        if m_end is not None:
+            return pos + m_end.end(), True
+
+        if not line_no_nl.strip():
+            # Blank line: consume only if another key-data line or END line follows.
+            pos = line_end_with_nl
+            continue
+
+        if _is_private_key_data_line(line_no_nl):
+            last_key_end = pos + len(line_no_nl)
+            pos = line_end_with_nl
+            continue
+
+        # Normal prose line ends an unclosed key block before this line (and before
+        # any blank lines that separated the key data from this prose).
+        return last_key_end, True
+
+    return last_key_end, eof
+
+
+def _redact_private_key_blocks(text: str) -> str:
+    """Redact complete or truncated PEM/OpenSSH/PGP private key blocks while keeping prose."""
+    if "-----BEGIN" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    while True:
+        m = _PEM_BEGIN_PRIVATE_RE.search(text, pos)
+        if m is None:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos : m.start()])
+        end_idx, _ = _find_private_key_block_end(text, m.end(), eof=True)
+        parts.append("[REDACTED]")
+        pos = end_idx
+    return "".join(parts)
+
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # F238: PEM / OpenSSH / PGP private key blocks (complete or truncated without END).
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----"
-        ),
-        "[REDACTED]",
-    ),
-    (
-        re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*"),
-        "[REDACTED]",
-    ),
     (re.compile(r"\bsk-(?:ant-|or-|proj-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
     (re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
@@ -591,7 +690,7 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
 
 def redact_secrets(text: str) -> str:
     """Redact common API keys, Bearer/Basic tokens, URL credentials, query secrets, and key assignments."""
-    out = text
+    out = _redact_private_key_blocks(text)
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
     out = _QUERY_PARAM_RE.sub(_redact_query_param_match, out)
@@ -681,13 +780,18 @@ class StreamingSecretRedactor:
 
         while True:
             if self._in_private_key:
-                m_end = _PEM_END_PRIVATE_RE.search(self._buf)
-                if m_end is None:
+                m_begin = _PEM_BEGIN_PRIVATE_RE.match(self._buf)
+                if m_begin is None:
+                    self._in_private_key = False
+                    continue
+                end_idx, complete = _find_private_key_block_end(
+                    self._buf, m_begin.end(), eof=False
+                )
+                if not complete:
                     break
-                block_with_end = self._buf[: m_end.end()]
-                self._buf = self._buf[m_end.end() :]
+                self._buf = self._buf[end_idx:]
                 self._in_private_key = False
-                emitted_parts.append(redact_secrets(block_with_end))
+                emitted_parts.append("[REDACTED]")
                 continue
 
             m_priv = _PEM_BEGIN_PRIVATE_RE.search(self._buf)

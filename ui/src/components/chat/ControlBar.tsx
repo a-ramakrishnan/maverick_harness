@@ -314,7 +314,10 @@ export function ControlBar({
           </span>{" "}
           cached ·{" "}
           <span className="font-medium text-foreground">{formatTokens(usage.output_tokens)}</span>{" "}
-          out · <Tag>{usage.requests} steps</Tag>
+          out ·{" "}
+          <Tag>
+            {usage.requests} {usage.requests === 1 ? "request" : "requests"}
+          </Tag>
           {session.budget && (
             <span
               aria-label="Session cost and budget"

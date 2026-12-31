@@ -11,7 +11,7 @@ import {
   RefreshCw,
   ScrollText,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { PermissionMode } from "@/api/client";
 import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
@@ -258,9 +258,19 @@ export function VscodePanelApp({
 
   const session = snapshot.activeSession;
   const events = snapshot.events;
+  const busy =
+    snapshot.streaming ||
+    Boolean(snapshot.reconnecting) ||
+    session?.status === "running" ||
+    session?.status === "awaiting_approval" ||
+    session?.status === "awaiting_input";
 
-  const turns = useMemo(() => buildChatTurns(events), [events]);
+  const turns = useMemo(() => buildChatTurns(events, { busy }), [events, busy]);
   const hasAnySteps = useMemo(() => turns.some((t) => t.stepRows.length > 0), [turns]);
+  const handleRevert = useCallback(
+    (turn: number) => api.postMessage({ type: "revertTurn", turn }),
+    [api],
+  );
   const usage = useMemo(() => sumUsage(events), [events]);
   const liveTurn = useMemo(() => activeTurnMetrics(events), [events]);
   const approvals = useMemo(() => {
@@ -380,12 +390,6 @@ export function VscodePanelApp({
     [snapshot.allowApiAutoApprove],
   );
 
-  const busy =
-    snapshot.streaming ||
-    Boolean(snapshot.reconnecting) ||
-    session?.status === "running" ||
-    session?.status === "awaiting_approval" ||
-    session?.status === "awaiting_input";
   const draftKey = snapshot.activeSessionId ?? "__none__";
   const draft = drafts.get(draftKey) ?? "";
   const setDraft = (value: string) =>
@@ -844,9 +848,7 @@ export function VscodePanelApp({
                   keepStepsOpen={keepStepsOpen}
                   checkpointTurn={checkpointTurn}
                   onRevert={
-                    !snapshot.readOnly && checkpointTurn !== undefined
-                      ? (t) => api.postMessage({ type: "revertTurn", turn: t })
-                      : undefined
+                    !snapshot.readOnly && checkpointTurn !== undefined ? handleRevert : undefined
                   }
                 />
               );
