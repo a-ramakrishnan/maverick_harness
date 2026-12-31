@@ -8,7 +8,12 @@ import { Composer } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
 import { Inspector } from "@/components/chat/Inspector";
 import { InteractionCard } from "@/components/chat/InteractionCard";
-import { LiveAnswerCard, RunningTurnTimer, TurnGroupView } from "@/components/chat/Timeline";
+import {
+  LiveAnswerCard,
+  LiveThinkingBox,
+  RunningTurnTimer,
+  TurnGroupView,
+} from "@/components/chat/Timeline";
 import { Button } from "@/components/ui/button";
 import { formatDuration } from "@/lib/harness/format";
 import { collectPins } from "@/lib/harness/pins";
@@ -60,6 +65,7 @@ const SUGGESTIONS = [
 ];
 
 const NO_EVENTS: never[] = [];
+const NO_THINKING: never[] = [];
 const MUTATING_TOOLS = new Set(["write_file", "edit_file", "delete_file", "run_bash"]);
 
 interface TurnDiffSummary {
@@ -124,6 +130,7 @@ function ChatView() {
   const { session: sessionId } = Route.useSearch();
   const session = state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0];
   const events = (session && state.events[session.session_id]) ?? NO_EVENTS;
+  const savedThinking = (session && state.thinking?.[session.session_id]) ?? NO_THINKING;
   const activeId = session?.session_id;
   const liveState = activeId ? state.liveTurnState?.[activeId] : undefined;
 
@@ -161,7 +168,10 @@ function ChatView() {
       session.status === "awaiting_input"),
   );
 
-  const turns = useMemo(() => buildChatTurns(events, { busy }), [events, busy]);
+  const turns = useMemo(
+    () => buildChatTurns(events, { busy, thinking: savedThinking }),
+    [events, busy, savedThinking],
+  );
   const hasAnySteps = useMemo(() => turns.some((t) => t.stepRows.length > 0), [turns]);
   const handleRevert = useCallback(
     (turn: number) => {
@@ -285,6 +295,15 @@ function ChatView() {
   const lastEventKey = lastEvent
     ? `${lastEvent.event_type}:${"seq" in lastEvent ? String(lastEvent.seq ?? "") : ""}:${lastEvent.ts ?? ""}`
     : "";
+  const liveToolOutputChars = useMemo(() => {
+    const map = liveState?.toolOutputs;
+    if (!map) return 0;
+    let total = 0;
+    for (const key of Object.keys(map)) {
+      total += map[key]?.length ?? 0;
+    }
+    return total;
+  }, [liveState?.toolOutputs]);
   const {
     containerRef: timelineRef,
     handleScroll: handleAutoScroll,
@@ -292,7 +311,7 @@ function ChatView() {
   } = useTimelineAutoScroll<HTMLDivElement>({
     sessionId: activeId,
     eventsLoaded,
-    contentKey: `${events.length}:${turns.length}:${lastEventKey}:${liveState?.text.length ?? 0}:${liveState?.stage ?? ""}`,
+    contentKey: `${events.length}:${savedThinking.length}:${turns.length}:${lastEventKey}:${liveState?.text.length ?? 0}:${liveState?.thinking?.length ?? 0}:${liveToolOutputChars}:${liveState?.stage ?? ""}`,
     extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${session?.status ?? ""}`,
   });
 
@@ -501,10 +520,15 @@ function ChatView() {
                       checkpointTurn={checkpointTurn}
                       onRevert={handleRevert}
                       liveText={turn.inProgress ? liveState?.text : undefined}
+                      liveThinking={turn.inProgress ? liveState?.thinking : undefined}
+                      liveToolOutputs={turn.inProgress ? liveState?.toolOutputs : undefined}
                     />
                   );
                 })
               )}
+              {busy && !hasActiveTurnInList && liveState?.thinking ? (
+                <LiveThinkingBox text={liveState.thinking} />
+              ) : null}
               {busy && !hasActiveTurnInList && liveState?.text ? (
                 <LiveAnswerCard text={liveState.text} />
               ) : null}

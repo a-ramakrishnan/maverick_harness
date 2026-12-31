@@ -103,6 +103,10 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   ContextCompacted: "compact",
   AssistantTextDelta: "neutral",
   AssistantNote: "neutral",
+  AssistantThinkingDelta: "neutral",
+  AssistantThinking: "neutral",
+  LiveThinkingReset: "warning",
+  ToolOutputDelta: "neutral",
   TurnStage: "info",
   LiveTextReset: "warning",
   AssistantReply: "pinned",
@@ -170,6 +174,14 @@ function summarize(ev: HarnessEvent): string {
       return ev.text.split("\n")[0] ?? "";
     case "AssistantNote":
       return `${ev.partial ? "[partial] " : ""}${ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? ""}`;
+    case "AssistantThinkingDelta":
+      return ev.text.split("\n")[0] ?? "";
+    case "AssistantThinking":
+      return `${ev.partial ? "[partial] " : ""}${ev.text.split("\n")[0] ?? ""}`;
+    case "LiveThinkingReset":
+      return `live thinking reset${ev.reason ? ` (${ev.reason})` : ""}`;
+    case "ToolOutputDelta":
+      return `${ev.tool_name ?? "run_bash"} [${ev.stream ?? "stdout"}] ${ev.text.split("\n")[0] ?? ""}`;
     case "TurnStage":
       return `${ev.stage}${ev.tool_name ? ` (${ev.tool_name})` : ""}`;
     case "LiveTextReset":

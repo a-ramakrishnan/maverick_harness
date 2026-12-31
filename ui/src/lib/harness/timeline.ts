@@ -5,6 +5,7 @@ import type {
   PendingSteer,
   PermissionDecider,
   PermissionOutcome,
+  SavedThinkingEntry,
   TodoItem,
 } from "@/api/client";
 import { argString } from "./format";
@@ -86,6 +87,15 @@ export type TimelineItem =
       id: string;
       ts: string;
       text: string;
+      request_index?: number;
+      partial?: boolean;
+    }
+  | {
+      kind: "thinking";
+      id: string;
+      ts: string;
+      text: string;
+      durationMs: number;
       request_index?: number;
       partial?: boolean;
     }
@@ -281,6 +291,55 @@ function resolveDurationMs(
 }
 
 type ToolOrDelegationItem = Extract<TimelineItem, { kind: "tool" | "delegation" }>;
+
+/**
+ * Interleave persisted per-request thinking entries with the session's event list using
+ * each entry's ``after_seq`` anchor so thinking sits in exact chronological order inside
+ * its turn's folded steps (without ever counting toward ``session_events``).
+ */
+export function mergeEventsWithThinking(
+  events: readonly TimelineEntry[],
+  thinking?: readonly SavedThinkingEntry[],
+): TimelineEntry[] {
+  if (!thinking || thinking.length === 0) return events as TimelineEntry[];
+  const sorted = [...thinking].sort((a, b) => a.after_seq - b.after_seq || a.id - b.id);
+  const toEvent = (t: SavedThinkingEntry): HarnessEvent => ({
+    event_type: "AssistantThinking",
+    ts: t.ts,
+    id: t.id,
+    turn_index: t.turn_index,
+    after_seq: t.after_seq,
+    request_index: t.request_index,
+    text: t.text,
+    duration_ms: t.duration_ms,
+    ...(t.partial ? { partial: true } : {}),
+  });
+
+  const out: TimelineEntry[] = [];
+  let tIdx = 0;
+  let seenSeq = 0;
+  let sawAnySeq = false;
+
+  for (const ev of events) {
+    out.push(ev);
+    const rawSeq = (ev as { seq?: unknown }).seq;
+    if (typeof rawSeq === "number" && rawSeq > 0) {
+      seenSeq = Math.max(seenSeq, rawSeq);
+      sawAnySeq = true;
+    } else if (!sawAnySeq) {
+      seenSeq += 1;
+    }
+    while (tIdx < sorted.length && sorted[tIdx]!.after_seq <= seenSeq) {
+      out.push(toEvent(sorted[tIdx]!));
+      tIdx += 1;
+    }
+  }
+  while (tIdx < sorted.length) {
+    out.push(toEvent(sorted[tIdx]!));
+    tIdx += 1;
+  }
+  return out;
+}
 
 /** Folds the raw event stream into the cards the chat timeline shows. */
 export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] {
@@ -537,6 +596,19 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
             ts: ev.ts,
             rules: ev.rules,
             ...(ev.dropped && ev.dropped.length > 0 ? { dropped: ev.dropped } : {}),
+          });
+        }
+        break;
+      case "AssistantThinking":
+        if (ev.text && ev.text.trim()) {
+          items.push({
+            kind: "thinking",
+            id: ev.id !== undefined ? `think-${ev.id}` : `think-${id}`,
+            ts: ev.ts,
+            text: ev.text,
+            durationMs: Math.max(0, ev.duration_ms ?? 0),
+            ...(ev.request_index !== undefined ? { request_index: ev.request_index } : {}),
+            ...(ev.partial ? { partial: true } : {}),
           });
         }
         break;

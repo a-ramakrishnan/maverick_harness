@@ -519,7 +519,25 @@ export interface TraceIssue {
 }
 
 export type TurnStageKind =
-  "reading" | "thinking" | "writing" | "preparing_step" | "running_step" | "waiting";
+  | "reading"
+  | "thinking"
+  | "preparing_next_step"
+  | "writing"
+  | "preparing_step"
+  | "running_step"
+  | "waiting";
+
+export interface SavedThinkingEntry {
+  id: number;
+  session_id?: string;
+  turn_index: number;
+  after_seq: number;
+  request_index: number;
+  text: string;
+  duration_ms: number;
+  partial?: boolean;
+  ts: string;
+}
 
 /** Token fields on events are treated as the usage of that step, not running totals. */
 export type HarnessEvent =
@@ -663,11 +681,45 @@ export type HarnessEvent =
       partial?: boolean;
     }
   | {
+      event_type: "AssistantThinkingDelta";
+      ts: string;
+      text: string;
+      request_index?: number;
+      snapshot?: boolean;
+    }
+  | {
+      event_type: "AssistantThinking";
+      ts: string;
+      id?: number;
+      turn_index?: number;
+      after_seq?: number;
+      request_index?: number;
+      text: string;
+      duration_ms?: number;
+      partial?: boolean;
+    }
+  | {
+      event_type: "LiveThinkingReset";
+      ts: string;
+      reason?: string;
+      request_index?: number;
+    }
+  | {
+      event_type: "ToolOutputDelta";
+      ts: string;
+      tool_call_id: string;
+      tool_name?: string;
+      stream?: "stdout" | "stderr";
+      text: string;
+      snapshot?: boolean;
+    }
+  | {
       event_type: "TurnStage";
       ts: string;
       stage: TurnStageKind;
       tool_name?: string;
       request_index?: number;
+      since?: string;
       since_ts?: string;
       snapshot?: boolean;
     }
@@ -1693,6 +1745,11 @@ export const deleteTerminalSession = (id: string): Promise<{ deleted: string }> 
 export async function getSessionEvents(id: string): Promise<HarnessEvent[]> {
   if (USE_MOCK_DATA) return [];
   return http<HarnessEvent[]>(`/api/sessions/${id}/events`);
+}
+
+export async function getSessionThinking(id: string): Promise<SavedThinkingEntry[]> {
+  if (USE_MOCK_DATA) return [];
+  return http<SavedThinkingEntry[]>(`/api/sessions/${encodeURIComponent(id)}/thinking`);
 }
 
 export const createSession = (req: CreateSessionRequest): Promise<SessionInfo> =>

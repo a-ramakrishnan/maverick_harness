@@ -1,8 +1,9 @@
-import type { TurnStageKind } from "@/api/client";
+import type { SavedThinkingEntry, TurnStageKind } from "@/api/client";
 import { argString, formatDuration, summarizeArgs } from "./format";
 import {
   buildTimeline,
   isRefusedOutcome,
+  mergeEventsWithThinking,
   type TimelineEntry,
   type TimelineItem,
   type ToolStatus,
@@ -149,6 +150,8 @@ export function formatTurnStageLabel(
       return "Reading the chat";
     case "thinking":
       return "Thinking…";
+    case "preparing_next_step":
+      return "Preparing the next step";
     case "writing":
       return "Writing";
     case "preparing_step":
@@ -319,6 +322,14 @@ function itemToSingleStepRow(item: TimelineItem): SingleStepRow | null {
         kind: "single",
         id: item.id,
         label: item.partial ? "Partial answer" : truncateText(item.text, 72) || "Note",
+        status: item.partial ? "stopped" : "ok",
+        item,
+      };
+    case "thinking":
+      return {
+        kind: "single",
+        id: item.id,
+        label: formatThinkingRowLabel(item.durationMs, item.partial),
         status: item.partial ? "stopped" : "ok",
         item,
       };
@@ -537,7 +548,13 @@ function finalizeTurn(
     }
     if (row.status === "refused") refusedCount += 1;
     else if (row.status === "error") failedCount += 1;
-    else if (row.status === "stopped" && item.kind !== "assistant_note") stoppedCount += 1;
+    else if (
+      row.status === "stopped" &&
+      item.kind !== "assistant_note" &&
+      item.kind !== "thinking"
+    ) {
+      stoppedCount += 1;
+    }
   }
 
   // If a turn only has notes/compactions/todos/helpers and no tool calls, still report the count of rows.
@@ -584,6 +601,8 @@ function finalizeTurn(
 export interface BuildChatTurnsOptions {
   /** Whether the session is currently busy (running / awaiting approval / awaiting input). */
   busy?: boolean;
+  /** Optional saved per-request thinking blocks loaded from GET /api/sessions/{id}/thinking. */
+  thinking?: readonly SavedThinkingEntry[];
 }
 
 /**
@@ -594,7 +613,8 @@ export function buildChatTurns(
   events: readonly TimelineEntry[],
   options?: BuildChatTurnsOptions,
 ): ChatTurn[] {
-  return buildChatTurnsFromItems(buildTimeline(events), options);
+  const merged = mergeEventsWithThinking(events, options?.thinking);
+  return buildChatTurnsFromItems(buildTimeline(merged), options);
 }
 
 export function buildChatTurnsFromItems(
@@ -697,7 +717,35 @@ function formatWorkedDuration(ms: number): string {
   return formatDuration(safe);
 }
 
+function formatThinkingRowLabel(durationMs: number, partial?: boolean): string {
+  const suffix = partial ? " (stopped)" : "";
+  if (durationMs >= 60_000) {
+    return `Thought for ${formatWorkedDuration(durationMs)}${suffix}`;
+  }
+  if (durationMs >= 1000) {
+    return `Thought for ${Math.round(durationMs / 1000)}s${suffix}`;
+  }
+  if (durationMs > 0) {
+    return `Thought for <1s${suffix}`;
+  }
+  return `Thought${suffix}`;
+}
+
 export function formatTurnStepSummary(turn: ChatTurn): string {
+  const allThinking =
+    turn.stepRows.length > 0 &&
+    turn.stepRows.every((r) => r.kind === "single" && r.item.kind === "thinking");
+  if (allThinking) {
+    const totalThinkMs = turn.stepRows.reduce(
+      (acc, r) =>
+        r.kind === "single" && r.item.kind === "thinking" ? acc + r.item.durationMs : acc,
+      0,
+    );
+    const anyPartial = turn.stepRows.some(
+      (r) => r.kind === "single" && r.item.kind === "thinking" && Boolean(r.item.partial),
+    );
+    return formatThinkingRowLabel(totalThinkMs, anyPartial);
+  }
   const parts: string[] = [];
   if (turn.durationMs !== undefined && turn.durationMs > 0) {
     parts.push(`Worked for ${formatWorkedDuration(turn.durationMs)}`);

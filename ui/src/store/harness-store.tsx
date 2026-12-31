@@ -8,10 +8,12 @@ import type {
   HarnessEvent,
   PermissionMode,
   Sandbox,
+  SavedThinkingEntry,
   SessionInfo,
   TerminalSessionInfo,
 } from "@/api/client";
 import * as mock from "@/api/mock/engine";
+import { appendLiveOutputRaw } from "@/lib/harness/liveOutput";
 import { applyEvent } from "@/lib/harness/session";
 import { pendingApproval, pendingApprovals, type TimelineEntry } from "@/lib/harness/timeline";
 
@@ -21,12 +23,15 @@ export interface LiveTurnState {
   stageSinceMs: number;
   requestIndex?: number;
   text: string;
+  thinking?: string;
+  toolOutputs?: Record<string, string>;
 }
 
 export interface HarnessState {
   sessions: SessionInfo[];
   terminalSessions?: TerminalSessionInfo[];
   events: Record<string, TimelineEntry[]>;
+  thinking?: Record<string, SavedThinkingEntry[]>;
   liveTurnState?: Record<string, LiveTurnState>;
   sandbox: Sandbox;
   useWorktree: boolean;
@@ -93,6 +98,7 @@ function initialState(): HarnessState {
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
     terminalSessions: api.USE_MOCK_DATA ? [...mock.SEED_TERMINAL_SESSIONS] : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
+    thinking: {},
     liveTurnState: {},
     sandbox: "local",
     useWorktree: false,
@@ -235,6 +241,13 @@ export class HarnessStore {
         const curLive = nextLive?.[id];
         if (curLive && curLive.text) {
           nextLive = { ...(nextLive ?? {}), [id]: { ...curLive, text: "" } };
+        }
+      } else if (ev.event_type === "ToolCallFinished" && ev.tool_call_id) {
+        const curLive = nextLive?.[id];
+        if (curLive?.toolOutputs && ev.tool_call_id in curLive.toolOutputs) {
+          const nextOutputs = { ...curLive.toolOutputs };
+          delete nextOutputs[ev.tool_call_id];
+          nextLive = { ...(nextLive ?? {}), [id]: { ...curLive, toolOutputs: nextOutputs } };
         }
       }
       if (
@@ -404,13 +417,19 @@ export class HarnessStore {
           return;
         }
         try {
-          const [loadedEvents, sessionsList] = await Promise.all([
+          const [loadedEvents, loadedThinking, sessionsList] = await Promise.all([
             api.getSessionEvents(id),
+            typeof api.getSessionThinking === "function"
+              ? api.getSessionThinking(id).catch(() => null)
+              : Promise.resolve(null),
             typeof api.listSessions === "function"
               ? api.listSessions().catch(() => null)
               : Promise.resolve(null),
           ]);
           if (reconnectCtrl.signal.aborted) return;
+          if (loadedThinking !== null) {
+            this.setSessionThinking(id, loadedThinking);
+          }
           const latestInfo = sessionsList?.find((s) => s.session_id === id);
           const pending = this.pendingSends.get(id);
           this.pendingSends.delete(id);
@@ -578,6 +597,51 @@ export class HarnessStore {
     this.sessionListMutationSeq += 1;
   }
 
+  private setSessionThinking(id: string, entries: SavedThinkingEntry[]) {
+    this.set((s) => ({
+      ...s,
+      thinking: { ...(s.thinking ?? {}), [id]: entries },
+    }));
+  }
+
+  private appendSavedThinking(id: string, entry: SavedThinkingEntry) {
+    this.set((s) => {
+      const prevMap = s.thinking ?? {};
+      const existing = prevMap[id] ?? [];
+      if (entry.id > 0 && existing.some((item) => item.id === entry.id)) {
+        const curLive = s.liveTurnState?.[id];
+        if (!curLive || !curLive.thinking) return s;
+        return {
+          ...s,
+          liveTurnState: {
+            ...(s.liveTurnState ?? {}),
+            [id]: { ...curLive, thinking: "" },
+          },
+        };
+      }
+      const nextLive = s.liveTurnState?.[id]
+        ? {
+            ...(s.liveTurnState ?? {}),
+            [id]: { ...s.liveTurnState[id]!, thinking: "" },
+          }
+        : s.liveTurnState;
+      return {
+        ...s,
+        ...(nextLive !== s.liveTurnState ? { liveTurnState: nextLive } : {}),
+        thinking: { ...prevMap, [id]: [...existing, entry] },
+      };
+    });
+  }
+
+  private async fetchThinkingSafe(id: string): Promise<SavedThinkingEntry[] | null> {
+    if (api.USE_MOCK_DATA || typeof api.getSessionThinking !== "function") return null;
+    try {
+      return await api.getSessionThinking(id);
+    } catch {
+      return null;
+    }
+  }
+
   /** Ensure a chat's events are loaded (F180: e.g. when opened after being created in another tab). */
   async ensureSessionEventsLoaded(id: string): Promise<void> {
     if (api.USE_MOCK_DATA || this.disposed || !id) return;
@@ -586,9 +650,15 @@ export class HarnessStore {
     if (typeof api.getSessionEvents !== "function") return;
     this.loadingSessionEvents.add(id);
     try {
-      const loaded = await api.getSessionEvents(id);
+      const [loaded, loadedThinking] = await Promise.all([
+        api.getSessionEvents(id),
+        this.fetchThinkingSafe(id),
+      ]);
       if (this.disposed || !this.info(id)) return;
       this.mergeLoadedEvents(id, loaded);
+      if (loadedThinking !== null) {
+        this.setSessionThinking(id, loadedThinking);
+      }
     } catch {
       // Ignore transient fetch errors; next sync or reopen will retry.
     } finally {
@@ -675,12 +745,16 @@ export class HarnessStore {
           continue;
         }
         try {
-          const loaded = await api.getSessionEvents(srv.session_id);
+          const [loaded, loadedThinking] = await Promise.all([
+            api.getSessionEvents(srv.session_id),
+            this.fetchThinkingSafe(srv.session_id),
+          ]);
           if (this.disposed || this.controllers.has(srv.session_id) || !this.info(srv.session_id)) {
             continue;
           }
           const latestInfo = this.sessionListMutationSeq === mutationSeqBefore ? srv : undefined;
           const merged = this.mergeLoadedEvents(srv.session_id, loaded, latestInfo);
+          if (loadedThinking !== null) this.setSessionThinking(srv.session_id, loadedThinking);
           this.attachLiveStream(srv.session_id, merged);
         } catch {
           // Ignore transient fetch errors; next poll/focus will retry.
@@ -692,12 +766,16 @@ export class HarnessStore {
           continue;
         }
         try {
-          const loaded = await api.getSessionEvents(srv.session_id);
+          const [loaded, loadedThinking] = await Promise.all([
+            api.getSessionEvents(srv.session_id),
+            this.fetchThinkingSafe(srv.session_id),
+          ]);
           if (this.disposed || this.controllers.has(srv.session_id) || !this.info(srv.session_id)) {
             continue;
           }
           const latestInfo = this.sessionListMutationSeq === mutationSeqBefore ? srv : undefined;
           this.mergeLoadedEvents(srv.session_id, loaded, latestInfo);
+          if (loadedThinking !== null) this.setSessionThinking(srv.session_id, loadedThinking);
         } catch {
           // Ignore transient errors.
         }
@@ -728,11 +806,20 @@ export class HarnessStore {
       ]);
       const historyEntries = await Promise.all(
         sessions.map(
-          async (s) => [s.session_id, await api.getSessionEvents(s.session_id)] as const,
+          async (s) =>
+            [
+              s.session_id,
+              await api.getSessionEvents(s.session_id),
+              await this.fetchThinkingSafe(s.session_id),
+            ] as const,
         ),
       );
       const eventsMap: Record<string, TimelineEntry[]> = {};
-      for (const [sid, evs] of historyEntries) eventsMap[sid] = evs;
+      const thinkingMap: Record<string, SavedThinkingEntry[]> = {};
+      for (const [sid, evs, thinks] of historyEntries) {
+        eventsMap[sid] = evs;
+        if (thinks !== null) thinkingMap[sid] = thinks;
+      }
       const fallbackCurrent: api.WorkspaceEntry | null = health.workspace_root
         ? {
             path: health.workspace_root,
@@ -747,6 +834,7 @@ export class HarnessStore {
         sessions,
         terminalSessions,
         events: { ...s.events, ...eventsMap },
+        thinking: { ...(s.thinking ?? {}), ...thinkingMap },
         defaultModel: health.default_model || s.defaultModel,
         models: Array.isArray(health.models)
           ? health.models
@@ -822,7 +910,7 @@ export class HarnessStore {
           }
           // Ephemeral live-streaming events: never persisted into s.events[id].
           if (ev.event_type === "TurnStage") {
-            const parsedSince = Date.parse(ev.since_ts || ev.ts);
+            const parsedSince = Date.parse(ev.since || ev.since_ts || ev.ts);
             const stageSinceMs = Number.isFinite(parsedSince) ? parsedSince : Date.now();
             this.setLiveTurn(id, (prev) => ({
               stage: ev.stage,
@@ -834,6 +922,8 @@ export class HarnessStore {
                   ? { requestIndex: prev.requestIndex }
                   : {}),
               text: prev?.text ?? "",
+              thinking: prev?.thinking ?? "",
+              toolOutputs: prev?.toolOutputs ?? {},
             }));
             continue;
           }
@@ -848,11 +938,73 @@ export class HarnessStore {
                   ? { requestIndex: prev.requestIndex }
                   : {}),
               text: ev.snapshot ? ev.text : `${prev?.text ?? ""}${ev.text}`,
+              thinking: prev?.thinking ?? "",
+              toolOutputs: prev?.toolOutputs ?? {},
             }));
             continue;
           }
           if (ev.event_type === "LiveTextReset") {
             this.setLiveTurn(id, (prev) => (prev ? { ...prev, text: "" } : undefined));
+            continue;
+          }
+          if (ev.event_type === "AssistantThinkingDelta") {
+            this.setLiveTurn(id, (prev) => ({
+              stage: prev?.stage ?? "thinking",
+              ...(prev?.toolName ? { toolName: prev.toolName } : {}),
+              stageSinceMs: prev?.stageSinceMs ?? Date.now(),
+              ...(ev.request_index !== undefined
+                ? { requestIndex: ev.request_index }
+                : prev?.requestIndex !== undefined
+                  ? { requestIndex: prev.requestIndex }
+                  : {}),
+              text: prev?.text ?? "",
+              thinking: ev.snapshot ? ev.text : `${prev?.thinking ?? ""}${ev.text}`,
+              toolOutputs: prev?.toolOutputs ?? {},
+            }));
+            continue;
+          }
+          if (ev.event_type === "LiveThinkingReset") {
+            this.setLiveTurn(id, (prev) => (prev ? { ...prev, thinking: "" } : undefined));
+            continue;
+          }
+          if (ev.event_type === "AssistantThinking") {
+            if (ev.text && ev.text.trim()) {
+              this.appendSavedThinking(id, {
+                id: ev.id ?? Date.now(),
+                session_id: id,
+                turn_index: ev.turn_index ?? 0,
+                after_seq: ev.after_seq ?? 0,
+                request_index: ev.request_index ?? 0,
+                text: ev.text,
+                duration_ms: ev.duration_ms ?? 0,
+                ...(ev.partial ? { partial: true } : {}),
+                ts: ev.ts,
+              });
+            } else {
+              this.setLiveTurn(id, (prev) => (prev ? { ...prev, thinking: "" } : undefined));
+            }
+            continue;
+          }
+          if (ev.event_type === "ToolOutputDelta") {
+            const callId = ev.tool_call_id;
+            if (callId && ev.text) {
+              this.setLiveTurn(id, (prev) => ({
+                stage: prev?.stage ?? "running_step",
+                ...(prev?.toolName ? { toolName: prev.toolName } : { toolName: "run_bash" }),
+                stageSinceMs: prev?.stageSinceMs ?? Date.now(),
+                ...(prev?.requestIndex !== undefined ? { requestIndex: prev.requestIndex } : {}),
+                text: prev?.text ?? "",
+                thinking: prev?.thinking ?? "",
+                toolOutputs: {
+                  ...(prev?.toolOutputs ?? {}),
+                  [callId]: appendLiveOutputRaw(
+                    prev?.toolOutputs?.[callId],
+                    ev.text,
+                    Boolean(ev.snapshot),
+                  ),
+                },
+              }));
+            }
             continue;
           }
           if (ev.event_type === "TurnStopped" && ev.reason === "cancelled") {
@@ -1509,12 +1661,15 @@ export class HarnessStore {
       this.set((s) => {
         const nextEvents = { ...s.events };
         delete nextEvents[id];
+        const nextThinking = s.thinking ? { ...s.thinking } : undefined;
+        if (nextThinking) delete nextThinking[id];
         const nextLive = s.liveTurnState ? { ...s.liveTurnState } : undefined;
         if (nextLive) delete nextLive[id];
         return {
           ...s,
           sessions: s.sessions.filter((i) => i.session_id !== id),
           events: nextEvents,
+          ...(nextThinking ? { thinking: nextThinking } : {}),
           ...(nextLive ? { liveTurnState: nextLive } : {}),
         };
       });
@@ -1654,11 +1809,18 @@ export class HarnessStore {
     }
     try {
       const res = await api.revertSession(id, turn, opts);
+      const refreshedThinking = await this.fetchThinkingSafe(id);
       this.clearLiveTurn(id);
       this.set((s) => ({
         ...s,
         sessions: s.sessions.map((i) => (i.session_id === id ? res.session : i)),
         events: { ...s.events, [id]: res.events },
+        thinking: {
+          ...(s.thinking ?? {}),
+          [id]:
+            refreshedThinking ??
+            (s.thinking?.[id] ?? []).filter((entry) => entry.turn_index <= turn),
+        },
       }));
       toast.success(`Reverted workspace and conversation to turn ${turn}.`);
       return true;
@@ -1684,6 +1846,7 @@ export class HarnessStore {
       this.set((s) => ({
         ...s,
         events: { ...s.events, [id]: [] },
+        thinking: { ...(s.thinking ?? {}), [id]: [] },
         sessions: s.sessions.map((i) =>
           i.session_id === id
             ? {

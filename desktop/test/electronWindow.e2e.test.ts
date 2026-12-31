@@ -502,19 +502,40 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
     document.querySelector('a[href="mel-action://open-anyway"]').click();
   \`, true);
 
-  // 3. Wait for the real Web UI to load and show the Provider Keys button.
+  // 3. Wait for the real Web UI to load and show the sidebar Settings toggle (F244) or Provider Keys button.
   await waitFor(async () => {
     const w = getBw();
     if (!w || w.webContents.isLoading()) return false;
     if (!w.webContents.getURL().startsWith(snap.baseUrl)) return false;
     return await w.webContents.executeJavaScript(\`
+      Boolean(document.querySelector('[data-testid="sidebar-settings-toggle"]')) ||
       Array.from(document.querySelectorAll("button")).some((b) =>
         (b.textContent || "").includes("Provider Keys")
       )
     \`);
-  }, 20000, "Provider Keys button visible in Web UI");
+  }, 20000, "Sidebar Settings or Provider Keys button visible in Web UI");
 
-  // 4. Click "Provider Keys" and confirm the Provider Keys modal opens.
+  // 4. Expand folded Settings if needed, click "Provider Keys", and confirm the modal opens.
+  await bw.webContents.executeJavaScript(\`
+    const findKeys = () => Array.from(document.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("Provider Keys")
+    );
+    if (!findKeys()) {
+      const settingsToggle = document.querySelector('[data-testid="sidebar-settings-toggle"]');
+      if (settingsToggle) settingsToggle.click();
+    }
+  \`, true);
+
+  await waitFor(async () => {
+    const w = getBw();
+    if (!w) return false;
+    return await w.webContents.executeJavaScript(\`
+      Array.from(document.querySelectorAll("button")).some((b) =>
+        (b.textContent || "").includes("Provider Keys")
+      )
+    \`);
+  }, 10000, "Provider Keys button visible after opening Settings");
+
   await bw.webContents.executeJavaScript(\`
     const btn = Array.from(document.querySelectorAll("button")).find((b) =>
       (b.textContent || "").includes("Provider Keys")
