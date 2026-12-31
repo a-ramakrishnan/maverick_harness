@@ -83,9 +83,44 @@ class AssistantNote(BaseModel):
     partial: bool = False
 
 
+class AssistantThinkingDelta(BaseModel):
+    """A piece of the assistant's thinking text, streamed live (M50 PR 1B)."""
+
+    text: str
+    request_index: int = 0
+    snapshot: bool = False
+
+
+class AssistantThinking(BaseModel):
+    """Saved per-request assistant thinking with duration (M50 PR 1B)."""
+
+    text: str
+    request_index: int = 0
+    duration_ms: int = 0
+    partial: bool = False
+
+
+class LiveThinkingReset(BaseModel):
+    """Ephemeral live signal to discard buffered thinking after model switch or error (M50 PR 1B)."""
+
+    reason: Literal["model_switch", "error", "done"] = "model_switch"
+    request_index: int = 0
+
+
+class ToolOutputDelta(BaseModel):
+    """A live chunk of stdout/stderr from a running `run_bash` tool call (M50 PR 1B)."""
+
+    tool_call_id: str
+    tool_name: str = "run_bash"
+    stream: Literal["stdout", "stderr"] = "stdout"
+    text: str
+    snapshot: bool = False
+
+
 TurnStageKind = Literal[
     "reading",
     "thinking",
+    "preparing_next_step",
     "writing",
     "preparing_step",
     "running_step",
@@ -416,6 +451,10 @@ HarnessEvent = (
     | CacheBreak
     | AssistantTextDelta
     | AssistantNote
+    | AssistantThinkingDelta
+    | AssistantThinking
+    | LiveThinkingReset
+    | ToolOutputDelta
     | TurnStage
     | LiveTextReset
     | AssistantReply

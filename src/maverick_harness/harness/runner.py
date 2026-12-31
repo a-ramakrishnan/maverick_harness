@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import re
+import threading
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
@@ -65,6 +66,7 @@ from maverick_harness.context.compaction import (
     LATEST_TOOL_RESULT_MAX_CHARS,
     MAX_PINNED_RULES,
     CompactionReport,
+    StreamingSecretRedactor,
     _is_summary_block,
     compact_messages,
     estimate_tokens,
@@ -93,12 +95,15 @@ from maverick_harness.harness.events import (
     AssistantNote,
     AssistantReply,
     AssistantTextDelta,
+    AssistantThinking,
+    AssistantThinkingDelta,
     BudgetWarning,
     CacheBreak,
     ContextCompacted,
     HarnessEvent,
     HelperProgress,
     LiveTextReset,
+    LiveThinkingReset,
     ModelRequestStats,
     ModelSwitch,
     PlanModeChanged,
@@ -113,6 +118,7 @@ from maverick_harness.harness.events import (
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
+    ToolOutputDelta,
     TurnStage,
     TurnStarted,
     VerifyFinished,
@@ -156,6 +162,7 @@ from maverick_harness.harness.verify import (
 )
 from maverick_harness.permissions.gate import (
     ACTIVE_DECISION_CONTEXT,
+    ACTIVE_TOOL_OUTPUT_CALLBACK,
     check_permission_async,
 )
 from maverick_harness.tools.interaction import (
@@ -638,6 +645,124 @@ def _safe_reset_context_var(var: Any, token: Any) -> None:
         var.reset(token)
 
 
+DEFAULT_THINKING_QUIET_SECONDS = 2.0
+_LIVE_OUTPUT_BRIDGE_MAX_BUFFERED_CHARS = 131_072
+_LIVE_OUTPUT_BRIDGE_TRIM_TO_CHARS = 65_536
+
+
+class _LiveToolOutputBridge:
+    """Thread-safe bounded bridge from sandbox worker threads to the runner's asyncio queue.
+
+    Redacts secrets (F245) BEFORE buffering/trimming so a cut under flood (e.g. `yes`) can
+    never split an API key or private key block and let half of it escape. Coalesces rapid
+    bursts so the event loop receives at most one wakeup per drain cycle.
+    """
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue[HarnessEvent],
+        *,
+        max_buffered_chars: int = _LIVE_OUTPUT_BRIDGE_MAX_BUFFERED_CHARS,
+        trim_to_chars: int = _LIVE_OUTPUT_BRIDGE_TRIM_TO_CHARS,
+    ) -> None:
+        self._loop = loop
+        self._queue = queue
+        self._max_buffered_chars = max_buffered_chars
+        self._trim_to_chars = min(trim_to_chars, max_buffered_chars)
+        self._lock = threading.Lock()
+        self._buffers: dict[tuple[str, Literal["stdout", "stderr"]], str] = {}
+        self._redactors: dict[
+            tuple[str, Literal["stdout", "stderr"]], StreamingSecretRedactor
+        ] = {}
+        self._scheduled = False
+        self._closed = False
+
+    def _append_safe_locked(
+        self, key: tuple[str, Literal["stdout", "stderr"]], safe_text: str
+    ) -> None:
+        if not safe_text:
+            return
+        combined = self._buffers.get(key, "") + safe_text
+        if len(combined) > self._max_buffered_chars:
+            combined = combined[-self._trim_to_chars :]
+        self._buffers[key] = combined
+
+    def push(
+        self,
+        call_id: str,
+        stream: Literal["stdout", "stderr"],
+        text: str,
+    ) -> None:
+        if not text or not call_id:
+            return
+        should_schedule = False
+        with self._lock:
+            if self._closed:
+                return
+            key = (call_id, stream)
+            redactor = self._redactors.get(key)
+            if redactor is None:
+                redactor = StreamingSecretRedactor(command_output=True)
+                self._redactors[key] = redactor
+            safe_text = redactor.feed(text)
+            if safe_text:
+                self._append_safe_locked(key, safe_text)
+                if not self._scheduled:
+                    self._scheduled = True
+                    should_schedule = True
+        if should_schedule:
+            with suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self.drain)
+
+    def flush_call(self, call_id: str) -> None:
+        """Flush buffered redactor tails for one finished tool call and drain to the queue."""
+        if not call_id:
+            self.drain()
+            return
+        with self._lock:
+            for stream in ("stdout", "stderr"):
+                key: tuple[str, Literal["stdout", "stderr"]] = (call_id, stream)
+                redactor = self._redactors.pop(key, None)
+                if redactor is not None:
+                    self._append_safe_locked(key, redactor.flush())
+        self.drain()
+
+    def drain(self) -> None:
+        with self._lock:
+            items = list(self._buffers.items())
+            self._buffers.clear()
+            self._scheduled = False
+        for (call_id, stream), text in items:
+            if text:
+                self._queue.put_nowait(
+                    ToolOutputDelta(
+                        tool_call_id=call_id,
+                        tool_name="run_bash",
+                        stream=stream,
+                        text=text,
+                    )
+                )
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for key, redactor in list(self._redactors.items()):
+                self._append_safe_locked(key, redactor.flush())
+            self._redactors.clear()
+        self.drain()
+
+
+def _extract_thinking_from_response(resp: ModelResponse) -> str:
+    """Extract concatenated ThinkingPart text from a completed ModelResponse."""
+    chunks = [
+        p.content
+        for p in resp.parts
+        if isinstance(p, ThinkingPart) and p.content and p.content.strip()
+    ]
+    return "\n\n".join(chunks)
+
+
 async def _stream_request_deltas(
     node: Any,
     run_ctx: Any,
@@ -645,67 +770,199 @@ async def _stream_request_deltas(
     *,
     emit_stages: bool = False,
     request_index: int = 0,
-) -> AsyncGenerator[AssistantTextDelta | TurnStage, None]:
-    """Stream text deltas (and optional stage updates) from a ModelRequestNode."""
+    thinking_quiet_seconds: float = DEFAULT_THINKING_QUIET_SECONDS,
+    emitted_thinking_reqs: set[int] | None = None,
+) -> AsyncGenerator[
+    AssistantTextDelta | AssistantThinkingDelta | AssistantThinking | TurnStage,
+    None,
+]:
+    """Stream text/thinking deltas (and optional stage updates) from a ModelRequestNode."""
     async with node.stream(run_ctx) as request_stream:
         first_in_request = True
         current_stage = "reading"
         current_tool = ""
-        async for ev in request_stream:
-            if emit_stages:
-                if isinstance(ev, PartStartEvent):
-                    if isinstance(ev.part, ThinkingPart):
-                        if current_stage != "thinking":
-                            current_stage = "thinking"
-                            yield TurnStage(
-                                stage="thinking", request_index=request_index
+        thinking_chunks: list[str] = []
+        thinking_started_at: float | None = None
+        thinking_ended_at: float | None = None
+        last_thinking_at: float | None = None
+        quiet_limit = max(0.0, float(thinking_quiet_seconds))
+
+        stream_iter = request_stream.__aiter__()
+        next_task: asyncio.Task[Any] | None = None
+        try:
+            while True:
+                if next_task is None:
+                    next_task = asyncio.create_task(stream_iter.__anext__())
+                if (
+                    emit_stages
+                    and current_stage == "thinking"
+                    and last_thinking_at is not None
+                    and quiet_limit > 0.0
+                ):
+                    remaining = quiet_limit - (time.monotonic() - last_thinking_at)
+                    if remaining <= 0.0:
+                        current_stage = "preparing_next_step"
+                        yield TurnStage(
+                            stage="preparing_next_step",
+                            request_index=request_index,
+                        )
+                        continue
+                    done, _ = await asyncio.wait({next_task}, timeout=remaining)
+                    if not done:
+                        current_stage = "preparing_next_step"
+                        yield TurnStage(
+                            stage="preparing_next_step",
+                            request_index=request_index,
+                        )
+                        continue
+                    try:
+                        ev = next_task.result()
+                    except StopAsyncIteration:
+                        next_task = None
+                        break
+                    next_task = None
+                else:
+                    try:
+                        ev = await next_task
+                    except StopAsyncIteration:
+                        next_task = None
+                        break
+                    next_task = None
+
+                if emit_stages:
+                    if isinstance(ev, PartStartEvent):
+                        if isinstance(ev.part, ThinkingPart):
+                            now = time.monotonic()
+                            if thinking_started_at is None:
+                                thinking_started_at = now
+                            last_thinking_at = now
+                            thinking_ended_at = now
+                            if current_stage != "thinking":
+                                current_stage = "thinking"
+                                yield TurnStage(
+                                    stage="thinking", request_index=request_index
+                                )
+                            t_chunk = ev.part.content or ""
+                            if t_chunk:
+                                thinking_chunks.append(t_chunk)
+                                yield AssistantThinkingDelta(
+                                    text=t_chunk, request_index=request_index
+                                )
+                        elif isinstance(ev.part, ToolCallPart):
+                            if (
+                                current_stage == "thinking"
+                                and last_thinking_at is not None
+                            ):
+                                now = time.monotonic()
+                                cap = (
+                                    last_thinking_at + quiet_limit
+                                    if quiet_limit > 0.0
+                                    else now
+                                )
+                                thinking_ended_at = max(
+                                    thinking_ended_at or now, min(now, cap)
+                                )
+                            tool_name = getattr(ev.part, "tool_name", "") or ""
+                            if current_stage != "preparing_step" or (
+                                tool_name and tool_name != current_tool
+                            ):
+                                current_stage = "preparing_step"
+                                current_tool = tool_name
+                                yield TurnStage(
+                                    stage="preparing_step",
+                                    tool_name=tool_name,
+                                    request_index=request_index,
+                                )
+                    elif isinstance(ev, PartDeltaEvent):
+                        if isinstance(ev.delta, ThinkingPartDelta):
+                            t_chunk = getattr(ev.delta, "content_delta", None) or ""
+                            if t_chunk:
+                                now = time.monotonic()
+                                if thinking_started_at is None:
+                                    thinking_started_at = now
+                                last_thinking_at = now
+                                thinking_ended_at = now
+                                if current_stage != "thinking":
+                                    current_stage = "thinking"
+                                    yield TurnStage(
+                                        stage="thinking", request_index=request_index
+                                    )
+                                thinking_chunks.append(t_chunk)
+                                yield AssistantThinkingDelta(
+                                    text=t_chunk, request_index=request_index
+                                )
+                        elif isinstance(ev.delta, ToolCallPartDelta):
+                            if (
+                                current_stage == "thinking"
+                                and last_thinking_at is not None
+                            ):
+                                now = time.monotonic()
+                                cap = (
+                                    last_thinking_at + quiet_limit
+                                    if quiet_limit > 0.0
+                                    else now
+                                )
+                                thinking_ended_at = max(
+                                    thinking_ended_at or now, min(now, cap)
+                                )
+                            tool_name = getattr(ev.delta, "tool_name_delta", None) or ""
+                            if current_stage != "preparing_step":
+                                current_stage = "preparing_step"
+                                current_tool = tool_name
+                                yield TurnStage(
+                                    stage="preparing_step",
+                                    tool_name=tool_name,
+                                    request_index=request_index,
+                                )
+                text = ""
+                if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart):
+                    text = ev.part.content
+                elif isinstance(ev, PartDeltaEvent) and isinstance(
+                    ev.delta, TextPartDelta
+                ):
+                    text = ev.delta.content_delta
+                if text:
+                    if emit_stages:
+                        if current_stage == "thinking" and last_thinking_at is not None:
+                            now = time.monotonic()
+                            cap = (
+                                last_thinking_at + quiet_limit
+                                if quiet_limit > 0.0
+                                else now
                             )
-                    elif isinstance(ev.part, ToolCallPart):
-                        tool_name = getattr(ev.part, "tool_name", "") or ""
-                        if current_stage != "preparing_step" or (
-                            tool_name and tool_name != current_tool
-                        ):
-                            current_stage = "preparing_step"
-                            current_tool = tool_name
-                            yield TurnStage(
-                                stage="preparing_step",
-                                tool_name=tool_name,
-                                request_index=request_index,
+                            thinking_ended_at = max(
+                                thinking_ended_at or now, min(now, cap)
                             )
-                elif isinstance(ev, PartDeltaEvent):
-                    if isinstance(ev.delta, ThinkingPartDelta):
-                        if (
-                            getattr(ev.delta, "content_delta", None)
-                            and current_stage != "thinking"
-                        ):
-                            current_stage = "thinking"
+                        if current_stage != "writing":
+                            current_stage = "writing"
                             yield TurnStage(
-                                stage="thinking", request_index=request_index
+                                stage="writing", request_index=request_index
                             )
-                    elif isinstance(ev.delta, ToolCallPartDelta):
-                        tool_name = getattr(ev.delta, "tool_name_delta", None) or ""
-                        if current_stage != "preparing_step":
-                            current_stage = "preparing_step"
-                            current_tool = tool_name
-                            yield TurnStage(
-                                stage="preparing_step",
-                                tool_name=tool_name,
-                                request_index=request_index,
-                            )
-            text = ""
-            if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart):
-                text = ev.part.content
-            elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta):
-                text = ev.delta.content_delta
-            if text:
-                if emit_stages and current_stage != "writing":
-                    current_stage = "writing"
-                    yield TurnStage(stage="writing", request_index=request_index)
-                if not emit_stages and first_in_request and emitted_text_flag[0]:
-                    text = "\n\n" + text
-                first_in_request = False
-                emitted_text_flag[0] = True
-                yield AssistantTextDelta(text=text, request_index=request_index)
+                    if not emit_stages and first_in_request and emitted_text_flag[0]:
+                        text = "\n\n" + text
+                    first_in_request = False
+                    emitted_text_flag[0] = True
+                    yield AssistantTextDelta(text=text, request_index=request_index)
+        finally:
+            if next_task is not None and not next_task.done():
+                next_task.cancel()
+            if next_task is not None:
+                with suppress(BaseException):
+                    await next_task
+
+        if emit_stages and thinking_chunks:
+            full_thinking = "".join(thinking_chunks)
+            if full_thinking.strip():
+                t_start = thinking_started_at or time.monotonic()
+                t_end = thinking_ended_at or t_start
+                dur_ms = max(0, int((t_end - t_start) * 1000))
+                if emitted_thinking_reqs is not None:
+                    emitted_thinking_reqs.add(request_index)
+                yield AssistantThinking(
+                    text=full_thinking,
+                    request_index=request_index,
+                    duration_ms=dur_ms,
+                )
 
 
 class _ContextLimitExceeded(Exception):
@@ -961,6 +1218,7 @@ class HarnessRunner:
         stream_text: bool = False,
         *,
         emit_live_stages: bool = False,
+        thinking_quiet_seconds: float = DEFAULT_THINKING_QUIET_SECONDS,
         verify_enabled: bool = True,
         verify_command: str | None = None,
         verify_timeout_seconds: int | None = None,
@@ -978,6 +1236,7 @@ class HarnessRunner:
         self._lock = asyncio.Lock()
         self.stream_text = stream_text
         self.emit_live_stages = emit_live_stages
+        self.thinking_quiet_seconds = max(0.0, float(thinking_quiet_seconds))
         self.verify_enabled = verify_enabled
         self.verify_command = verify_command
         self.verify_timeout_seconds = verify_timeout_seconds
@@ -1692,6 +1951,14 @@ class HarnessRunner:
                     preactivated_here = True
                     break
 
+        output_bridge: _LiveToolOutputBridge | None = None
+        output_cb_token: Any = None
+        if self.emit_live_stages and not self.is_subagent:
+            output_bridge = _LiveToolOutputBridge(
+                asyncio.get_running_loop(), live_interaction_queue
+            )
+            output_cb_token = ACTIVE_TOOL_OUTPUT_CALLBACK.set(output_bridge.push)
+
         try:
             async with node.stream(run.ctx) as stream:
                 stream_iter = stream.__aiter__()
@@ -1715,6 +1982,8 @@ class HarnessRunner:
                                 live_interaction_queue.get()
                             )
                         if stream_task in done:
+                            if output_bridge is not None:
+                                output_bridge.drain()
                             while not live_interaction_queue.empty():
                                 yield live_interaction_queue.get_nowait()
                             try:
@@ -1740,6 +2009,15 @@ class HarnessRunner:
                                 while self._pending_steer_events:
                                     yield self._pending_steer_events.pop(0)
                             elif isinstance(event, FunctionToolResultEvent):
+                                if output_bridge is not None:
+                                    cid = getattr(
+                                        getattr(event, "result", None),
+                                        "tool_call_id",
+                                        "",
+                                    )
+                                    output_bridge.flush_call(str(cid or ""))
+                                    while not live_interaction_queue.empty():
+                                        yield live_interaction_queue.get_nowait()
                                 res_events, did_mutate = (
                                     self._process_tool_result_event(
                                         event,
@@ -1765,9 +2043,15 @@ class HarnessRunner:
                             pending_task.cancel()
                         with suppress(BaseException):
                             await pending_task
+            if output_bridge is not None:
+                output_bridge.close()
             while not live_interaction_queue.empty():
                 yield live_interaction_queue.get_nowait()
         finally:
+            if output_bridge is not None:
+                output_bridge.close()
+            if output_cb_token is not None:
+                _safe_reset_context_var(ACTIVE_TOOL_OUTPUT_CALLBACK, output_cb_token)
             if blocked_token is not None:
                 with suppress(ValueError):
                     ACTIVE_STEP_BLOCKED_CALLS.reset(blocked_token)
@@ -3277,6 +3561,8 @@ class HarnessRunner:
     ) -> AsyncGenerator[HarnessEvent, None]:
         """Run a single ``agent.iter(...)`` loop with explicit ``aclosing`` cleanup (F179)."""
         closing_gen = False
+        emitted_thinking_reqs: set[int] = set()
+        req_started_at = 0.0
         try:
             async with self.agent._agent.iter(
                 next_prompt,
@@ -3301,6 +3587,31 @@ class HarnessRunner:
                         if Agent.is_call_tools_node(node):
                             fallback_retried_ref[0] = False
                             sync_budget_usage()
+                            if (
+                                self.emit_live_stages
+                                and request_index_ref[0] not in emitted_thinking_reqs
+                            ):
+                                non_stream_thinking = _extract_thinking_from_response(
+                                    node.model_response
+                                )
+                                if non_stream_thinking:
+                                    emitted_thinking_reqs.add(request_index_ref[0])
+                                    dur_ms = (
+                                        max(
+                                            0,
+                                            int(
+                                                (time.monotonic() - req_started_at)
+                                                * 1000
+                                            ),
+                                        )
+                                        if req_started_at > 0.0
+                                        else 0
+                                    )
+                                    yield AssistantThinking(
+                                        text=non_stream_thinking,
+                                        request_index=request_index_ref[0],
+                                        duration_ms=dur_ms,
+                                    )
                             has_tool_calls = any(
                                 isinstance(p, ToolCallPart)
                                 for p in node.model_response.parts
@@ -3362,6 +3673,7 @@ class HarnessRunner:
                         elif Agent.is_model_request_node(node):
                             request_index_ref[0] += 1
                             req_idx = request_index_ref[0]
+                            req_started_at = time.monotonic()
                             if self.emit_live_stages:
                                 yield TurnStage(stage="reading", request_index=req_idx)
                             if self.stream_text and _can_stream(self.agent.model):
@@ -3372,10 +3684,48 @@ class HarnessRunner:
                                         emitted_text_flag,
                                         emit_stages=self.emit_live_stages,
                                         request_index=req_idx,
+                                        thinking_quiet_seconds=self.thinking_quiet_seconds,
+                                        emitted_thinking_reqs=emitted_thinking_reqs,
                                     )
                                 ) as delta_stream:
                                     async for delta_ev in delta_stream:
                                         yield delta_ev
+                        elif (
+                            Agent.is_end_node(node)
+                            and self.emit_live_stages
+                            and request_index_ref[0] not in emitted_thinking_reqs
+                        ):
+                            all_msgs = list(run.all_messages())
+                            last_resp = next(
+                                (
+                                    m
+                                    for m in reversed(all_msgs)
+                                    if isinstance(m, ModelResponse)
+                                ),
+                                None,
+                            )
+                            if last_resp is not None:
+                                non_stream_thinking = _extract_thinking_from_response(
+                                    last_resp
+                                )
+                                if non_stream_thinking:
+                                    emitted_thinking_reqs.add(request_index_ref[0])
+                                    dur_ms = (
+                                        max(
+                                            0,
+                                            int(
+                                                (time.monotonic() - req_started_at)
+                                                * 1000
+                                            ),
+                                        )
+                                        if req_started_at > 0.0
+                                        else 0
+                                    )
+                                    yield AssistantThinking(
+                                        text=non_stream_thinking,
+                                        request_index=request_index_ref[0],
+                                        duration_ms=dur_ms,
+                                    )
                 except GeneratorExit:
                     closing_gen = True
                     self.agent.sandbox.cancel_running()
@@ -3809,6 +4159,10 @@ class HarnessRunner:
                 web_turn_state=WebTurnState(),
             )
             interaction_ctx_token = ACTIVE_HUMAN_INPUT_BRIDGE.set(interaction_bridge)
+            # Delegated helpers must never inherit the parent's live command output callback.
+            subagent_output_ctx_token = (
+                ACTIVE_TOOL_OUTPUT_CALLBACK.set(None) if self.is_subagent else None
+            )
             awaiting_partial_msgs: list[ModelMessage] = []
             recorded_provider_error_exc: Exception | None = None
             try:
@@ -3972,6 +4326,10 @@ class HarnessRunner:
                                 fallback_retried_for_request = True
                                 if self.emit_live_stages:
                                     yield LiveTextReset(
+                                        reason="model_switch",
+                                        request_index=request_index_ref[0],
+                                    )
+                                    yield LiveThinkingReset(
                                         reason="model_switch",
                                         request_index=request_index_ref[0],
                                     )
@@ -4171,6 +4529,9 @@ class HarnessRunner:
                 if own_keep_awake_lease is not None:
                     keep_awake_mgr.release(own_keep_awake_lease)
                 _safe_reset_context_var(ACTIVE_KEEP_AWAKE_LEASE, keep_awake_ctx_token)
+                _safe_reset_context_var(
+                    ACTIVE_TOOL_OUTPUT_CALLBACK, subagent_output_ctx_token
+                )
                 _safe_reset_context_var(
                     ACTIVE_HUMAN_INPUT_BRIDGE, interaction_ctx_token
                 )

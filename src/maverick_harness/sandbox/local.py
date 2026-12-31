@@ -1,3 +1,4 @@
+import codecs
 import os
 import select
 import shlex
@@ -8,14 +9,30 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
-from maverick_harness.sandbox.base import CommandResult
+from maverick_harness.sandbox.base import (
+    CommandResult,
+    OutputChunkCallback,
+    command_env,
+    normalize_universal_newlines,
+    read_popen_live,
+)
 
 RESTART_NOTICE = (
     "[Note: persistent shell was restarted; previous cwd, env vars, "
     "and background processes were reset]"
 )
+
+
+def _trailing_prefix_overlap(data: bytes | bytearray, needle: bytes) -> int:
+    """Return length of the longest suffix of ``data`` that matches a prefix of ``needle``."""
+    max_k = min(len(data), len(needle))
+    for k in range(max_k, 0, -1):
+        if data[-k:] == needle[:k]:
+            return k
+    return 0
 
 
 class LocalSandbox:
@@ -39,8 +56,8 @@ class LocalSandbox:
         self.allow_outside_workspace = allow_outside_workspace
         self.persistent = persistent
         self._proc: subprocess.Popen[bytes] | None = None
-        self._active_proc: subprocess.Popen[str] | None = None
-        self._active_procs: set[subprocess.Popen[str]] = set()
+        self._active_proc: subprocess.Popen[bytes] | None = None
+        self._active_procs: set[subprocess.Popen[bytes]] = set()
         self._starting_runs: int = 0
         self._cancel_gen: int = 0
         self._lock = threading.Lock()
@@ -69,6 +86,7 @@ class LocalSandbox:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             cwd=self.workspace_root,
+            env=command_env(),
             start_new_session=True,
         )
         with self._proc_lock:
@@ -142,6 +160,8 @@ class LocalSandbox:
         command: str,
         workdir: str,
         timeout_seconds: int,
+        *,
+        on_output: OutputChunkCallback | None = None,
     ) -> CommandResult:
         with self._lock:
             exec_cmd = command
@@ -181,6 +201,38 @@ class LocalSandbox:
                 "exec 2>&3 3>&-\n"
                 f'printf "\\n{marker}%d\\n" "$__m_rc"\n'
             )
+
+            out_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            err_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            emitted_out_offset = 0
+            err_offset = 0
+
+            def _emit_live(stream: str, text: str) -> None:
+                if not text or on_output is None:
+                    return
+                with suppress(Exception):
+                    on_output("stderr" if stream == "stderr" else "stdout", text)
+
+            def _drain_err_live(*, final: bool = False) -> None:
+                nonlocal err_offset
+                if on_output is None:
+                    return
+                try:
+                    if err_path.exists():
+                        with err_path.open("rb") as ef:
+                            ef.seek(err_offset)
+                            new_bytes = ef.read()
+                        if new_bytes:
+                            err_offset += len(new_bytes)
+                            text = err_decoder.decode(new_bytes, final=final)
+                            _emit_live("stderr", text)
+                            return
+                    if final:
+                        tail = err_decoder.decode(b"", final=True)
+                        _emit_live("stderr", tail)
+                except OSError:
+                    pass
+
             try:
                 proc.stdin.write(script.encode("utf-8"))
                 proc.stdin.flush()
@@ -189,10 +241,12 @@ class LocalSandbox:
                 buf = bytearray()
                 marker_bytes = marker.encode("utf-8")
                 deadline = time.monotonic() + timeout_seconds
+                poll_slice = 0.05 if on_output is not None else 0.2
 
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        _drain_err_live(final=True)
                         self._kill_shell(mark_restarted=True)
                         return CommandResult(
                             exit_code=124,
@@ -203,11 +257,23 @@ class LocalSandbox:
                             ).strip(),
                             timed_out=True,
                         )
-                    ready, _, _ = select.select([out_fd], [], [], min(remaining, 0.2))
+                    ready, _, _ = select.select(
+                        [out_fd], [], [], min(remaining, poll_slice)
+                    )
                     if not ready:
+                        _drain_err_live(final=False)
                         continue
                     chunk = os.read(out_fd, 65536)
                     if not chunk:
+                        if on_output is not None and len(buf) > emitted_out_offset:
+                            tail_text = out_decoder.decode(
+                                bytes(buf[emitted_out_offset:]), final=True
+                            )
+                            emitted_out_offset = len(buf)
+                            _emit_live("stdout", tail_text)
+                        elif on_output is not None:
+                            _emit_live("stdout", out_decoder.decode(b"", final=True))
+                        _drain_err_live(final=True)
                         rc = proc.wait(timeout=2)
                         with self._proc_lock:
                             was_cancelled = self._cancelled
@@ -236,6 +302,18 @@ class LocalSandbox:
                     if idx != -1:
                         nl = buf.find(b"\n", idx + len(marker_bytes))
                         if nl != -1:
+                            if on_output is not None:
+                                if idx > emitted_out_offset:
+                                    piece = out_decoder.decode(
+                                        bytes(buf[emitted_out_offset:idx]), final=True
+                                    )
+                                    emitted_out_offset = idx
+                                    _emit_live("stdout", piece)
+                                else:
+                                    _emit_live(
+                                        "stdout", out_decoder.decode(b"", final=True)
+                                    )
+                            _drain_err_live(final=True)
                             rc_bytes = buf[idx + len(marker_bytes) : nl]
                             rc = int(rc_bytes.decode("utf-8", errors="replace").strip())
                             stdout_text = (
@@ -253,6 +331,17 @@ class LocalSandbox:
                                 stdout=stdout_text,
                                 stderr=f"{restarted_prefix}{stderr_text}".strip(),
                             )
+                    elif on_output is not None:
+                        unemitted = buf[emitted_out_offset:]
+                        hold = _trailing_prefix_overlap(unemitted, marker_bytes)
+                        safe_end = len(buf) - hold
+                        if safe_end > emitted_out_offset:
+                            piece = out_decoder.decode(
+                                bytes(buf[emitted_out_offset:safe_end]), final=False
+                            )
+                            emitted_out_offset = safe_end
+                            _emit_live("stdout", piece)
+                    _drain_err_live(final=False)
             except (OSError, ValueError) as e:
                 self._kill_shell(mark_restarted=True)
                 return CommandResult(
@@ -268,15 +357,19 @@ class LocalSandbox:
         command: str,
         workdir: str = ".",
         timeout_seconds: int = 30,
+        *,
+        on_output: OutputChunkCallback | None = None,
     ) -> CommandResult:
         if self.persistent:
-            return self._run_persistent(command, workdir, timeout_seconds)
+            return self._run_persistent(
+                command, workdir, timeout_seconds, on_output=on_output
+            )
 
         cwd = self._resolve_workdir(workdir)
         if isinstance(cwd, str):
             return CommandResult(exit_code=1, stderr=cwd)
 
-        proc: subprocess.Popen[str] | None = None
+        proc: subprocess.Popen[bytes] | None = None
         registered_start = False
         with self._proc_lock:
             start_gen = self._cancel_gen
@@ -287,10 +380,10 @@ class LocalSandbox:
                 command,
                 shell=True,
                 cwd=cwd,
+                env=command_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
                 start_new_session=True,
             )
             cancelled_during_start = False
@@ -306,7 +399,10 @@ class LocalSandbox:
             if cancelled_during_start:
                 self._kill_process_group(proc)
                 try:
-                    stdout, _stderr = proc.communicate(timeout=2)
+                    raw_out, _raw_err = proc.communicate(timeout=2)
+                    stdout = normalize_universal_newlines(
+                        raw_out.decode("utf-8", errors="replace")
+                    )
                 except subprocess.TimeoutExpired:
                     stdout = ""
                 return CommandResult(
@@ -314,7 +410,11 @@ class LocalSandbox:
                     stdout=stdout.strip(),
                     stderr="Command cancelled by user.",
                 )
-            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            stdout, stderr = read_popen_live(
+                proc,
+                timeout_seconds=timeout_seconds,
+                on_output=on_output,
+            )
             with self._proc_lock:
                 # F211: decide cancellation strictly from this call's generation so
                 # concurrent stops or failed Popen calls never leak into the next run().
@@ -334,7 +434,7 @@ class LocalSandbox:
             if proc is not None:
                 self._kill_process_group(proc)
                 try:
-                    proc.communicate(timeout=2)
+                    proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     pass
             return CommandResult(

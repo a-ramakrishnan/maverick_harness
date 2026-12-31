@@ -106,6 +106,8 @@ maverick-harness --serve                  # Opens the signed-in Web UI at http:/
 - For Terminal-Bench / Harbor benchmarks, install the optional `bench` extra: `uv sync --extra bench`.
 
 > **Ollama context length:** `OLLAMA_NUM_CTX` tells Mel Harness what window size to assume for compaction, but Ollama itself serves models at its server default (often `4096`) unless you also set `OLLAMA_CONTEXT_LENGTH` on the Ollama server (e.g. `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`). `maverick-harness doctor` and startup checks warn automatically if they disagree.
+>
+> **Qwen in Ollama:** With Qwen reasoning models in Ollama, each new message makes the model read the earlier chat again, so long chats take longer to start answering. Reuse still works across steps within a single turn.
 
 ```bash
 # Clone for local development
@@ -174,7 +176,7 @@ npm run dev
 > git for-each-ref --format='%(refname)' refs/mel/ | xargs -n1 git update-ref -d
 > ```
 
-> **Live streaming, grouped steps, and waiting visibility:** In the Web UI and `Mel.app`, Mel streams its answer text live (with split-secret and private-key redaction) and shows what it is doing right now (`Reading the chat`, `Thinking…`, `Writing`, `Preparing …`, `Running …`, `Waiting for you`). Once a turn finishes cleanly, its steps fold into one line above the answer (e.g. `Worked for 2m · 7 steps`), always naming refused, failed, or stopped steps and keeping failed or stopped turns open. Use the **Keep steps open** switch to keep steps expanded across all chats. While scrolled away during a task, a slim bar above the message box jumps back to the current step, and a changes bar (`N files changed +X −Y`) opens **Changes → This turn** as soon as Mel edits a file.
+> **Live streaming, thinking, command output, and grouped steps:** In the Web UI and `Mel.app`, Mel streams its thinking (in muted grey, showing the last 3–4 lines with a click to show all), its answer text, and live output from running `run_bash` commands (updating `\r` progress bars in place, showing `No output yet` until output arrives, and setting `PYTHONUNBUFFERED=1` by default unless you set it yourself) — all with split-secret and private-key redaction. While working, Mel shows what it is doing right now (`Reading the chat`, `Thinking…`, `Preparing the next step`, `Writing`, `Preparing …`, `Running …`, `Waiting for you`). Once a turn finishes cleanly, saved thinking (`Thought for 12s`, stored outside the 500-event cap) and steps fold into one line above the answer (e.g. `Worked for 2m · 7 steps`), always naming refused, failed, or stopped steps and keeping failed or stopped turns open. Use the **Keep steps open** switch to keep steps expanded across all chats, and use the sidebar **Settings** button to fold or expand new-chat settings (Sandbox, Default Permissions, Worktree, Trace Summaries, Provider Keys, and Appearance). While scrolled away during a task, a slim bar above the message box jumps back to the current step, and a changes bar (`N files changed +X −Y`) opens **Changes → This turn** as soon as Mel edits a file.
 >
 > **Local date on messages:** Mel attaches today's local calendar date (`[Current date: YYYY-MM-DD]`) to each new user message sent to the model (keeping the fixed system prompt unchanged across midnight for prompt caching, and hiding the date line from the chat, titles, pinned rules, and restored history). Note for evals: because the date goes with each prompt, eval requests include the date they are run on.
 >

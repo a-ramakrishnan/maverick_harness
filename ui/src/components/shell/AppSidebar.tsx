@@ -2,6 +2,7 @@ import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 import {
   Activity,
   BarChart3,
+  ChevronRight,
   ExternalLink,
   FlaskConical,
   Folder,
@@ -12,6 +13,7 @@ import {
   PanelLeft,
   Pencil,
   RefreshCw,
+  Settings2,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -65,6 +67,26 @@ function enginePortLabel(): string {
 
 function isMelDesktopApp(): boolean {
   return typeof navigator !== "undefined" && /\bElectron\b/i.test(navigator.userAgent);
+}
+
+export const SIDEBAR_SETTINGS_OPEN_STORAGE_KEY = "mel.sidebarSettingsOpen";
+
+function readSidebarSettingsOpen(): boolean {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return false;
+    return window.localStorage.getItem(SIDEBAR_SETTINGS_OPEN_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeSidebarSettingsOpen(open: boolean): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    window.localStorage.setItem(SIDEBAR_SETTINGS_OPEN_STORAGE_KEY, open ? "1" : "0");
+  } catch {
+    // Ignore storage errors (private mode / restricted environments).
+  }
 }
 
 const SANDBOXES: Sandbox[] = ["local", "docker"];
@@ -122,7 +144,18 @@ export function AppSidebar() {
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [sidebarSettingsOpen, setSidebarSettingsOpen] = useState<boolean>(() =>
+    readSidebarSettingsOpen(),
+  );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const toggleSidebarSettings = () => {
+    setSidebarSettingsOpen((prev) => {
+      const next = !prev;
+      writeSidebarSettingsOpen(next);
+      return next;
+    });
+  };
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
@@ -585,109 +618,131 @@ export function AppSidebar() {
                 </div>
               );
             })()}
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                <Terminal className="size-3" /> Sandbox
-              </span>
-              <div role="group" aria-label="Sandbox" className="flex rounded-lg bg-muted p-0.5">
-                {SANDBOXES.map((value) => (
-                  <Button
-                    variant="ghost"
-                    key={value}
-                    type="button"
-                    aria-pressed={sandbox === value}
-                    onClick={() => store.setSandbox(value)}
-                    className={cn(
-                      "h-6 rounded-md px-2.5 py-0.5 font-mono text-xs capitalize",
-                      sandbox === value
-                        ? "bg-card text-foreground shadow-xs hover:bg-card"
-                        : "text-muted-foreground hover:bg-transparent hover:text-foreground",
-                    )}
-                  >
-                    {value}
-                  </Button>
-                ))}
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <span className="text-xs font-medium text-muted-foreground">
-                Default Permissions <span className="text-xs opacity-70">(new)</span>
-              </span>
-              <div
-                role="group"
-                aria-label="Default permission mode"
-                className="flex rounded-lg bg-muted p-0.5"
-              >
-                {(allowApiAutoApprove
-                  ? (["supervised", "auto_edits", "full_access"] as const)
-                  : (["supervised", "auto_edits"] as const)
-                ).map((value: PermissionMode) => (
-                  <Button
-                    variant="ghost"
-                    key={value}
-                    type="button"
-                    aria-pressed={permissionMode === value}
-                    onClick={() => store.setDefaultPermissionMode(value)}
-                    className={cn(
-                      "h-6 flex-1 rounded-md px-1.5 py-0.5 font-mono text-xs",
-                      permissionMode === value
-                        ? "bg-card text-foreground shadow-xs hover:bg-card"
-                        : "text-muted-foreground hover:bg-transparent hover:text-foreground",
-                    )}
-                  >
-                    {value === "supervised" ? "Ask" : value === "auto_edits" ? "Edits" : "Full"}
-                  </Button>
-                ))}
-              </div>
-            </div>
-            <label
-              className={cn(
-                "flex items-center justify-between gap-2",
-                sandbox === "docker" && "opacity-60",
-              )}
-              title={
-                sandbox === "docker"
-                  ? "Worktrees aren't supported with Docker yet; switch sandbox to local."
-                  : "Starts from HEAD (no uncommitted changes or gitignored files like .env, node_modules, or .venv)."
-              }
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              data-testid="sidebar-settings-toggle"
+              aria-expanded={sidebarSettingsOpen}
+              onClick={toggleSidebarSettings}
+              className="h-7 w-full justify-start gap-2 px-2 text-xs font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
             >
-              <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                <GitBranch className="size-3" /> Worktree{" "}
-                <span className="text-xs opacity-70">(new)</span>
-              </span>
-              <Switch
-                checked={sandbox === "docker" ? false : useWorktree}
-                disabled={sandbox === "docker"}
-                onCheckedChange={(v) => store.setUseWorktree(v)}
-                aria-label="Isolated Worktree (new sessions)"
+              <Settings2 className="size-3.5 shrink-0" />
+              <span>Settings</span>
+              <ChevronRight
+                className={cn(
+                  "ml-auto size-3.5 shrink-0 transition-transform",
+                  sidebarSettingsOpen && "rotate-90",
+                )}
               />
-            </label>
-            <label
-              className="flex items-center justify-between gap-2"
-              title="Applies to new sessions"
-            >
-              <span className="text-xs font-medium text-muted-foreground">
-                Trace Summaries <span className="text-xs opacity-70">(new)</span>
-              </span>
-              <Switch
-                checked={traceSummaries}
-                onCheckedChange={(v) => store.setTraceSummaries(v)}
-                aria-label="Trace Summaries (new sessions)"
-              />
-            </label>
-            <div>
-              <Button
-                variant="outline"
-                size="sm"
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-                className="mb-2 h-8 w-full justify-start gap-2 text-xs"
-              >
-                <KeyRound className="size-3.5 text-muted-foreground" /> Provider Keys
-              </Button>
-              <p className="mb-1.5 text-xs font-medium text-muted-foreground">Appearance</p>
-              <ThemeToggle />
-            </div>
+            </Button>
+            {sidebarSettingsOpen && (
+              <div data-testid="sidebar-settings-panel" className="space-y-2 pt-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    <Terminal className="size-3" /> Sandbox
+                  </span>
+                  <div role="group" aria-label="Sandbox" className="flex rounded-lg bg-muted p-0.5">
+                    {SANDBOXES.map((value) => (
+                      <Button
+                        variant="ghost"
+                        key={value}
+                        type="button"
+                        aria-pressed={sandbox === value}
+                        onClick={() => store.setSandbox(value)}
+                        className={cn(
+                          "h-6 rounded-md px-2.5 py-0.5 font-mono text-xs capitalize",
+                          sandbox === value
+                            ? "bg-card text-foreground shadow-xs hover:bg-card"
+                            : "text-muted-foreground hover:bg-transparent hover:text-foreground",
+                        )}
+                      >
+                        {value}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Default Permissions <span className="text-xs opacity-70">(new)</span>
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Default permission mode"
+                    className="flex rounded-lg bg-muted p-0.5"
+                  >
+                    {(allowApiAutoApprove
+                      ? (["supervised", "auto_edits", "full_access"] as const)
+                      : (["supervised", "auto_edits"] as const)
+                    ).map((value: PermissionMode) => (
+                      <Button
+                        variant="ghost"
+                        key={value}
+                        type="button"
+                        aria-pressed={permissionMode === value}
+                        onClick={() => store.setDefaultPermissionMode(value)}
+                        className={cn(
+                          "h-6 flex-1 rounded-md px-1.5 py-0.5 font-mono text-xs",
+                          permissionMode === value
+                            ? "bg-card text-foreground shadow-xs hover:bg-card"
+                            : "text-muted-foreground hover:bg-transparent hover:text-foreground",
+                        )}
+                      >
+                        {value === "supervised" ? "Ask" : value === "auto_edits" ? "Edits" : "Full"}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+                <label
+                  className={cn(
+                    "flex items-center justify-between gap-2",
+                    sandbox === "docker" && "opacity-60",
+                  )}
+                  title={
+                    sandbox === "docker"
+                      ? "Worktrees aren't supported with Docker yet; switch sandbox to local."
+                      : "Starts from HEAD (no uncommitted changes or gitignored files like .env, node_modules, or .venv)."
+                  }
+                >
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    <GitBranch className="size-3" /> Worktree{" "}
+                    <span className="text-xs opacity-70">(new)</span>
+                  </span>
+                  <Switch
+                    checked={sandbox === "docker" ? false : useWorktree}
+                    disabled={sandbox === "docker"}
+                    onCheckedChange={(v) => store.setUseWorktree(v)}
+                    aria-label="Isolated Worktree (new sessions)"
+                  />
+                </label>
+                <label
+                  className="flex items-center justify-between gap-2"
+                  title="Applies to new sessions"
+                >
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Trace Summaries <span className="text-xs opacity-70">(new)</span>
+                  </span>
+                  <Switch
+                    checked={traceSummaries}
+                    onCheckedChange={(v) => store.setTraceSummaries(v)}
+                    aria-label="Trace Summaries (new sessions)"
+                  />
+                </label>
+                <div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    className="mb-2 h-8 w-full justify-start gap-2 text-xs"
+                  >
+                    <KeyRound className="size-3.5 text-muted-foreground" /> Provider Keys
+                  </Button>
+                  <p className="mb-1.5 text-xs font-medium text-muted-foreground">Appearance</p>
+                  <ThemeToggle />
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

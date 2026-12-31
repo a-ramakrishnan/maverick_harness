@@ -53,6 +53,7 @@ from maverick_harness.context.compaction import (
     StreamingSecretRedactor,
     context_window_for_model,
     estimate_tokens,
+    redact_secrets,
     redact_structure,
 )
 from maverick_harness.context.memory import DEFAULT_MEMORY_FILENAMES
@@ -99,9 +100,12 @@ from maverick_harness.harness.events import (
     AssistantNote,
     AssistantReply,
     AssistantTextDelta,
+    AssistantThinking,
+    AssistantThinkingDelta,
     BudgetWarning,
     ContextCompacted,
     LiveTextReset,
+    LiveThinkingReset,
     ModelRequestStats,
     PermissionDecision,
     PlanModeChanged,
@@ -109,6 +113,7 @@ from maverick_harness.harness.events import (
     RunError,
     SteerReturned,
     ToolCallFinished,
+    ToolOutputDelta,
     TurnStage,
     VerifyStarted,
 )
@@ -118,7 +123,10 @@ from maverick_harness.harness.interaction import (
     HumanInputResponse,
     PlanApprovalDecision,
 )
-from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.harness.runner import (
+    DEFAULT_THINKING_QUIET_SECONDS,
+    HarnessRunner,
+)
 from maverick_harness.harness.swarm import SwarmRunner, SwarmTask
 from maverick_harness.harness.trace import (
     TraceLogger,
@@ -632,6 +640,9 @@ class _ManagedSession:
     live_stage_since: str = ""
     live_request_index: int = 0
     live_text: str = ""
+    live_thinking: str = ""
+    live_thinking_started_at: float = 0.0
+    live_tool_outputs: dict[str, dict[str, str]] = field(default_factory=dict)
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
     active_turn_task: asyncio.Task[Any] | None = None
     producer_task: asyncio.Task[None] | None = None
@@ -692,6 +703,9 @@ class _ManagedSession:
         self.live_stage_tool = ""
         self.live_stage_since = ""
         self.live_text = ""
+        self.live_thinking = ""
+        self.live_thinking_started_at = 0.0
+        self.live_tool_outputs.clear()
 
     def close_subscribers(self) -> None:
         """Signal end-of-stream to all attached SSE subscribers."""
@@ -813,6 +827,43 @@ AgentBuilder = Callable[..., CodingAgent]
 
 DEFAULT_SSE_KEEPALIVE_SECONDS: float = 5.0
 DEFAULT_LIVE_TEXT_FLUSH_SECONDS: float = 0.1
+DEFAULT_LIVE_OUTPUT_FLUSH_SECONDS: float = 0.12
+MAX_LIVE_OUTPUT_TAIL_CHARS: int = 16_384
+
+
+def _trim_live_output_tail(
+    text: str, max_chars: int = MAX_LIVE_OUTPUT_TAIL_CHARS
+) -> str:
+    """Keep only the newest ``max_chars`` of live command output in memory."""
+    if len(text) <= max_chars:
+        return text
+    trimmed = text[-max_chars:]
+    nl = trimmed.find("\n")
+    if 0 <= nl < max_chars // 4:
+        trimmed = trimmed[nl + 1 :]
+    return trimmed
+
+
+@dataclass
+class _LiveToolOutputBuffer:
+    """Per-command redaction & rate-limiting buffer for live run_bash output."""
+
+    tool_call_id: str
+    tool_name: str = "run_bash"
+    stdout_redactor: StreamingSecretRedactor = field(
+        default_factory=lambda: StreamingSecretRedactor(command_output=True)
+    )
+    stderr_redactor: StreamingSecretRedactor = field(
+        default_factory=lambda: StreamingSecretRedactor(command_output=True)
+    )
+    pending_chunks: list[tuple[Literal["stdout", "stderr"], str]] = field(
+        default_factory=list
+    )
+    pending_chars: int = 0
+    last_flush_at: float = 0.0
+    flush_timer: asyncio.Task[None] | None = None
+
+
 SSE_RESPONSE_HEADERS: dict[str, str] = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
@@ -858,10 +909,14 @@ def create_app(
     workspace_picker_fn: Callable[[Path | None], Any] | None = None,
     sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS,
     live_text_flush_seconds: float = DEFAULT_LIVE_TEXT_FLUSH_SECONDS,
+    live_output_flush_seconds: float = DEFAULT_LIVE_OUTPUT_FLUSH_SECONDS,
+    thinking_quiet_seconds: float = DEFAULT_THINKING_QUIET_SECONDS,
 ) -> FastAPI:
     """Create the local Maverick Control Plane FastAPI app."""
     keepalive_interval = max(0.01, float(sse_keepalive_seconds))
     live_flush_interval = max(0.0, float(live_text_flush_seconds))
+    live_output_flush_interval = max(0.0, float(live_output_flush_seconds))
+    thinking_quiet_interval = max(0.0, float(thinking_quiet_seconds))
     sessions: dict[str, _ManagedSession] = {}
     active_swarm_runs = 0
     active_eval_runs = 0
@@ -1768,6 +1823,7 @@ def create_app(
                 compaction_target_tokens=stored.compaction_target_tokens,
                 stream_text=True,
                 emit_live_stages=True,
+                thinking_quiet_seconds=thinking_quiet_interval,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
@@ -2270,6 +2326,14 @@ def create_app(
             )
         return store.load_events(session_id)
 
+    @app.get("/api/sessions/{session_id}/thinking")
+    async def get_session_thinking(session_id: str) -> list[dict[str, Any]]:
+        if session_id not in sessions and store.get_session(session_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"Session '{session_id}' not found."
+            )
+        return [entry.to_dict() for entry in store.load_thinking(session_id)]
+
     @app.get("/api/sessions/{session_id}/stream")
     async def follow_session_events(
         session_id: str,
@@ -2320,6 +2384,12 @@ def create_app(
         snap_stage_since = sess.live_stage_since
         snap_req_idx = sess.live_request_index
         snap_text = sess.live_text
+        snap_thinking = sess.live_thinking
+        snap_tool_outputs = [
+            (cid, str(info.get("tool_name", "run_bash")), str(info.get("text", "")))
+            for cid, info in sess.live_tool_outputs.items()
+            if info.get("text")
+        ]
 
         async def _follow_stream() -> AsyncIterator[str]:
             last_sent_seq = after_seq
@@ -2344,6 +2414,15 @@ def create_app(
                             "snapshot": True,
                         }
                         yield f"data: {json.dumps(stage_snap, ensure_ascii=False)}\n\n"
+                    if snap_thinking:
+                        thinking_snap = {
+                            "ts": _utc_now(),
+                            "event_type": "AssistantThinkingDelta",
+                            "text": snap_thinking,
+                            "request_index": snap_req_idx,
+                            "snapshot": True,
+                        }
+                        yield f"data: {json.dumps(thinking_snap, ensure_ascii=False)}\n\n"
                     if snap_text:
                         text_snap = {
                             "ts": _utc_now(),
@@ -2353,6 +2432,17 @@ def create_app(
                             "snapshot": True,
                         }
                         yield f"data: {json.dumps(text_snap, ensure_ascii=False)}\n\n"
+                    for cid, tname, ttext in snap_tool_outputs:
+                        out_snap = {
+                            "ts": _utc_now(),
+                            "event_type": "ToolOutputDelta",
+                            "tool_call_id": cid,
+                            "tool_name": tname,
+                            "stream": "stdout",
+                            "text": ttext,
+                            "snapshot": True,
+                        }
+                        yield f"data: {json.dumps(out_snap, ensure_ascii=False)}\n\n"
                 while True:
                     try:
                         item = await asyncio.wait_for(
@@ -2589,6 +2679,7 @@ def create_app(
                 compaction_target_tokens=effective_target,
                 stream_text=True,
                 emit_live_stages=True,
+                thinking_quiet_seconds=thinking_quiet_interval,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
@@ -2865,6 +2956,7 @@ def create_app(
                 compaction_target_tokens=effective_target,
                 stream_text=True,
                 emit_live_stages=True,
+                thinking_quiet_seconds=thinking_quiet_interval,
                 verify_command=verify_command,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
@@ -3559,6 +3651,9 @@ def create_app(
             + 1
         )
         store.replace_events(session_id, truncated_events)
+        store.delete_thinking_after(
+            session_id, turn=turn, after_seq=stored_cp.event_count
+        )
         store.delete_checkpoints_after(session_id, turn)
         sess.turns = turn
         sess.input_tokens = stored_cp.input_tokens
@@ -3621,6 +3716,7 @@ def create_app(
         sess.events.clear()
         sess.next_seq = 1
         store.clear_events(session_id)
+        store.clear_thinking(session_id)
         try:
             delete_session_checkpoints(sess.workspace_root, session_id)
         except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
@@ -4792,11 +4888,22 @@ def create_app(
             last_live_flush_at = 0.0
             live_flush_timer: asyncio.Task[None] | None = None
 
+            thinking_redactor = StreamingSecretRedactor()
+            pending_live_thinking = ""
+            last_thinking_flush_at = 0.0
+            thinking_flush_timer: asyncio.Task[None] | None = None
+
             def _cancel_live_timer() -> None:
                 nonlocal live_flush_timer
                 if live_flush_timer is not None and not live_flush_timer.done():
                     live_flush_timer.cancel()
                 live_flush_timer = None
+
+            def _cancel_thinking_timer() -> None:
+                nonlocal thinking_flush_timer
+                if thinking_flush_timer is not None and not thinking_flush_timer.done():
+                    thinking_flush_timer.cancel()
+                thinking_flush_timer = None
 
             def _emit_live_text_now(*, flush_redactor: bool = False) -> None:
                 nonlocal pending_live_text, last_live_flush_at
@@ -4842,6 +4949,157 @@ def create_app(
                 pending_live_text = ""
                 sess.live_text = ""
 
+            def _emit_live_thinking_now(*, flush_redactor: bool = False) -> None:
+                nonlocal pending_live_thinking, last_thinking_flush_at
+                _cancel_thinking_timer()
+                if flush_redactor:
+                    tail = thinking_redactor.flush()
+                    if tail:
+                        pending_live_thinking += tail
+                if not pending_live_thinking:
+                    return
+                chunk = pending_live_thinking
+                pending_live_thinking = ""
+                last_thinking_flush_at = time.monotonic()
+                sess.live_thinking += chunk
+                sess.publish_live_event(
+                    {
+                        "ts": _utc_now(),
+                        "event_type": "AssistantThinkingDelta",
+                        "text": chunk,
+                        "request_index": sess.live_request_index,
+                    }
+                )
+
+            def _schedule_thinking_flush() -> None:
+                nonlocal thinking_flush_timer
+                if thinking_flush_timer is not None and not thinking_flush_timer.done():
+                    return
+                delay = max(
+                    0.0,
+                    live_flush_interval - (time.monotonic() - last_thinking_flush_at),
+                )
+
+                async def _delayed_thinking_flush() -> None:
+                    await asyncio.sleep(delay)
+                    _emit_live_thinking_now(flush_redactor=False)
+
+                thinking_flush_timer = asyncio.create_task(_delayed_thinking_flush())
+
+            def _reset_live_thinking() -> None:
+                nonlocal pending_live_thinking
+                _cancel_thinking_timer()
+                thinking_redactor.reset()
+                pending_live_thinking = ""
+                sess.live_thinking = ""
+                sess.live_thinking_started_at = 0.0
+
+            live_output_buffers: dict[str, _LiveToolOutputBuffer] = {}
+
+            def _cancel_output_timer(buf: _LiveToolOutputBuffer) -> None:
+                if buf.flush_timer is not None and not buf.flush_timer.done():
+                    buf.flush_timer.cancel()
+                buf.flush_timer = None
+
+            def _append_pending_output(
+                buf: _LiveToolOutputBuffer,
+                stream_name: Literal["stdout", "stderr"],
+                piece: str,
+            ) -> None:
+                if not piece:
+                    return
+                if buf.pending_chunks and buf.pending_chunks[-1][0] == stream_name:
+                    prev_s, prev_t = buf.pending_chunks[-1]
+                    buf.pending_chunks[-1] = (prev_s, prev_t + piece)
+                else:
+                    buf.pending_chunks.append((stream_name, piece))
+                buf.pending_chars += len(piece)
+                if buf.pending_chars > MAX_LIVE_OUTPUT_TAIL_CHARS:
+                    # Trim oldest pending text so fast floods (e.g. `yes`) stay O(1) in RAM.
+                    excess = buf.pending_chars - MAX_LIVE_OUTPUT_TAIL_CHARS
+                    while buf.pending_chunks and excess > 0:
+                        s0, t0 = buf.pending_chunks[0]
+                        if len(t0) <= excess:
+                            excess -= len(t0)
+                            buf.pending_chars -= len(t0)
+                            buf.pending_chunks.pop(0)
+                        else:
+                            buf.pending_chunks[0] = (s0, t0[excess:])
+                            buf.pending_chars -= excess
+                            excess = 0
+
+            def _emit_live_output_now(
+                call_id: str, *, flush_redactors: bool = False
+            ) -> None:
+                buf = live_output_buffers.get(call_id)
+                if buf is None:
+                    return
+                _cancel_output_timer(buf)
+                if flush_redactors:
+                    out_tail = buf.stdout_redactor.flush()
+                    if out_tail:
+                        _append_pending_output(buf, "stdout", out_tail)
+                    err_tail = buf.stderr_redactor.flush()
+                    if err_tail:
+                        _append_pending_output(buf, "stderr", err_tail)
+                if not buf.pending_chunks:
+                    return
+                to_send = buf.pending_chunks
+                buf.pending_chunks = []
+                buf.pending_chars = 0
+                buf.last_flush_at = time.monotonic()
+                entry = sess.live_tool_outputs.setdefault(
+                    call_id, {"tool_name": buf.tool_name, "text": ""}
+                )
+                for stream_name, chunk_text in to_send:
+                    if not chunk_text:
+                        continue
+                    entry["text"] = _trim_live_output_tail(entry["text"] + chunk_text)
+                    sess.publish_live_event(
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "ToolOutputDelta",
+                            "tool_call_id": call_id,
+                            "tool_name": buf.tool_name,
+                            "stream": stream_name,
+                            "text": chunk_text,
+                        }
+                    )
+
+            def _schedule_live_output_flush(call_id: str) -> None:
+                buf = live_output_buffers.get(call_id)
+                if buf is None:
+                    return
+                if buf.flush_timer is not None and not buf.flush_timer.done():
+                    return
+                delay = max(
+                    0.0,
+                    live_output_flush_interval - (time.monotonic() - buf.last_flush_at),
+                )
+
+                async def _delayed_out_flush() -> None:
+                    await asyncio.sleep(delay)
+                    _emit_live_output_now(call_id, flush_redactors=False)
+
+                buf.flush_timer = asyncio.create_task(_delayed_out_flush())
+
+            def _clear_live_tool_output(
+                call_id: str, *, flush_first: bool = True
+            ) -> None:
+                if flush_first:
+                    _emit_live_output_now(call_id, flush_redactors=True)
+                buf = live_output_buffers.pop(call_id, None)
+                if buf is not None:
+                    _cancel_output_timer(buf)
+                sess.live_tool_outputs.pop(call_id, None)
+
+            def _clear_all_live_tool_outputs() -> None:
+                for cid in list(live_output_buffers.keys()):
+                    buf = live_output_buffers.pop(cid, None)
+                    if buf is not None:
+                        _cancel_output_timer(buf)
+                sess.live_tool_outputs.clear()
+
             sess.clear_live_state()
             sess.live_request_index = 0
 
@@ -4858,11 +5116,73 @@ def create_app(
                                 and event.stage != "writing"
                             ):
                                 _emit_live_text_now(flush_redactor=True)
+                            if sess.live_stage == "thinking":
+                                if event.stage == "preparing_next_step":
+                                    _emit_live_thinking_now(flush_redactor=False)
+                                elif event.stage != "thinking":
+                                    _emit_live_thinking_now(flush_redactor=True)
                             sess.set_live_stage(
                                 event.stage,
                                 tool_name=event.tool_name,
                                 request_index=event.request_index,
                             )
+                            continue
+                        if isinstance(event, AssistantThinkingDelta):
+                            if event.request_index:
+                                sess.live_request_index = event.request_index
+                            if sess.live_thinking_started_at <= 0.0:
+                                sess.live_thinking_started_at = time.monotonic()
+                            safe_chunk = thinking_redactor.feed(event.text)
+                            if safe_chunk:
+                                pending_live_thinking += safe_chunk
+                                if (
+                                    live_flush_interval <= 0.0
+                                    or (time.monotonic() - last_thinking_flush_at)
+                                    >= live_flush_interval
+                                ):
+                                    _emit_live_thinking_now(flush_redactor=False)
+                                else:
+                                    _schedule_thinking_flush()
+                            continue
+                        if isinstance(event, LiveThinkingReset):
+                            _reset_live_thinking()
+                            sess.publish_live_event(
+                                {
+                                    "ts": _utc_now(),
+                                    "event_type": "LiveThinkingReset",
+                                    **event.model_dump(),
+                                }
+                            )
+                            continue
+                        if isinstance(event, AssistantThinking):
+                            _emit_live_thinking_now(flush_redactor=True)
+                            safe_thinking = redact_secrets(event.text)
+                            if safe_thinking.strip():
+                                saved_t = store.append_thinking(
+                                    sess.session_id,
+                                    turn_index=start_turn,
+                                    after_seq=max(0, sess.next_seq - 1),
+                                    request_index=event.request_index
+                                    or sess.live_request_index,
+                                    text=safe_thinking,
+                                    duration_ms=event.duration_ms,
+                                    partial=event.partial,
+                                    ts=_utc_now(),
+                                )
+                                sess.publish_live_event(
+                                    {
+                                        "ts": saved_t.ts,
+                                        "event_type": "AssistantThinking",
+                                        "id": saved_t.id,
+                                        "turn_index": saved_t.turn_index,
+                                        "after_seq": saved_t.after_seq,
+                                        "request_index": saved_t.request_index,
+                                        "text": saved_t.text,
+                                        "duration_ms": saved_t.duration_ms,
+                                        "partial": saved_t.partial,
+                                    }
+                                )
+                            _reset_live_thinking()
                             continue
                         if isinstance(event, AssistantTextDelta):
                             if event.request_index:
@@ -4878,6 +5198,34 @@ def create_app(
                                     _emit_live_text_now(flush_redactor=False)
                                 else:
                                     _schedule_live_flush()
+                            continue
+                        if isinstance(event, ToolOutputDelta):
+                            cid = event.tool_call_id
+                            if not cid or not event.text:
+                                continue
+                            buf = live_output_buffers.get(cid)
+                            if buf is None:
+                                buf = _LiveToolOutputBuffer(
+                                    tool_call_id=cid,
+                                    tool_name=event.tool_name or "run_bash",
+                                )
+                                live_output_buffers[cid] = buf
+                            redactor = (
+                                buf.stderr_redactor
+                                if event.stream == "stderr"
+                                else buf.stdout_redactor
+                            )
+                            safe_piece = redactor.feed(event.text)
+                            if safe_piece:
+                                _append_pending_output(buf, event.stream, safe_piece)
+                                if (
+                                    live_output_flush_interval <= 0.0
+                                    or (time.monotonic() - buf.last_flush_at)
+                                    >= live_output_flush_interval
+                                ):
+                                    _emit_live_output_now(cid, flush_redactors=False)
+                                else:
+                                    _schedule_live_output_flush(cid)
                             continue
                         if isinstance(event, LiveTextReset):
                             _reset_live_text()
@@ -4905,9 +5253,15 @@ def create_app(
                             _persist_session(sess)
                         elif isinstance(event, ToolCallFinished):
                             ran_tool = True
+                            if event.tool_call_id:
+                                _clear_live_tool_output(
+                                    event.tool_call_id, flush_first=True
+                                )
                         elif isinstance(event, AssistantReply):
                             _emit_live_text_now(flush_redactor=True)
                             _reset_live_text()
+                            _reset_live_thinking()
+                            _clear_all_live_tool_outputs()
                             sess.clear_live_state()
                             sess.turns += 1
                             sess.input_tokens += event.input_tokens
@@ -4917,11 +5271,21 @@ def create_app(
                             sess.requests += event.requests
                         elif isinstance(event, RunError):
                             _reset_live_text()
+                            _reset_live_thinking()
+                            _clear_all_live_tool_outputs()
                             sess.clear_live_state()
                             sess.publish_live_event(
                                 {
                                     "ts": _utc_now(),
                                     "event_type": "LiveTextReset",
+                                    "reason": "error",
+                                    "request_index": sess.live_request_index,
+                                }
+                            )
+                            sess.publish_live_event(
+                                {
+                                    "ts": _utc_now(),
+                                    "event_type": "LiveThinkingReset",
                                     "reason": "error",
                                     "request_index": sess.live_request_index,
                                 }
@@ -4977,7 +5341,50 @@ def create_app(
                 sess.finalizing_turn = True
                 try:
                     _cancel_live_timer()
+                    _cancel_thinking_timer()
                     if turn_cancelled and not turn_had_error:
+                        t_tail = thinking_redactor.flush()
+                        partial_thinking = (
+                            sess.live_thinking + pending_live_thinking + t_tail
+                        )
+                        if partial_thinking.strip():
+                            dur_ms = (
+                                max(
+                                    0,
+                                    int(
+                                        (
+                                            time.monotonic()
+                                            - sess.live_thinking_started_at
+                                        )
+                                        * 1000
+                                    ),
+                                )
+                                if sess.live_thinking_started_at > 0.0
+                                else 0
+                            )
+                            saved_pt = store.append_thinking(
+                                sess.session_id,
+                                turn_index=start_turn,
+                                after_seq=max(0, sess.next_seq - 1),
+                                request_index=sess.live_request_index,
+                                text=redact_secrets(partial_thinking),
+                                duration_ms=dur_ms,
+                                partial=True,
+                                ts=_utc_now(),
+                            )
+                            sess.publish_live_event(
+                                {
+                                    "ts": saved_pt.ts,
+                                    "event_type": "AssistantThinking",
+                                    "id": saved_pt.id,
+                                    "turn_index": saved_pt.turn_index,
+                                    "after_seq": saved_pt.after_seq,
+                                    "request_index": saved_pt.request_index,
+                                    "text": saved_pt.text,
+                                    "duration_ms": saved_pt.duration_ms,
+                                    "partial": True,
+                                }
+                            )
                         tail = live_redactor.flush()
                         partial_text = (
                             sess.live_text + pending_live_text + tail
@@ -5000,6 +5407,8 @@ def create_app(
                             )
                             sess.publish_event(note_rec)
                     _reset_live_text()
+                    _reset_live_thinking()
+                    _clear_all_live_tool_outputs()
                     sess.clear_live_state()
                     # F133: persist any partial helper progress captured on Stop/cancel.
                     for stopped_hp in sess.runner.drain_stopped_helper_progress():

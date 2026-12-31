@@ -2,6 +2,7 @@ import {
   AlertOctagon,
   Ban,
   Bot,
+  Brain,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -19,7 +20,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { memo, useEffect, useState, type ReactNode, type Ref } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 
 import type { TurnStageKind } from "@/api/client";
 import { Markdown } from "@/components/common/Markdown";
@@ -33,6 +34,7 @@ import {
   prettyJson,
   summarizeArgs,
 } from "@/lib/harness/format";
+import { renderLiveCommandOutput } from "@/lib/harness/liveOutput";
 import { shortModel } from "@/lib/harness/models";
 import { pinRule } from "@/lib/harness/pins";
 import type { StepPermissionInfo, TimelineItem, ToolStatus } from "@/lib/harness/timeline";
@@ -45,6 +47,7 @@ import {
   type StepRow,
 } from "@/lib/harness/turns";
 import { formatCacheHitPct } from "@/lib/harness/usage";
+import { isNearBottom } from "@/lib/harness/useTimelineAutoScroll";
 import { cn } from "@/lib/utils";
 
 function StatusIcon({ status }: { status: ToolStatus }) {
@@ -299,6 +302,119 @@ function AssistantNoteCard({ item }: { item: Extract<TimelineItem, { kind: "assi
     </div>
   );
 }
+
+/**
+ * Live streaming model thinking during an active turn (M50 PR 1B).
+ * Shows the last 3–4 lines in muted grey; click expands to show all.
+ * Follows new lines only while the user is at the bottom of the box.
+ */
+export const LiveThinkingBox = memo(function LiveThinkingBox({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const followRef = useRef(true);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !followRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [text, expanded]);
+
+  if (!text) return null;
+
+  return (
+    <div
+      data-testid="live-thinking-box"
+      className="rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs text-muted-foreground"
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((e) => !e)}
+        className="flex w-full items-center gap-1.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+      >
+        <Brain className="size-3.5 shrink-0" />
+        <span>Thinking</span>
+        <span className="ml-auto text-xs font-normal">{expanded ? "Show less" : "Show all"}</span>
+      </button>
+      <div
+        ref={scrollRef}
+        data-testid="live-thinking-scroll"
+        onScroll={(e) => {
+          followRef.current = isNearBottom(e.currentTarget, 24);
+        }}
+        className={cn(
+          "mt-1.5 overflow-y-auto font-sans text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground",
+          expanded ? "max-h-[26rem]" : "max-h-[5.25rem]",
+        )}
+      >
+        {text}
+      </div>
+    </div>
+  );
+});
+
+/**
+ * Live streaming output box for an active `run_bash` step (M50 PR 1B).
+ * Updates `\r` progress bars in place on one line, shows "No output yet" until the
+ * command prints, follows new lines only when at the bottom, and expands on click.
+ */
+export const LiveCommandOutputBox = memo(function LiveCommandOutputBox({
+  rawOutput,
+}: {
+  rawOutput?: string | undefined;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const scrollRef = useRef<HTMLPreElement | null>(null);
+  const followRef = useRef(true);
+  const rendered = rawOutput ? renderLiveCommandOutput(rawOutput) : "";
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !followRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [rendered, expanded]);
+
+  return (
+    <div
+      data-testid="live-command-output"
+      className="border-t border-border/60 bg-background/80 px-3 py-2"
+    >
+      <div className="mb-1 flex items-center justify-between text-xs text-muted-foreground">
+        <span className="font-mono uppercase tracking-wide">Live output</span>
+        {rendered && (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((e) => !e)}
+            className="text-xs text-muted-foreground hover:text-foreground"
+          >
+            {expanded ? "Show less" : "Show more"}
+          </button>
+        )}
+      </div>
+      {rendered ? (
+        <pre
+          ref={scrollRef}
+          data-testid="live-command-output-scroll"
+          onScroll={(e) => {
+            followRef.current = isNearBottom(e.currentTarget, 24);
+          }}
+          onClick={() => {
+            if (!expanded) setExpanded(true);
+          }}
+          className={cn(
+            "overflow-auto rounded border border-border/70 bg-background px-2.5 py-1.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground/90",
+            expanded ? "max-h-[26rem]" : "max-h-[7.5rem] cursor-pointer",
+          )}
+        >
+          {rendered}
+        </pre>
+      ) : (
+        <p className="font-mono text-xs text-muted-foreground">No output yet</p>
+      )}
+    </div>
+  );
+});
 
 /**
  * Live streaming answer text during an active turn.
@@ -761,6 +877,29 @@ export function TimelineCard({
       return <DelegationCard item={item} />;
     case "assistant_note":
       return <AssistantNoteCard item={item} />;
+    case "thinking":
+      return (
+        <Collapsible
+          className="border-border/70"
+          header={
+            <>
+              <Brain className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="text-xs text-muted-foreground">
+                {item.durationMs >= 1000
+                  ? `Thought for ${Math.round(item.durationMs / 1000)}s`
+                  : item.durationMs > 0
+                    ? "Thought for <1s"
+                    : "Thought"}
+                {item.partial ? " (stopped)" : ""}
+              </span>
+            </>
+          }
+        >
+          <p className="whitespace-pre-wrap text-xs leading-relaxed text-muted-foreground">
+            {item.text}
+          </p>
+        </Collapsible>
+      );
     case "assistant":
       return <AssistantCard item={item} checkpointTurn={checkpointTurn} onRevert={onRevert} />;
     case "error":
@@ -1088,6 +1227,16 @@ function StepDetailBody({ item }: { item: TimelineItem }) {
       </div>
     );
   }
+  if (item.kind === "thinking") {
+    return (
+      <div
+        data-testid="saved-thinking-body"
+        className="border-t border-border/70 bg-muted/20 px-3 py-2.5 text-xs leading-relaxed whitespace-pre-wrap text-muted-foreground"
+      >
+        {item.text}
+      </div>
+    );
+  }
   return (
     <div className="border-t border-border/70 px-3 py-2">
       <TimelineCard item={item} />
@@ -1095,12 +1244,25 @@ function StepDetailBody({ item }: { item: TimelineItem }) {
   );
 }
 
-function SingleStepRowView({ row }: { row: SingleStepRow }) {
+function SingleStepRowView({
+  row,
+  liveToolOutputs,
+}: {
+  row: SingleStepRow;
+  liveToolOutputs?: Record<string, string> | undefined;
+}) {
   const isPartialNote = row.item.kind === "assistant_note" && Boolean(row.item.partial);
+  const isThinkingRow = row.item.kind === "thinking";
+  const isRunningBash =
+    row.item.kind === "tool" && row.item.tool_name === "run_bash" && row.status === "running";
+  const liveBashRaw =
+    isRunningBash && row.item.kind === "tool" && row.item.tool_call_id
+      ? liveToolOutputs?.[row.item.tool_call_id]
+      : undefined;
   const [open, setOpen] = useState(isPartialNote);
   const hasDiagnostics =
     row.item.kind === "tool" && Boolean(row.item.output?.includes(DIAGNOSTICS));
-  const showDuration = row.durationMs !== undefined && row.durationMs > 2000;
+  const showDuration = !isThinkingRow && row.durationMs !== undefined && row.durationMs > 2000;
 
   return (
     <div
@@ -1108,7 +1270,9 @@ function SingleStepRowView({ row }: { row: SingleStepRow }) {
         "overflow-hidden rounded-md border bg-card",
         row.status === "refused" || row.status === "error"
           ? "border-destructive/35"
-          : "border-border/80",
+          : isThinkingRow
+            ? "border-border/60 bg-muted/20"
+            : "border-border/80",
       )}
     >
       <button
@@ -1117,8 +1281,19 @@ function SingleStepRowView({ row }: { row: SingleStepRow }) {
         onClick={() => setOpen((o) => !o)}
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-accent/50"
       >
-        <StatusIcon status={row.status} />
-        <span className="min-w-0 flex-1 truncate font-medium text-foreground">{row.label}</span>
+        {isThinkingRow ? (
+          <Brain className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+        ) : (
+          <StatusIcon status={row.status} />
+        )}
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate font-medium",
+            isThinkingRow ? "text-muted-foreground" : "text-foreground",
+          )}
+        >
+          {row.label}
+        </span>
         {row.detail && (
           <span className="hidden min-w-0 max-w-[40%] truncate font-mono text-xs text-muted-foreground sm:inline">
             {row.detail}
@@ -1130,7 +1305,7 @@ function SingleStepRowView({ row }: { row: SingleStepRow }) {
             {row.exitCode !== undefined && row.exitCode !== 0 ? `exit ${row.exitCode}` : "failed"}
           </Tag>
         )}
-        {row.status === "stopped" && <Tag tone="warning">stopped</Tag>}
+        {row.status === "stopped" && !isThinkingRow && <Tag tone="warning">stopped</Tag>}
         {hasDiagnostics && <Tag tone="warning">diagnostics</Tag>}
         {showDuration && (
           <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
@@ -1144,6 +1319,7 @@ function SingleStepRowView({ row }: { row: SingleStepRow }) {
           )}
         />
       </button>
+      {isRunningBash && <LiveCommandOutputBox rawOutput={liveBashRaw} />}
       {open && <StepDetailBody item={row.item} />}
     </div>
   );
@@ -1185,20 +1361,28 @@ function ReadGroupRowView({ row }: { row: ReadGroupStepRow }) {
   );
 }
 
-function StepRowView({ row }: { row: StepRow }) {
+function StepRowView({
+  row,
+  liveToolOutputs,
+}: {
+  row: StepRow;
+  liveToolOutputs?: Record<string, string> | undefined;
+}) {
   return row.kind === "read_group" ? (
     <ReadGroupRowView row={row} />
   ) : (
-    <SingleStepRowView row={row} />
+    <SingleStepRowView row={row} liveToolOutputs={liveToolOutputs} />
   );
 }
 
 export const TurnStepsGroup = memo(function TurnStepsGroup({
   turn,
   keepStepsOpen,
+  liveToolOutputs,
 }: {
   turn: ChatTurn;
   keepStepsOpen: boolean;
+  liveToolOutputs?: Record<string, string> | undefined;
 }) {
   const forceOpenDefault =
     turn.inProgress || Boolean(turn.error) || Boolean(turn.stopped) || keepStepsOpen;
@@ -1213,6 +1397,13 @@ export const TurnStepsGroup = memo(function TurnStepsGroup({
   const open = userExpanded !== null ? userExpanded : forceOpenDefault;
   const summary = formatTurnStepSummary(turn);
   const hasAttention = turn.refusedCount > 0 || turn.failedCount > 0 || turn.stoppedCount > 0;
+  // F247: if thinking is the only step in the turn, the first click shows its text directly.
+  const singleThinkingRow =
+    turn.stepRows.length === 1 &&
+    turn.stepRows[0]?.kind === "single" &&
+    turn.stepRows[0].item.kind === "thinking"
+      ? turn.stepRows[0]
+      : null;
 
   return (
     <div
@@ -1234,6 +1425,9 @@ export const TurnStepsGroup = memo(function TurnStepsGroup({
             open && "rotate-90",
           )}
         />
+        {singleThinkingRow && (
+          <Brain className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+        )}
         <span
           className={cn("font-medium", hasAttention ? "text-foreground" : "text-muted-foreground")}
         >
@@ -1242,13 +1436,16 @@ export const TurnStepsGroup = memo(function TurnStepsGroup({
             : summary}
         </span>
       </button>
-      {open && (
-        <div className="space-y-1.5 border-t border-border/60 px-2.5 py-2">
-          {turn.stepRows.map((row) => (
-            <StepRowView key={row.id} row={row} />
-          ))}
-        </div>
-      )}
+      {open &&
+        (singleThinkingRow ? (
+          <StepDetailBody item={singleThinkingRow.item} />
+        ) : (
+          <div className="space-y-1.5 border-t border-border/60 px-2.5 py-2">
+            {turn.stepRows.map((row) => (
+              <StepRowView key={row.id} row={row} liveToolOutputs={liveToolOutputs} />
+            ))}
+          </div>
+        ))}
     </div>
   );
 });
@@ -1259,20 +1456,31 @@ export const TurnGroupView = memo(function TurnGroupView({
   checkpointTurn,
   onRevert,
   liveText,
+  liveThinking,
+  liveToolOutputs,
 }: {
   turn: ChatTurn;
   keepStepsOpen: boolean;
   checkpointTurn?: number | undefined;
   onRevert?: ((turn: number) => void) | undefined;
   liveText?: string | undefined;
+  liveThinking?: string | undefined;
+  liveToolOutputs?: Record<string, string> | undefined;
 }) {
   return (
     <div className="flex flex-col gap-2.5" data-turn-id={turn.id}>
       {turn.userItem && <UserCard item={turn.userItem} />}
-      {turn.stepRows.length > 0 && <TurnStepsGroup turn={turn} keepStepsOpen={keepStepsOpen} />}
+      {turn.stepRows.length > 0 && (
+        <TurnStepsGroup
+          turn={turn}
+          keepStepsOpen={keepStepsOpen}
+          liveToolOutputs={turn.inProgress ? liveToolOutputs : undefined}
+        />
+      )}
       {turn.chatNotices.map((notice) => (
         <TimelineCard key={notice.id} item={notice} />
       ))}
+      {turn.inProgress && liveThinking ? <LiveThinkingBox text={liveThinking} /> : null}
       {turn.inProgress && liveText ? <LiveAnswerCard text={liveText} /> : null}
       {turn.reply && (
         <AssistantCard item={turn.reply} checkpointTurn={checkpointTurn} onRevert={onRevert} />

@@ -122,6 +122,8 @@ describe("AppSidebar live connection & token", () => {
   it("disables the Worktree switch when Docker sandbox is selected and explains HEAD behavior", () => {
     mockState = { ...mockState, sandbox: "local", useWorktree: false };
     const { rerender } = render(<AppSidebar />);
+    // F244: open the folded Settings panel in the sidebar first.
+    fireEvent.click(screen.getByTestId("sidebar-settings-toggle"));
     const wtSwitch = screen.getByRole("switch", { name: "Isolated Worktree (new sessions)" });
     expect(wtSwitch).not.toBeDisabled();
     expect(wtSwitch.closest("label")).toHaveAttribute(
