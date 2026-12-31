@@ -1390,3 +1390,66 @@ def test_phase2_helpers_verify_and_terminal_zed_emit_no_live_events(
 
     verify_events = asyncio.run(_run_verify())
     assert not any(isinstance(e, ToolOutputDelta) for e in verify_events)
+
+
+def test_f245_live_output_bridge_redacts_api_key_and_private_key_across_trim_cut() -> (
+    None
+):
+    """F245: _LiveToolOutputBridge redacts API keys and PEM private keys BEFORE cutting the buffer."""
+    from maverick_harness.harness.runner import _LiveToolOutputBridge
+
+    fake_api_key = "sk-ant-api03-" + "AbCdEf0123456789" * 3
+    pem_key = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        + ("MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1+fWIcPm1y8\n" * 4)
+        + "-----END RSA PRIVATE KEY-----\n"
+    )
+
+    async def _run_case(secret_payload: str, forbidden_substrings: list[str]) -> str:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[Any] = asyncio.Queue()
+        # Small limits so we can deterministically place the secret right across the cut boundary:
+        # buffer trims to last `trim_to` chars when length > `max_buf`.
+        max_buf = 400
+        trim_to = 200
+        bridge = _LiveToolOutputBridge(
+            loop, q, max_buffered_chars=max_buf, trim_to_chars=trim_to
+        )
+        # Position the secret so the trim cut (len - trim_to) falls right inside the secret!
+        prefix = ("A" * 239) + "\n"
+        suffix = "\n" + ("B" * 179)
+        full = prefix + secret_payload + suffix
+        # Push in chunks without yielding to the event loop so trim happens inside push()!
+        step = 37
+        for i in range(0, len(full), step):
+            bridge.push("call_f245", "stdout", full[i : i + step])
+        bridge.flush_call("call_f245")
+        bridge.close()
+
+        drained: list[str] = []
+        while not q.empty():
+            ev = q.get_nowait()
+            if isinstance(ev, ToolOutputDelta):
+                drained.append(ev.text)
+        combined = "".join(drained)
+        for bad in forbidden_substrings:
+            assert bad not in combined, (
+                f"Secret fragment {bad!r} leaked across trim cut!"
+            )
+        return combined
+
+    # 1. API key spanning the trim cut (and check trailing suffix is still delivered)
+    out_api = asyncio.run(_run_case(fake_api_key, [fake_api_key, "AbCdEf0123456789"]))
+    assert "B" * 100 in out_api
+
+    # 2. Multi-line PEM private key block spanning the trim cut
+    out_pem = asyncio.run(
+        _run_case(
+            pem_key,
+            [
+                "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4",
+                "END RSA PRIVATE KEY",
+            ],
+        )
+    )
+    assert "B" * 100 in out_pem

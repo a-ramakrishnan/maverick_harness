@@ -16,6 +16,7 @@ from maverick_harness.sandbox.base import (
     CommandResult,
     OutputChunkCallback,
     command_env,
+    normalize_universal_newlines,
     read_popen_live,
 )
 
@@ -399,8 +400,8 @@ class LocalSandbox:
                 self._kill_process_group(proc)
                 try:
                     raw_out, _raw_err = proc.communicate(timeout=2)
-                    stdout = raw_out.decode("utf-8", errors="replace").replace(
-                        "\r\n", "\n"
+                    stdout = normalize_universal_newlines(
+                        raw_out.decode("utf-8", errors="replace")
                     )
                 except subprocess.TimeoutExpired:
                     stdout = ""

@@ -359,5 +359,56 @@ def test_baseline_docker_sandbox_parity(
         assert len(res_10mb.stdout) == len(
             (("0123456789" * 100 + "\n") * 10500).strip()
         )
+
+        # Lone carriage returns converted to newlines in final stdout and stderr (matches main text=True)
+        res_cr = sb.run(
+            "printf '10%%\\r50%%\\r100%%\\n'; printf '10%%\\r50%%\\r100%%\\n' >&2"
+        )
+        assert res_cr.exit_code == 0
+        assert res_cr.stdout == "10%\n50%\n100%"
+        assert res_cr.stderr == "10%\n50%\n100%"
+    finally:
+        sb.close()
+
+
+def test_baseline_local_carriage_returns_stdout_stderr_and_stop(
+    tmp_path: Path,
+) -> None:
+    """LocalSandbox normalizes lone \\r to \\n in final stdout/stderr (including after Stop), matching main."""
+    sb = _make_sandbox(tmp_path, persistent=False)
+    try:
+        res = sb.run(
+            "printf '10%%\\r50%%\\r100%%\\n'; printf '10%%\\r50%%\\r100%%\\n' >&2"
+        )
+        assert res.exit_code == 0
+        assert res.stdout == "10%\n50%\n100%"
+        assert res.stderr == "10%\n50%\n100%"
+
+        # Output kept after Stop also normalizes lone \r -> \n
+        marker = sb.workspace_root / "cr_started.txt"
+        out_box: list[CommandResult] = []
+
+        def _worker() -> None:
+            out_box.append(
+                sb.run(
+                    f"printf '10%%\\r50%%\\r'; printf 'go' > {marker}; sleep 20",
+                    timeout_seconds=25,
+                )
+            )
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert marker.exists()
+        time.sleep(0.05)
+        assert sb.cancel_running() is True
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        stopped_res = out_box[0]
+        assert stopped_res.exit_code == 137
+        assert stopped_res.stdout == "10%\n50%"
+        assert "\r" not in stopped_res.stdout
     finally:
         sb.close()

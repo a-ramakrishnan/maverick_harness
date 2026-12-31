@@ -66,6 +66,7 @@ from maverick_harness.context.compaction import (
     LATEST_TOOL_RESULT_MAX_CHARS,
     MAX_PINNED_RULES,
     CompactionReport,
+    StreamingSecretRedactor,
     _is_summary_block,
     compact_messages,
     estimate_tokens,
@@ -652,21 +653,40 @@ _LIVE_OUTPUT_BRIDGE_TRIM_TO_CHARS = 65_536
 class _LiveToolOutputBridge:
     """Thread-safe bounded bridge from sandbox worker threads to the runner's asyncio queue.
 
-    Coalesces rapid bursts (e.g. `yes`) so the event loop receives at most one wakeup per
-    drain cycle and memory stays strictly bounded.
+    Redacts secrets (F245) BEFORE buffering/trimming so a cut under flood (e.g. `yes`) can
+    never split an API key or private key block and let half of it escape. Coalesces rapid
+    bursts so the event loop receives at most one wakeup per drain cycle.
     """
 
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
         queue: asyncio.Queue[HarnessEvent],
+        *,
+        max_buffered_chars: int = _LIVE_OUTPUT_BRIDGE_MAX_BUFFERED_CHARS,
+        trim_to_chars: int = _LIVE_OUTPUT_BRIDGE_TRIM_TO_CHARS,
     ) -> None:
         self._loop = loop
         self._queue = queue
+        self._max_buffered_chars = max_buffered_chars
+        self._trim_to_chars = min(trim_to_chars, max_buffered_chars)
         self._lock = threading.Lock()
         self._buffers: dict[tuple[str, Literal["stdout", "stderr"]], str] = {}
+        self._redactors: dict[
+            tuple[str, Literal["stdout", "stderr"]], StreamingSecretRedactor
+        ] = {}
         self._scheduled = False
         self._closed = False
+
+    def _append_safe_locked(
+        self, key: tuple[str, Literal["stdout", "stderr"]], safe_text: str
+    ) -> None:
+        if not safe_text:
+            return
+        combined = self._buffers.get(key, "") + safe_text
+        if len(combined) > self._max_buffered_chars:
+            combined = combined[-self._trim_to_chars :]
+        self._buffers[key] = combined
 
     def push(
         self,
@@ -681,16 +701,32 @@ class _LiveToolOutputBridge:
             if self._closed:
                 return
             key = (call_id, stream)
-            combined = self._buffers.get(key, "") + text
-            if len(combined) > _LIVE_OUTPUT_BRIDGE_MAX_BUFFERED_CHARS:
-                combined = combined[-_LIVE_OUTPUT_BRIDGE_TRIM_TO_CHARS:]
-            self._buffers[key] = combined
-            if not self._scheduled:
-                self._scheduled = True
-                should_schedule = True
+            redactor = self._redactors.get(key)
+            if redactor is None:
+                redactor = StreamingSecretRedactor()
+                self._redactors[key] = redactor
+            safe_text = redactor.feed(text)
+            if safe_text:
+                self._append_safe_locked(key, safe_text)
+                if not self._scheduled:
+                    self._scheduled = True
+                    should_schedule = True
         if should_schedule:
             with suppress(RuntimeError):
                 self._loop.call_soon_threadsafe(self.drain)
+
+    def flush_call(self, call_id: str) -> None:
+        """Flush buffered redactor tails for one finished tool call and drain to the queue."""
+        if not call_id:
+            self.drain()
+            return
+        with self._lock:
+            for stream in ("stdout", "stderr"):
+                key: tuple[str, Literal["stdout", "stderr"]] = (call_id, stream)
+                redactor = self._redactors.pop(key, None)
+                if redactor is not None:
+                    self._append_safe_locked(key, redactor.flush())
+        self.drain()
 
     def drain(self) -> None:
         with self._lock:
@@ -711,6 +747,9 @@ class _LiveToolOutputBridge:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            for key, redactor in list(self._redactors.items()):
+                self._append_safe_locked(key, redactor.flush())
+            self._redactors.clear()
         self.drain()
 
 
@@ -1971,7 +2010,12 @@ class HarnessRunner:
                                     yield self._pending_steer_events.pop(0)
                             elif isinstance(event, FunctionToolResultEvent):
                                 if output_bridge is not None:
-                                    output_bridge.drain()
+                                    cid = getattr(
+                                        getattr(event, "result", None),
+                                        "tool_call_id",
+                                        "",
+                                    )
+                                    output_bridge.flush_call(str(cid or ""))
                                     while not live_interaction_queue.empty():
                                         yield live_interaction_queue.get_nowait()
                                 res_events, did_mutate = (

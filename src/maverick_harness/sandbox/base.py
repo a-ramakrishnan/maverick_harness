@@ -22,6 +22,11 @@ def command_env() -> dict[str, str]:
     return env
 
 
+def normalize_universal_newlines(text: str) -> str:
+    """Match subprocess text=True universal newlines: convert CRLF first, then lone CR."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_popen_live(
     proc: subprocess.Popen[bytes],
     *,
@@ -85,8 +90,8 @@ def read_popen_live(
             except OSError:
                 pass
 
-    stdout_text = "".join(chunks["stdout"]).replace("\r\n", "\n")
-    stderr_text = "".join(chunks["stderr"]).replace("\r\n", "\n")
+    stdout_text = normalize_universal_newlines("".join(chunks["stdout"]))
+    stderr_text = normalize_universal_newlines("".join(chunks["stderr"]))
     return stdout_text, stderr_text
 
 
