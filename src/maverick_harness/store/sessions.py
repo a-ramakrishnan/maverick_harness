@@ -37,7 +37,7 @@ from maverick_harness.permissions.policy import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 DEFAULT_MAX_STORED_EVENTS = 500
 MAX_SESSION_TITLE_LEN = 120
 
@@ -266,6 +266,34 @@ class StoredCheckpoint:
     created_at: str = ""
 
 
+@dataclass
+class StoredThinking:
+    """Persisted per-request assistant thinking stored separately from session_events (M50 PR 1B)."""
+
+    id: int
+    session_id: str
+    turn_index: int
+    after_seq: int
+    request_index: int
+    text: str
+    duration_ms: int = 0
+    partial: bool = False
+    ts: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "turn_index": self.turn_index,
+            "after_seq": self.after_seq,
+            "request_index": self.request_index,
+            "text": self.text,
+            "duration_ms": self.duration_ms,
+            "partial": self.partial,
+            "ts": self.ts,
+        }
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -412,6 +440,28 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_v8(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS session_thinking (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            turn_index INTEGER NOT NULL DEFAULT 0,
+            after_seq INTEGER NOT NULL DEFAULT 0,
+            request_index INTEGER NOT NULL DEFAULT 0,
+            text TEXT NOT NULL,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            partial INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_session_thinking_session_order
+            ON session_thinking(session_id, after_seq, id);
+        """
+    )
+
+
 _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -420,6 +470,7 @@ _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (5, _migrate_v5),
     (6, _migrate_v6),
     (7, _migrate_v7),
+    (8, _migrate_v8),
 ]
 
 
@@ -1006,3 +1057,112 @@ class SessionStore:
                 "DELETE FROM session_checkpoints WHERE session_id = ?",
                 (session_id,),
             )
+
+    @staticmethod
+    def _row_to_thinking(row: sqlite3.Row) -> StoredThinking:
+        return StoredThinking(
+            id=int(row["id"]),
+            session_id=str(row["session_id"]),
+            turn_index=int(row["turn_index"]),
+            after_seq=int(row["after_seq"]),
+            request_index=int(row["request_index"]),
+            text=str(row["text"]),
+            duration_ms=int(row["duration_ms"]),
+            partial=bool(row["partial"]),
+            ts=str(row["created_at"]),
+        )
+
+    def append_thinking(
+        self,
+        session_id: str,
+        *,
+        turn_index: int,
+        after_seq: int,
+        request_index: int,
+        text: str,
+        duration_ms: int = 0,
+        partial: bool = False,
+        ts: str | None = None,
+    ) -> StoredThinking:
+        """Persist one per-request thinking block outside the 500-event cap (M50 PR 1B)."""
+        created = ts or _utc_now()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO session_thinking (
+                    session_id, turn_index, after_seq, request_index,
+                    text, duration_ms, partial, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    int(turn_index),
+                    int(after_seq),
+                    int(request_index),
+                    text,
+                    max(0, int(duration_ms)),
+                    int(bool(partial)),
+                    created,
+                ),
+            )
+            row_id = int(cur.lastrowid or 0)
+        return StoredThinking(
+            id=row_id,
+            session_id=session_id,
+            turn_index=int(turn_index),
+            after_seq=int(after_seq),
+            request_index=int(request_index),
+            text=text,
+            duration_ms=max(0, int(duration_ms)),
+            partial=bool(partial),
+            ts=created,
+        )
+
+    def load_thinking(self, session_id: str) -> list[StoredThinking]:
+        """Return all persisted thinking blocks for ``session_id`` in display order."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM session_thinking
+                WHERE session_id = ?
+                ORDER BY after_seq ASC, id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            return [self._row_to_thinking(r) for r in rows]
+
+    def delete_thinking_after(
+        self,
+        session_id: str,
+        *,
+        turn: int,
+        after_seq: int | None = None,
+    ) -> int:
+        """Remove saved thinking belonging to turns after ``turn`` (or events after ``after_seq``)."""
+        with self._lock, self._connect() as conn:
+            if after_seq is not None:
+                cur = conn.execute(
+                    """
+                    DELETE FROM session_thinking
+                    WHERE session_id = ? AND (turn_index > ? OR after_seq > ?)
+                    """,
+                    (session_id, int(turn), int(after_seq)),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    DELETE FROM session_thinking
+                    WHERE session_id = ? AND turn_index > ?
+                    """,
+                    (session_id, int(turn)),
+                )
+            return cur.rowcount
+
+    def clear_thinking(self, session_id: str) -> int:
+        """Remove all saved thinking blocks for ``session_id``."""
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM session_thinking WHERE session_id = ?",
+                (session_id,),
+            )
+            return cur.rowcount

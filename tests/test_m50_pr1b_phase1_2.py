@@ -1,0 +1,1392 @@
+"""Tests for M50 PR 1B Phases 1 & 2: live & saved thinking, and live command output."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ThinkingPart,
+)
+from pydantic_ai.models.function import (
+    AgentInfo,
+    DeltaThinkingPart,
+    DeltaToolCall,
+    FunctionModel,
+)
+
+from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.agent.routing import ModelsConfig
+from maverick_harness.context.compaction import (
+    StreamingSecretRedactor,
+    redact_secrets,
+)
+from maverick_harness.harness.events import (
+    AssistantThinking,
+    AssistantThinkingDelta,
+    LiveThinkingReset,
+    ToolOutputDelta,
+    TurnStage,
+)
+from maverick_harness.harness.runner import HarnessRunner
+from maverick_harness.permissions.gate import ACTIVE_TOOL_OUTPUT_CALLBACK
+from maverick_harness.permissions.policy import PermissionPolicy
+from maverick_harness.sandbox.docker import DockerSandbox
+from maverick_harness.sandbox.local import LocalSandbox
+from maverick_harness.server.app import MAX_LIVE_OUTPUT_TAIL_CHARS, create_app
+from maverick_harness.store.sessions import (
+    SCHEMA_VERSION,
+    SessionStore,
+    StoredSession,
+)
+
+_GIT_ENV = {
+    **os.environ,
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
+
+
+def _init_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "init"],
+        cwd=repo,
+        env=_GIT_ENV,
+        check=True,
+    )
+
+
+def _parse_sse_events(body: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for line in body.splitlines():
+        if line.startswith("data: "):
+            out.append(json.loads(line[6:]))
+    return out
+
+
+def _make_client(
+    tmp_path: Path,
+    repo: Path,
+    *,
+    live_text_flush_seconds: float = 0.01,
+    live_output_flush_seconds: float = 0.01,
+    thinking_quiet_seconds: float = 2.0,
+) -> tuple[TestClient, dict[str, str], Path]:
+    db_path = tmp_path / "sessions.db"
+    app = create_app(
+        default_workspace_root=repo,
+        api_token="m50-pr1b-tok",
+        sessions_db_path=db_path,
+        telemetry_db_path=tmp_path / "telemetry.db",
+        provenance_db_path=tmp_path / "provenance.db",
+        traces_dir=tmp_path / "traces",
+        outputs_dir=tmp_path / "outputs",
+        allow_api_auto_approve=True,
+        mcp_enabled=False,
+        live_text_flush_seconds=live_text_flush_seconds,
+        live_output_flush_seconds=live_output_flush_seconds,
+        thinking_quiet_seconds=thinking_quiet_seconds,
+    )
+    return (
+        TestClient(app, base_url="http://127.0.0.1:8000"),
+        {"Authorization": "Bearer m50-pr1b-tok"},
+        db_path,
+    )
+
+
+def _create_session(client: TestClient, headers: dict[str, str]) -> str:
+    resp = client.post(
+        "/api/sessions",
+        json={"permission_mode": "full_access", "auto_approve": True},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    return str(resp.json()["session_id"])
+
+
+def _install_fake_docker_cli(tmp_path: Path, workspace: Path) -> Path:
+    bin_dir = tmp_path / "fake_docker_bin"
+    bin_dir.mkdir(exist_ok=True)
+    docker_bin = bin_dir / "docker"
+    docker_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        f"WORKSPACE = {str(workspace)!r}\n"
+        "args = sys.argv[1:]\n"
+        "if not args:\n"
+        "    sys.exit(1)\n"
+        "sub = args[0]\n"
+        "if sub == 'info':\n"
+        "    sys.exit(0)\n"
+        "if sub == 'run':\n"
+        "    print('fake-container-pr1b')\n"
+        "    sys.exit(0)\n"
+        "if sub == 'rm':\n"
+        "    sys.exit(0)\n"
+        "if sub == 'exec':\n"
+        "    i = 1\n"
+        "    cwd = WORKSPACE\n"
+        "    env = os.environ.copy()\n"
+        "    while i < len(args) and args[i].startswith('-'):\n"
+        "        flag = args[i]\n"
+        "        if flag == '-w' and i + 1 < len(args):\n"
+        "            rel = args[i + 1].removeprefix('/workspace').lstrip('/')\n"
+        "            cwd = os.path.join(WORKSPACE, rel) if rel else WORKSPACE\n"
+        "            i += 2\n"
+        "        elif flag == '-e' and i + 1 < len(args):\n"
+        "            kv = args[i + 1]\n"
+        "            if '=' in kv:\n"
+        "                k, v = kv.split('=', 1)\n"
+        "                env[k] = v\n"
+        "            i += 2\n"
+        "        else:\n"
+        "            i += 1\n"
+        "    cmd_argv = args[i + 1 :]\n"
+        "    proc = subprocess.run(cmd_argv, cwd=cwd, env=env)\n"
+        "    sys.exit(proc.returncode)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    docker_bin.chmod(0o755)
+    return bin_dir
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: live and saved thinking (engine + server)
+# ---------------------------------------------------------------------------
+
+
+def test_phase1_thinking_streams_equals_saved_reloads_in_order_and_legacy_unchanged(
+    tmp_path: Path,
+) -> None:
+    """Thinking streams in pieces, matches saved thinking, reloads in order, and hides from legacy clients."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    step = [0]
+
+    async def stream_model(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        step[0] += 1
+        if step[0] == 1:
+            yield {0: DeltaThinkingPart(content="First I will ")}
+            await asyncio.sleep(0.03)
+            yield {0: DeltaThinkingPart(content="read app.py to check x.")}
+            await asyncio.sleep(0.02)
+            yield {
+                1: DeltaToolCall(
+                    name="read_file",
+                    json_args='{"path": "app.py"}',
+                    tool_call_id="call_read_1",
+                )
+            }
+        else:
+            yield {0: DeltaThinkingPart(content="Now I know x is 1, ")}
+            await asyncio.sleep(0.03)
+            yield {0: DeltaThinkingPart(content="so I can reply clearly.")}
+            await asyncio.sleep(0.02)
+            yield "The value of x is 1."
+
+    client, headers, db_path = _make_client(
+        tmp_path, repo, live_text_flush_seconds=0.01
+    )
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=stream_model),
+    ):
+        # 1. Opt-in live client
+        sid_live = _create_session(client, headers)
+        resp = client.post(
+            f"/api/sessions/{sid_live}/turns",
+            json={"prompt": "Inspect app.py", "include_live": True},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        live_events = _parse_sse_events(resp.text)
+
+        # Live thinking deltas arrived in multiple pieces
+        t_deltas = [
+            e for e in live_events if e.get("event_type") == "AssistantThinkingDelta"
+        ]
+        assert len(t_deltas) >= 2
+        req1_live = "".join(e["text"] for e in t_deltas if e.get("request_index") == 1)
+        req2_live = "".join(e["text"] for e in t_deltas if e.get("request_index") == 2)
+        assert req1_live == "First I will read app.py to check x."
+        assert req2_live == "Now I know x is 1, so I can reply clearly."
+
+        # AssistantThinking live notifications match persisted thinking
+        t_saved_live = [
+            e for e in live_events if e.get("event_type") == "AssistantThinking"
+        ]
+        assert len(t_saved_live) == 2
+
+        # Reload via REST: saved thinking is in its own endpoint, NOT in /events
+        events_resp = client.get(f"/api/sessions/{sid_live}/events", headers=headers)
+        assert events_resp.status_code == 200
+        saved_events = events_resp.json()
+        saved_event_types = {e["event_type"] for e in saved_events}
+        assert "AssistantThinkingDelta" not in saved_event_types
+        assert "AssistantThinking" not in saved_event_types
+        assert "LiveThinkingReset" not in saved_event_types
+
+        thinking_resp = client.get(
+            f"/api/sessions/{sid_live}/thinking", headers=headers
+        )
+        assert thinking_resp.status_code == 200
+        saved_thinking = thinking_resp.json()
+        assert len(saved_thinking) == 2
+        assert saved_thinking[0]["text"] == req1_live
+        assert saved_thinking[1]["text"] == req2_live
+        assert saved_thinking[0]["duration_ms"] >= 0
+        assert saved_thinking[1]["duration_ms"] >= 0
+
+        # Verify exact after_seq placement:
+        # req 1 thinking is after TurnStarted and before ToolCallStarted
+        # req 2 thinking is after ToolCallFinished and before AssistantReply
+        seq_by_type = {e["event_type"]: e["seq"] for e in saved_events}
+        assert saved_thinking[0]["after_seq"] >= seq_by_type["TurnStarted"]
+        assert saved_thinking[0]["after_seq"] < seq_by_type["ToolCallStarted"]
+        assert saved_thinking[1]["after_seq"] >= seq_by_type["ToolCallFinished"]
+        assert saved_thinking[1]["after_seq"] < seq_by_type["AssistantReply"]
+
+        # 2. Legacy client (include_live omitted / False) gets ZERO thinking or live events
+        step[0] = 0
+        sid_legacy = _create_session(client, headers)
+        resp_legacy = client.post(
+            f"/api/sessions/{sid_legacy}/turns",
+            json={"prompt": "Inspect app.py"},
+            headers=headers,
+        )
+        assert resp_legacy.status_code == 200
+        legacy_events = _parse_sse_events(resp_legacy.text)
+        legacy_types = {e.get("event_type") for e in legacy_events}
+        for forbidden in (
+            "AssistantThinkingDelta",
+            "AssistantThinking",
+            "LiveThinkingReset",
+            "AssistantTextDelta",
+            "TurnStage",
+            "ToolOutputDelta",
+        ):
+            assert forbidden not in legacy_types
+
+        # Verify DB conversation_json still preserves exact pydantic-ai ThinkingPart history
+        store = SessionStore(db_path)
+        try:
+            conv_live = store.load_conversation(sid_live)
+            conv_legacy = store.load_conversation(sid_legacy)
+            # Both runs executed the identical model sequence -> same parts
+            thinking_parts_live = [
+                p.content
+                for m in conv_live
+                if isinstance(m, ModelResponse)
+                for p in m.parts
+                if isinstance(p, ThinkingPart)
+            ]
+            assert thinking_parts_live == [req1_live, req2_live]
+            assert len(conv_live) == len(conv_legacy)
+        finally:
+            store.close()
+
+
+def test_phase1_model_history_byte_identical_to_non_live_runner(tmp_path: Path) -> None:
+    """Enabling live thinking streaming does not alter a single byte of model message_history."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    def _make_model() -> FunctionModel:
+        calls = [0]
+
+        async def _stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[Any]:
+            calls[0] += 1
+            if calls[0] == 1:
+                yield {0: DeltaThinkingPart(content="Check app.py first.")}
+                yield {
+                    1: DeltaToolCall(
+                        name="read_file",
+                        json_args='{"path": "app.py"}',
+                        tool_call_id="c_hist_1",
+                    )
+                }
+            else:
+                yield {0: DeltaThinkingPart(content="Done reading.")}
+                yield "x is 1"
+
+        return FunctionModel(stream_function=_stream)
+
+    async def _run(emit_live: bool) -> bytes:
+        from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+        with patch(
+            "maverick_harness.agent.loop.create_model", return_value=_make_model()
+        ):
+            agent = CodingAgent(
+                model_spec="openai:fake",
+                workspace_root=repo,
+                policy=PermissionPolicy(mode="full_access"),
+                include_lsp=False,
+            )
+            runner = HarnessRunner(
+                agent,
+                stream_text=True,
+                emit_live_stages=emit_live,
+                verify_enabled=False,
+            )
+            async for _ in runner.run_turn("Read app.py"):
+                pass
+            # Normalize run-specific timing/ids which vary across runs; compare exact parts & roles
+            raw = json.loads(
+                ModelMessagesTypeAdapter.dump_json(agent.message_history).decode(
+                    "utf-8"
+                )
+            )
+            for msg in raw:
+                msg.pop("timestamp", None)
+                msg.pop("request_timestamp", None)
+                msg.pop("duration", None)
+                msg.pop("run_id", None)
+                msg.pop("call_id", None)
+                msg.pop("conversation_id", None)
+                for part in msg.get("parts", []):
+                    part.pop("timestamp", None)
+            return json.dumps(raw, sort_keys=True).encode("utf-8")
+
+    b_off = asyncio.run(_run(False))
+    b_on = asyncio.run(_run(True))
+    assert b_on == b_off
+
+
+def test_phase1_600_thinking_entries_do_not_evict_session_events(
+    tmp_path: Path,
+) -> None:
+    """600 saved thinking blocks sit in session_thinking and push 0 real events out."""
+    store = SessionStore(tmp_path / "sessions.db")
+    try:
+        sid = "sess-600-think"
+        store.save_session(
+            StoredSession(
+                session_id=sid,
+                title="Thinking cap test",
+                agent_name="build",
+                model_spec="ollama:qwen3.5:9b",
+                sandbox_type="local",
+                workspace_root=str(tmp_path),
+            )
+        )
+        for seq in range(1, 101):
+            store.append_event(
+                sid, {"seq": seq, "event_type": "AssistantReply", "text": f"msg {seq}"}
+            )
+        for idx in range(1, 601):
+            store.append_thinking(
+                sid,
+                turn_index=1,
+                after_seq=min(idx, 100),
+                request_index=idx,
+                text=f"Thought number {idx}",
+                duration_ms=100,
+            )
+
+        events = store.load_events(sid)
+        thinking = store.load_thinking(sid)
+        assert len(events) == 100
+        assert events[0]["seq"] == 1
+        assert events[-1]["seq"] == 100
+        assert len(thinking) == 600
+    finally:
+        store.close()
+
+
+def test_phase1_secrets_and_private_keys_split_at_every_position_in_thinking_and_output(
+    tmp_path: Path,
+) -> None:
+    """Fake API keys and PEM private keys split at EVERY position never leak live or on disk."""
+    fake_api_key = "sk-ant-api03-" + "AbCdEf0123456789" * 3
+    pem_key = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        + ("MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1+fWIcPm1y8\n" * 3)
+        + "-----END RSA PRIVATE KEY-----"
+    )
+    samples = [
+        f"Before secret {fake_api_key} after secret.",
+        f"Header note:\n{pem_key}\nTrailing normal sentence.",
+    ]
+
+    # 1. Exhaustive split at EVERY single position for StreamingSecretRedactor parity
+    for text in samples:
+        expected = redact_secrets(text)
+        assert fake_api_key not in expected
+        assert "MIIEpAIBAAKCAQEA" not in expected
+        for pos in range(1, len(text)):
+            r = StreamingSecretRedactor()
+            live_out = r.feed(text[:pos]) + r.feed(text[pos:]) + r.flush()
+            assert live_out == expected, f"Mismatch at split {pos}"
+            assert fake_api_key not in live_out
+            assert "MIIEpAIBAAKCAQEA" not in live_out
+
+    # 2. Separate redactors for thinking vs answer text AND stdout vs stderr end-to-end
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    script = repo / "emit_secrets.py"
+    script.write_text(
+        "import sys, time\n"
+        f"k = {fake_api_key!r}\n"
+        "sys.stdout.write('out: ' + k[:18])\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.write('interleaved stderr warning\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(0.05)\n"
+        "sys.stdout.write(k[18:] + '\\n')\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+
+    step = [0]
+
+    async def stream_model(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        step[0] += 1
+        if step[0] == 1:
+            # Split fake API key across two thinking chunks AND PEM key across two chunks
+            yield {0: DeltaThinkingPart(content="Think key " + fake_api_key[:17])}
+            await asyncio.sleep(0.02)
+            yield {
+                0: DeltaThinkingPart(content=fake_api_key[17:] + "\n" + pem_key[:40])
+            }
+            await asyncio.sleep(0.02)
+            yield {0: DeltaThinkingPart(content=pem_key[40:] + "\nDone thinking.")}
+            yield {
+                1: DeltaToolCall(
+                    name="run_bash",
+                    json_args=json.dumps({"command": f"{sys.executable} {script}"}),
+                    tool_call_id="call_sec_bash",
+                )
+            }
+        else:
+            # Thinking ends with partial prefix 'sk-ant-', answer text starts with normal text
+            yield {0: DeltaThinkingPart(content="Note prefix sk-ant-")}
+            yield "Clean answer text without secret."
+
+    client, headers, _db_path = _make_client(
+        tmp_path, repo, live_text_flush_seconds=0.0, live_output_flush_seconds=0.0
+    )
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=stream_model),
+    ):
+        sid = _create_session(client, headers)
+        resp = client.post(
+            f"/api/sessions/{sid}/turns",
+            json={"prompt": "Check secrets", "include_live": True},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        # Neither raw API key nor PEM body may appear anywhere in SSE stream or saved DB
+        assert fake_api_key not in resp.text
+        assert "MIIEpAIBAAKCAQEA" not in resp.text
+
+        saved_thinking = client.get(
+            f"/api/sessions/{sid}/thinking", headers=headers
+        ).json()
+        assert len(saved_thinking) == 2
+        for entry in saved_thinking:
+            assert fake_api_key not in entry["text"]
+            assert "MIIEpAIBAAKCAQEA" not in entry["text"]
+
+        # Verify separate redactors didn't corrupt answer text
+        events = _parse_sse_events(resp.text)
+        live_answer = "".join(
+            e["text"] for e in events if e.get("event_type") == "AssistantTextDelta"
+        )
+        assert live_answer == "Clean answer text without secret."
+
+        # Verify live command output redacted the split stdout secret despite interleaved stderr
+        out_deltas = [e for e in events if e.get("event_type") == "ToolOutputDelta"]
+        assert out_deltas
+        combined_out = "".join(e["text"] for e in out_deltas)
+        assert fake_api_key not in combined_out
+        assert "interleaved stderr warning" in combined_out
+
+
+def test_phase1_revert_clear_delete_and_v7_db_migration(tmp_path: Path) -> None:
+    """Old v7 DB migrates cleanly once to v8; Revert, Clear, and Delete remove saved thinking."""
+    # 1. Build a real schema-v7 SQLite DB (no session_thinking table)
+    v7_db = tmp_path / "legacy_v7.db"
+    conn = sqlite3.connect(str(v7_db))
+    conn.executescript(
+        """
+        CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+        INSERT INTO schema_version VALUES (1, '2026-12-01T00:00:00Z');
+        INSERT INTO schema_version VALUES (2, '2026-12-01T00:00:00Z');
+        INSERT INTO schema_version VALUES (3, '2026-12-01T00:00:00Z');
+        INSERT INTO schema_version VALUES (4, '2026-12-01T00:00:00Z');
+        INSERT INTO schema_version VALUES (5, '2026-12-01T00:00:00Z');
+        INSERT INTO schema_version VALUES (6, '2026-12-01T00:00:00Z');
+        INSERT INTO schema_version VALUES (7, '2026-12-01T00:00:00Z');
+        CREATE TABLE sessions (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            agent_name TEXT NOT NULL,
+            model_spec TEXT NOT NULL,
+            sandbox_type TEXT NOT NULL DEFAULT 'local',
+            workspace_root TEXT NOT NULL,
+            worktree_path TEXT NOT NULL DEFAULT '',
+            worktree_repo_root TEXT NOT NULL DEFAULT '',
+            worktree_branch TEXT NOT NULL DEFAULT '',
+            permission_mode TEXT NOT NULL DEFAULT 'supervised',
+            auto_approve INTEGER NOT NULL DEFAULT 0,
+            plan_mode INTEGER NOT NULL DEFAULT 0,
+            pre_plan_mode TEXT NOT NULL DEFAULT '',
+            approved_plan TEXT NOT NULL DEFAULT '',
+            max_steps INTEGER,
+            context_window INTEGER,
+            max_context_tokens INTEGER,
+            compaction_target_tokens INTEGER,
+            trace_summaries INTEGER NOT NULL DEFAULT 0,
+            trace_path TEXT NOT NULL DEFAULT '',
+            system_prompt TEXT NOT NULL DEFAULT '',
+            cache_ttl TEXT NOT NULL DEFAULT '',
+            last_request_at TEXT NOT NULL DEFAULT '',
+            turns INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            requests INTEGER NOT NULL DEFAULT 0,
+            compactions INTEGER NOT NULL DEFAULT 0,
+            context_tokens INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'idle',
+            conversation_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            title_user_set INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE session_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            event_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        CREATE TABLE session_checkpoints (
+            session_id TEXT NOT NULL,
+            turn INTEGER NOT NULL,
+            commit_sha TEXT NOT NULL,
+            event_count INTEGER NOT NULL,
+            conversation_json TEXT NOT NULL DEFAULT '[]',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            requests INTEGER NOT NULL DEFAULT 0,
+            compactions INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, turn),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        INSERT INTO sessions (
+            session_id, title, agent_name, model_spec, workspace_root, created_at, updated_at
+        ) VALUES ('old-v7', 'Old chat', 'build', 'ollama:qwen3.5:9b', '/tmp', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store1 = SessionStore(v7_db)
+    try:
+        assert store1.schema_version() == SCHEMA_VERSION == 8
+        assert store1.get_session("old-v7") is not None
+        assert store1.load_thinking("old-v7") == []
+    finally:
+        store1.close()
+
+    # Re-opening is idempotent (migrated once)
+    store2 = SessionStore(v7_db)
+    try:
+        assert store2.schema_version() == 8
+        with sqlite3.connect(str(v7_db)) as c:
+            vers = [
+                r[0]
+                for r in c.execute(
+                    "SELECT version FROM schema_version ORDER BY version"
+                ).fetchall()
+            ]
+            assert vers == list(range(1, 9))
+    finally:
+        store2.close()
+
+    # 2. Server-level Revert, Reset (Clear), and Delete cleanup
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    turn_num = [0]
+
+    def sync_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        turn_num[0] += 1
+        return ModelResponse(
+            parts=[
+                ThinkingPart(content=f"Reasoning for turn {turn_num[0]}"),
+                TextPart(content=f"Answer for turn {turn_num[0]}"),
+            ]
+        )
+
+    client, headers, db_path = _make_client(tmp_path, repo)
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(sync_model),
+    ):
+        sid = _create_session(client, headers)
+        r1 = client.post(
+            f"/api/sessions/{sid}/turns",
+            json={"prompt": "Turn 1", "include_live": True},
+            headers=headers,
+        )
+        assert r1.status_code == 200
+        r2 = client.post(
+            f"/api/sessions/{sid}/turns",
+            json={"prompt": "Turn 2", "include_live": True},
+            headers=headers,
+        )
+        assert r2.status_code == 200
+
+        t_before = client.get(f"/api/sessions/{sid}/thinking", headers=headers).json()
+        assert [t["text"] for t in t_before] == [
+            "Reasoning for turn 1",
+            "Reasoning for turn 2",
+        ]
+
+        # Revert to turn 1 -> turn 2 thinking removed, turn 1 thinking kept
+        rev = client.post(
+            f"/api/sessions/{sid}/revert/1", json={"force": True}, headers=headers
+        )
+        assert rev.status_code == 200, rev.text
+        t_after_rev = client.get(
+            f"/api/sessions/{sid}/thinking", headers=headers
+        ).json()
+        assert [t["text"] for t in t_after_rev] == ["Reasoning for turn 1"]
+
+        # Reset (Clear) -> all thinking removed
+        rst = client.post(f"/api/sessions/{sid}/reset", headers=headers)
+        assert rst.status_code == 200
+        assert client.get(f"/api/sessions/{sid}/thinking", headers=headers).json() == []
+
+        # Create another turn, then DELETE session -> 0 rows left in SQLite session_thinking
+        r3 = client.post(
+            f"/api/sessions/{sid}/turns",
+            json={"prompt": "Turn 3", "include_live": True},
+            headers=headers,
+        )
+        assert r3.status_code == 200
+        assert (
+            len(client.get(f"/api/sessions/{sid}/thinking", headers=headers).json())
+            == 1
+        )
+
+        d_resp = client.delete(f"/api/sessions/{sid}", headers=headers)
+        assert d_resp.status_code == 200
+        with sqlite3.connect(str(db_path)) as c:
+            cnt = c.execute(
+                "SELECT COUNT(*) FROM session_thinking WHERE session_id = ?", (sid,)
+            ).fetchone()[0]
+            assert cnt == 0
+
+
+def test_phase1_preparing_next_step_after_quiet_pause_and_resumes_thinking(
+    tmp_path: Path,
+) -> None:
+    """After thinking goes quiet for threshold seconds, stage switches to preparing_next_step."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    async def quiet_stream(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        yield {0: DeltaThinkingPart(content="Planning a 60-line file write...")}
+        # Quiet gap longer than thinking_quiet_seconds (0.12s)
+        await asyncio.sleep(0.28)
+        # Model resumes thinking briefly, then goes quiet again before answer
+        yield {0: DeltaThinkingPart(content=" Adding one final check.")}
+        await asyncio.sleep(0.28)
+        yield "Finished writing."
+
+    client, headers, _db = _make_client(
+        tmp_path,
+        repo,
+        live_text_flush_seconds=0.0,
+        thinking_quiet_seconds=0.12,
+    )
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=quiet_stream),
+    ):
+        sid = _create_session(client, headers)
+        resp = client.post(
+            f"/api/sessions/{sid}/turns",
+            json={"prompt": "Write file", "include_live": True},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        stages = [e["stage"] for e in events if e.get("event_type") == "TurnStage"]
+        assert "thinking" in stages
+        assert "preparing_next_step" in stages
+        # Verify thinking -> preparing_next_step -> thinking -> preparing_next_step -> writing
+        first_think = stages.index("thinking")
+        first_prep = stages.index("preparing_next_step", first_think + 1)
+        second_think = stages.index("thinking", first_prep + 1)
+        second_prep = stages.index("preparing_next_step", second_think + 1)
+        assert first_think < first_prep < second_think < second_prep
+
+        saved = client.get(f"/api/sessions/{sid}/thinking", headers=headers).json()
+        assert len(saved) == 1
+        assert (
+            saved[0]["text"]
+            == "Planning a 60-line file write... Adding one final check."
+        )
+
+
+def test_phase1_mid_thinking_reconnect_and_second_window(tmp_path: Path) -> None:
+    """A second live window connecting mid-thinking gets the thinking snapshot + remaining pieces."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    first_chunk_sent = threading.Event()
+    release_second = threading.Event()
+
+    async def gated_thinking_model(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        yield {0: DeltaThinkingPart(content="Part one of thinking. ")}
+        await asyncio.sleep(0.05)
+        first_chunk_sent.set()
+        while not release_second.is_set():
+            await asyncio.sleep(0.01)
+        yield {0: DeltaThinkingPart(content="Part two of thinking.")}
+        yield "Final reply."
+
+    client, headers, _db = _make_client(tmp_path, repo, live_text_flush_seconds=0.0)
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=gated_thinking_model),
+    ):
+        sid = _create_session(client, headers)
+        t1_events: list[dict[str, Any]] = []
+
+        def _sender() -> None:
+            r = client.post(
+                f"/api/sessions/{sid}/turns",
+                json={"prompt": "Think slowly", "include_live": True},
+                headers=headers,
+            )
+            t1_events.extend(_parse_sse_events(r.text))
+
+        th = threading.Thread(target=_sender, daemon=True)
+        th.start()
+        assert first_chunk_sent.wait(timeout=5.0)
+        time.sleep(0.05)
+
+        t2_events: list[dict[str, Any]] = []
+
+        def _follower() -> None:
+            r = client.get(
+                f"/api/sessions/{sid}/stream?after_seq=0&live=true", headers=headers
+            )
+            t2_events.extend(_parse_sse_events(r.text))
+
+        th2 = threading.Thread(target=_follower, daemon=True)
+        th2.start()
+        time.sleep(0.08)
+        release_second.set()
+
+        th.join(timeout=10.0)
+        th2.join(timeout=10.0)
+        assert not th.is_alive() and not th2.is_alive()
+
+        t2_thinking = [
+            e for e in t2_events if e.get("event_type") == "AssistantThinkingDelta"
+        ]
+        assert any(e.get("snapshot") is True for e in t2_thinking)
+        assert (
+            "".join(e["text"] for e in t2_thinking)
+            == "Part one of thinking. Part two of thinking."
+        )
+
+
+def test_phase1_stop_keeps_partial_thinking_and_model_switch_drops_half_thinking(
+    tmp_path: Path,
+) -> None:
+    """Stop saves redacted partial thinking; model switch emits LiveThinkingReset and discards half thinking."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    fake_secret = "sk-ant-api03-" + "ZzYyXx9876543210" * 3
+
+    # 1. Stop mid-thinking keeps redacted partial thinking
+    started = threading.Event()
+
+    async def stall_thinking(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        yield {0: DeltaThinkingPart(content=f"Partial thought with {fake_secret} ...")}
+        await asyncio.sleep(0.04)
+        started.set()
+        await asyncio.sleep(30.0)
+        yield "never reached"
+
+    client, headers, _db = _make_client(tmp_path, repo, live_text_flush_seconds=0.0)
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=stall_thinking),
+    ):
+        sid = _create_session(client, headers)
+        done_ev: list[str] = []
+
+        def _run_req() -> None:
+            r = client.post(
+                f"/api/sessions/{sid}/turns",
+                json={"prompt": "Think and hang", "include_live": True},
+                headers=headers,
+            )
+            done_ev.append(r.text)
+
+        th = threading.Thread(target=_run_req, daemon=True)
+        th.start()
+        assert started.wait(timeout=5.0)
+        time.sleep(0.05)
+        cancel = client.post(f"/api/sessions/{sid}/cancel", headers=headers)
+        assert cancel.status_code == 200
+        th.join(timeout=10.0)
+        assert not th.is_alive()
+
+        saved = client.get(f"/api/sessions/{sid}/thinking", headers=headers).json()
+        assert len(saved) == 1
+        assert saved[0]["partial"] is True
+        assert "Partial thought" in saved[0]["text"]
+        assert fake_secret not in saved[0]["text"]
+
+    # 2. Model switch drops half thinking (LiveThinkingReset, not saved)
+    class _Http503(RuntimeError):
+        status_code = 503
+
+    attempt = {"n": 0}
+
+    async def failing_then_fallback(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        attempt["n"] += 1
+        if attempt["n"] == 1:
+            yield {0: DeltaThinkingPart(content="Half thinking before 503 failure")}
+            await asyncio.sleep(0.02)
+            raise _Http503("HTTP 503 service unavailable")
+        yield {0: DeltaThinkingPart(content="Clean fallback thinking.")}
+        yield "Fallback answer."
+
+    from maverick_harness.agent.factory import build_model_pool as real_build_model_pool
+
+    fake_pool = real_build_model_pool(default_model="openai:gpt-5")
+    tmp2 = tmp_path / "fb"
+    tmp2.mkdir()
+    client2, headers2, _db2 = _make_client(tmp2, repo, live_text_flush_seconds=0.0)
+    with (
+        patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(stream_function=failing_then_fallback),
+        ),
+        patch(
+            "maverick_harness.harness.runner.load_models_config",
+            return_value=ModelsConfig(fallback=("openai:gpt-4o-mini",)),
+        ),
+        patch(
+            "maverick_harness.harness.runner.build_model_pool",
+            return_value=fake_pool,
+        ),
+        patch(
+            "maverick_harness.harness.runner.select_fallback_model",
+            return_value=("openai:gpt-4o-mini", []),
+        ),
+    ):
+        sid2 = _create_session(client2, headers2)
+        resp_fb = client2.post(
+            f"/api/sessions/{sid2}/turns",
+            json={"prompt": "Trigger fallback", "include_live": True},
+            headers=headers2,
+        )
+        assert resp_fb.status_code == 200
+        ev2 = _parse_sse_events(resp_fb.text)
+        resets = [e for e in ev2 if e.get("event_type") == "LiveThinkingReset"]
+        assert resets, f"Expected LiveThinkingReset in {ev2}"
+        assert any(e.get("reason") == "model_switch" for e in resets)
+        # Half thinking from the failed attempt must NOT be persisted; fallback thinking IS persisted
+        saved2 = client2.get(f"/api/sessions/{sid2}/thinking", headers=headers2).json()
+        assert [item["text"] for item in saved2] == ["Clean fallback thinking."]
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: live command output (engine + server)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("runner_kind", ["local", "persistent", "docker"])
+def test_phase2_slow_command_streams_stdout_and_stderr_live_all_three_runners(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_kind: str,
+) -> None:
+    """Slow command delivers stdout and stderr lines BEFORE exiting on all 3 runners."""
+    ws = tmp_path / f"ws_{runner_kind}"
+    ws.mkdir()
+    if runner_kind == "docker":
+        bin_dir = _install_fake_docker_cli(tmp_path, ws)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        sb: LocalSandbox | DockerSandbox = DockerSandbox(workspace_root=ws)
+    else:
+        sb = LocalSandbox(workspace_root=ws, persistent=(runner_kind == "persistent"))
+
+    script = ws / "slow.py"
+    script.write_text(
+        "import sys, time\n"
+        "print('stdout_first')\n"
+        "print('stderr_first', file=sys.stderr)\n"
+        "time.sleep(0.45)\n"
+        "print('stdout_second')\n"
+        "print('stderr_second', file=sys.stderr)\n",
+        encoding="utf-8",
+    )
+
+    received: list[tuple[float, str, str]] = []
+    try:
+        res = sb.run(
+            f"{sys.executable} {script}",
+            timeout_seconds=15,
+            on_output=lambda stream, chunk: received.append(
+                (time.monotonic(), stream, chunk)
+            ),
+        )
+        finished_at = time.monotonic()
+
+        assert res.exit_code == 0
+        assert res.stdout == "stdout_first\nstdout_second"
+        assert res.stderr == "stderr_first\nstderr_second"
+
+        # Find arrival times of first stdout and first stderr lines
+        out_first_ts = next(
+            (t for t, s, c in received if s == "stdout" and "stdout_first" in c),
+            None,
+        )
+        err_first_ts = next(
+            (t for t, s, c in received if s == "stderr" and "stderr_first" in c),
+            None,
+        )
+        assert out_first_ts is not None, f"Missing live stdout_first: {received}"
+        assert err_first_ts is not None, f"Missing live stderr_first: {received}"
+        assert finished_at - out_first_ts >= 0.2, (
+            f"stdout_first did not arrive live (delta={finished_at - out_first_ts:.3f}s)"
+        )
+        assert finished_at - err_first_ts >= 0.2, (
+            f"stderr_first did not arrive live (delta={finished_at - err_first_ts:.3f}s)"
+        )
+
+        # Persistent shell must never leak internal marker into live output
+        all_live = "".join(c for _, _, c in received)
+        assert "__MAVERICK_RC_" not in all_live
+    finally:
+        sb.close()
+
+
+@pytest.mark.parametrize("runner_kind", ["local", "persistent", "docker"])
+def test_phase2_pythonunbuffered_default_and_respects_user_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_kind: str,
+) -> None:
+    """PYTHONUNBUFFERED=1 is set by default unless the user already set it."""
+    ws = tmp_path / f"ws_pybuf_{runner_kind}"
+    ws.mkdir()
+    if runner_kind == "docker":
+        bin_dir = _install_fake_docker_cli(tmp_path, ws)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+    # Default (unset in host env) -> set to "1"
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+    sb1: LocalSandbox | DockerSandbox = (
+        DockerSandbox(workspace_root=ws)
+        if runner_kind == "docker"
+        else LocalSandbox(workspace_root=ws, persistent=(runner_kind == "persistent"))
+    )
+    try:
+        res1 = sb1.run(
+            f"{sys.executable} -c \"import os; print(os.environ.get('PYTHONUNBUFFERED'))\""
+        )
+        assert res1.exit_code == 0
+        assert res1.stdout == "1"
+    finally:
+        sb1.close()
+
+    # User explicitly set PYTHONUNBUFFERED=0 -> respected
+    monkeypatch.setenv("PYTHONUNBUFFERED", "0")
+    sb2: LocalSandbox | DockerSandbox = (
+        DockerSandbox(workspace_root=ws)
+        if runner_kind == "docker"
+        else LocalSandbox(workspace_root=ws, persistent=(runner_kind == "persistent"))
+    )
+    try:
+        res2 = sb2.run(
+            f"{sys.executable} -c \"import os; print(os.environ.get('PYTHONUNBUFFERED'))\""
+        )
+        assert res2.exit_code == 0
+        assert res2.stdout == "0"
+    finally:
+        sb2.close()
+
+
+@pytest.mark.parametrize("runner_kind", ["local", "persistent", "docker"])
+def test_phase2_multibyte_utf8_split_across_chunks_stays_whole(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_kind: str,
+) -> None:
+    """Multibyte UTF-8 characters written one byte at a time across flushes decode cleanly."""
+    ws = tmp_path / f"ws_utf8_{runner_kind}"
+    ws.mkdir()
+    if runner_kind == "docker":
+        bin_dir = _install_fake_docker_cli(tmp_path, ws)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+        sb: LocalSandbox | DockerSandbox = DockerSandbox(workspace_root=ws)
+    else:
+        sb = LocalSandbox(workspace_root=ws, persistent=(runner_kind == "persistent"))
+
+    script = ws / "split_utf8.py"
+    script.write_text(
+        "import os, time\n"
+        "payload = 'café 日本語 🚀\\n'.encode('utf-8')\n"
+        "for b in payload:\n"
+        "    os.write(1, bytes([b]))\n"
+        "    time.sleep(0.005)\n",
+        encoding="utf-8",
+    )
+    live_stdout: list[str] = []
+    try:
+        res = sb.run(
+            f"{sys.executable} {script}",
+            timeout_seconds=15,
+            on_output=lambda s, c: live_stdout.append(c) if s == "stdout" else None,
+        )
+        assert res.exit_code == 0
+        assert res.stdout == "café 日本語 🚀"
+        joined = "".join(live_stdout)
+        assert "\ufffd" not in joined
+        assert "café 日本語 🚀" in joined
+    finally:
+        sb.close()
+
+
+def test_phase2_concurrent_commands_separate_and_mid_command_reconnect_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Two concurrent run_bash commands never mix output; mid-command reconnect gets snapshots."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    gate = repo / "release.flag"
+    script_a = repo / "cmd_a.py"
+    script_b = repo / "cmd_b.py"
+    for p, tag in ((script_a, "ALPHA"), (script_b, "BETA")):
+        p.write_text(
+            "import pathlib, time\n"
+            f"print('{tag}_START')\n"
+            f"gate = pathlib.Path({str(gate)!r})\n"
+            "deadline = time.monotonic() + 10.0\n"
+            "while not gate.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            f"print('{tag}_END')\n",
+            encoding="utf-8",
+        )
+
+    step = [0]
+
+    async def two_cmds_model(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        step[0] += 1
+        if step[0] == 1:
+            yield {
+                0: DeltaToolCall(
+                    name="run_bash",
+                    json_args=json.dumps({"command": f"{sys.executable} {script_a}"}),
+                    tool_call_id="call_alpha",
+                ),
+                1: DeltaToolCall(
+                    name="run_bash",
+                    json_args=json.dumps({"command": f"{sys.executable} {script_b}"}),
+                    tool_call_id="call_beta",
+                ),
+            }
+        else:
+            yield "Both commands finished."
+
+    client, headers, _db = _make_client(tmp_path, repo, live_output_flush_seconds=0.01)
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=two_cmds_model),
+    ):
+        sid = _create_session(client, headers)
+        w1_events: list[dict[str, Any]] = []
+        w2_events: list[dict[str, Any]] = []
+        legacy_events: list[dict[str, Any]] = []
+
+        def _window1() -> None:
+            r = client.post(
+                f"/api/sessions/{sid}/turns",
+                json={"prompt": "Run both", "include_live": True},
+                headers=headers,
+            )
+            w1_events.extend(_parse_sse_events(r.text))
+
+        th1 = threading.Thread(target=_window1, daemon=True)
+        th1.start()
+
+        # Wait until both commands have emitted their START line
+        time.sleep(0.35)
+
+        def _window2() -> None:
+            r = client.get(
+                f"/api/sessions/{sid}/stream?after_seq=0&live=true", headers=headers
+            )
+            w2_events.extend(_parse_sse_events(r.text))
+
+        def _legacy() -> None:
+            r = client.get(
+                f"/api/sessions/{sid}/stream?after_seq=0&live=false", headers=headers
+            )
+            legacy_events.extend(_parse_sse_events(r.text))
+
+        th2 = threading.Thread(target=_window2, daemon=True)
+        th3 = threading.Thread(target=_legacy, daemon=True)
+        th2.start()
+        th3.start()
+        time.sleep(0.15)
+        gate.write_text("go\n", encoding="utf-8")
+
+        th1.join(timeout=15.0)
+        th2.join(timeout=15.0)
+        th3.join(timeout=15.0)
+        assert not th1.is_alive() and not th2.is_alive() and not th3.is_alive()
+
+        # Window 1: outputs strictly isolated by tool_call_id
+        alpha_text = "".join(
+            e["text"]
+            for e in w1_events
+            if e.get("event_type") == "ToolOutputDelta"
+            and e.get("tool_call_id") == "call_alpha"
+        )
+        beta_text = "".join(
+            e["text"]
+            for e in w1_events
+            if e.get("event_type") == "ToolOutputDelta"
+            and e.get("tool_call_id") == "call_beta"
+        )
+        assert "ALPHA_START" in alpha_text and "ALPHA_END" in alpha_text
+        assert "BETA" not in alpha_text
+        assert "BETA_START" in beta_text and "BETA_END" in beta_text
+        assert "ALPHA" not in beta_text
+
+        # Window 2 (mid-command reconnect): received snapshot(s) + END lines
+        w2_out = [e for e in w2_events if e.get("event_type") == "ToolOutputDelta"]
+        assert any(e.get("snapshot") is True for e in w2_out)
+        w2_alpha = "".join(
+            e["text"] for e in w2_out if e.get("tool_call_id") == "call_alpha"
+        )
+        w2_beta = "".join(
+            e["text"] for e in w2_out if e.get("tool_call_id") == "call_beta"
+        )
+        assert "ALPHA_START" in w2_alpha and "ALPHA_END" in w2_alpha
+        assert "BETA_START" in w2_beta and "BETA_END" in w2_beta
+
+        # Legacy follower received ZERO ToolOutputDelta events
+        assert not any(e.get("event_type") == "ToolOutputDelta" for e in legacy_events)
+
+
+def test_phase2_yes_flood_is_rate_limited_and_memory_bounded(tmp_path: Path) -> None:
+    """High-volume output (`yes` / rapid flood) stays rate-limited and capped in RAM."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    # Emit ~10 MB over ~1.0s via Python (deterministic across macOS/Linux, exercises full flood path)
+    flood = repo / "flood.py"
+    flood.write_text(
+        "import sys, time\n"
+        "line = ('y\\n' * 1024)\n"
+        "end = time.monotonic() + 1.0\n"
+        "while time.monotonic() < end:\n"
+        "    sys.stdout.write(line)\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(0.005)\n",
+        encoding="utf-8",
+    )
+
+    step = [0]
+
+    async def flood_model(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        step[0] += 1
+        if step[0] == 1:
+            yield {
+                0: DeltaToolCall(
+                    name="run_bash",
+                    json_args=json.dumps({"command": f"{sys.executable} {flood}"}),
+                    tool_call_id="call_yes_flood",
+                )
+            }
+        else:
+            yield "Flood complete."
+
+    client, headers, _db = _make_client(tmp_path, repo, live_output_flush_seconds=0.12)
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=flood_model),
+    ):
+        sid = _create_session(client, headers)
+        resp = client.post(
+            f"/api/sessions/{sid}/turns",
+            json={"prompt": "Run flood", "include_live": True},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+        deltas = [e for e in events if e.get("event_type") == "ToolOutputDelta"]
+        # Rate-limited at ~8 Hz over ~1s -> well under 25 events, never hundreds/thousands
+        assert 1 <= len(deltas) <= 25, (
+            f"Expected rate-limited deltas, got {len(deltas)}"
+        )
+        # Every single live chunk stays bounded to MAX_LIVE_OUTPUT_TAIL_CHARS
+        for d in deltas:
+            assert len(d["text"]) <= MAX_LIVE_OUTPUT_TAIL_CHARS + 64
+
+
+def test_phase2_helpers_verify_and_terminal_zed_emit_no_live_events(
+    tmp_path: Path,
+) -> None:
+    """Helpers (is_subagent=True), verify, and terminal/Zed (emit_live_stages=False) emit no live events."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    def _run_bash_model() -> FunctionModel:
+        calls = [0]
+
+        async def _stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[Any]:
+            calls[0] += 1
+            if calls[0] == 1:
+                yield {0: DeltaThinkingPart(content="Hidden thinking")}
+                yield {
+                    1: DeltaToolCall(
+                        name="run_bash",
+                        json_args='{"command": "echo hi_there"}',
+                        tool_call_id="c_quiet",
+                    )
+                }
+            else:
+                yield "All done."
+
+        return FunctionModel(stream_function=_stream)
+
+    async def _collect(
+        *, emit_live: bool, is_subagent: bool, parent_cb: list[Any] | None = None
+    ) -> list[Any]:
+        tok = None
+        if parent_cb is not None:
+            tok = ACTIVE_TOOL_OUTPUT_CALLBACK.set(
+                lambda cid, s, t: parent_cb.append((cid, s, t))
+            )
+        try:
+            with patch(
+                "maverick_harness.agent.loop.create_model",
+                return_value=_run_bash_model(),
+            ):
+                agent = CodingAgent(
+                    model_spec="openai:fake",
+                    workspace_root=repo,
+                    policy=PermissionPolicy(mode="full_access"),
+                    include_lsp=False,
+                )
+                runner = HarnessRunner(
+                    agent,
+                    stream_text=True,
+                    emit_live_stages=emit_live,
+                    is_subagent=is_subagent,
+                    verify_enabled=False,
+                )
+                out = []
+                async for ev in runner.run_turn("Run echo"):
+                    out.append(ev)
+                return out
+        finally:
+            if tok is not None:
+                ACTIVE_TOOL_OUTPUT_CALLBACK.reset(tok)
+
+    # 1. Terminal & Zed (emit_live_stages=False) emit ZERO live thinking/stage/output events
+    term_events = asyncio.run(_collect(emit_live=False, is_subagent=False))
+    assert not any(
+        isinstance(
+            e,
+            (
+                AssistantThinkingDelta,
+                AssistantThinking,
+                LiveThinkingReset,
+                ToolOutputDelta,
+                TurnStage,
+            ),
+        )
+        for e in term_events
+    )
+
+    # 2. Delegated helper (is_subagent=True) emits ZERO ToolOutputDelta and never leaks into parent callback
+    parent_received: list[Any] = []
+    sub_events = asyncio.run(
+        _collect(emit_live=True, is_subagent=True, parent_cb=parent_received)
+    )
+    assert not any(isinstance(e, ToolOutputDelta) for e in sub_events)
+    assert parent_received == []
+
+    # 3. Verify command emits ZERO ToolOutputDelta
+    async def _run_verify() -> list[Any]:
+        with patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=_run_bash_model(),
+        ):
+            agent = CodingAgent(
+                model_spec="openai:fake",
+                workspace_root=repo,
+                policy=PermissionPolicy(mode="full_access"),
+                include_lsp=False,
+            )
+            runner = HarnessRunner(
+                agent,
+                stream_text=True,
+                emit_live_stages=True,
+                verify_command="echo verify_ok",
+            )
+            return [ev async for ev in runner.run_verify_now()]
+
+    verify_events = asyncio.run(_run_verify())
+    assert not any(isinstance(e, ToolOutputDelta) for e in verify_events)

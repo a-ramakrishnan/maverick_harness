@@ -82,6 +82,13 @@ ACTIVE_DECISION_CONTEXT: ContextVar[tuple[DecisionCallback, str] | None] = Conte
 ACTIVE_TOOL_CALL_ID: ContextVar[str] = ContextVar(
     "maverick_active_tool_call_id", default=""
 )
+# Active per-turn live tool output sink bound by HarnessRunner ONLY for parent
+# live-stage turns (never subagents or verify) so `run_bash` streams chunks tied
+# to its tool_call_id (M50 PR 1B).
+ToolOutputCallback = Callable[[str, Literal["stdout", "stderr"], str], None]
+ACTIVE_TOOL_OUTPUT_CALLBACK: ContextVar[ToolOutputCallback | None] = ContextVar(
+    "maverick_active_tool_output_callback", default=None
+)
 
 
 def _approver_kwarg_support(approver: Approver) -> tuple[bool, bool]:

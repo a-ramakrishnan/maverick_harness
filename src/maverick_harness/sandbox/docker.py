@@ -8,7 +8,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
-from maverick_harness.sandbox.base import CommandResult
+from maverick_harness.sandbox.base import (
+    CommandResult,
+    OutputChunkCallback,
+    read_popen_live,
+)
 
 DEFAULT_DOCKER_IMAGE = "python:3.12-slim"
 
@@ -36,7 +40,7 @@ class DockerSandbox:
         self.network_enabled = network_enabled
         self.daemon_approver = daemon_approver
         self._container_id: str | None = None
-        self._active_proc: subprocess.Popen[str] | None = None
+        self._active_proc: subprocess.Popen[bytes] | None = None
         self._proc_lock = threading.Lock()
         self._cancelled = False
 
@@ -128,6 +132,8 @@ class DockerSandbox:
         command: str,
         workdir: str = ".",
         timeout_seconds: int = 30,
+        *,
+        on_output: OutputChunkCallback | None = None,
     ) -> CommandResult:
         container_cwd = self._resolve_container_workdir(workdir)
         if container_cwd is None:
@@ -136,13 +142,16 @@ class DockerSandbox:
                 stderr=f"Error: workdir '{workdir}' escapes workspace root.",
             )
 
-        proc: subprocess.Popen[str] | None = None
+        proc: subprocess.Popen[bytes] | None = None
         try:
             container_id = self._ensure_started()
+            py_unbuffered = os.environ.get("PYTHONUNBUFFERED", "1")
             proc = subprocess.Popen(
                 [
                     "docker",
                     "exec",
+                    "-e",
+                    f"PYTHONUNBUFFERED={py_unbuffered}",
                     "-w",
                     container_cwd,
                     container_id,
@@ -152,13 +161,16 @@ class DockerSandbox:
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
                 start_new_session=True,
             )
             with self._proc_lock:
                 self._cancelled = False
                 self._active_proc = proc
-            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            stdout, stderr = read_popen_live(
+                proc,
+                timeout_seconds=timeout_seconds,
+                on_output=on_output,
+            )
             with self._proc_lock:
                 was_cancelled = self._cancelled
                 self._cancelled = False
@@ -180,7 +192,7 @@ class DockerSandbox:
                 except OSError:
                     proc.kill()
                 try:
-                    proc.communicate(timeout=2)
+                    proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     pass
             return CommandResult(
