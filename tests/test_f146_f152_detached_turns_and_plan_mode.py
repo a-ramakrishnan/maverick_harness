@@ -1927,18 +1927,14 @@ def test_f146_sse_keepalive_sent_during_long_quiet_wait(
             approval_id_box: list[str] = []
             keepalives_on_turn = 0
             keepalives_on_follow = 0
-            answered = False
+            both_ready = asyncio.Event()
 
             async def _on_turn_chunk(txt: str) -> None:
-                nonlocal keepalives_on_turn, answered
+                nonlocal keepalives_on_turn
                 if txt.startswith(": keep-alive"):
                     keepalives_on_turn += 1
-                    if keepalives_on_turn >= 3 and approval_id_box and not answered:
-                        answered = True
-                        await client.post(
-                            f"/api/sessions/{sid}/approvals/{approval_id_box[0]}",
-                            json={"decision": "allow"},
-                        )
+                    if keepalives_on_turn >= 3 and keepalives_on_follow >= 1:
+                        both_ready.set()
                 elif txt.startswith("data: "):
                     ev = json.loads(txt[len("data: ") :])
                     if ev.get("event_type") == "ApprovalRequired":
@@ -1948,6 +1944,8 @@ def test_f146_sse_keepalive_sent_during_long_quiet_wait(
                 nonlocal keepalives_on_follow
                 if txt.startswith(": keep-alive"):
                     keepalives_on_follow += 1
+                    if keepalives_on_turn >= 3 and keepalives_on_follow >= 1:
+                        both_ready.set()
 
             turn_task = asyncio.create_task(
                 _collect_raw_chunks(
@@ -1970,6 +1968,13 @@ def test_f146_sse_keepalive_sent_during_long_quiet_wait(
                     query_string=b"after_seq=0",
                     on_chunk=_on_follow_chunk,
                 )
+            )
+            # F250: keep the turn waiting until both the main stream and the follower
+            # stream have observed their keep-alives (with an upper limit).
+            await asyncio.wait_for(both_ready.wait(), timeout=5.0)
+            await client.post(
+                f"/api/sessions/{sid}/approvals/{approval_id_box[0]}",
+                json={"decision": "allow"},
             )
             turn_chunks, follow_chunks = await asyncio.wait_for(
                 asyncio.gather(turn_task, follow_task), timeout=10.0

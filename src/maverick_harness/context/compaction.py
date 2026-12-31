@@ -282,24 +282,37 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(?i)\b(Bearer)[ \t]{1,4}[A-Za-z0-9._~+/=-]{16,}"),
         r"\1 [REDACTED]",
     ),
-    (
-        re.compile(
-            r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^/\s:@'\"`<>]*):([^/\s@'\"`<>]+)@"
-        ),
-        r"\1\2:[REDACTED]@",
-    ),
+)
+
+_URL_CRED_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^/\s:@'\"`<>]*):([^/\s@'\"`<>]+)@"
 )
 
 _QUERY_PARAM_RE = re.compile(
     r"([?&])([A-Za-z_][A-Za-z0-9_.-]{0,63})(=)([^&#\s'\"`<>)]+)"
 )
 
+# Allow matching after pytest progress marks (`.`, `F`, `E`, `s`, `x`, `X`) at the
+# start of a line; `_has_valid_assign_boundary` rejects all other prefixes (e.g. `config.`).
 _ENV_ASSIGN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_./-])([A-Za-z_][A-Za-z0-9_-]{0,63})([ \t]{0,8}=[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|([^\s'"`,;&|<>()]+))"""
+    r"""(?<![A-DG-WYZa-rt-wyz0-9_/-])([A-Za-z_][A-Za-z0-9_-]{0,63})([ \t]{0,8}=[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|([^\s'"`,;&|<>()]+(?:(?<=[=:])(?:"[^"\n]*"|'[^'\n]*'))?))"""
 )
 
 _COLON_ASSIGN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1([ \t]{0,8}:[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|(\[(?:[^\[\]"\n]|"[^"\n]*")*\])|([^\s'"`,;&|<>(){}]+))"""
+    r"""(?<![A-DG-WYZa-rt-wyz0-9_/-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1([ \t]{0,8}:[ \t]{0,8})(?:"([^"\n]+)"|'([^'\n]+)'|(\[(?:[^\[\]"\n]|"[^"\n]*")*\])|([^\s'"`,;&|<>(){}]+(?:(?<=[=:])(?:"[^"\n]*"|'[^'\n]*'))?))"""
+)
+
+_INNER_ASSIGN_RE = re.compile(
+    r"""^(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1([ \t]{0,8}[:=][ \t]{0,8})(.+)$"""
+)
+
+_PROGRESS_MARK_CHARS: frozenset[str] = frozenset({".", "F", "E", "s", "x", "X"})
+_PROGRESS_MARK_LETTER_CHARS: frozenset[str] = frozenset({"F", "E", "s", "x", "X"})
+_ASSIGN_BOUNDARY_BLOCKED_CHARS: frozenset[str] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-"
+)
+_URL_SCHEME_CHARS: frozenset[str] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
 )
 
 # Type names and language literals that appear after `:` / `=` in ordinary source code (F30).
@@ -565,6 +578,118 @@ def _redact_secret_value(value: Any) -> Any:
     return value
 
 
+def _is_line_start_progress_marks(text: str, pos: int) -> bool:
+    """Return True if ``text[line_start:pos]`` is a non-empty run of pytest progress marks."""
+    if pos <= 0 or text[pos - 1] in ("\n", "\r"):
+        return False
+    i = pos - 1
+    while i >= 0 and text[i] not in ("\n", "\r"):
+        if text[i] not in _PROGRESS_MARK_CHARS:
+            return text[i] == " " and i < pos - 1 and text[max(0, i - 3) : i] == ".py"
+        i -= 1
+    return True
+
+
+def _at_line_start_or_progress_marks(text: str, pos: int) -> bool:
+    """Return True if ``pos`` is at a line start or preceded only by pytest progress marks."""
+    if pos <= 0 or text[pos - 1] in ("\n", "\r"):
+        return True
+    return _is_line_start_progress_marks(text, pos)
+
+
+def _has_valid_assign_boundary(text: str, start: int) -> bool:
+    """Return True when ``start`` is a normal boundary or follows line-start progress marks."""
+    if start <= 0 or text[start - 1] not in _ASSIGN_BOUNDARY_BLOCKED_CHARS:
+        return True
+    return _is_line_start_progress_marks(text, start)
+
+
+def _match_secret_key_at(key: str, text: str, start: int) -> str | None:
+    """Return the matched secret key name, allowing leading pytest marks (F/E/s/x/X) at line start."""
+    if _is_secret_key(key):
+        return key
+    if not _at_line_start_or_progress_marks(text, start):
+        return None
+    i = 0
+    limit = len(key) - 1
+    while i < limit and key[i] in _PROGRESS_MARK_LETTER_CHARS:
+        i += 1
+        candidate = key[i:]
+        if _is_secret_key(candidate):
+            return candidate
+    return None
+
+
+def _redact_url_cred_match(m: re.Match[str]) -> str:
+    start = m.start()
+    if (
+        start > 0
+        and m.string[start - 1] in _URL_SCHEME_CHARS
+        and not _is_line_start_progress_marks(m.string, start)
+    ):
+        return m.group(0)
+    return f"{m.group(1)}{m.group(2)}:[REDACTED]@"
+
+
+def _redact_nested_assign_value(
+    val: str, next_char: str, *, _depth: int = 0
+) -> str | None:
+    """If ``val`` itself starts with ``name=rest`` or ``name:rest``, redact any inner secret."""
+    if _depth >= 8 or ("=" not in val and ":" not in val):
+        return None
+    m_inner = _INNER_ASSIGN_RE.match(val)
+    if m_inner is None:
+        return None
+    i_quote, i_key, i_sep, i_rest = m_inner.groups()
+    if _is_secret_key(i_key):
+        if len(i_rest) >= 2 and i_rest[0] == '"' and i_rest[-1] == '"':
+            inner_dq = i_rest[1:-1]
+            if inner_dq == "[REDACTED]":
+                return None
+            return f'{i_quote}{i_key}{i_quote}{i_sep}"[REDACTED]"'
+        if len(i_rest) >= 2 and i_rest[0] == "'" and i_rest[-1] == "'":
+            inner_sq = i_rest[1:-1]
+            if inner_sq == "[REDACTED]":
+                return None
+            return f"{i_quote}{i_key}{i_quote}{i_sep}'[REDACTED]'"
+        if i_rest.startswith("[REDACTED]"):
+            return None
+        is_eq = "=" in i_sep
+        if _is_code_like_bare_value(
+            i_rest,
+            next_char,
+            allow_dotted=(not i_key.isupper()) if is_eq else False,
+        ):
+            return None
+        return f"{i_quote}{i_key}{i_quote}{i_sep}[REDACTED]"
+    nested = _redact_nested_assign_value(i_rest, next_char, _depth=_depth + 1)
+    if nested is None:
+        return None
+    return f"{i_quote}{i_key}{i_quote}{i_sep}{nested}"
+
+
+def _starts_with_secret_inner_assign(val: str, *, _depth: int = 0) -> bool:
+    """Return True if an unclosed value prefix begins with an inner secret ``name=`` / ``name:``."""
+    if _depth >= 8 or ("=" not in val and ":" not in val):
+        return False
+    m_inner = re.match(
+        r"""^(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]{0,8}(.*)$""",
+        val,
+    )
+    if m_inner is None:
+        return False
+    i_key, i_rest = m_inner.group(2), m_inner.group(3)
+    if _is_secret_key(i_key):
+        return True
+    return _starts_with_secret_inner_assign(i_rest, _depth=_depth + 1)
+
+
+def _redact_quoted_text(val: str) -> str | None:
+    out = _ENV_ASSIGN_RE.sub(_redact_env_assign_match, val) if "=" in val else val
+    out = _COLON_ASSIGN_RE.sub(_redact_colon_assign_match, out) if ":" in out else out
+    return out if out != val else None
+
+
 def _redact_query_param_match(m: re.Match[str]) -> str:
     prefix, key, eq, val = m.group(1), m.group(2), m.group(3), m.group(4)
     if not _is_secret_key(key) or val == "[REDACTED]":
@@ -575,7 +700,22 @@ def _redact_query_param_match(m: re.Match[str]) -> str:
 def _redact_env_assign_match(m: re.Match[str]) -> str:
     key, sep = m.group(1), m.group(2)
     dq_val, sq_val, bare_val = m.group(3), m.group(4), m.group(5)
-    if not _is_secret_key(key):
+    next_char = m.string[m.end() : m.end() + 1]
+    matched_key = (
+        _match_secret_key_at(key, m.string, m.start())
+        if _has_valid_assign_boundary(m.string, m.start())
+        else None
+    )
+    if matched_key is None:
+        if dq_val is not None:
+            nested = _redact_quoted_text(dq_val)
+            return f'{key}{sep}"{nested}"' if nested is not None else m.group(0)
+        if sq_val is not None:
+            nested = _redact_quoted_text(sq_val)
+            return f"{key}{sep}'{nested}'" if nested is not None else m.group(0)
+        if bare_val is not None:
+            nested = _redact_nested_assign_value(bare_val, next_char)
+            return f"{key}{sep}{nested}" if nested is not None else m.group(0)
         return m.group(0)
     if dq_val is not None:
         return m.group(0) if dq_val == "[REDACTED]" else f'{key}{sep}"[REDACTED]"'
@@ -584,9 +724,8 @@ def _redact_env_assign_match(m: re.Match[str]) -> str:
     if bare_val is not None:
         if bare_val.startswith("[REDACTED]"):
             return m.group(0)
-        next_char = m.string[m.end() : m.end() + 1]
         if _is_code_like_bare_value(
-            bare_val, next_char, allow_dotted=not key.isupper()
+            bare_val, next_char, allow_dotted=not matched_key.isupper()
         ):
             return m.group(0)
     return f"{key}{sep}[REDACTED]"
@@ -600,7 +739,34 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
         m.group(6),
         m.group(7),
     )
-    if not _is_secret_key(key):
+    next_char = m.string[m.end() : m.end() + 1]
+    matched_key = (
+        _match_secret_key_at(key, m.string, m.start())
+        if _has_valid_assign_boundary(m.string, m.start())
+        else None
+    )
+    if matched_key is None:
+        if dq_val is not None:
+            nested = _redact_quoted_text(dq_val)
+            return (
+                f'{quote}{key}{quote}{sep}"{nested}"'
+                if nested is not None
+                else m.group(0)
+            )
+        if sq_val is not None:
+            nested = _redact_quoted_text(sq_val)
+            return (
+                f"{quote}{key}{quote}{sep}'{nested}'"
+                if nested is not None
+                else m.group(0)
+            )
+        if bare_val is not None:
+            nested = _redact_nested_assign_value(bare_val, next_char)
+            return (
+                f"{quote}{key}{quote}{sep}{nested}"
+                if nested is not None
+                else m.group(0)
+            )
         return m.group(0)
     if not quote and _preceded_by_code_clause_keyword(m.string, m.start()):
         return m.group(0)
@@ -635,7 +801,6 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
             and _line_has_code_clause_context(m.string, m.start())
         ):
             return m.group(0)
-        next_char = m.string[m.end() : m.end() + 1]
         if _is_code_like_bare_value(bare_val, next_char, allow_dotted=False):
             return m.group(0)
         if bare_val.lower() in {
@@ -654,23 +819,27 @@ def redact_secrets(text: str) -> str:
     out = _redact_private_key_blocks(text)
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
-    out = _QUERY_PARAM_RE.sub(_redact_query_param_match, out)
-    out = _ENV_ASSIGN_RE.sub(_redact_env_assign_match, out)
-    out = _COLON_ASSIGN_RE.sub(_redact_colon_assign_match, out)
+    if "://" in out:
+        out = _URL_CRED_RE.sub(_redact_url_cred_match, out)
+    if "=" in out:
+        out = _QUERY_PARAM_RE.sub(_redact_query_param_match, out)
+        out = _ENV_ASSIGN_RE.sub(_redact_env_assign_match, out)
+    if ":" in out:
+        out = _COLON_ASSIGN_RE.sub(_redact_colon_assign_match, out)
     return out
 
 
 _STREAM_UNCLOSED_ASSIGN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]{0,8}(["']|\[)"""
+    r"""(?<![A-DG-WYZa-rt-wyz0-9_/-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]{0,8}(["']|\[)"""
 )
 _STREAM_TRAILING_ASSIGN_RE = re.compile(
-    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]*$"""
+    r"""(?<![A-DG-WYZa-rt-wyz0-9_/-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]*$"""
 )
 _STREAM_TRAILING_AUTH_RE = re.compile(
     r"""(?i)(?:(?:\b(?:Proxy-Authorization|Authorization)[ \t]{0,4}:[ \t]{0,4})?\b(?:Bearer|Basic|Token|Digest|ApiKey))[ \t]+$"""
 )
 _STREAM_TRAILING_WORD_RE = re.compile(
-    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]+$"""
+    r"""(?<![A-DG-WYZa-rt-wyz0-9_/-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]+$"""
 )
 
 # Harmless progress words that may be released early in live command output
@@ -698,14 +867,23 @@ def _safe_stream_tail_cut(tail: str, *, allow_cr: bool = False) -> int:
     if pem_begin_idx != -1:
         cut = min(cut, pem_begin_idx)
 
-    # 1. Never cut inside an unclosed quoted/list value of a secret assignment.
+    # 1. Never cut inside an unclosed quoted/list value of a secret (or nested secret) assignment.
     for m in _STREAM_UNCLOSED_ASSIGN_RE.finditer(tail, 0, cut):
-        if not _is_secret_key(m.group(2)):
-            continue
         opener = m.group(3)
         closer = "]" if opener == "[" else opener
-        if closer not in tail[m.end() : cut]:
-            cut = min(cut, m.start())
+        if closer in tail[m.end() : cut]:
+            continue
+        is_secret = (
+            _has_valid_assign_boundary(tail, m.start())
+            and _match_secret_key_at(m.group(2), tail, m.start()) is not None
+        )
+        if not is_secret and opener in {'"', "'"}:
+            is_secret = _starts_with_secret_inner_assign(tail[m.end() : cut])
+        if is_secret:
+            hold_from = (
+                0 if _is_line_start_progress_marks(tail, m.start()) else m.start()
+            )
+            cut = min(cut, hold_from)
             break
 
     # 2. Never cut right after an incomplete auth scheme, `secret_key = `, or bare `secret_key `.
@@ -718,13 +896,31 @@ def _safe_stream_tail_cut(tail: str, *, allow_cr: bool = False) -> int:
             shrunk = True
         else:
             m_assign = _STREAM_TRAILING_ASSIGN_RE.search(prefix)
-            if m_assign is not None and _is_secret_key(m_assign.group(2)):
-                cut = m_assign.start()
+            if (
+                m_assign is not None
+                and _has_valid_assign_boundary(prefix, m_assign.start())
+                and _match_secret_key_at(m_assign.group(2), prefix, m_assign.start())
+                is not None
+            ):
+                cut = (
+                    0
+                    if _is_line_start_progress_marks(prefix, m_assign.start())
+                    else m_assign.start()
+                )
                 shrunk = True
             else:
                 m_word = _STREAM_TRAILING_WORD_RE.search(prefix)
-                if m_word is not None and _is_secret_key(m_word.group(2)):
-                    cut = m_word.start()
+                if (
+                    m_word is not None
+                    and _has_valid_assign_boundary(prefix, m_word.start())
+                    and _match_secret_key_at(m_word.group(2), prefix, m_word.start())
+                    is not None
+                ):
+                    cut = (
+                        0
+                        if _is_line_start_progress_marks(prefix, m_word.start())
+                        else m_word.start()
+                    )
                     shrunk = True
         if not shrunk:
             break
@@ -732,34 +928,27 @@ def _safe_stream_tail_cut(tail: str, *, allow_cr: bool = False) -> int:
     return cut
 
 
-def _is_harmless_command_progress_word(word: str, *, in_pytest_token: bool) -> bool:
-    """Return True if ``word`` (a trailing non-whitespace token) is safe to emit live.
+def _harmless_command_progress_release_len(word: str) -> int:
+    """Return how many leading chars of a trailing non-whitespace ``word`` are safe to emit live.
 
     Allows:
     - Symbols only from ``#``, ``=``, ``*``, or ``.`` (never ``-``)
     - Percentages such as ``10%``, ``50%``, ``90%``, ``100%``, ``12.5%``
-    - Pytest progress marks (``.``, ``F``, ``E``, ``s``, ``x``, ``X``), while
-      guarding against single-character prefixes that can start standalone secrets
-      or secret key names (``s`` for ``sk-...`` / ``secret=``, ``E`` for
-      ``ENCRYPTION_KEY=``, ``x``/``X`` for ``X-API-Key:``) unless already inside a
-      pytest progress run or followed by a dot/progress mark that cannot start a secret.
+    - Pytest progress marks (``.``, ``F``, ``E``, ``s``, ``x``, ``X``) up through the
+      last ``.``, holding any trailing letters (``F``/``E``/``s``/``x``/``X``) in the
+      buffer until the next ``.``, whitespace, newline, or ``flush()`` so they cannot
+      detach from a following secret key name or URL scheme (F248).
     """
     if not word:
-        return False
+        return 0
     if _CMD_HARMLESS_SYMBOL_WORD_RE.fullmatch(word):
-        return True
+        return len(word)
     if _CMD_HARMLESS_PERCENT_WORD_RE.fullmatch(word):
-        return True
-    if not _CMD_HARMLESS_PYTEST_WORD_RE.fullmatch(word):
-        return False
-    # `s` at the end of a token could start `\bsk-...` even right after `.`, so hold
-    # a trailing `s` until another non-`s` mark or whitespace arrives. Similarly, an
-    # all-letter `[FEsxX]+` prefix with no `.` yet could be the start of a secret key
-    # name or URL scheme (`F_PW=`, `ENCRYPTION_KEY=`, `X-API-Key:`, `secret=`,
-    # `F://user:pass@host`), so wait until a `.` has appeared in the pytest run.
-    if word.endswith("s"):
-        return False
-    return in_pytest_token or "." in word
+        return len(word)
+    if _CMD_HARMLESS_PYTEST_WORD_RE.fullmatch(word):
+        last_dot = word.rfind(".")
+        return last_dot + 1 if last_dot >= 0 else 0
+    return 0
 
 
 class StreamingSecretRedactor:
@@ -770,15 +959,15 @@ class StreamingSecretRedactor:
     are held back until a safe word/line boundary or ``flush()``.
 
     When ``command_output=True``, clearly harmless progress words (pytest progress
-    marks, ``#=*.`` bars, and ``N%`` percentages) are released immediately as long
-    as they are not preceded by a secret starter and not inside a private key block.
+    marks through the last dot, ``#=*.`` bars, and ``N%`` percentages) are released
+    immediately as long as they are not preceded by a secret starter and not inside
+    a private key block.
     """
 
     def __init__(self, *, command_output: bool = False) -> None:
         self._buf: str = ""
         self._in_private_key: bool = False
         self._command_output: bool = command_output
-        self._in_pytest_token: bool = False
 
     def feed(self, chunk: str) -> str:
         """Append ``chunk`` and return the newly safe, redacted prefix (may be empty)."""
@@ -789,7 +978,6 @@ class StreamingSecretRedactor:
 
         while True:
             if self._in_private_key:
-                self._in_pytest_token = False
                 m_begin = _PEM_BEGIN_PRIVATE_RE.match(self._buf)
                 if m_begin is None:
                     self._in_private_key = False
@@ -806,7 +994,6 @@ class StreamingSecretRedactor:
 
             m_priv = _PEM_BEGIN_PRIVATE_RE.search(self._buf)
             if m_priv is not None:
-                self._in_pytest_token = False
                 before = self._buf[: m_priv.start()]
                 if before:
                     emitted_parts.append(redact_secrets(before))
@@ -818,7 +1005,6 @@ class StreamingSecretRedactor:
             if last_nl != -1:
                 complete_lines = self._buf[: last_nl + 1]
                 self._buf = self._buf[last_nl + 1 :]
-                self._in_pytest_token = False
                 emitted_parts.append(redact_secrets(complete_lines))
 
             if self._buf:
@@ -836,31 +1022,21 @@ class StreamingSecretRedactor:
                 if cut > 0:
                     safe_prefix = self._buf[:cut]
                     self._buf = self._buf[cut:]
-                    self._in_pytest_token = False
                     emitted_parts.append(redact_secrets(safe_prefix))
                     ws_cut = max(0, ws_cut - cut)
 
-                # For live command output only, release a trailing harmless progress word
+                # For live command output only, release a trailing harmless progress prefix
                 # when nothing before it was held back as a secret starter.
                 if (
                     self._command_output
                     and self._buf
                     and cut == (last_ws + 1 if last_ws >= 0 else 0)
                     and ws_cut == 0
-                    and _is_harmless_command_progress_word(
-                        self._buf, in_pytest_token=self._in_pytest_token
-                    )
                 ):
-                    word = self._buf
-                    self._buf = ""
-                    self._in_pytest_token = bool(
-                        _CMD_HARMLESS_PYTEST_WORD_RE.fullmatch(word)
-                    )
-                    emitted_parts.append(word)
-                elif self._buf and not _CMD_HARMLESS_PYTEST_WORD_RE.fullmatch(
-                    self._buf
-                ):
-                    self._in_pytest_token = False
+                    rel_len = _harmless_command_progress_release_len(self._buf)
+                    if rel_len > 0:
+                        emitted_parts.append(self._buf[:rel_len])
+                        self._buf = self._buf[rel_len:]
             break
 
         return "".join(emitted_parts)
@@ -868,7 +1044,6 @@ class StreamingSecretRedactor:
     def flush(self) -> str:
         """Redact and release any remaining buffered text."""
         self._in_private_key = False
-        self._in_pytest_token = False
         if not self._buf:
             return ""
         out = redact_secrets(self._buf)
@@ -879,7 +1054,6 @@ class StreamingSecretRedactor:
         """Discard any buffered text without releasing it (e.g. on model fallback/error)."""
         self._buf = ""
         self._in_private_key = False
-        self._in_pytest_token = False
 
 
 def redact_structure(value: Any) -> Any:
