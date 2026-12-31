@@ -110,6 +110,7 @@ from maverick_harness.harness.events import (
     SteerReturned,
     ToolCallFinished,
     TurnStage,
+    VerifyStarted,
 )
 from maverick_harness.harness.interaction import (
     HumanInputHandler,
@@ -4895,6 +4896,9 @@ def create_app(
                         if isinstance(event, AssistantNote):
                             _emit_live_text_now(flush_redactor=True)
                             _reset_live_text()
+                        elif isinstance(event, VerifyStarted):
+                            _emit_live_text_now(flush_redactor=True)
+                            sess.set_live_stage("running_step", tool_name="verify")
                         elif isinstance(event, ContextCompacted):
                             sess.compactions += 1
                         elif isinstance(event, PlanModeChanged):

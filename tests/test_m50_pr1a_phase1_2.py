@@ -41,6 +41,7 @@ from maverick_harness.context.compaction import (
     extract_pinned_instructions,
     format_date_note,
     is_date_note,
+    redact_secrets,
 )
 from maverick_harness.harness.events import (
     AssistantNote,
@@ -383,7 +384,8 @@ def test_phase1_stages_order_assistant_note_and_non_streaming_model(
             t.join(timeout=15)
             assert not turn_err
 
-            stages = [e["stage"] for e in sse_chunks if e["event_type"] == "TurnStage"]
+            stage_events = [e for e in sse_chunks if e["event_type"] == "TurnStage"]
+            stages = [e["stage"] for e in stage_events]
             assert stages == [
                 "reading",
                 "thinking",
@@ -395,7 +397,9 @@ def test_phase1_stages_order_assistant_note_and_non_streaming_model(
                 "reading",
                 "thinking",
                 "writing",
+                "running_step",
             ]
+            assert stage_events[-1].get("tool_name") == "verify"
 
             notes = [e for e in sse_chunks if e["event_type"] == "AssistantNote"]
             replies = [e for e in sse_chunks if e["event_type"] == "AssistantReply"]
@@ -1077,3 +1081,262 @@ async def _collect_events(runner: HarnessRunner, prompt: str) -> list[Any]:
     async for ev in runner.run_turn(prompt):
         out.append(ev)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 8. VerifyStarted flushes held-back live text and sets stage to running_step (verify)
+# ---------------------------------------------------------------------------
+
+
+def test_phase1_verify_started_flushes_last_word_and_sets_verify_stage(
+    tmp_path: Path,
+) -> None:
+    """When the answer ends without trailing space/newline and verify starts, the held-back
+    last word must flush immediately and TurnStage must switch to running_step (verify)."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    async def edit_then_answer_no_trailing_ws(
+        messages: list[ModelMessage], _info: AgentInfo
+    ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+        if _has_tool_return(messages):
+            # Answer deliberately does NOT end in a space or newline!
+            yield "Updated "
+            yield "app.py"
+            return
+        yield {
+            0: DeltaToolCall(
+                name="write_file",
+                json_args=json.dumps({"path": "app.py", "content": "x = 99\n"}),
+                tool_call_id="c-ver-1",
+            )
+        }
+
+    verify_started_ev = threading.Event()
+    release_verify = threading.Event()
+
+    def slow_verify_command(cfg: Any, _sandbox: Any, *, workspace_root: Path) -> Any:
+        from maverick_harness.harness.verify import VerifyRunResult
+
+        verify_started_ev.set()
+        assert release_verify.wait(timeout=10), (
+            "Timed out waiting to release slow verify"
+        )
+        return VerifyRunResult(
+            command=cfg.command,
+            status="passed",
+            exit_code=0,
+            duration_ms=50,
+            output="ok",
+            output_preview="ok",
+        )
+
+    with (
+        patch(
+            "maverick_harness.agent.loop.create_model",
+            return_value=FunctionModel(stream_function=edit_then_answer_no_trailing_ws),
+        ),
+        patch(
+            "maverick_harness.harness.runner.run_verify_command",
+            side_effect=slow_verify_command,
+        ),
+    ):
+        db_path = tmp_path / "sessions.db"
+        app = create_app(
+            default_workspace_root=repo,
+            api_token="m50-tok",
+            sessions_db_path=db_path,
+            telemetry_db_path=tmp_path / "telemetry.db",
+            provenance_db_path=tmp_path / "provenance.db",
+            traces_dir=tmp_path / "traces",
+            outputs_dir=tmp_path / "outputs",
+            allow_api_auto_approve=True,
+            mcp_enabled=False,
+            verify_command="pytest -q",
+            live_text_flush_seconds=0.0,
+        )
+        client = TestClient(app, base_url="http://127.0.0.1:8000")
+        headers = {"Authorization": "Bearer m50-tok"}
+        with client:
+            sid = _create_session(client, headers)
+
+            received_live: list[dict[str, Any]] = []
+            received_lock = threading.Lock()
+            errs: list[BaseException] = []
+
+            def _run_bg() -> None:
+                try:
+                    with client.stream(
+                        "POST",
+                        f"/api/sessions/{sid}/turns",
+                        json={"prompt": "update app", "include_live": True},
+                        headers=headers,
+                    ) as resp:
+                        assert resp.status_code == 200
+                        for line in resp.iter_lines():
+                            if line.startswith("data: "):
+                                with received_lock:
+                                    received_live.append(json.loads(line[6:]))
+                except BaseException as exc:  # noqa: BLE001
+                    errs.append(exc)
+
+            t = threading.Thread(target=_run_bg, daemon=True)
+            t.start()
+            assert verify_started_ev.wait(timeout=10), "Verify did not start"
+            try:
+                # Wait briefly for SSE events already emitted before verify finishes.
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with received_lock:
+                        has_verify_stage = any(
+                            e["event_type"] == "TurnStage"
+                            and e["stage"] == "running_step"
+                            and e.get("tool_name") == "verify"
+                            for e in received_live
+                        )
+                        live_text = "".join(
+                            e["text"]
+                            for e in received_live
+                            if e["event_type"] == "AssistantTextDelta"
+                        )
+                    if has_verify_stage and live_text == "Updated app.py":
+                        break
+                    time.sleep(0.02)
+
+                with received_lock:
+                    snapshot = list(received_live)
+                live_text = "".join(
+                    e["text"]
+                    for e in snapshot
+                    if e["event_type"] == "AssistantTextDelta"
+                )
+                assert live_text == "Updated app.py"
+                verify_stages = [
+                    e
+                    for e in snapshot
+                    if e["event_type"] == "TurnStage"
+                    and e["stage"] == "running_step"
+                    and e.get("tool_name") == "verify"
+                ]
+                assert len(verify_stages) == 1
+                assert not any(e["event_type"] == "VerifyFinished" for e in snapshot), (
+                    "Expected flush and stage update BEFORE VerifyFinished"
+                )
+            finally:
+                release_verify.set()
+            t.join(timeout=10)
+            assert not errs
+
+
+# ---------------------------------------------------------------------------
+# 9. F238: private key blocks redacted in saved & live text at every split
+# ---------------------------------------------------------------------------
+
+
+def test_f238_private_key_blocks_redacted_saved_and_live_at_every_split(
+    tmp_path: Path,
+) -> None:
+    """F238: RSA, EC, and OpenSSH private key blocks (complete and missing END) are
+    redacted in saved and live text at every split position; public keys stay intact."""
+    rsa_body = "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1"
+    ec_body = "MHcCAQEEIPf5w4Y3vH8sK2bN9qL1rT6yU8vW0xZ3aB5cD7eF"
+    openssh_body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB"
+
+    blocks = [
+        (
+            f"Before RSA\n-----BEGIN RSA PRIVATE KEY-----\n{rsa_body}\n-----END RSA PRIVATE KEY-----\nAfter RSA",
+            rsa_body,
+        ),
+        (
+            f"Before EC\n-----BEGIN EC PRIVATE KEY-----\n{ec_body}\n-----END EC PRIVATE KEY-----\nAfter EC",
+            ec_body,
+        ),
+        (
+            f"Before SSH\n-----BEGIN OPENSSH PRIVATE KEY-----\n{openssh_body}\n-----END OPENSSH PRIVATE KEY-----\nAfter SSH",
+            openssh_body,
+        ),
+        # Truncated block with missing END line
+        (
+            f"Truncated:\n-----BEGIN OPENSSH PRIVATE KEY-----\n{openssh_body}\nmorekeydata==",
+            openssh_body,
+        ),
+    ]
+
+    for text, secret in blocks:
+        # 1. Saved redaction
+        redacted = redact_secrets(text)
+        assert secret not in redacted
+        assert "PRIVATE KEY" not in redacted
+        assert "[REDACTED]" in redacted
+        if "After " in text:
+            assert text.splitlines()[-1] in redacted
+
+        # 2. Live streaming redaction split at EVERY character boundary
+        for pos in range(1, len(text)):
+            redactor = StreamingSecretRedactor()
+            p1 = redactor.feed(text[:pos])
+            p2 = redactor.feed(text[pos:])
+            p3 = redactor.flush()
+            for piece in (p1, p2, p3):
+                assert secret not in piece, f"Leaked secret at split {pos}: {piece!r}"
+                assert "PRIVATE KEY" not in piece, (
+                    f"Leaked header at split {pos}: {piece!r}"
+                )
+            combined = p1 + p2 + p3
+            assert "[REDACTED]" in combined
+            assert secret not in combined
+            if "After " in text:
+                assert text.splitlines()[-1] in combined
+
+    # 3. Public keys stay untouched in both saved and live text
+    pub_blocks = [
+        "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END PUBLIC KEY-----\n",
+        "-----BEGIN RSA PUBLIC KEY-----\nMIGJAoGBAL1234567890abcdef\n-----END RSA PUBLIC KEY-----\n",
+    ]
+    for pub in pub_blocks:
+        assert redact_secrets(pub) == pub
+        redactor = StreamingSecretRedactor()
+        streamed = "".join(redactor.feed(pub[i : i + 7]) for i in range(0, len(pub), 7))
+        streamed += redactor.flush()
+        assert streamed == pub
+
+    # 4. End-to-end server live + saved redaction for a streamed OpenSSH private key block
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    raw_reply = (
+        f"Here is the key:\n-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        f"{openssh_body}\n-----END OPENSSH PRIVATE KEY-----\nDone."
+    )
+
+    async def key_stream(
+        _messages: list[ModelMessage], _info: AgentInfo
+    ) -> AsyncIterator[str]:
+        for i in range(0, len(raw_reply), 9):
+            yield raw_reply[i : i + 9]
+
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=key_stream),
+    ):
+        client, headers, _ = _make_client(tmp_path, repo, live_text_flush_seconds=0.0)
+        with client:
+            sid = _create_session(client, headers)
+            resp = client.post(
+                f"/api/sessions/{sid}/turns",
+                json={"prompt": "dump key", "include_live": True},
+                headers=headers,
+            )
+            assert resp.status_code == 200
+            events = _parse_sse_events(resp.text)
+            deltas = [
+                e["text"] for e in events if e["event_type"] == "AssistantTextDelta"
+            ]
+            for d in deltas:
+                assert openssh_body not in d
+                assert "PRIVATE KEY" not in d
+            assert "".join(deltas) == "Here is the key:\n[REDACTED]\nDone."
+            saved = client.get(f"/api/sessions/{sid}/events", headers=headers).json()
+            replies = [e for e in saved if e["event_type"] == "AssistantReply"]
+            assert len(replies) == 1
+            assert replies[0]["text"] == "Here is the key:\n[REDACTED]\nDone."
+            assert openssh_body not in json.dumps(saved)

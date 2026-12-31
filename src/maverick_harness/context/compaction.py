@@ -188,7 +188,21 @@ class SummarySections:
         return "; ".join(f"{k}: {v}" for k, v in self.check_results.items())
 
 
+_PEM_BEGIN_PRIVATE_RE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_PRIVATE_RE = re.compile(r"-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----")
+
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # F238: PEM / OpenSSH / PGP private key blocks (complete or truncated without END).
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----"
+        ),
+        "[REDACTED]",
+    ),
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*"),
+        "[REDACTED]",
+    ),
     (re.compile(r"\bsk-(?:ant-|or-|proj-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
     (re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
@@ -607,6 +621,11 @@ def _safe_stream_tail_cut(tail: str) -> int:
         return 0
     cut = last_ws + 1
 
+    # 0. F238: hold back from any unfinished PEM BEGIN header until the header completes.
+    pem_begin_idx = tail.find("-----BEGIN")
+    if pem_begin_idx != -1:
+        cut = min(cut, pem_begin_idx)
+
     # 1. Never cut inside an unclosed quoted/list value of a secret assignment.
     for m in _STREAM_UNCLOSED_ASSIGN_RE.finditer(tail, 0, cut):
         if not _is_secret_key(m.group(2)):
@@ -651,6 +670,7 @@ class StreamingSecretRedactor:
 
     def __init__(self) -> None:
         self._buf: str = ""
+        self._in_private_key: bool = False
 
     def feed(self, chunk: str) -> str:
         """Append ``chunk`` and return the newly safe, redacted prefix (may be empty)."""
@@ -659,23 +679,45 @@ class StreamingSecretRedactor:
         self._buf += chunk
         emitted_parts: list[str] = []
 
-        last_nl = self._buf.rfind("\n")
-        if last_nl != -1:
-            complete_lines = self._buf[: last_nl + 1]
-            self._buf = self._buf[last_nl + 1 :]
-            emitted_parts.append(redact_secrets(complete_lines))
+        while True:
+            if self._in_private_key:
+                m_end = _PEM_END_PRIVATE_RE.search(self._buf)
+                if m_end is None:
+                    break
+                block_with_end = self._buf[: m_end.end()]
+                self._buf = self._buf[m_end.end() :]
+                self._in_private_key = False
+                emitted_parts.append(redact_secrets(block_with_end))
+                continue
 
-        if self._buf:
-            cut = _safe_stream_tail_cut(self._buf)
-            if cut > 0:
-                safe_prefix = self._buf[:cut]
-                self._buf = self._buf[cut:]
-                emitted_parts.append(redact_secrets(safe_prefix))
+            m_priv = _PEM_BEGIN_PRIVATE_RE.search(self._buf)
+            if m_priv is not None:
+                before = self._buf[: m_priv.start()]
+                if before:
+                    emitted_parts.append(redact_secrets(before))
+                self._buf = self._buf[m_priv.start() :]
+                self._in_private_key = True
+                continue
+
+            last_nl = self._buf.rfind("\n")
+            if last_nl != -1:
+                complete_lines = self._buf[: last_nl + 1]
+                self._buf = self._buf[last_nl + 1 :]
+                emitted_parts.append(redact_secrets(complete_lines))
+
+            if self._buf:
+                cut = _safe_stream_tail_cut(self._buf)
+                if cut > 0:
+                    safe_prefix = self._buf[:cut]
+                    self._buf = self._buf[cut:]
+                    emitted_parts.append(redact_secrets(safe_prefix))
+            break
 
         return "".join(emitted_parts)
 
     def flush(self) -> str:
         """Redact and release any remaining buffered text."""
+        self._in_private_key = False
         if not self._buf:
             return ""
         out = redact_secrets(self._buf)
@@ -685,6 +727,7 @@ class StreamingSecretRedactor:
     def reset(self) -> None:
         """Discard any buffered text without releasing it (e.g. on model fallback/error)."""
         self._buf = ""
+        self._in_private_key = False
 
 
 def redact_structure(value: Any) -> Any:
