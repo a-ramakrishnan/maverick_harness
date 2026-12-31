@@ -707,9 +707,25 @@ describe("PR #149 check 2 fixes", () => {
     expect(legacyTool?.status).toBe("refused");
   });
 
-  it("F243: sidebar shows full qwen3.5:9b on its own line, drops wrapping subtitle, and scrolls list cleanly above status box at 1400px and 800px", () => {
+  it("F243: sidebar shows full qwen3.5:9b on its own line, drops wrapping subtitle, and keeps New Session + >=2 chats visible across 600–900px heights and 800/1400px widths", () => {
     mockState = {
-      sessions: [makeSession({ model_spec: "ollama:qwen3.5:9b" })],
+      sessions: [
+        makeSession({
+          session_id: "sess-c2",
+          title: "First chat",
+          model_spec: "ollama:qwen3.5:9b",
+        }),
+        makeSession({
+          session_id: "sess-c3",
+          title: "Second chat",
+          model_spec: "ollama:qwen3.5:9b",
+        }),
+        makeSession({
+          session_id: "sess-c4",
+          title: "Third chat",
+          model_spec: "ollama:qwen3.5:9b",
+        }),
+      ],
       terminalSessions: [],
       events: {},
       sandbox: "local",
@@ -723,14 +739,39 @@ describe("PR #149 check 2 fixes", () => {
       connectionError: null,
     };
 
-    for (const width of [1400, 800]) {
+    const viewports: Array<[number, number]> = [
+      [1400, 900],
+      [1400, 800],
+      [1200, 700],
+      [800, 600],
+    ];
+
+    for (const [width, height] of viewports) {
       Object.defineProperty(window, "innerWidth", { value: width, configurable: true });
+      Object.defineProperty(window, "innerHeight", { value: height, configurable: true });
       const { unmount } = render(<AppSidebar />);
-      // At 800px sidebar starts collapsed; expanding it must still keep everything clean
       if (width < 900) {
         fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
       }
       expect(screen.queryByText("Coding workspace")).not.toBeInTheDocument();
+
+      // Whole sidebar body scrolls so low windows (600/700px) never crush New Session or chats,
+      // while the sessions section reserves >= 236px (New Session + at least 2 chats).
+      const scrollBody = screen.getByTestId("sidebar-scroll-body");
+      expect(scrollBody.className).toContain("overflow-y-auto");
+
+      const sessionsSection = screen.getByTestId("sidebar-sessions-section");
+      expect(sessionsSection.className).toContain("min-h-[236px]");
+      expect(sessionsSection.className).toContain("overflow-hidden");
+
+      expect(
+        within(sessionsSection).getByRole("button", { name: /New Session/i }),
+      ).toBeInTheDocument();
+      const list = within(sessionsSection).getByLabelText("Sessions grouped by project");
+      expect(list.className).toContain("min-h-0");
+      expect(list.className).toContain("overflow-y-auto");
+      expect(within(list).getByText("First chat")).toBeInTheDocument();
+      expect(within(list).getByText("Second chat")).toBeInTheDocument();
 
       const statusBox = screen.getByLabelText("Session status");
       const modelEl = within(statusBox).getByText("qwen3.5:9b");
@@ -738,14 +779,7 @@ describe("PR #149 check 2 fixes", () => {
       expect(modelEl.tagName).toBe("DIV");
       expect(modelEl.textContent).toBe("qwen3.5:9b");
       expect(within(statusBox).getByText(/local · supervised/)).toBeInTheDocument();
-
-      // Sessions list scrolls independently in a min-h-0 flex-1 overflow-y-auto region
-      // inside a non-overlapping overflow-hidden parent above the shrink-0 status box
-      const list = screen.getByLabelText("Sessions grouped by project");
-      expect(list.className).toContain("min-h-0");
-      expect(list.className).toContain("overflow-y-auto");
-      expect(list.parentElement?.className).toContain("overflow-hidden");
-      expect(statusBox.parentElement?.className).toContain("shrink-0");
+      expect(screen.getByTestId("sidebar-bottom-panel").className).toContain("shrink-0");
       unmount();
     }
   });

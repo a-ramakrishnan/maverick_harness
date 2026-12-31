@@ -188,99 +188,62 @@ class SummarySections:
         return "; ".join(f"{k}: {v}" for k, v in self.check_results.items())
 
 
-_PEM_BEGIN_PRIVATE_RE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----")
-_PEM_END_PRIVATE_RE = re.compile(r"-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----")
-_PEM_ARMOR_HEADER_RE = re.compile(
-    r"^(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset|Cipher|KDF|Rounds|Salt|Armor)[ \t]*:[ \t]*\S",
-    re.IGNORECASE,
+_PEM_BEGIN_PRIVATE_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]{1,20} ){0,4}PRIVATE KEY(?: BLOCK)?-----"
 )
-_PGP_CRC_RE = re.compile(r"^=[A-Za-z0-9+/]{4}$")
-_BASE64_PADDED_RE = re.compile(r"^[A-Za-z0-9+/]{2,}={1,2}$")
-_BASE64_UNPADDED_RE = re.compile(r"^[A-Za-z0-9+/]{8,}$")
-
-
-def _is_private_key_data_line(line: str) -> bool:
-    """Return True if a line (without trailing newline) looks like PEM/OpenSSH/PGP key data."""
-    s = line.strip()
-    if not s:
-        return False
-    if _PEM_ARMOR_HEADER_RE.match(s):
-        return True
-    if _PGP_CRC_RE.match(s):
-        return True
-    if len(s) >= 4 and _BASE64_PADDED_RE.match(s):
-        return True
-    if _BASE64_UNPADDED_RE.match(s):
-        if len(s) >= 32:
-            return True
-        if any(ch in "0123456789+/" for ch in s):
-            return True
-        # Mixed internal uppercase (e.g. MIIEpAIB) distinguishes base64 from English words.
-        if any("A" <= ch <= "Z" for ch in s[1:]):
-            return True
-    return False
+_PEM_END_PRIVATE_RE = re.compile(
+    r"-----END (?:[A-Z0-9]{1,20} ){0,4}PRIVATE KEY(?: BLOCK)?-----"
+)
+_PEM_NEXT_RE = re.compile(
+    r"-----END (?:[A-Z0-9]{1,20} ){0,4}PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/]{40,}={0,2}"
+)
+_PEM_TAIL_RE = re.compile(
+    r"(?:[^A-Za-z]|\\n){1,24}?([A-Za-z0-9+/]{4,39}={0,2})(?![A-Za-z0-9+/=])"
+)
+_PEM_TAIL_SIGNAL_RE = re.compile(r"[0-9+/=]|[a-z][A-Z]")
+_PEM_GAP = 160
+# Max length of a valid BEGIN or END marker (11 + 4*21 + 22 = 117 chars).
+_PEM_MARKER_MAX_LEN = 120
+# Max window after `last` needed to decide whether another key run or END marker starts within GAP.
+_PEM_STREAM_HOLD_WINDOW = _PEM_GAP + _PEM_MARKER_MAX_LEN
 
 
 def _find_private_key_block_end(
     text: str, begin_end: int, *, eof: bool
 ) -> tuple[int, bool]:
-    """Find the end offset of a private-key block starting at a BEGIN marker.
+    """After BEGIN, follow key runs / END that start within ``_PEM_GAP`` chars of the previous one.
 
-    Returns ``(end_idx, is_complete)`` where ``end_idx`` is the exclusive end offset
-    in ``text`` to replace with ``[REDACTED]``. When ``eof`` is False and more chunks
-    could still belong to the key block, returns ``(last_end, False)``.
+    Returns ``(end_idx, is_complete)``. When ``eof`` is False and a future chunk could still
+    extend the current base64 run, add another run/END within ``_PEM_GAP``, or complete the
+    trailing key tail, returns ``(last, False)`` so ``StreamingSecretRedactor`` keeps buffering.
     """
     n = len(text)
-    pos = begin_end
-    while pos < n and text[pos] in " \t":
-        pos += 1
-    if pos == n:
-        return begin_end, eof
-    if text[pos] == "\r":
-        if pos + 1 == n:
-            return begin_end, eof
-        if text[pos + 1] == "\n":
-            pos += 2
-        else:
-            pos += 1
-    elif text[pos] == "\n":
-        pos += 1
-    else:
-        # Inline non-whitespace text on the same line as BEGIN (e.g. mentioning the
-        # header in a sentence): redact only the BEGIN header and keep the sentence.
-        return begin_end, True
-
-    last_key_end = begin_end
-    while pos < n:
-        nl = text.find("\n", pos)
-        if nl == -1:
-            if not eof:
-                return last_key_end, False
-            line_end_with_nl = n
-            line_no_nl = text[pos:n].rstrip("\r")
-        else:
-            line_end_with_nl = nl + 1
-            line_no_nl = text[pos:nl].rstrip("\r")
-
-        m_end = _PEM_END_PRIVATE_RE.search(line_no_nl)
-        if m_end is not None:
-            return pos + m_end.end(), True
-
-        if not line_no_nl.strip():
-            # Blank line: consume only if another key-data line or END line follows.
-            pos = line_end_with_nl
+    last = begin_end
+    seen = False
+    while True:
+        limit = min(n, last + _PEM_GAP + 4000)
+        m = _PEM_NEXT_RE.search(text, last, limit)
+        if m is not None and m.start() - last <= _PEM_GAP:
+            if m.group().startswith("-----END"):
+                return (m.end() if seen else last), True
+            # If the matched base64 run reaches the end of the current streaming buffer,
+            # wait for more input so a long key line isn't split prematurely.
+            if not eof and m.end() == n:
+                return last, False
+            seen = True
+            last = m.end()
             continue
+        if not eof and n <= last + _PEM_STREAM_HOLD_WINDOW:
+            return last, False
+        break
 
-        if _is_private_key_data_line(line_no_nl):
-            last_key_end = pos + len(line_no_nl)
-            pos = line_end_with_nl
-            continue
-
-        # Normal prose line ends an unclosed key block before this line (and before
-        # any blank lines that separated the key data from this prose).
-        return last_key_end, True
-
-    return last_key_end, eof
+    if seen:
+        if not eof and n <= last + 70:
+            return last, False
+        m_tail = _PEM_TAIL_RE.match(text, last)
+        if m_tail is not None and _PEM_TAIL_SIGNAL_RE.search(m_tail.group(1)):
+            last = m_tail.end()
+    return last, True
 
 
 def _redact_private_key_blocks(text: str) -> str:
@@ -289,15 +252,13 @@ def _redact_private_key_blocks(text: str) -> str:
         return text
     parts: list[str] = []
     pos = 0
-    while True:
-        m = _PEM_BEGIN_PRIVATE_RE.search(text, pos)
-        if m is None:
-            parts.append(text[pos:])
-            break
+    m = _PEM_BEGIN_PRIVATE_RE.search(text)
+    while m is not None:
         parts.append(text[pos : m.start()])
-        end_idx, _ = _find_private_key_block_end(text, m.end(), eof=True)
         parts.append("[REDACTED]")
-        pos = end_idx
+        pos, _ = _find_private_key_block_end(text, m.end(), eof=True)
+        m = _PEM_BEGIN_PRIVATE_RE.search(text, pos)
+    parts.append(text[pos:])
     return "".join(parts)
 
 
@@ -720,8 +681,9 @@ def _safe_stream_tail_cut(tail: str) -> int:
         return 0
     cut = last_ws + 1
 
-    # 0. F238: hold back from any unfinished PEM BEGIN header until the header completes.
-    pem_begin_idx = tail.find("-----BEGIN")
+    # 0. F238: hold back from any unfinished PEM BEGIN header near the end of the tail.
+    pem_search_start = max(0, len(tail) - _PEM_MARKER_MAX_LEN)
+    pem_begin_idx = tail.find("-----BEGIN", pem_search_start)
     if pem_begin_idx != -1:
         cut = min(cut, pem_begin_idx)
 

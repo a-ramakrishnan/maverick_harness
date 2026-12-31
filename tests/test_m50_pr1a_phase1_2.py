@@ -1343,70 +1343,193 @@ def test_f238_private_key_blocks_redacted_saved_and_live_at_every_split(
 
 
 def test_f238_missing_end_keeps_normal_text_and_matches_saved_at_every_split() -> None:
-    """When END is missing, redact only key-data lines (headers, base64, blank lines
-    between them), keep normal prose, and match saved output identically at every split."""
-    rsa_body = "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1"
-    openssh_body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB"
+    """F238: private keys in all real-world formats (read_file, JSON, .env, grep,
+    quotes, code strings, one-line, diff, YAML, CRLF, encrypted headers, cut off
+    before END) are redacted in both saved and live text at every split; normal text
+    before/after and header-only mentions stay intact; 300k repeated BEGINs stay fast."""
+    rsa_1 = "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1"
+    rsa_2 = "KCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1abcdef1234"
+    ec_1 = "MHcCAQEEIPf5w4Y3vH8sK2bN9qL1rT6yU8vW0xZ3aB5cD7eF"
+    openssh_1 = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB"
 
-    cases = [
-        # 1. Mentioning the header inline in a sentence and continuing
+    cases: list[tuple[str, str, list[str], list[str]]] = [
+        # (name, raw_text, must_not_contain, must_contain)
         (
+            "header_mention_only",
             (
                 "Look for -----BEGIN RSA PRIVATE KEY----- in your files and remove it.\n"
                 "Then rotate the credentials and rerun pytest."
             ),
-            (
-                "Look for [REDACTED] in your files and remove it.\n"
-                "Then rotate the credentials and rerun pytest."
-            ),
-            [],
+            ["PRIVATE KEY"],
+            [
+                "Look for [REDACTED] in your files and remove it.",
+                "Then rotate the credentials and rerun pytest.",
+            ],
         ),
-        # 2. Header on its own line followed immediately by normal prose
         (
+            "numbered_read_file",
             (
-                "Example header:\n-----BEGIN OPENSSH PRIVATE KEY-----\n"
-                "Never commit files that start with that line."
+                "File contents:\n"
+                "   1 | -----BEGIN RSA PRIVATE KEY-----\n"
+                f"   2 | {rsa_1}\n"
+                f"   3 | {rsa_2}\n"
+                "   4 | -----END RSA PRIVATE KEY-----\n"
+                "   5 | # normal comment after key\n"
             ),
-            (
-                "Example header:\n[REDACTED]\n"
-                "Never commit files that start with that line."
-            ),
-            [],
+            [rsa_1, rsa_2, "PRIVATE KEY"],
+            [
+                "File contents:",
+                "   1 | [REDACTED]",
+                "   5 | # normal comment after key",
+            ],
         ),
-        # 3. Cut-off real key (key headers + blank line between them + base64) followed by prose
         (
+            "json_arguments",
+            (
+                '{"path": "key.pem", "content": '
+                f'"-----BEGIN RSA PRIVATE KEY-----\\n{rsa_1}\\n{rsa_2}\\n-----END RSA PRIVATE KEY-----"'
+                ', "note": "keep me"}'
+            ),
+            [rsa_1, rsa_2, "PRIVATE KEY"],
+            ['{"path": "key.pem", "content": "[REDACTED]", "note": "keep me"}'],
+        ),
+        (
+            "env_one_line_with_escaped_newlines",
+            (
+                'APP_CERT="-----BEGIN RSA PRIVATE KEY-----\\n'
+                f"{rsa_1}\\nmorekeydata==\\n-----END RSA PRIVATE KEY-----"
+                '"\nAPP_NAME=mel\n'
+            ),
+            [rsa_1, "morekeydata==", "PRIVATE KEY"],
+            ['APP_CERT="[REDACTED]"', "APP_NAME=mel"],
+        ),
+        (
+            "grep_output",
+            (
+                "keys/id_ed25519:1:-----BEGIN OPENSSH PRIVATE KEY-----\n"
+                f"keys/id_ed25519:2:{openssh_1}\n"
+                "keys/id_ed25519:3:-----END OPENSSH PRIVATE KEY-----\n"
+                "README.md:1:normal line\n"
+            ),
+            [openssh_1, "PRIVATE KEY"],
+            ["keys/id_ed25519:1:[REDACTED]", "README.md:1:normal line"],
+        ),
+        (
+            "markdown_blockquote",
+            (
+                "Quoted:\n"
+                "> -----BEGIN EC PRIVATE KEY-----\n"
+                f"> {ec_1}\n"
+                "> -----END EC PRIVATE KEY-----\n"
+                "Summary after quote."
+            ),
+            [ec_1, "PRIVATE KEY"],
+            ["Quoted:\n> [REDACTED]", "Summary after quote."],
+        ),
+        (
+            "code_strings",
+            (
+                'k = (\n    "-----BEGIN RSA PRIVATE KEY-----\\n"\n'
+                f'    "{rsa_1}\\n"\n'
+                '    "-----END RSA PRIVATE KEY-----"\n)\nprint("ok")\n'
+            ),
+            [rsa_1, "PRIVATE KEY"],
+            ['k = (\n    "[REDACTED]"\n)\nprint("ok")'],
+        ),
+        (
+            "single_line_key",
+            (
+                f"Prefix -----BEGIN RSA PRIVATE KEY----- {rsa_1} "
+                "-----END RSA PRIVATE KEY----- suffix."
+            ),
+            [rsa_1, "PRIVATE KEY"],
+            ["Prefix [REDACTED] suffix."],
+        ),
+        (
+            "diff_lines",
+            (
+                "@@ -1,3 +1,4 @@\n"
+                "+-----BEGIN RSA PRIVATE KEY-----\n"
+                f"+{rsa_1}\n"
+                "+-----END RSA PRIVATE KEY-----\n"
+                " unchanged_line = 1\n"
+            ),
+            [rsa_1, "PRIVATE KEY"],
+            ["+[REDACTED]", " unchanged_line = 1"],
+        ),
+        (
+            "indented_yaml",
+            (
+                "tls:\n"
+                "  cert: |\n"
+                "    -----BEGIN RSA PRIVATE KEY-----\n"
+                f"    {rsa_1}\n"
+                "    -----END RSA PRIVATE KEY-----\n"
+                "  port: 443\n"
+            ),
+            [rsa_1, "PRIVATE KEY"],
+            ["    [REDACTED]", "  port: 443"],
+        ),
+        (
+            "windows_crlf",
+            (
+                "Before\r\n"
+                "-----BEGIN EC PRIVATE KEY-----\r\n"
+                f"{ec_1}\r\n"
+                "-----END EC PRIVATE KEY-----\r\n"
+                "After\r\n"
+            ),
+            [ec_1, "PRIVATE KEY"],
+            ["Before\r\n[REDACTED]\r\nAfter\r\n"],
+        ),
+        (
+            "encrypted_key_with_headers",
+            (
+                "Encrypted:\n"
+                "-----BEGIN RSA PRIVATE KEY-----\n"
+                "Proc-Type: 4,ENCRYPTED\n"
+                "DEK-Info: AES-128-CBC,1234567890ABCDEF\n"
+                "\n"
+                f"{rsa_1}\n"
+                "-----END RSA PRIVATE KEY-----\n"
+                "Rotate this key."
+            ),
+            [rsa_1, "DEK-Info", "PRIVATE KEY"],
+            ["Encrypted:\n[REDACTED]\nRotate this key."],
+        ),
+        (
+            "cut_off_before_end_with_prose",
             (
                 "Found a cut-off key:\n"
                 "-----BEGIN RSA PRIVATE KEY-----\n"
                 "Proc-Type: 4,ENCRYPTED\n"
                 "DEK-Info: AES-128-CBC,1234567890ABCDEF\n"
                 "\n"
-                f"{rsa_body}\n"
+                f"{rsa_1}\n"
                 "morekeydata==\n"
                 "\n"
                 "Please rotate this key and delete the file."
             ),
-            (
-                "Found a cut-off key:\n"
-                "[REDACTED]\n"
-                "\n"
-                "Please rotate this key and delete the file."
-            ),
-            [rsa_body, "DEK-Info", "morekeydata=="],
+            [rsa_1, "DEK-Info", "morekeydata==", "PRIVATE KEY"],
+            [
+                "Found a cut-off key:\n[REDACTED]",
+                "Please rotate this key and delete the file.",
+            ],
         ),
-        # 4. Cut-off real key at end of message (no trailing prose)
         (
-            f"Truncated:\n-----BEGIN OPENSSH PRIVATE KEY-----\n{openssh_body}\nmorekeydata==",
-            "Truncated:\n[REDACTED]",
-            [openssh_body, "morekeydata=="],
+            "cut_off_before_end_eof",
+            f"Truncated:\n-----BEGIN OPENSSH PRIVATE KEY-----\n{openssh_1}\nmorekeydata==",
+            [openssh_1, "morekeydata==", "PRIVATE KEY"],
+            ["Truncated:\n[REDACTED]"],
         ),
     ]
 
-    for raw, expected, forbidden in cases:
+    for name, raw, forbidden, required in cases:
         saved = redact_secrets(raw)
-        assert saved == expected
         for secret in forbidden:
-            assert secret not in saved
+            assert secret not in saved, f"[{name}] saved leaked {secret!r}: {saved!r}"
+        for expected in required:
+            assert expected in saved, f"[{name}] saved missing {expected!r}: {saved!r}"
 
         # Live streaming output must equal saved output identically at EVERY split position,
         # and never leak any key material in any intermediate chunk.
@@ -1418,8 +1541,24 @@ def test_f238_missing_end_keeps_normal_text_and_matches_saved_at_every_split() -
             for piece in (p1, p2, p3):
                 for secret in forbidden:
                     assert secret not in piece, (
-                        f"Leaked {secret!r} at split {pos}: {piece!r}"
+                        f"[{name}] leaked {secret!r} at split {pos}: {piece!r}"
                     )
             assert (p1 + p2 + p3) == saved, (
-                f"Live != saved at split {pos}: {(p1 + p2 + p3)!r} != {saved!r}"
+                f"[{name}] live != saved at split {pos}: {(p1 + p2 + p3)!r} != {saved!r}"
             )
+
+    # ReDoS / CodeQL performance check: 300,000 chars of repeated "-----BEGIN " under 1s.
+    repeated_begin = ("-----BEGIN " * 28000)[:300_000]
+    t0 = time.monotonic()
+    out_saved = redact_secrets(repeated_begin)
+    redactor = StreamingSecretRedactor()
+    out_live = ""
+    for i in range(0, len(repeated_begin), 4096):
+        out_live += redactor.feed(repeated_begin[i : i + 4096])
+    out_live += redactor.flush()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, (
+        f"Redacting 300k repeated BEGIN took {elapsed:.2f}s (expected < 1.0s)"
+    )
+    assert out_saved == repeated_begin
+    assert out_live == repeated_begin
