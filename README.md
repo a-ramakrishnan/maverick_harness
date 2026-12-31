@@ -106,6 +106,8 @@ maverick-harness --serve                  # Opens the signed-in Web UI at http:/
 - For Terminal-Bench / Harbor benchmarks, install the optional `bench` extra: `uv sync --extra bench`.
 
 > **Ollama context length:** `OLLAMA_NUM_CTX` tells Mel Harness what window size to assume for compaction, but Ollama itself serves models at its server default (often `4096`) unless you also set `OLLAMA_CONTEXT_LENGTH` on the Ollama server (e.g. `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`). `maverick-harness doctor` and startup checks warn automatically if they disagree.
+>
+> **Qwen in Ollama:** With Qwen reasoning models in Ollama, each new message makes the model read the earlier chat again, so long chats take longer to start answering. Reuse still works across steps within a single turn.
 
 ```bash
 # Clone for local development

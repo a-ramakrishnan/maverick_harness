@@ -851,10 +851,10 @@ class _LiveToolOutputBuffer:
     tool_call_id: str
     tool_name: str = "run_bash"
     stdout_redactor: StreamingSecretRedactor = field(
-        default_factory=StreamingSecretRedactor
+        default_factory=lambda: StreamingSecretRedactor(command_output=True)
     )
     stderr_redactor: StreamingSecretRedactor = field(
-        default_factory=StreamingSecretRedactor
+        default_factory=lambda: StreamingSecretRedactor(command_output=True)
     )
     pending_chunks: list[tuple[Literal["stdout", "stderr"], str]] = field(
         default_factory=list

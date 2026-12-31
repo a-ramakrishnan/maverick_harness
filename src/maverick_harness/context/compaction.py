@@ -673,10 +673,21 @@ _STREAM_TRAILING_WORD_RE = re.compile(
     r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]+$"""
 )
 
+# Harmless progress words that may be released early in live command output
+# when NOT preceded by a secret starter and NOT inside a private key block.
+# Never includes `-` (which can start a PEM `-----BEGIN` header).
+_CMD_HARMLESS_SYMBOL_WORD_RE = re.compile(r"^[#=*.]+$")
+_CMD_HARMLESS_PERCENT_WORD_RE = re.compile(r"^\d+(?:\.\d+)?%$")
+_CMD_HARMLESS_PYTEST_WORD_RE = re.compile(r"^[.FEsxX]+$")
 
-def _safe_stream_tail_cut(tail: str) -> int:
+
+def _safe_stream_tail_cut(tail: str, *, allow_cr: bool = False) -> int:
     """Return the largest prefix length of a newline-free tail safe to redact and emit."""
-    last_ws = max(tail.rfind(" "), tail.rfind("\t"))
+    last_ws = (
+        max(tail.rfind(" "), tail.rfind("\t"), tail.rfind("\r"))
+        if allow_cr
+        else max(tail.rfind(" "), tail.rfind("\t"))
+    )
     if last_ws < 0:
         return 0
     cut = last_ws + 1
@@ -721,17 +732,53 @@ def _safe_stream_tail_cut(tail: str) -> int:
     return cut
 
 
+def _is_harmless_command_progress_word(word: str, *, in_pytest_token: bool) -> bool:
+    """Return True if ``word`` (a trailing non-whitespace token) is safe to emit live.
+
+    Allows:
+    - Symbols only from ``#``, ``=``, ``*``, or ``.`` (never ``-``)
+    - Percentages such as ``10%``, ``50%``, ``90%``, ``100%``, ``12.5%``
+    - Pytest progress marks (``.``, ``F``, ``E``, ``s``, ``x``, ``X``), while
+      guarding against single-character prefixes that can start standalone secrets
+      or secret key names (``s`` for ``sk-...`` / ``secret=``, ``E`` for
+      ``ENCRYPTION_KEY=``, ``x``/``X`` for ``X-API-Key:``) unless already inside a
+      pytest progress run or followed by a dot/progress mark that cannot start a secret.
+    """
+    if not word:
+        return False
+    if _CMD_HARMLESS_SYMBOL_WORD_RE.fullmatch(word):
+        return True
+    if _CMD_HARMLESS_PERCENT_WORD_RE.fullmatch(word):
+        return True
+    if not _CMD_HARMLESS_PYTEST_WORD_RE.fullmatch(word):
+        return False
+    # `s` at the end of a token could start `\bsk-...` even right after `.`, so hold
+    # a trailing `s` until another non-`s` mark or whitespace arrives. Similarly, an
+    # all-letter `[FEsxX]+` prefix with no `.` yet could be the start of a secret key
+    # name or URL scheme (`F_PW=`, `ENCRYPTION_KEY=`, `X-API-Key:`, `secret=`,
+    # `F://user:pass@host`), so wait until a `.` has appeared in the pytest run.
+    if word.endswith("s"):
+        return False
+    return in_pytest_token or "." in word
+
+
 class StreamingSecretRedactor:
     """Incrementally redact secrets from streamed text chunks without leaking split secrets.
 
     Complete lines are redacted and released immediately. On an unfinished line,
     the trailing incomplete token and any open secret assignment or auth prefix
     are held back until a safe word/line boundary or ``flush()``.
+
+    When ``command_output=True``, clearly harmless progress words (pytest progress
+    marks, ``#=*.`` bars, and ``N%`` percentages) are released immediately as long
+    as they are not preceded by a secret starter and not inside a private key block.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, command_output: bool = False) -> None:
         self._buf: str = ""
         self._in_private_key: bool = False
+        self._command_output: bool = command_output
+        self._in_pytest_token: bool = False
 
     def feed(self, chunk: str) -> str:
         """Append ``chunk`` and return the newly safe, redacted prefix (may be empty)."""
@@ -742,6 +789,7 @@ class StreamingSecretRedactor:
 
         while True:
             if self._in_private_key:
+                self._in_pytest_token = False
                 m_begin = _PEM_BEGIN_PRIVATE_RE.match(self._buf)
                 if m_begin is None:
                     self._in_private_key = False
@@ -758,6 +806,7 @@ class StreamingSecretRedactor:
 
             m_priv = _PEM_BEGIN_PRIVATE_RE.search(self._buf)
             if m_priv is not None:
+                self._in_pytest_token = False
                 before = self._buf[: m_priv.start()]
                 if before:
                     emitted_parts.append(redact_secrets(before))
@@ -769,14 +818,49 @@ class StreamingSecretRedactor:
             if last_nl != -1:
                 complete_lines = self._buf[: last_nl + 1]
                 self._buf = self._buf[last_nl + 1 :]
+                self._in_pytest_token = False
                 emitted_parts.append(redact_secrets(complete_lines))
 
             if self._buf:
-                cut = _safe_stream_tail_cut(self._buf)
+                last_ws = (
+                    max(
+                        self._buf.rfind(" "),
+                        self._buf.rfind("\t"),
+                        self._buf.rfind("\r"),
+                    )
+                    if self._command_output
+                    else max(self._buf.rfind(" "), self._buf.rfind("\t"))
+                )
+                ws_cut = last_ws + 1 if last_ws >= 0 else 0
+                cut = _safe_stream_tail_cut(self._buf, allow_cr=self._command_output)
                 if cut > 0:
                     safe_prefix = self._buf[:cut]
                     self._buf = self._buf[cut:]
+                    self._in_pytest_token = False
                     emitted_parts.append(redact_secrets(safe_prefix))
+                    ws_cut = max(0, ws_cut - cut)
+
+                # For live command output only, release a trailing harmless progress word
+                # when nothing before it was held back as a secret starter.
+                if (
+                    self._command_output
+                    and self._buf
+                    and cut == (last_ws + 1 if last_ws >= 0 else 0)
+                    and ws_cut == 0
+                    and _is_harmless_command_progress_word(
+                        self._buf, in_pytest_token=self._in_pytest_token
+                    )
+                ):
+                    word = self._buf
+                    self._buf = ""
+                    self._in_pytest_token = bool(
+                        _CMD_HARMLESS_PYTEST_WORD_RE.fullmatch(word)
+                    )
+                    emitted_parts.append(word)
+                elif self._buf and not _CMD_HARMLESS_PYTEST_WORD_RE.fullmatch(
+                    self._buf
+                ):
+                    self._in_pytest_token = False
             break
 
         return "".join(emitted_parts)
@@ -784,6 +868,7 @@ class StreamingSecretRedactor:
     def flush(self) -> str:
         """Redact and release any remaining buffered text."""
         self._in_private_key = False
+        self._in_pytest_token = False
         if not self._buf:
             return ""
         out = redact_secrets(self._buf)
@@ -794,6 +879,7 @@ class StreamingSecretRedactor:
         """Discard any buffered text without releasing it (e.g. on model fallback/error)."""
         self._buf = ""
         self._in_private_key = False
+        self._in_pytest_token = False
 
 
 def redact_structure(value: Any) -> Any:

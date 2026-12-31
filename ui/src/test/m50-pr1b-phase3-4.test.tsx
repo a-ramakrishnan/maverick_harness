@@ -627,3 +627,155 @@ describe("M50 PR 1B store: live thinking, saved thinking, and live command outpu
     expect(store.getState().thinking?.[sid]).toHaveLength(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Check 2 fixes: long-chat thinking cutoff (200 turns) & F247 single-click thinking
+// ---------------------------------------------------------------------------
+
+describe("M50 PR 1B Check 2: long-chat thinking cutoff & F247", () => {
+  it("leaves out thinking before the first kept event in a 200-turn chat so no turn shows another turn's thinking", () => {
+    // 200 turns × 4 events each = 800 events; server keeps only the newest 500 (seq 301..800).
+    const allEvents: (HarnessEvent & { seq: number })[] = [];
+    const allThinking: SavedThinkingEntry[] = [];
+    let seq = 0;
+
+    for (let t = 1; t <= 200; t += 1) {
+      const turnStartSeq = ++seq;
+      allEvents.push({
+        event_type: "TurnStarted",
+        ts: "2026-12-31T10:00:00Z",
+        prompt: `Prompt ${t}`,
+        agent_name: "build",
+        seq: turnStartSeq,
+      });
+      allThinking.push({
+        id: t,
+        turn_index: t,
+        after_seq: turnStartSeq,
+        request_index: 1,
+        text: `Private thinking for turn ${t}`,
+        duration_ms: 1000,
+        ts: "2026-12-31T10:00:01Z",
+      });
+      allEvents.push({
+        event_type: "ToolCallStarted",
+        ts: "2026-12-31T10:00:01Z",
+        tool_name: "read_file",
+        tool_call_id: `c_${t}`,
+        args: `{"path":"f${t}.py"}`,
+        seq: ++seq,
+      });
+      allEvents.push({
+        event_type: "ToolCallFinished",
+        ts: "2026-12-31T10:00:02Z",
+        tool_name: "read_file",
+        tool_call_id: `c_${t}`,
+        output_preview: "ok",
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 0,
+        requests: 1,
+        seq: ++seq,
+      });
+      allEvents.push({
+        event_type: "AssistantReply",
+        ts: "2026-12-31T10:00:03Z",
+        text: `Answer ${t}`,
+        input_tokens: 20,
+        output_tokens: 10,
+        cache_read_tokens: 0,
+        requests: 1,
+        seq: ++seq,
+      });
+    }
+
+    // 1. Exact 500-event tail (starts at seq 301, TurnStarted of turn 76)
+    const kept500 = allEvents.slice(-500);
+    expect(kept500[0]!.seq).toBe(301);
+    const turns = buildChatTurns(kept500, { busy: false, thinking: allThinking });
+    expect(turns).toHaveLength(125); // turns 76..200
+
+    for (let i = 0; i < turns.length; i += 1) {
+      const turnNumber = 76 + i;
+      const turn = turns[i]!;
+      const thinkingTexts = turn.stepRows
+        .filter((r) => r.kind === "single" && r.item.kind === "thinking")
+        .map((r) => (r.kind === "single" && r.item.kind === "thinking" ? r.item.text : ""));
+      expect(thinkingTexts).toEqual([`Private thinking for turn ${turnNumber}`]);
+    }
+
+    // 2. Mid-turn 500-event cut (starts at seq 302, mid-way through turn 76)
+    const keptMidTurn = allEvents.slice(301); // seq 302..800 (499 events)
+    expect(keptMidTurn[0]!.seq).toBe(302);
+    // All thinking with after_seq < 302 (turns 1..76's thinking at after_seq=301) is dropped;
+    // turns 77..200 each keep strictly their own thinking.
+    const turnsMid = buildChatTurns(keptMidTurn, { busy: false, thinking: allThinking });
+    const fullTurnsMid = turnsMid.filter((t) => t.userItem !== undefined);
+    expect(fullTurnsMid).toHaveLength(124); // turns 77..200
+    for (let i = 0; i < fullTurnsMid.length; i += 1) {
+      const turnNumber = 77 + i;
+      const turn = fullTurnsMid[i]!;
+      const thinkingTexts = turn.stepRows
+        .filter((r) => r.kind === "single" && r.item.kind === "thinking")
+        .map((r) => (r.kind === "single" && r.item.kind === "thinking" ? r.item.text : ""));
+      expect(thinkingTexts).toEqual([`Private thinking for turn ${turnNumber}`]);
+    }
+    // And the leading partial turn 76 fragment has ZERO thinking from turns 1..75
+    const leadingFragment = turnsMid[0]!;
+    expect(leadingFragment.userItem).toBeUndefined();
+    const fragmentThinking = leadingFragment.stepRows.filter(
+      (r) => r.kind === "single" && r.item.kind === "thinking",
+    );
+    expect(fragmentThinking).toHaveLength(0);
+  });
+
+  it("F247: when thinking is the only step in a turn, the first click shows its text directly", () => {
+    const events: HarnessEvent[] = [
+      {
+        seq: 1,
+        event_type: "TurnStarted",
+        ts: "2026-12-31T10:00:00Z",
+        prompt: "Explain briefly",
+        agent_name: "build",
+      } as HarnessEvent,
+      {
+        seq: 2,
+        event_type: "AssistantReply",
+        ts: "2026-12-31T10:00:13Z",
+        text: "Here is the short explanation.",
+        input_tokens: 100,
+        output_tokens: 40,
+        cache_read_tokens: 0,
+        requests: 1,
+      } as HarnessEvent,
+    ];
+    const thinking: SavedThinkingEntry[] = [
+      {
+        id: 1,
+        turn_index: 1,
+        after_seq: 1,
+        request_index: 1,
+        text: "Checked the edge cases first before answering.",
+        duration_ms: 12_000,
+        ts: "2026-12-31T10:00:12Z",
+      },
+    ];
+
+    const turns = buildChatTurns(events, { busy: false, thinking });
+    expect(turns).toHaveLength(1);
+    render(<TurnGroupView turn={turns[0]!} keepStepsOpen={false} />);
+
+    // Initially folded
+    const headerBtn = screen.getByRole("button", { name: /Thought for 12s/i });
+    expect(screen.queryByText(/Checked the edge cases first/)).not.toBeInTheDocument();
+
+    // First click reveals the thinking text directly — no nested second button!
+    fireEvent.click(headerBtn);
+    expect(screen.getByText(/Checked the edge cases first/)).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /Thought for 12s/i })).toHaveLength(1);
+
+    // Second click collapses it again
+    fireEvent.click(headerBtn);
+    expect(screen.queryByText(/Checked the edge cases first/)).not.toBeInTheDocument();
+  });
+});

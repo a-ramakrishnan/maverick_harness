@@ -703,7 +703,7 @@ class _LiveToolOutputBridge:
             key = (call_id, stream)
             redactor = self._redactors.get(key)
             if redactor is None:
-                redactor = StreamingSecretRedactor()
+                redactor = StreamingSecretRedactor(command_output=True)
                 self._redactors[key] = redactor
             safe_text = redactor.feed(text)
             if safe_text:

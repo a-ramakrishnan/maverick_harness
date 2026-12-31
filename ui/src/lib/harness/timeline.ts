@@ -302,6 +302,7 @@ export function mergeEventsWithThinking(
   thinking?: readonly SavedThinkingEntry[],
 ): TimelineEntry[] {
   if (!thinking || thinking.length === 0) return events as TimelineEntry[];
+  if (events.length === 0) return events as TimelineEntry[];
   const sorted = [...thinking].sort((a, b) => a.after_seq - b.after_seq || a.id - b.id);
   const toEvent = (t: SavedThinkingEntry): HarnessEvent => ({
     event_type: "AssistantThinking",
@@ -315,8 +316,24 @@ export function mergeEventsWithThinking(
     ...(t.partial ? { partial: true } : {}),
   });
 
+  // Drop thinking that belongs before the first kept event (e.g. when the 500-event
+  // cap trims earlier turns), so old thinking never lands in the oldest visible turn.
+  let firstKeptSeq: number | null = null;
+  for (const ev of events) {
+    const rawSeq = (ev as { seq?: unknown }).seq;
+    if (typeof rawSeq === "number" && rawSeq > 0) {
+      firstKeptSeq = rawSeq;
+      break;
+    }
+  }
+
   const out: TimelineEntry[] = [];
   let tIdx = 0;
+  if (firstKeptSeq !== null && firstKeptSeq > 1) {
+    while (tIdx < sorted.length && sorted[tIdx]!.after_seq < firstKeptSeq) {
+      tIdx += 1;
+    }
+  }
   let seenSeq = 0;
   let sawAnySeq = false;
 

@@ -1107,17 +1107,23 @@ def test_phase2_concurrent_commands_separate_and_mid_command_reconnect_snapshot(
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     gate = repo / "release.flag"
+    alpha_ready = repo / "alpha_ready.flag"
+    beta_ready = repo / "beta_ready.flag"
     script_a = repo / "cmd_a.py"
     script_b = repo / "cmd_b.py"
-    for p, tag in ((script_a, "ALPHA"), (script_b, "BETA")):
+    for p, tag, ready_flag in (
+        (script_a, "ALPHA", alpha_ready),
+        (script_b, "BETA", beta_ready),
+    ):
         p.write_text(
             "import pathlib, time\n"
-            f"print('{tag}_START')\n"
+            f"print('{tag}_START', flush=True)\n"
+            f"pathlib.Path({str(ready_flag)!r}).write_text('ready', encoding='utf-8')\n"
             f"gate = pathlib.Path({str(gate)!r})\n"
-            "deadline = time.monotonic() + 10.0\n"
+            "deadline = time.monotonic() + 15.0\n"
             "while not gate.exists() and time.monotonic() < deadline:\n"
             "    time.sleep(0.02)\n"
-            f"print('{tag}_END')\n",
+            f"print('{tag}_END', flush=True)\n",
             encoding="utf-8",
         )
 
@@ -1164,8 +1170,15 @@ def test_phase2_concurrent_commands_separate_and_mid_command_reconnect_snapshot(
         th1 = threading.Thread(target=_window1, daemon=True)
         th1.start()
 
-        # Wait until both commands have emitted their START line
-        time.sleep(0.35)
+        # Deterministically wait until both commands have emitted their START line
+        # and the server has buffered them for snapshot replay.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if alpha_ready.exists() and beta_ready.exists():
+                break
+            time.sleep(0.02)
+        assert alpha_ready.exists() and beta_ready.exists()
+        time.sleep(0.08)
 
         def _window2() -> None:
             r = client.get(
@@ -1183,7 +1196,7 @@ def test_phase2_concurrent_commands_separate_and_mid_command_reconnect_snapshot(
         th3 = threading.Thread(target=_legacy, daemon=True)
         th2.start()
         th3.start()
-        time.sleep(0.15)
+        time.sleep(0.25)
         gate.write_text("go\n", encoding="utf-8")
 
         th1.join(timeout=15.0)
@@ -1453,3 +1466,260 @@ def test_f245_live_output_bridge_redacts_api_key_and_private_key_across_trim_cut
         )
     )
     assert "B" * 100 in out_pem
+
+
+def test_check2_command_output_redactor_releases_harmless_progress_and_protects_secrets() -> (
+    None
+):
+    """Command-output redactor streams pytest marks, bars, and % live without leaking any secret."""
+    from maverick_harness.context.compaction import redact_secrets
+
+    # 1. Pytest dots appear one by one (without waiting for space/newline)
+    r = StreamingSecretRedactor(command_output=True)
+    assert r.feed(".") == "."
+    assert r.feed(".") == "."
+    assert r.feed("F") == "F"
+    assert r.feed(".") == "."
+    assert r.feed("E") == "E"
+    assert r.feed("x") == "x"
+    assert r.feed("X") == "X"
+    # Trailing `s` is held for 1 char (could start `\bsk-...`) and released as soon as `.` follows
+    assert r.feed("s") == ""
+    assert r.feed(".") == "s."
+    assert r.flush() == ""
+
+    # 2. Progress bar symbols (#, =, *, .) emit immediately; `-` stays held (PEM header prefix)
+    r_bar = StreamingSecretRedactor(command_output=True)
+    assert r_bar.feed("#") == "#"
+    assert r_bar.feed("=") == "="
+    assert r_bar.feed("*") == "*"
+    assert r_bar.feed(".") == "."
+    assert r_bar.feed(" ") == " "
+    assert r_bar.feed("-") == ""
+    assert r_bar.feed("----") == ""
+    assert r_bar.flush() == "-----"
+
+    # 3. Percentages including `\rLoading 10%` / `50%` / `90%` appear immediately as printed
+    r_pct = StreamingSecretRedactor(command_output=True)
+    assert r_pct.feed("\rLoading 10%") == "\rLoading 10%"
+    assert r_pct.feed("\rLoading 50%") == "\rLoading 50%"
+    assert r_pct.feed("\rLoading 90%") == "\rLoading 90%"
+    assert r_pct.feed("\rLoading 100%") == "\rLoading 100%"
+    assert r_pct.flush() == ""
+
+    # 4. Non-command redactor (default, used for answer/thinking text) keeps holding trailing words
+    r_text = StreamingSecretRedactor()
+    assert r_text.feed(".") == ""
+    assert r_text.feed("..") == ""
+    assert r_text.flush() == "..."
+    r_text2 = StreamingSecretRedactor()
+    assert r_text2.feed("Loading 10%") == "Loading "
+    assert r_text2.flush() == "10%"
+
+    # 5. Never release harmless words right after secret starters or inside a private key block
+    for prefix, secret_val in (
+        ("password=", "...topsecretvalue"),
+        ("password= ", "...topsecretvalue"),
+        ("password=", "Ftopsecretvalue"),
+        ("password= ", "Ftopsecretvalue"),
+        ("password=", "Etopsecretvalue"),
+        ("password= ", "Etopsecretvalue"),
+        ("password=", "stopsecretvalue"),
+        ("password= ", "stopsecretvalue"),
+        ("password=", "xtopsecretvalue"),
+        ("password= ", "xtopsecretvalue"),
+        ("API_KEY: ", "...topsecretvalue"),
+        ("API_KEY: ", "Ftopsecretvalue"),
+        ("API_KEY: ", "Etopsecretvalue"),
+        ("API_KEY: ", "stopsecretvalue"),
+        ("API_KEY: ", "xtopsecretvalue"),
+        ("API_KEY: ", "10%topsecretvalue"),
+        ("Bearer ", "...topsecret1234567890"),
+        ("Bearer ", "Ftopsecret1234567890"),
+        ("Bearer ", "Etopsecret1234567890"),
+        ("Bearer ", "stopsecret1234567890"),
+        ("Bearer ", "xtopsecret1234567890"),
+        ("Authorization: Bearer ", "...topsecret1234567890"),
+        ("Authorization: Bearer ", "10%topsecret1234567890"),
+        ("https://alice:", "...topsecretpw@db.internal/app"),
+        ("https://alice:", "Ftopsecretpw@db.internal/app"),
+        ("https://ex.com?token=", "...topsecretval"),
+        ("https://ex.com?token=", "Ftopsecretval"),
+    ):
+        full = prefix + secret_val
+        expected = redact_secrets(full)
+        assert "[REDACTED]" in expected
+        assert "topsecret" not in expected
+        # Test EVERY single split position and char-by-char feeding
+        for pos in range(1, len(full)):
+            rc = StreamingSecretRedactor(command_output=True)
+            out1 = rc.feed(full[:pos])
+            assert "topsecret" not in out1
+            # Never leak even the leading dots / F / E / s / x / 10% of the secret value!
+            if pos > len(prefix):
+                assert out1 == "" or out1.endswith("[REDACTED]"), (
+                    f"Leaked prefix of secret value for {full!r} at pos={pos}: {out1!r}"
+                )
+            out2 = rc.feed(full[pos:])
+            out3 = rc.flush()
+            combined = out1 + out2 + out3
+            assert combined == expected, (
+                f"Parity mismatch for {full!r} at split {pos}: {combined!r} != {expected!r}"
+            )
+            assert "topsecret" not in combined
+
+        # Char-by-char feed: secret value must never appear even partially in any chunk
+        rc_char = StreamingSecretRedactor(command_output=True)
+        chunks_out: list[str] = []
+        for idx, ch in enumerate(full):
+            piece = rc_char.feed(ch)
+            if piece:
+                assert "topsecret" not in piece
+                if idx >= len(prefix):
+                    assert not piece.startswith((".", "F", "E", "s", "x", "10%")), (
+                        f"Leaked secret start {piece!r} for {full!r} at char {idx}"
+                    )
+                chunks_out.append(piece)
+        chunks_out.append(rc_char.flush())
+        assert "".join(chunks_out) == expected
+
+    # 6. All standalone secret formats + keys starting with F/E/s/x/X + PEM keys split at EVERY position
+    pem_block = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEpAIBAAKCAQEA7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1+fWIcPm1y8\n"
+        "....\n"
+        "-----END RSA PRIVATE KEY-----\n"
+        "after\n"
+    )
+    standalone_cases = [
+        ("sk-ant-api03-1234567890abcdef1234", "1234567890abcdef"),
+        ("..sk-ant-api03-1234567890abcdef1234", "1234567890abcdef"),
+        ("ghp_1234567890abcdefghijklmnop", "7890abcdefgh"),
+        ("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7"),
+        ("F_PW=supersecret999", "supersecret999"),
+        ("FF_PW=supersecret999", "supersecret999"),
+        ("F_SIGNING_KEY=supersecret999", "supersecret999"),
+        ("ENCRYPTION_KEY=supersecret999", "supersecret999"),
+        ("X-API-Key: supersecret999", "supersecret999"),
+        ("x_auth_token=supersecret999", "supersecret999"),
+        ("secret=supersecret999", "supersecret999"),
+        ("F://alice:supersecret999@db.internal/app", "supersecret999"),
+        (pem_block, "MIIEpAIBAAKCAQEA7VJTUt9Us8"),
+    ]
+    for payload, forbidden in standalone_cases:
+        expected = redact_secrets(payload)
+        assert forbidden not in expected
+        for pos in range(1, len(payload)):
+            rc = StreamingSecretRedactor(command_output=True)
+            a = rc.feed(payload[:pos])
+            b = rc.feed(payload[pos:])
+            c = rc.flush()
+            assert forbidden not in a and forbidden not in b and forbidden not in c
+            assert a + b + c == expected, (
+                f"Parity mismatch for {payload!r} at pos={pos}: {a + b + c!r} != {expected!r}"
+            )
+        # Also verify char-by-char never leaks
+        rc_c = StreamingSecretRedactor(command_output=True)
+        emitted = "".join(rc_c.feed(ch) for ch in payload) + rc_c.flush()
+        assert forbidden not in emitted
+        assert emitted == expected
+
+
+def test_check2_live_command_output_streams_pytest_dots_and_cr_percentages_incrementally(
+    tmp_path: Path,
+) -> None:
+    """End-to-end server test: pytest dots appear one by one and 10%/50%/90% each stream live."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    dots_script = repo / "dots.py"
+    dots_script.write_text(
+        "import sys, time\n"
+        "for _ in range(4):\n"
+        "    sys.stdout.write('.')\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(0.08)\n"
+        "sys.stdout.write('\\n')\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    pct_script = repo / "pct.py"
+    pct_script.write_text(
+        "import sys, time\n"
+        "for pct in ('10%', '50%', '90%'):\n"
+        "    sys.stdout.write(f'\\rLoading {pct}')\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(0.09)\n"
+        "sys.stdout.write('\\rLoading 100%\\n')\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+
+    step = [0]
+
+    async def progress_model(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        step[0] += 1
+        if step[0] == 1:
+            yield {
+                0: DeltaToolCall(
+                    name="run_bash",
+                    json_args=json.dumps(
+                        {"command": f"{sys.executable} {dots_script}"}
+                    ),
+                    tool_call_id="call_dots",
+                )
+            }
+        elif step[0] == 2:
+            yield {
+                0: DeltaToolCall(
+                    name="run_bash",
+                    json_args=json.dumps({"command": f"{sys.executable} {pct_script}"}),
+                    tool_call_id="call_pct",
+                )
+            }
+        else:
+            yield "Done."
+
+    client, headers, _db = _make_client(tmp_path, repo, live_output_flush_seconds=0.01)
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=progress_model),
+    ):
+        sid = _create_session(client, headers)
+        resp = client.post(
+            f"/api/sessions/{sid}/turns",
+            json={"prompt": "Run progress checks", "include_live": True},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.text)
+
+        dot_deltas = [
+            e["text"]
+            for e in events
+            if e.get("event_type") == "ToolOutputDelta"
+            and e.get("tool_call_id") == "call_dots"
+        ]
+        # Dots arrived across multiple live chunks while the command was running (not held until \n)
+        dot_chunks_with_dot = [t for t in dot_deltas if "." in t]
+        assert len(dot_chunks_with_dot) >= 3, (
+            f"Expected pytest dots to stream one by one, got {dot_deltas!r}"
+        )
+        assert "".join(dot_deltas) == "....\n"
+
+        pct_deltas = [
+            e["text"]
+            for e in events
+            if e.get("event_type") == "ToolOutputDelta"
+            and e.get("tool_call_id") == "call_pct"
+        ]
+        idx_10 = next((i for i, t in enumerate(pct_deltas) if "10%" in t), None)
+        idx_50 = next((i for i, t in enumerate(pct_deltas) if "50%" in t), None)
+        idx_90 = next((i for i, t in enumerate(pct_deltas) if "90%" in t), None)
+        assert idx_10 is not None and idx_50 is not None and idx_90 is not None, (
+            f"Expected 10%, 50%, 90% in live deltas, got {pct_deltas!r}"
+        )
+        assert idx_10 < idx_50 < idx_90, (
+            f"Expected 10%, 50%, 90% in separate live deltas, got {pct_deltas!r}"
+        )

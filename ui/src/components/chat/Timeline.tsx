@@ -1397,6 +1397,13 @@ export const TurnStepsGroup = memo(function TurnStepsGroup({
   const open = userExpanded !== null ? userExpanded : forceOpenDefault;
   const summary = formatTurnStepSummary(turn);
   const hasAttention = turn.refusedCount > 0 || turn.failedCount > 0 || turn.stoppedCount > 0;
+  // F247: if thinking is the only step in the turn, the first click shows its text directly.
+  const singleThinkingRow =
+    turn.stepRows.length === 1 &&
+    turn.stepRows[0]?.kind === "single" &&
+    turn.stepRows[0].item.kind === "thinking"
+      ? turn.stepRows[0]
+      : null;
 
   return (
     <div
@@ -1418,6 +1425,9 @@ export const TurnStepsGroup = memo(function TurnStepsGroup({
             open && "rotate-90",
           )}
         />
+        {singleThinkingRow && (
+          <Brain className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+        )}
         <span
           className={cn("font-medium", hasAttention ? "text-foreground" : "text-muted-foreground")}
         >
@@ -1426,13 +1436,16 @@ export const TurnStepsGroup = memo(function TurnStepsGroup({
             : summary}
         </span>
       </button>
-      {open && (
-        <div className="space-y-1.5 border-t border-border/60 px-2.5 py-2">
-          {turn.stepRows.map((row) => (
-            <StepRowView key={row.id} row={row} liveToolOutputs={liveToolOutputs} />
-          ))}
-        </div>
-      )}
+      {open &&
+        (singleThinkingRow ? (
+          <StepDetailBody item={singleThinkingRow.item} />
+        ) : (
+          <div className="space-y-1.5 border-t border-border/60 px-2.5 py-2">
+            {turn.stepRows.map((row) => (
+              <StepRowView key={row.id} row={row} liveToolOutputs={liveToolOutputs} />
+            ))}
+          </div>
+        ))}
     </div>
   );
 });
