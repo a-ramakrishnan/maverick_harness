@@ -1474,16 +1474,20 @@ def test_check2_command_output_redactor_releases_harmless_progress_and_protects_
     """Command-output redactor streams pytest marks, bars, and % live without leaking any secret."""
     from maverick_harness.context.compaction import redact_secrets
 
-    # 1. Pytest dots appear one by one (without waiting for space/newline)
+    # 1. Pytest dots appear one by one (without waiting for space/newline); trailing
+    # letter marks (`F`/`E`/`s`/`x`/`X`) stay held until the next `.` or whitespace so
+    # they cannot detach from a following secret key name or URL scheme (F248).
     r = StreamingSecretRedactor(command_output=True)
     assert r.feed(".") == "."
     assert r.feed(".") == "."
-    assert r.feed("F") == "F"
-    assert r.feed(".") == "."
-    assert r.feed("E") == "E"
-    assert r.feed("x") == "x"
-    assert r.feed("X") == "X"
-    # Trailing `s` is held for 1 char (could start `\bsk-...`) and released as soon as `.` follows
+    assert r.feed("F") == ""
+    assert r.feed(".") == "F."
+    assert r.feed("E") == ""
+    assert r.feed(".") == "E."
+    assert r.feed("x") == ""
+    assert r.feed(".") == "x."
+    assert r.feed("X") == ""
+    assert r.feed(".") == "X."
     assert r.feed("s") == ""
     assert r.feed(".") == "s."
     assert r.flush() == ""
@@ -1723,3 +1727,204 @@ def test_check2_live_command_output_streams_pytest_dots_and_cr_percentages_incre
         assert idx_10 < idx_50 < idx_90, (
             f"Expected 10%, 50%, 90% in separate live deltas, got {pct_deltas!r}"
         )
+
+
+def test_f248_progress_marks_nested_assigns_and_live_filter_splits() -> None:
+    """F248: secrets after line-start pytest marks and nested assignments stay hidden full & live."""
+    # 1. Direct secrets after line-start pytest progress marks
+    assert redact_secrets(".password=abc") == ".password=[REDACTED]"
+    assert redact_secrets(".API_KEY=abc") == ".API_KEY=[REDACTED]"
+    assert (
+        redact_secrets("...postgres://user:abc@host")
+        == "...postgres://user:[REDACTED]@host"
+    )
+    assert (
+        redact_secrets("x..ssE.postgres://al:abc@db.x/app")
+        == "x..ssE.postgres://al:[REDACTED]@db.x/app"
+    )
+    assert redact_secrets("..F.password: abc") == "..F.password: [REDACTED]"
+    assert redact_secrets("..FAPI_KEY=abc") == "..FAPI_KEY=[REDACTED]"
+    assert redact_secrets("Fs.API_KEY: abc") == "Fs.API_KEY: [REDACTED]"
+
+    # 2. Nested assignments where the value itself starts with name= or name:
+    assert redact_secrets("env=API_KEY=abc") == "env=API_KEY=[REDACTED]"
+    assert redact_secrets("export X=password=abc") == "export X=password=[REDACTED]"
+    assert redact_secrets("export X=password:abc") == "export X=password:[REDACTED]"
+    assert redact_secrets("outer: password:abc") == "outer: password:[REDACTED]"
+    assert redact_secrets('env="API_KEY=abc"') == 'env="API_KEY=[REDACTED]"'
+    assert redact_secrets('env=API_KEY="my secret"') == 'env=API_KEY="[REDACTED]"'
+    assert redact_secrets("a=b=password=abc") == "a=b=password=[REDACTED]"
+
+    # 3. Normal code and F30 samples remain untouched
+    normal_samples = [
+        "config.password = value",
+        'config.password = "value"',
+        "self.password = value",
+        "foo.API_KEY = bar",
+        (
+            "def login(password: str, token: Optional[str] = None) -> bool:\n"
+            "    token = get_token()\n"
+            '    api_key = os.environ["API_KEY"]\n'
+            "    secret = config.client_secret\n"
+            "    return bool(password and token and api_key and secret)\n"
+        ),
+    ]
+    for sample in normal_samples:
+        assert redact_secrets(sample) == sample
+        for pos in range(1, len(sample)):
+            r_norm = StreamingSecretRedactor(command_output=True)
+            live_norm = (
+                r_norm.feed(sample[:pos]) + r_norm.feed(sample[pos:]) + r_norm.flush()
+            )
+            assert live_norm == sample
+
+    # 4. Exact reported live multi-piece example must hide the password
+    r_exact = StreamingSecretRedactor(command_output=True)
+    exact_pieces = ["x..ssE", ".postgres", "://al:abc", "@db.x/app"]
+    exact_live = "".join(r_exact.feed(p) for p in exact_pieces) + r_exact.flush()
+    assert exact_live == redact_secrets("".join(exact_pieces))
+    assert "abc" not in exact_live
+
+    # 5. Live filter split at every position & char-by-char with progress marks in front
+    prefixes = ("", ".", "...", "x..ssE", "x..ssE.", "..F.", "..F", "Fs.", "E.x.X.")
+    payloads = (
+        ("password=mysecret123", "mysecret123"),
+        ("API_KEY=mysecret123", "mysecret123"),
+        ("password: mysecret123", "mysecret123"),
+        ("API_KEY: mysecret123", "mysecret123"),
+        ("password = mysecret123", "mysecret123"),
+        ('password="my secret 123"', "my secret 123"),
+        ("postgres://al:mysecret123@db.x/app", "mysecret123"),
+        ("env=API_KEY=mysecret123", "mysecret123"),
+        ("export X=password=mysecret123", "mysecret123"),
+        ('env=API_KEY="my secret 123"', "my secret 123"),
+        ("F_PW=mysecret123", "mysecret123"),
+        ("ENCRYPTION_KEY=mysecret123", "mysecret123"),
+        ("X-API-Key: mysecret123", "mysecret123"),
+        ("F://al:mysecret123@db.x/app", "mysecret123"),
+    )
+    for pfx in prefixes:
+        for body, secret in payloads:
+            full = pfx + body
+            expected = redact_secrets(full)
+            assert secret not in expected, f"Full text missed {secret!r} in {full!r}"
+            for pos in range(1, len(full)):
+                r_split = StreamingSecretRedactor(command_output=True)
+                p1 = r_split.feed(full[:pos])
+                p2 = r_split.feed(full[pos:])
+                p3 = r_split.flush()
+                assert secret not in p1 and secret not in p2 and secret not in p3
+                assert secret not in (p1 + p2 + p3)
+                assert p1 + p2 + p3 == expected, (
+                    f"Live mismatch for {full!r} at pos={pos}: {p1 + p2 + p3!r} != {expected!r}"
+                )
+            r_char = StreamingSecretRedactor(command_output=True)
+            live_char = "".join(r_char.feed(ch) for ch in full) + r_char.flush()
+            assert secret not in live_char
+            assert live_char == expected
+
+
+def test_f248_real_pytest_q_s_redacts_password_api_key_and_db_url_live_and_saved(
+    tmp_path: Path,
+) -> None:
+    """F248: a real `pytest -q -s` run printing a password, API key, and DB URL hides all three live & saved."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    pw_val = "f248_pw_secret_9876"
+    api_val = "f248_api_secret_5432"
+    db_val = "f248_db_secret_1357"
+
+    test_file = repo / "test_leak_check.py"
+    test_file.write_text(
+        "import pytest\n\n"
+        "def test_1_pass():\n"
+        "    assert True\n\n"
+        "def test_2_print_password():\n"
+        f"    print('password={pw_val}', flush=True)\n\n"
+        "def test_3_print_api_key():\n"
+        f"    print('API_KEY={api_val}', flush=True)\n\n"
+        "def test_4_print_db_url():\n"
+        f"    print('postgres://alice:{db_val}@db.internal/app', flush=True)\n\n"
+        "@pytest.mark.skip(reason='emit s mark')\n"
+        "def test_5_skip():\n"
+        "    pass\n\n"
+        "def test_6_nested_env():\n"
+        f"    print('env=API_KEY={api_val}', flush=True)\n",
+        encoding="utf-8",
+    )
+
+    # 1. Direct real `pytest -q -s` run via LocalSandbox with live StreamingSecretRedactor
+    sb = LocalSandbox(workspace_root=repo)
+    live_redactor = StreamingSecretRedactor(command_output=True)
+    live_chunks: list[str] = []
+    raw_chunks: list[str] = []
+    try:
+        res = sb.run(
+            f"{sys.executable} -m pytest -q -s {test_file}",
+            timeout_seconds=30,
+            on_output=lambda stream, chunk: (
+                (
+                    raw_chunks.append(chunk),
+                    live_chunks.append(live_redactor.feed(chunk)),
+                )
+                if stream == "stdout"
+                else None
+            ),
+        )
+    finally:
+        sb.close()
+
+    live_chunks.append(live_redactor.flush())
+    raw_stdout = "".join(raw_chunks)
+    # Confirm real pytest -q -s actually placed progress marks right before the prints!
+    assert f".password={pw_val}" in raw_stdout or f".API_KEY={api_val}" in raw_stdout
+    assert f".postgres://alice:{db_val}@db.internal/app" in raw_stdout
+
+    live_joined = "".join(live_chunks)
+    saved_redacted = redact_secrets(res.stdout)
+    for secret in (pw_val, api_val, db_val):
+        for chunk in live_chunks:
+            assert secret not in chunk, f"Leaked {secret!r} in live chunk {chunk!r}"
+        assert secret not in live_joined
+        assert secret not in saved_redacted
+    assert "[REDACTED]" in live_joined
+    assert "[REDACTED]" in saved_redacted
+
+    # 2. End-to-end through the real server SSE stream (ToolOutputDelta + ToolCallFinished)
+    step = [0]
+
+    async def pytest_model(
+        messages: list[ModelMessage], info: AgentInfo
+    ) -> AsyncIterator[Any]:
+        step[0] += 1
+        if step[0] == 1:
+            yield {
+                0: DeltaToolCall(
+                    name="run_bash",
+                    json_args=json.dumps(
+                        {"command": f"{sys.executable} -m pytest -q -s {test_file}"}
+                    ),
+                    tool_call_id="call_f248_pytest",
+                )
+            }
+        else:
+            yield "Pytest finished."
+
+    client, headers, _db = _make_client(tmp_path, repo, live_output_flush_seconds=0.01)
+    with patch(
+        "maverick_harness.agent.loop.create_model",
+        return_value=FunctionModel(stream_function=pytest_model),
+    ):
+        sid = _create_session(client, headers)
+        resp = client.post(
+            f"/api/sessions/{sid}/turns",
+            json={"prompt": "Run pytest", "include_live": True},
+            headers=headers,
+        )
+        assert resp.status_code == 200
+        for secret in (pw_val, api_val, db_val):
+            assert secret not in resp.text, f"Leaked {secret!r} in SSE stream!"
+        events = _parse_sse_events(resp.text)
+        deltas = [e for e in events if e.get("event_type") == "ToolOutputDelta"]
+        assert deltas, "Expected live ToolOutputDelta events from real pytest -q -s"
+        assert "[REDACTED]" in "".join(d["text"] for d in deltas)

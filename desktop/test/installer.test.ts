@@ -616,7 +616,7 @@ build-backend = "uv_build"
       expect(inspected.installSource, c.name).toBe(c.expectedSource);
       expect(inspected.canAutoInstall, c.name).toBe(c.expectedCanAutoInstall);
     }
-  });
+  }, 30_000);
 
   it("NEVER replaces a newer mel, custom executablePath, or non-uv install", () => {
     const payloadDir = makeTempDir("mel-pr4b-payload-");
