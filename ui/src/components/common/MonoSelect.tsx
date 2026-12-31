@@ -32,7 +32,7 @@ export function MonoSelect({
     <Select value={value} onValueChange={onChange}>
       <SelectTrigger
         aria-label={label}
-        className={cn("h-9 gap-2 bg-card font-mono text-[11px] [&>span]:truncate", className)}
+        className={cn("h-9 gap-2 bg-card font-mono text-xs [&>span]:truncate", className)}
       >
         <span className={display ? "" : "text-muted-foreground"}>{display || placeholder}</span>
       </SelectTrigger>

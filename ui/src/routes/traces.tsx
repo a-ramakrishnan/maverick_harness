@@ -102,6 +102,9 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   TodoUpdated: "info",
   ContextCompacted: "compact",
   AssistantTextDelta: "neutral",
+  AssistantNote: "neutral",
+  TurnStage: "info",
+  LiveTextReset: "warning",
   AssistantReply: "pinned",
   SteerQueued: "info",
   SteerDelivered: "success",
@@ -165,6 +168,12 @@ function summarize(ev: HarnessEvent): string {
     }
     case "AssistantTextDelta":
       return ev.text.split("\n")[0] ?? "";
+    case "AssistantNote":
+      return `${ev.partial ? "[partial] " : ""}${ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? ""}`;
+    case "TurnStage":
+      return `${ev.stage}${ev.tool_name ? ` (${ev.tool_name})` : ""}`;
+    case "LiveTextReset":
+      return `live text reset${ev.reason ? ` (${ev.reason})` : ""}`;
     case "AssistantReply":
       return ev.text.replace(/[#*`]+/g, "").split("\n")[0] ?? "";
     case "SteerQueued":
@@ -233,13 +242,13 @@ export function EventRow({
           className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-1.5 text-left transition-colors hover:bg-accent/50"
         >
           <span
-            className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums"
+            className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums"
             title={formatDateTimeTooltip(ev.ts)}
           >
             {formatTime(ev.ts)}
           </span>
           <Tag tone={isError(ev) ? "danger" : EVENT_TONES[ev.event_type]}>{ev.event_type}</Tag>
-          <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{summarize(ev)}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-xs">{summarize(ev)}</span>
           <ChevronRight
             className={cn(
               "size-3.5 shrink-0 text-muted-foreground transition-transform",
@@ -253,14 +262,14 @@ export function EventRow({
             variant="outline"
             size="sm"
             onClick={() => onOpenOutput(outputRef)}
-            className="h-6 shrink-0 px-2 font-mono text-[10.5px]"
+            className="h-6 shrink-0 px-2 font-mono text-xs"
           >
             Open full output
           </Button>
         )}
       </div>
       {open && (
-        <pre className="overflow-x-auto border-t border-border bg-background px-3 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap">
+        <pre className="overflow-x-auto border-t border-border bg-background px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap">
           {JSON.stringify(ev, null, 2)}
         </pre>
       )}
@@ -326,7 +335,7 @@ export function FullOutputDialog({
         ) : (
           <pre
             aria-label="Full output content"
-            className="max-h-[65vh] overflow-auto rounded-md border border-border bg-background p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap"
+            className="max-h-[65vh] overflow-auto rounded-md border border-border bg-background p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap"
           >
             {data?.content ?? ""}
           </pre>
@@ -558,7 +567,7 @@ export function MakeEvalCaseDialog({
             <span className="text-xs font-medium text-muted-foreground">Preview</span>
             <pre
               aria-label="EvalCase JSON preview"
-              className="max-h-56 overflow-auto rounded-md border border-border bg-background p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap"
+              className="max-h-56 overflow-auto rounded-md border border-border bg-background p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap"
             >
               {previewJson}
             </pre>
@@ -841,7 +850,7 @@ function TracesView() {
                       {issues.map((iss, idx) => (
                         <li
                           key={`${iss.check_id}-${iss.turn_index}-${idx}`}
-                          className="rounded border border-border/60 bg-background/60 px-2.5 py-1.5 font-mono text-[11px]"
+                          className="rounded border border-border/60 bg-background/60 px-2.5 py-1.5 font-mono text-xs"
                         >
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Tag
@@ -857,12 +866,12 @@ function TracesView() {
                             </Tag>
                             <span className="font-semibold text-foreground">{iss.check_id}</span>
                             {iss.source === "project" && <Tag tone="info">project</Tag>}
-                            <span className="ml-auto text-[10px] text-muted-foreground">
+                            <span className="ml-auto text-xs text-muted-foreground">
                               t{iss.turn_index}
                             </span>
                           </div>
                           {iss.detail && (
-                            <p className="mt-1 break-words text-[10.5px] text-muted-foreground">
+                            <p className="mt-1 break-words text-xs text-muted-foreground">
                               {iss.detail}
                             </p>
                           )}
@@ -892,13 +901,13 @@ function TracesView() {
                     >
                       Todo Timeline
                     </h2>
-                    <p className="mb-2.5 font-mono text-[11px] text-muted-foreground">
+                    <p className="mb-2.5 font-mono text-xs text-muted-foreground">
                       {a.todos_completed ?? 0}/{a.todos_created ?? 0} completed ·{" "}
                       {a.todos_open_at_end ?? 0} open · {a.todo_dropped ?? 0} dropped ·{" "}
                       {a.todo_rewrites ?? 0} rewrites
                     </p>
                     {a.completed_but_verify_failed && (
-                      <p className="mb-2 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
+                      <p className="mb-2 rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-xs text-destructive">
                         All todos marked completed, but verify failed
                       </p>
                     )}
@@ -906,7 +915,7 @@ function TracesView() {
                       {(a.todo_timeline ?? []).map((item, idx) => (
                         <li
                           key={`${idx}-${item.text}`}
-                          className="rounded border border-border/60 bg-background/60 px-2.5 py-1.5 font-mono text-[11px]"
+                          className="rounded border border-border/60 bg-background/60 px-2.5 py-1.5 font-mono text-xs"
                         >
                           <div className="flex items-center gap-1.5">
                             <Tag
@@ -924,7 +933,7 @@ function TracesView() {
                             </Tag>
                             <span className="min-w-0 truncate text-foreground">{item.text}</span>
                           </div>
-                          <div className="mt-1 text-[10px] text-muted-foreground">
+                          <div className="mt-1 text-xs text-muted-foreground">
                             created s{item.created_step}
                             {item.started_step != null ? ` · started s${item.started_step}` : ""}
                             {item.completed_step != null ? ` · done s${item.completed_step}` : ""}
@@ -961,7 +970,7 @@ function TracesView() {
                           })
                         }
                         className={cn(
-                          "rounded-lg border px-3 py-1 text-[11px] font-medium capitalize transition-all",
+                          "rounded-lg border px-3 py-1 text-xs font-medium capitalize transition-all",
                           filter === f
                             ? "border-primary/50 bg-primary/10 text-primary"
                             : "border-border text-muted-foreground hover:text-foreground",

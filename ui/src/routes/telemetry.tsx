@@ -104,7 +104,7 @@ function TraceLink({ relPath }: { relPath: string }) {
     <Link
       to="/traces"
       search={{ trace: relPath }}
-      className="inline-flex items-center gap-1 font-mono text-[11px] text-primary hover:underline"
+      className="inline-flex items-center gap-1 font-mono text-xs text-primary hover:underline"
       title={relPath}
     >
       <span className="max-w-44 truncate">{short}</span>
@@ -235,7 +235,7 @@ export function TelemetryView() {
             {data.report === "cache" && <CachePanel data={data} />}
             {data.report === "issues" && <IssuesPanel data={data} />}
 
-            <p className="font-mono text-[11px] text-muted-foreground">
+            <p className="font-mono text-xs text-muted-foreground">
               Index: {data.meta.indexed_traces} trace(s) · {data.meta.indexed_turns} turn(s)
               {data.meta.broken_lines > 0 ? ` · ${data.meta.broken_lines} broken line(s)` : ""}
               {data.meta.last_updated_at ? (
@@ -856,7 +856,7 @@ function IssuesPanel({ data }: { data: TelemetryIssuesReport }) {
                     <TableCell>
                       <TraceLink relPath={row.rel_path} />
                     </TableCell>
-                    <TableCell className="max-w-md truncate font-mono text-[11px] text-muted-foreground">
+                    <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
                       {row.detail}
                     </TableCell>
                   </TableRow>
@@ -1013,7 +1013,7 @@ function CachePanel({ data }: { data: TelemetryCacheReport }) {
                     <TableCell>
                       <TraceLink relPath={row.rel_path} />
                     </TableCell>
-                    <TableCell className="max-w-md truncate font-mono text-[11px] text-muted-foreground">
+                    <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
                       {row.detail}
                     </TableCell>
                   </TableRow>

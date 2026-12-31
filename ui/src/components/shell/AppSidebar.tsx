@@ -196,7 +196,7 @@ export function AppSidebar() {
         {!collapsed && (
           <div className="min-w-0">
             <span className="text-sm font-bold tracking-tight">Mel</span>
-            <p className="mt-0.5 font-mono text-[9px] tracking-wide text-muted-foreground uppercase">
+            <p className="mt-0.5 font-mono text-xs tracking-wide text-muted-foreground uppercase">
               Coding workspace
             </p>
           </div>
@@ -218,7 +218,7 @@ export function AppSidebar() {
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         {!collapsed && (
-          <div className="mx-3 flex shrink-0 items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-1.5 font-mono text-[10px] shadow-xs">
+          <div className="mx-3 flex shrink-0 items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-1.5 font-mono text-xs shadow-xs">
             <span
               className={cn(
                 "size-1.5 rounded-full shadow-[0_0_0_3px]",
@@ -250,12 +250,12 @@ export function AppSidebar() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") applyToken(e.currentTarget.value);
               }}
-              className="w-full rounded-md border border-border/70 bg-card px-2.5 py-1 font-mono text-[10px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+              className="w-full rounded-md border border-border/70 bg-card px-2.5 py-1 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
             />
             {connectionError && (
               <p
                 role="alert"
-                className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 font-mono text-[10px] leading-snug text-destructive"
+                className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1 font-mono text-xs leading-snug text-destructive"
               >
                 {connectionError}
               </p>
@@ -264,7 +264,7 @@ export function AppSidebar() {
         )}
 
         {!collapsed && (
-          <p className="mt-3.5 shrink-0 px-4 text-[10px] font-medium text-muted-foreground uppercase">
+          <p className="mt-3.5 shrink-0 px-4 text-xs font-medium text-muted-foreground uppercase">
             Workspace
           </p>
         )}
@@ -297,10 +297,10 @@ export function AppSidebar() {
           {onChat && !collapsed && (
             <>
               <div className="flex shrink-0 items-center justify-between px-4 pb-1.5">
-                <span className="font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+                <span className="font-mono text-xs font-medium tracking-wider text-muted-foreground uppercase">
                   Sessions
                 </span>
-                <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
                   {sessions.length}
                 </span>
               </div>
@@ -319,14 +319,12 @@ export function AppSidebar() {
                 {sessionGroups.map((group) => (
                   <div key={group.key} className="space-y-1">
                     <div
-                      className="flex items-center gap-1.5 px-1.5 pt-0.5 text-[10px] font-medium text-muted-foreground"
+                      className="flex items-center gap-1.5 px-1.5 pt-0.5 text-xs font-medium text-muted-foreground"
                       title={group.path || group.name}
                     >
                       <Folder className="size-3 shrink-0" />
                       <span className="min-w-0 flex-1 truncate font-mono">{group.name}</span>
-                      <span className="font-mono text-[9px] opacity-75">
-                        {group.sessions.length}
-                      </span>
+                      <span className="font-mono text-xs opacity-75">{group.sessions.length}</span>
                     </div>
                     <ul className="space-y-1">
                       {group.sessions.map((s) => {
@@ -380,7 +378,7 @@ export function AppSidebar() {
                                       {s.title}
                                     </span>
                                     <span
-                                      className="font-mono text-[10px] text-muted-foreground"
+                                      className="font-mono text-xs text-muted-foreground"
                                       title="Turns"
                                     >
                                       {s.turns}t
@@ -422,11 +420,11 @@ export function AppSidebar() {
                   className="border-t border-sidebar-border/80 pt-3 pb-2"
                 >
                   <div className="flex items-center justify-between px-4 pb-2">
-                    <span className="flex items-center gap-1.5 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+                    <span className="flex items-center gap-1.5 font-mono text-xs font-medium tracking-wider text-muted-foreground uppercase">
                       <Terminal className="size-3" />
                       Terminal sessions
                     </span>
-                    <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                    <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
                       {terminalSessions.length}
                     </span>
                   </div>
@@ -442,10 +440,7 @@ export function AppSidebar() {
                             <span className="min-w-0 flex-1 truncate text-xs font-medium">
                               {ts.title}
                             </span>
-                            <span
-                              className="font-mono text-[10px] text-muted-foreground"
-                              title="Turns"
-                            >
+                            <span className="font-mono text-xs text-muted-foreground" title="Turns">
                               {ts.turns}t
                             </span>
                           </div>
@@ -461,7 +456,7 @@ export function AppSidebar() {
                                 type="button"
                                 size="sm"
                                 variant="destructive"
-                                className="h-6 flex-1 px-2 text-[10px]"
+                                className="h-6 flex-1 px-2 text-xs"
                                 onClick={async () => {
                                   setConfirmDeleteId(null);
                                   await store.deleteTerminalSession(ts.session_id);
@@ -473,7 +468,7 @@ export function AppSidebar() {
                                 type="button"
                                 size="sm"
                                 variant="outline"
-                                className="h-6 px-2 text-[10px]"
+                                className="h-6 px-2 text-xs"
                                 onClick={() => setConfirmDeleteId(null)}
                               >
                                 Cancel
@@ -485,7 +480,7 @@ export function AppSidebar() {
                                 type="button"
                                 size="sm"
                                 variant="outline"
-                                className="h-6 flex-1 justify-center gap-1 px-2 text-[10px]"
+                                className="h-6 flex-1 justify-center gap-1 px-2 text-xs"
                                 onClick={async () => {
                                   const info = await store.openTerminalSession(ts.session_id);
                                   if (info) {
@@ -510,7 +505,7 @@ export function AppSidebar() {
                                     ? "Cannot delete while open in a terminal"
                                     : "Delete terminal session"
                                 }
-                                className="h-6 px-1.5 text-[10px] text-muted-foreground hover:text-destructive"
+                                className="h-6 px-1.5 text-xs text-muted-foreground hover:text-destructive"
                                 onClick={() => setConfirmDeleteId(ts.session_id)}
                               >
                                 <Trash2 className="size-3" />
@@ -543,7 +538,7 @@ export function AppSidebar() {
               return (
                 <div
                   aria-label="Session status"
-                  className="space-y-1.5 rounded-lg border border-border/70 bg-card/70 px-2.5 py-2 font-mono text-[10px]"
+                  className="space-y-1.5 rounded-lg border border-border/70 bg-card/70 px-2.5 py-2 font-mono text-xs"
                 >
                   <div className="flex items-center justify-between gap-2 text-muted-foreground">
                     <span className="truncate font-medium text-foreground">
@@ -585,7 +580,7 @@ export function AppSidebar() {
               );
             })()}
             <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <Terminal className="size-3" /> Sandbox
               </span>
               <div role="group" aria-label="Sandbox" className="flex rounded-lg bg-muted p-0.5">
@@ -597,7 +592,7 @@ export function AppSidebar() {
                     aria-pressed={sandbox === value}
                     onClick={() => store.setSandbox(value)}
                     className={cn(
-                      "h-6 rounded-md px-2.5 py-0.5 font-mono text-[10px] capitalize",
+                      "h-6 rounded-md px-2.5 py-0.5 font-mono text-xs capitalize",
                       sandbox === value
                         ? "bg-card text-foreground shadow-xs hover:bg-card"
                         : "text-muted-foreground hover:bg-transparent hover:text-foreground",
@@ -609,8 +604,8 @@ export function AppSidebar() {
               </div>
             </div>
             <div className="space-y-1.5">
-              <span className="text-[11px] font-medium text-muted-foreground">
-                Default Permissions <span className="text-[10px] opacity-70">(new)</span>
+              <span className="text-xs font-medium text-muted-foreground">
+                Default Permissions <span className="text-xs opacity-70">(new)</span>
               </span>
               <div
                 role="group"
@@ -628,7 +623,7 @@ export function AppSidebar() {
                     aria-pressed={permissionMode === value}
                     onClick={() => store.setDefaultPermissionMode(value)}
                     className={cn(
-                      "h-6 flex-1 rounded-md px-1.5 py-0.5 font-mono text-[10px]",
+                      "h-6 flex-1 rounded-md px-1.5 py-0.5 font-mono text-xs",
                       permissionMode === value
                         ? "bg-card text-foreground shadow-xs hover:bg-card"
                         : "text-muted-foreground hover:bg-transparent hover:text-foreground",
@@ -652,7 +647,7 @@ export function AppSidebar() {
             >
               <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <GitBranch className="size-3" /> Worktree{" "}
-                <span className="text-[10px] opacity-70">(new)</span>
+                <span className="text-xs opacity-70">(new)</span>
               </span>
               <Switch
                 checked={sandbox === "docker" ? false : useWorktree}
@@ -666,7 +661,7 @@ export function AppSidebar() {
               title="Applies to new sessions"
             >
               <span className="text-xs font-medium text-muted-foreground">
-                Trace Summaries <span className="text-[10px] opacity-70">(new)</span>
+                Trace Summaries <span className="text-xs opacity-70">(new)</span>
               </span>
               <Switch
                 checked={traceSummaries}
@@ -684,7 +679,7 @@ export function AppSidebar() {
               >
                 <KeyRound className="size-3.5 text-muted-foreground" /> Provider Keys
               </Button>
-              <p className="mb-1.5 text-[11px] font-medium text-muted-foreground">Appearance</p>
+              <p className="mb-1.5 text-xs font-medium text-muted-foreground">Appearance</p>
               <ThemeToggle />
             </div>
           </div>

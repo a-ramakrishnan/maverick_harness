@@ -52,7 +52,7 @@ function FileDiffCard({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-[11px] hover:bg-accent/50"
+        className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs hover:bg-accent/50"
       >
         <ChevronRight
           className={cn(
@@ -62,21 +62,21 @@ function FileDiffCard({
         />
         <span
           className={cn(
-            "shrink-0 rounded border px-1 py-0.2 font-mono text-[9.5px] font-semibold",
+            "shrink-0 rounded border px-1 py-0.2 font-mono text-xs font-semibold",
             badge.cls,
           )}
         >
           {badge.label}
         </span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px]" title={file.path}>
+        <span className="min-w-0 flex-1 truncate font-mono text-xs" title={file.path}>
           {file.path}
         </span>
         {file.generated && (
-          <span className="shrink-0 rounded bg-muted px-1 py-0.2 font-mono text-[9px] text-muted-foreground">
+          <span className="shrink-0 rounded bg-muted px-1 py-0.2 font-mono text-xs text-muted-foreground">
             gen
           </span>
         )}
-        <span className="shrink-0 font-mono text-[10px]">
+        <span className="shrink-0 font-mono text-xs">
           <span className="text-success">+{file.additions}</span>{" "}
           <span className="text-destructive">-{file.deletions}</span>
         </span>
@@ -84,26 +84,24 @@ function FileDiffCard({
       {open && (
         <div className="border-t border-border/60 bg-background">
           {file.secret ? (
-            <p className="px-3 py-2 font-mono text-[10.5px] text-muted-foreground">
+            <p className="px-3 py-2 font-mono text-xs text-muted-foreground">
               Secret file changed (contents hidden)
             </p>
           ) : file.binary ? (
-            <p className="px-3 py-2 font-mono text-[10.5px] text-muted-foreground">
-              Binary file changed
-            </p>
+            <p className="px-3 py-2 font-mono text-xs text-muted-foreground">Binary file changed</p>
           ) : file.too_large ? (
-            <p className="px-3 py-2 font-mono text-[10.5px] text-muted-foreground">
+            <p className="px-3 py-2 font-mono text-xs text-muted-foreground">
               Diff omitted (file too large or diff budget reached)
             </p>
           ) : file.hunks.length === 0 ? (
-            <p className="px-3 py-2 font-mono text-[10.5px] text-muted-foreground">No text hunks</p>
+            <p className="px-3 py-2 font-mono text-xs text-muted-foreground">No text hunks</p>
           ) : (
             file.hunks.map((hunk, hi) => (
               <div key={`${file.path}-h-${hi}`} className="border-b border-border/40 last:border-0">
-                <div className="bg-muted/50 px-2.5 py-1 font-mono text-[10px] text-muted-foreground">
+                <div className="bg-muted/50 px-2.5 py-1 font-mono text-xs text-muted-foreground">
                   {hunk.header}
                 </div>
-                <div className="overflow-x-auto font-mono text-[10.5px] leading-5">
+                <div className="overflow-x-auto font-mono text-xs leading-5">
                   {hunk.lines.map((line, li) => {
                     const targetLine = line.new_line ?? line.old_line ?? 1;
                     const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
@@ -121,10 +119,10 @@ function FileDiffCard({
                           line.kind === "context" && "hover:bg-muted/60",
                         )}
                       >
-                        <span className="w-7 shrink-0 text-right text-[9.5px] text-muted-foreground/70 select-none">
+                        <span className="w-7 shrink-0 text-right text-xs text-muted-foreground/70 select-none">
                           {line.old_line ?? ""}
                         </span>
-                        <span className="w-7 shrink-0 text-right text-[9.5px] text-muted-foreground/70 select-none">
+                        <span className="w-7 shrink-0 text-right text-xs text-muted-foreground/70 select-none">
                           {line.new_line ?? ""}
                         </span>
                         <span
@@ -164,18 +162,26 @@ export function ChangesPanel({
   sessionId,
   refreshKey,
   focusFile = null,
+  requestedScope = null,
   onCommentLine,
 }: {
   sessionId: string;
   refreshKey: number;
   focusFile?: string | null | undefined;
+  requestedScope?: { scope: DiffScope; seq: number } | null | undefined;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
-  const [scope, setScope] = useState<DiffScope>("uncommitted");
+  const [scope, setScope] = useState<DiffScope>(requestedScope?.scope ?? "uncommitted");
   const [diff, setDiff] = useState<SessionDiff | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [gitDialogOpen, setGitDialogOpen] = useState(false);
+
+  useEffect(() => {
+    if (requestedScope) {
+      setScope(requestedScope.scope);
+    }
+  }, [requestedScope]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -209,7 +215,7 @@ export function ChangesPanel({
               aria-pressed={scope === s.value}
               onClick={() => setScope(s.value)}
               className={cn(
-                "h-6 flex-1 rounded-md px-1.5 py-0.5 text-[10px]",
+                "h-7 flex-1 rounded-md px-1.5 py-0.5 text-xs",
                 scope === s.value
                   ? "bg-card text-foreground shadow-xs hover:bg-card"
                   : "text-muted-foreground hover:bg-transparent hover:text-foreground",
@@ -239,7 +245,7 @@ export function ChangesPanel({
             aria-label="Commit or open PR"
             title="Commit, push, or open PR"
             onClick={() => setGitDialogOpen(true)}
-            className="h-7 shrink-0 gap-1 px-2 text-[10px]"
+            className="h-7 shrink-0 gap-1 px-2 text-xs"
           >
             <GitPullRequest className="size-3" /> PR
           </Button>
@@ -265,7 +271,7 @@ export function ChangesPanel({
         </div>
       ) : diff ? (
         <>
-          <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+          <div className="flex items-center justify-between font-mono text-xs text-muted-foreground">
             <span>
               {diff.files.length} {diff.files.length === 1 ? "file" : "files"}
               {diff.base_ref ? ` · base ${formatDiffBaseRef(diff.base_ref)}` : ""}
@@ -275,11 +281,11 @@ export function ChangesPanel({
               <span className="text-destructive">-{totalDel}</span>
             </span>
           </div>
-          <p className="text-[10.5px] text-muted-foreground">
+          <p className="text-xs text-muted-foreground">
             Click any line to add a review comment to the composer.
           </p>
           {diff.truncated && (
-            <p className="rounded border border-warning/30 bg-warning/10 px-2 py-1 text-[10.5px] text-warning">
+            <p className="rounded border border-warning/30 bg-warning/10 px-2 py-1 text-xs text-warning">
               Some large file hunks were omitted; all changed files remain listed.
             </p>
           )}

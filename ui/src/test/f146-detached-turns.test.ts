@@ -106,9 +106,11 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
         seq: 1,
       },
       {
-        event_type: "AssistantTextDelta",
+        event_type: "ToolCallStarted",
         ts: "2026-12-27T00:00:02Z",
-        text: "Part 1 ",
+        tool_name: "read_file",
+        args: '{"path":"a.py"}',
+        tool_call_id: "c1",
         seq: 2,
       },
     ];
@@ -116,18 +118,31 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
     mocks.getSessionEvents.mockResolvedValue(saved);
 
     mocks.streamSessionEvents.mockImplementation(async function* () {
-      // Simulate duplicate seq=2 followed by live seq=3 and seq=4
+      // Simulate duplicate seq=2 followed by saved seq=3, ephemeral live text, and seq=4
       yield {
-        event_type: "AssistantTextDelta",
+        event_type: "ToolCallStarted",
         ts: "2026-12-27T00:00:02Z",
-        text: "Part 1 ",
+        tool_name: "read_file",
+        args: '{"path":"a.py"}',
+        tool_call_id: "c1",
         seq: 2,
       };
       yield {
-        event_type: "AssistantTextDelta",
+        event_type: "ToolCallFinished",
         ts: "2026-12-27T00:00:03Z",
-        text: "Part 2",
+        tool_name: "read_file",
+        tool_call_id: "c1",
+        output_preview: "ok",
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 0,
+        requests: 1,
         seq: 3,
+      };
+      yield {
+        event_type: "AssistantTextDelta",
+        ts: "2026-12-27T00:00:03.500Z",
+        text: "Part 1 Part 2",
       };
       yield {
         event_type: "AssistantReply",
@@ -151,6 +166,7 @@ describe("F146: Web UI detached turns, reconnect, deduplication, and Stop", () =
     const events = store.getState().events["sess-1"] ?? [];
     const seqs = events.map((e) => (e as { seq?: number }).seq);
     expect(seqs).toEqual([1, 2, 3, 4]);
+    expect(events.some((e) => e.event_type === "AssistantTextDelta")).toBe(false);
     expect(store.getState().sessions[0]?.status).toBe("idle");
   });
 

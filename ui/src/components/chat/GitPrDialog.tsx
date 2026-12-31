@@ -179,7 +179,7 @@ export function GitPrDialog({
                   className="h-8 w-full rounded-md border border-input bg-background px-2.5 font-mono text-xs"
                 />
                 {currentBranch && branch.trim() && currentBranch !== branch.trim() && (
-                  <span className="block text-[10px] text-muted-foreground">
+                  <span className="block text-xs text-muted-foreground">
                     Will branch from <span className="font-mono">{currentBranch}</span>
                   </span>
                 )}
@@ -218,21 +218,21 @@ export function GitPrDialog({
                             onChange={() => toggleFile(entry.path)}
                             aria-label={`Include ${entry.path}`}
                           />
-                          <span className="truncate font-mono text-[11px]">{entry.path}</span>
+                          <span className="truncate font-mono text-xs">{entry.path}</span>
                           {!entry.selected && (
-                            <span className="shrink-0 text-[10px] text-muted-foreground">
+                            <span className="shrink-0 text-xs text-muted-foreground">
                               (outside session)
                             </span>
                           )}
                         </span>
-                        <span className="shrink-0 font-mono text-[10px] uppercase text-muted-foreground">
+                        <span className="shrink-0 font-mono text-xs uppercase text-muted-foreground">
                           {entry.status}
                         </span>
                       </label>
                     );
                   })}
                 </div>
-                <p className="text-[10.5px] leading-snug text-muted-foreground">
+                <p className="text-xs leading-snug text-muted-foreground">
                   Files edited via <span className="font-mono">write_file</span>/
                   <span className="font-mono">edit_file</span> are pre-selected. Files changed by
                   shell commands (for example <span className="font-mono">sed -i</span>) appear
@@ -242,7 +242,7 @@ export function GitPrDialog({
             )}
 
             {excludedSecrets.length > 0 && (
-              <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+              <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300">
                 <ShieldAlert className="mt-0.5 size-3.5 shrink-0" />
                 <span>
                   Sensitive files excluded and blocked from commit:{" "}
@@ -255,7 +255,7 @@ export function GitPrDialog({
               <span className="flex items-center justify-between font-medium text-muted-foreground">
                 <span>Commit message</span>
                 {draftSource && (
-                  <span className="font-mono text-[10px] opacity-70">draft: {draftSource}</span>
+                  <span className="font-mono text-xs opacity-70">draft: {draftSource}</span>
                 )}
               </span>
               <input
@@ -285,7 +285,7 @@ export function GitPrDialog({
                 value={prBody}
                 onChange={(e) => setPrBody(e.target.value)}
                 aria-label="PR description"
-                className="w-full rounded-md border border-input bg-background p-2.5 font-mono text-[11px]"
+                className="w-full rounded-md border border-input bg-background p-2.5 font-mono text-xs"
               />
             </label>
 
@@ -299,12 +299,12 @@ export function GitPrDialog({
             </label>
 
             {lastCommitSha && (
-              <p className="rounded border border-success/30 bg-success/10 px-2.5 py-1.5 font-mono text-[11px] text-success">
+              <p className="rounded border border-success/30 bg-success/10 px-2.5 py-1.5 font-mono text-xs text-success">
                 Committed {lastCommitSha} on {branch}
               </p>
             )}
             {safePrHref && (
-              <p className="rounded border border-info/30 bg-info/10 px-2.5 py-1.5 text-[11px]">
+              <p className="rounded border border-info/30 bg-info/10 px-2.5 py-1.5 text-xs">
                 PR opened:{" "}
                 <a
                   href={safePrHref}

@@ -4,7 +4,17 @@ All notable changes to **Mel Harness** (`maverick-harness`) are documented here.
 
 ## [Unreleased]
 
+### Added
+- **Live waiting view and calm grouped chat (M50 PR 1A):**
+  - **Live answer streaming & honest stages:** Opt-in live answer pieces (`include_live=true` / `?live=true`) with streaming split-secret redaction, rate-limited coalescing, mid-turn reconnect snapshots, partial-text preservation on Stop, half-text reset on model fallback/error, and immediate flush + `verify` stage transition on `VerifyStarted`.
+  - **Local date on user messages (F233):** Attaches today's local date (`[Current date: YYYY-MM-DD]`) to every new user message across all surfaces while keeping the fixed system prompt stable across midnight and hiding the date from the chat, titles, pinned rules, compaction summaries, and restored Zed history.
+  - **Grouped steps & calm chat (Web UI, `Mel.app`, and VS Code panel):** Reusable per-turn step list with plain-language labels (`Read cart.py`, `Edited cart.py`, `Ran pytest`), collapsed consecutive reads (`Read 3 files`), step durations shown only when > 2 s, permission decisions tucked inside each step's details, automatic folding on clean completion (always naming refused/failed/stopped steps and keeping failed/stopped turns open), and a persisted **Keep steps open** switch replacing the old Audit filter row.
+  - **Status line, slim bar, and changes bar:** Shows stage, stage time, and total turn time under the steps; shows a clickable slim progress bar when scrolled away; shows a clickable `N files changed +X −Y` bar after Mel's first edit opening **Changes → This turn**; and reloads diffs only when a step or turn ends (never per live text piece).
+  - **Readable text & full model names:** Raised all UI text to at least 12 px, darkened light-mode `--warning` orange for WCAG AA contrast on white, and preserved full model names such as `qwen3.5:9b` in `shortModel`.
+
 ### Fixed
+- **Refused step status & reverse-order step matching (F235, F236):** Matched `ToolCallFinished` and `PermissionDecision` to `ToolCallStarted` by `tool_call_id` (falling back to tool name / output text only for old chats) so refused steps show as refused (never a green tick) and reverse-order calls keep their own outputs.
+- **Private key block redaction (F238):** Redacted PEM and OpenSSH private key blocks (`-----BEGIN … PRIVATE KEY-----` through `-----END … PRIVATE KEY-----`, including truncated blocks missing the END line) from both saved and live streamed text while leaving public keys untouched.
 - **"This turn" diff shows only Mel's changes (F231):** Saved per-turn start snapshots under `refs/mel/turn-starts/<session>/<turn>` so "This turn" compares start-to-end for finished turns and start-to-working-tree while a turn is running (returning no files before any turn runs and preserving legacy behaviour for older turns without start copies), added `head_object` for the VS Code diff right side, formatted the Web UI base label as `start of turn N`, and cleaned up turn-start refs on uncounted turns, revert, clear, and delete.
 
 ## [0.14.0] - 2026-12-30

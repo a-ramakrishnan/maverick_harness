@@ -1,25 +1,32 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { AlertTriangle, Loader2, Terminal } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ArrowDown, FileDiff, Loader2, Terminal } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { getSessionDiff, type DiffScope } from "@/api/client";
 import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
 import { Inspector } from "@/components/chat/Inspector";
 import { InteractionCard } from "@/components/chat/InteractionCard";
-import { RunningTurnTimer, TimelineCard } from "@/components/chat/Timeline";
+import { LiveAnswerCard, RunningTurnTimer, TurnGroupView } from "@/components/chat/Timeline";
+import { Button } from "@/components/ui/button";
+import { formatDuration } from "@/lib/harness/format";
 import { collectPins } from "@/lib/harness/pins";
 import {
   activeTurnMetrics,
-  buildTimeline,
   pendingApprovals,
   pendingQuestion,
   pendingSteersFromEvents,
   prependReturnedMessages,
 } from "@/lib/harness/timeline";
+import {
+  buildChatTurns,
+  formatTurnStageLabel,
+  readKeepStepsOpen,
+  writeKeepStepsOpen,
+} from "@/lib/harness/turns";
 import { sumUsage } from "@/lib/harness/usage";
-import { useTimelineAutoScroll } from "@/lib/harness/useTimelineAutoScroll";
+import { isNearBottom, useTimelineAutoScroll } from "@/lib/harness/useTimelineAutoScroll";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
 export const Route = createFileRoute("/")({
@@ -53,6 +60,66 @@ const SUGGESTIONS = [
 ];
 
 const NO_EVENTS: never[] = [];
+const MUTATING_TOOLS = new Set(["write_file", "edit_file", "delete_file", "run_bash"]);
+
+interface TurnDiffSummary {
+  files: number;
+  additions: number;
+  deletions: number;
+}
+
+function SlimProgressBar({
+  label,
+  startedAtMs,
+  diffSummary,
+  onJumpToStep,
+}: {
+  label: string;
+  startedAtMs: number | null;
+  diffSummary: TurnDiffSummary | null;
+  onJumpToStep: () => void;
+}) {
+  const [fallbackStartMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const anchorMs = startedAtMs ?? fallbackStartMs;
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const elapsedMs = Math.max(0, nowMs - anchorMs);
+  const elapsedLabel =
+    elapsedMs >= 60_000
+      ? formatDuration(elapsedMs)
+      : `${Math.max(0, Math.round(elapsedMs / 1000))}s`;
+
+  return (
+    <button
+      type="button"
+      onClick={onJumpToStep}
+      aria-label="Jump to current step"
+      className="flex w-full items-center gap-2 rounded-lg border border-info/35 bg-info/10 px-3.5 py-2 text-left font-mono text-xs text-foreground shadow-xs transition-colors hover:bg-info/15"
+    >
+      <Loader2 className="size-3.5 shrink-0 animate-spin text-info" />
+      <span className="min-w-0 flex-1 truncate">
+        {label} · {elapsedLabel}
+        {diffSummary && diffSummary.files > 0 && (
+          <>
+            {" · "}
+            {diffSummary.files} {diffSummary.files === 1 ? "file" : "files"}{" "}
+            <span className="text-success">+{diffSummary.additions}</span>{" "}
+            <span className="text-destructive">−{diffSummary.deletions}</span>
+          </>
+        )}
+      </span>
+      <span className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+        Current step
+        <ArrowDown className="size-3.5" />
+      </span>
+    </button>
+  );
+}
 
 function ChatView() {
   const store = useHarnessStore();
@@ -61,24 +128,32 @@ function ChatView() {
   const session = state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0];
   const events = (session && state.events[session.session_id]) ?? NO_EVENTS;
   const activeId = session?.session_id;
+  const liveState = activeId ? state.liveTurnState?.[activeId] : undefined;
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [focusTick, setFocusTick] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<"details" | "changes">("details");
   const [focusDiffFile, setFocusDiffFile] = useState<string | null>(null);
-  const [decisionFilter, setDecisionFilter] = useState<"all" | "only" | "hide">("all");
+  const [requestedDiffScope, setRequestedDiffScope] = useState<{
+    scope: DiffScope;
+    seq: number;
+  } | null>(null);
+  const [keepStepsOpen, setKeepStepsOpen] = useState<boolean>(() => readKeepStepsOpen());
+  const [statusOutOfView, setStatusOutOfView] = useState(false);
+  const [turnDiffSummary, setTurnDiffSummary] = useState<TurnDiffSummary | null>(null);
+  const statusLineRef = useRef<HTMLDivElement | null>(null);
 
-  const items = useMemo(() => buildTimeline(events), [events]);
-  const decisionCount = useMemo(
-    () => items.filter((item) => item.kind === "decision").length,
-    [items],
-  );
-  const visibleItems = useMemo(() => {
-    if (decisionFilter === "only") return items.filter((item) => item.kind === "decision");
-    if (decisionFilter === "hide") return items.filter((item) => item.kind !== "decision");
-    return items;
-  }, [items, decisionFilter]);
+  const toggleKeepStepsOpen = () => {
+    setKeepStepsOpen((prev) => {
+      const next = !prev;
+      writeKeepStepsOpen(next);
+      return next;
+    });
+  };
+
+  const turns = useMemo(() => buildChatTurns(events), [events]);
+  const hasAnySteps = useMemo(() => turns.some((t) => t.stepRows.length > 0), [turns]);
   const approvals = useMemo(
     () => (session ? pendingApprovals(events, session.status) : []),
     [events, session],
@@ -112,6 +187,7 @@ function ChatView() {
     setFocusTick((t) => t + 1);
     store.consumeRestore(activeId, activeRestore.token);
   }, [activeId, activeRestore, store]);
+
   const pins = useMemo(() => collectPins(events), [events]);
   const todos = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
@@ -122,6 +198,68 @@ function ChatView() {
   }, [events, session?.todos]);
   const usage = useMemo(() => sumUsage(events), [events]);
   const liveTurn = useMemo(() => activeTurnMetrics(events), [events]);
+
+  // Reload diffs ONLY when a step finishes or a turn finishes (never per live text piece).
+  const changesRefreshKey = useMemo(() => {
+    let stepOrTurnEndCount = 0;
+    for (const ev of events) {
+      if (
+        ev.event_type === "ToolCallFinished" ||
+        ev.event_type === "VerifyFinished" ||
+        ev.event_type === "AssistantReply" ||
+        ev.event_type === "RunError" ||
+        ev.event_type === "TurnStopped"
+      ) {
+        stepOrTurnEndCount += 1;
+      }
+    }
+    return (
+      (session?.turns ?? 0) * 10000 + (session?.checkpoints?.length ?? 0) * 100 + stepOrTurnEndCount
+    );
+  }, [events, session?.turns, session?.checkpoints?.length]);
+
+  // Track whether Mel has completed a potentially file-modifying step in the latest turn.
+  const hasTurnEditSignal = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (!ev) continue;
+      if (ev.event_type === "ToolCallFinished" && MUTATING_TOOLS.has(ev.tool_name)) {
+        return true;
+      }
+      if (ev.event_type === "VerifyFinished") {
+        return true;
+      }
+      if (ev.event_type === "TurnStarted") {
+        break;
+      }
+    }
+    return false;
+  }, [events]);
+
+  useEffect(() => {
+    if (!activeId || !hasTurnEditSignal || session?.workspace_missing) {
+      setTurnDiffSummary(null);
+      return;
+    }
+    let active = true;
+    void getSessionDiff(activeId, "turn")
+      .then((diff) => {
+        if (!active) return;
+        if (!diff || !diff.is_git_repo || diff.files.length === 0) {
+          setTurnDiffSummary(null);
+          return;
+        }
+        const additions = diff.files.reduce((acc, f) => acc + f.additions, 0);
+        const deletions = diff.files.reduce((acc, f) => acc + f.deletions, 0);
+        setTurnDiffSummary({ files: diff.files.length, additions, deletions });
+      })
+      .catch(() => {
+        if (active) setTurnDiffSummary(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeId, changesRefreshKey, hasTurnEditSignal, session?.workspace_missing]);
 
   useEffect(() => {
     if (window.innerWidth < 1100) setInspectorOpen(false);
@@ -134,14 +272,59 @@ function ChatView() {
     : "";
   const {
     containerRef: timelineRef,
-    handleScroll: handleTimelineScroll,
+    handleScroll: handleAutoScroll,
     jumpToBottom,
   } = useTimelineAutoScroll<HTMLDivElement>({
     sessionId: activeId,
     eventsLoaded,
-    contentKey: `${events.length}:${visibleItems.length}:${lastEventKey}`,
+    contentKey: `${events.length}:${turns.length}:${lastEventKey}:${liveState?.text.length ?? 0}:${liveState?.stage ?? ""}`,
     extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${session?.status ?? ""}`,
   });
+
+  const reconnecting = Boolean(activeId && state.reconnectingSessions?.[activeId]);
+  const reconnectingHasActiveTask = Boolean(
+    activeId && state.reconnectingHasActiveTask?.[activeId],
+  );
+  const busy = Boolean(
+    session &&
+    (reconnecting ||
+      session.status === "running" ||
+      session.status === "awaiting_approval" ||
+      session.status === "awaiting_input"),
+  );
+
+  const handleTimelineScroll = useCallback(() => {
+    handleAutoScroll();
+    const el = timelineRef.current;
+    if (!el || !busy) {
+      setStatusOutOfView(false);
+      return;
+    }
+    setStatusOutOfView(!isNearBottom(el));
+  }, [handleAutoScroll, timelineRef, busy]);
+
+  useEffect(() => {
+    if (!busy) {
+      setStatusOutOfView(false);
+      return;
+    }
+    const rootEl = timelineRef.current;
+    const targetEl = statusLineRef.current;
+    if (rootEl) {
+      setStatusOutOfView(!isNearBottom(rootEl));
+    }
+    if (!rootEl || !targetEl || typeof IntersectionObserver !== "function") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        setStatusOutOfView(!entry.isIntersecting && !isNearBottom(rootEl));
+      },
+      { root: rootEl, threshold: 0.1 },
+    );
+    observer.observe(targetEl);
+    return () => observer.disconnect();
+  }, [busy, activeId, timelineRef]);
 
   if (!session) {
     return (
@@ -163,15 +346,10 @@ function ChatView() {
   const id = session.session_id;
   const draft = drafts[id] ?? "";
   const setDraft = (value: string) => setDrafts((d) => ({ ...d, [id]: value }));
-  const reconnecting = Boolean(state.reconnectingSessions?.[id]);
-  const reconnectingHasActiveTask = Boolean(state.reconnectingHasActiveTask?.[id]);
-  const busy =
-    reconnecting ||
-    session.status === "running" ||
-    session.status === "awaiting_approval" ||
-    session.status === "awaiting_input";
   const supportsSteer = Boolean(state.serverCapabilities?.steer);
   const supportsInterrupt = Boolean(state.serverCapabilities?.interrupt);
+  const checkpoints = new Set(session.checkpoints ?? []);
+  const hasActiveTurnInList = turns.some((t) => t.inProgress);
 
   const send = () => {
     if (draft.trim()) jumpToBottom();
@@ -212,6 +390,34 @@ function ChatView() {
     setFocusTick((t) => t + 1);
   };
 
+  const openTurnChanges = () => {
+    setInspectorOpen(true);
+    setInspectorTab("changes");
+    setRequestedDiffScope((prev) => ({ scope: "turn", seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  const jumpToCurrentStep = () => {
+    jumpToBottom();
+    setStatusOutOfView(false);
+    if (statusLineRef.current && typeof statusLineRef.current.scrollIntoView === "function") {
+      statusLineRef.current.scrollIntoView({ block: "nearest" });
+    }
+  };
+
+  const activeStatusKind: "running" | "awaiting_approval" | "awaiting_input" =
+    session.status === "awaiting_approval"
+      ? "awaiting_approval"
+      : session.status === "awaiting_input"
+        ? "awaiting_input"
+        : "running";
+  const slimStageLabel = formatTurnStageLabel(
+    activeStatusKind,
+    liveState?.stage,
+    liveState?.toolName,
+    liveTurn.activeSleepSeconds,
+    liveTurn.activeSleepReason,
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <ControlBar
@@ -230,37 +436,31 @@ function ChatView() {
             aria-label="Turn timeline"
             role="log"
           >
-            <div className="mx-auto flex max-w-4xl flex-col gap-3 px-4 py-5 sm:px-7 sm:py-6">
-              {decisionCount > 0 && (
-                <div
-                  aria-label="Timeline filter"
-                  className="flex flex-wrap items-center gap-1.5 text-[11px]"
-                >
-                  <span className="mr-1 font-mono text-[10px] tracking-wider text-muted-foreground uppercase">
-                    Audit ({decisionCount})
-                  </span>
-                  {(
-                    [
-                      ["all", "All"],
-                      ["only", "Decisions only"],
-                      ["hide", "Hide decisions"],
-                    ] as const
-                  ).map(([mode, label]) => (
-                    <Button
-                      key={mode}
-                      type="button"
-                      size="sm"
-                      variant={decisionFilter === mode ? "secondary" : "ghost"}
-                      className="h-6 px-2 text-[11px]"
-                      aria-pressed={decisionFilter === mode}
-                      onClick={() => setDecisionFilter(mode)}
+            <div className="mx-auto flex max-w-4xl flex-col gap-4 px-4 py-5 sm:px-7 sm:py-6">
+              {hasAnySteps && (
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={keepStepsOpen}
+                    onClick={toggleKeepStepsOpen}
+                    className="inline-flex items-center gap-2 rounded-md border border-border/80 bg-card px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                  >
+                    <span
+                      aria-hidden
+                      className={
+                        keepStepsOpen
+                          ? "inline-flex h-3.5 w-6 items-center justify-end rounded-full bg-primary px-0.5 transition-colors"
+                          : "inline-flex h-3.5 w-6 items-center justify-start rounded-full bg-muted-foreground/30 px-0.5 transition-colors"
+                      }
                     >
-                      {label}
-                    </Button>
-                  ))}
+                      <span className="size-2.5 rounded-full bg-card shadow-xs" />
+                    </span>
+                    <span>Keep steps open</span>
+                  </button>
                 </div>
               )}
-              {visibleItems.length === 0 && items.length === 0 ? (
+              {turns.length === 0 ? (
                 <div className="py-16 text-center">
                   <Terminal className="mx-auto size-8 text-muted-foreground" />
                   <p className="mt-3 text-sm font-medium">Start a turn</p>
@@ -283,49 +483,71 @@ function ChatView() {
                   </div>
                 </div>
               ) : (
-                (() => {
-                  let assistantTurn = 0;
-                  const checkpoints = new Set(session.checkpoints ?? []);
-                  return visibleItems.map((item) => {
-                    let checkpointTurn: number | undefined;
-                    if (item.kind === "assistant") {
-                      assistantTurn += 1;
-                      if (!busy && checkpoints.has(assistantTurn)) {
-                        checkpointTurn = assistantTurn;
-                      }
-                    }
-                    return (
-                      <TimelineCard
-                        key={`${id}-${item.id}`}
-                        item={item}
-                        checkpointTurn={checkpointTurn}
-                        onRevert={(t) => void store.revert(id, t)}
-                      />
-                    );
-                  });
-                })()
+                turns.map((turn) => {
+                  const checkpointTurn =
+                    !busy &&
+                    turn.assistantTurnIndex !== undefined &&
+                    checkpoints.has(turn.assistantTurnIndex)
+                      ? turn.assistantTurnIndex
+                      : undefined;
+                  return (
+                    <TurnGroupView
+                      key={`${id}-${turn.id}`}
+                      turn={turn}
+                      keepStepsOpen={keepStepsOpen}
+                      checkpointTurn={checkpointTurn}
+                      onRevert={(t) => void store.revert(id, t)}
+                      liveText={turn.inProgress ? liveState?.text : undefined}
+                    />
+                  );
+                })
               )}
+              {busy && !hasActiveTurnInList && liveState?.text ? (
+                <LiveAnswerCard text={liveState.text} />
+              ) : null}
               {busy && (
                 <RunningTurnTimer
                   key={`${id}-${liveTurn.startedAtMs ?? "active"}`}
-                  status={
-                    session.status === "awaiting_approval"
-                      ? "awaiting_approval"
-                      : session.status === "awaiting_input"
-                        ? "awaiting_input"
-                        : "running"
-                  }
+                  containerRef={statusLineRef}
+                  status={activeStatusKind}
                   startedAtMs={liveTurn.startedAtMs}
                   inputTokens={liveTurn.inputTokens}
                   outputTokens={liveTurn.outputTokens}
                   sleepSeconds={liveTurn.activeSleepSeconds}
                   sleepReason={liveTurn.activeSleepReason}
+                  liveStage={liveState?.stage}
+                  liveToolName={liveState?.toolName}
+                  stageSinceMs={liveState?.stageSinceMs}
                 />
               )}
             </div>
           </div>
           <div className="bg-card">
-            <div className="mx-auto max-w-4xl space-y-3 px-4 pt-3 pb-4 sm:px-7 sm:pb-5">
+            <div className="mx-auto max-w-4xl space-y-2.5 px-4 pt-3 pb-4 sm:px-7 sm:pb-5">
+              {busy && statusOutOfView && (
+                <SlimProgressBar
+                  label={slimStageLabel}
+                  startedAtMs={liveTurn.startedAtMs}
+                  diffSummary={turnDiffSummary}
+                  onJumpToStep={jumpToCurrentStep}
+                />
+              )}
+              {turnDiffSummary && turnDiffSummary.files > 0 && (
+                <button
+                  type="button"
+                  onClick={openTurnChanges}
+                  aria-label="Open changes for this turn"
+                  className="flex w-full items-center gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2 text-left font-mono text-xs text-foreground transition-colors hover:bg-accent/60"
+                >
+                  <FileDiff className="size-3.5 shrink-0 text-primary" />
+                  <span className="min-w-0 flex-1 truncate">
+                    {turnDiffSummary.files} {turnDiffSummary.files === 1 ? "file" : "files"} changed{" "}
+                    <span className="text-success">+{turnDiffSummary.additions}</span>{" "}
+                    <span className="text-destructive">−{turnDiffSummary.deletions}</span>
+                  </span>
+                  <span className="shrink-0 text-xs text-muted-foreground">View changes</span>
+                </button>
+              )}
               {reconnecting && (
                 <div
                   role="status"
@@ -376,7 +598,7 @@ function ChatView() {
                       This chat&apos;s folder was deleted
                     </p>
                     <p className="text-muted-foreground">
-                      <span className="break-all font-mono text-[11px] text-foreground/80">
+                      <span className="break-all font-mono text-xs text-foreground/80">
                         {session.workspace_root}
                       </span>{" "}
                       no longer exists on disk. You can still read this conversation, or start a new
@@ -410,7 +632,7 @@ function ChatView() {
         {inspectorOpen && (
           <Inspector
             sessionId={id}
-            refreshKey={session.turns * 1000 + events.length}
+            refreshKey={changesRefreshKey}
             pins={pins}
             todos={todos}
             onClearTodos={() => void store.clearTodos(id)}
@@ -431,6 +653,7 @@ function ChatView() {
             activeTab={inspectorTab}
             onTabChange={setInspectorTab}
             focusDiffFile={focusDiffFile}
+            requestedDiffScope={requestedDiffScope}
             onCommentLine={commentOnLine}
           />
         )}
