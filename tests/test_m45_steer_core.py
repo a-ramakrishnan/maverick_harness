@@ -26,7 +26,7 @@ from maverick_harness.agent.factory import ModelPool
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agent.routing import ModelsConfig
-from maverick_harness.context.compaction import compact_messages
+from maverick_harness.context.compaction import compact_messages, is_date_note
 from maverick_harness.harness.events import (
     AssistantReply,
     ModelSwitch,
@@ -73,7 +73,11 @@ def _user_texts(messages: list[ModelMessage]) -> list[str]:
     for msg in messages:
         if isinstance(msg, ModelRequest):
             for part in msg.parts:
-                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                if (
+                    isinstance(part, UserPromptPart)
+                    and isinstance(part.content, str)
+                    and not is_date_note(part.content)
+                ):
                     out.append(part.content)
     return out
 
@@ -702,7 +706,11 @@ def _user_prompt_texts(messages: list[ModelMessage]) -> list[str]:
     for msg in messages:
         if isinstance(msg, ModelRequest):
             for part in msg.parts:
-                if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+                if (
+                    isinstance(part, UserPromptPart)
+                    and isinstance(part.content, str)
+                    and not is_date_note(part.content)
+                ):
                     out.append(part.content)
     return out
 

@@ -24,7 +24,35 @@ export type LocalEvent =
 
 export type TimelineEntry = HarnessEvent | LocalEvent;
 
-export type ToolStatus = "running" | "ok" | "error" | "stopped";
+export type ToolStatus = "running" | "ok" | "error" | "refused" | "stopped";
+
+export interface StepPermissionInfo {
+  outcome: PermissionOutcome;
+  source: string;
+  reason: string;
+  decided_by: PermissionDecider;
+  risk_class?: string;
+  agent_name?: string;
+}
+
+export function isRefusedOutcome(outcome: PermissionOutcome): boolean {
+  return outcome === "rejected" || outcome === "denied_rule" || outcome === "denied_unattended";
+}
+
+export function isToolRefusalOutput(output: string): boolean {
+  return /^\s*(?:\[denied\]|permission denied\b)/i.test(output);
+}
+
+export function parseBashExitCode(output: string): number | null {
+  const m = /^\s*exit_code:\s*(-?\d+)\b/i.exec(output);
+  if (!m) return null;
+  const code = Number.parseInt(m[1]!, 10);
+  return Number.isFinite(code) ? code : null;
+}
+
+function isToolRuntimeError(output: string): boolean {
+  return /^\s*(error|traceback)/i.test(output);
+}
 
 export type TimelineItem =
   | { kind: "user"; id: string; ts: string; prompt: string; agent_name: string }
@@ -33,18 +61,33 @@ export type TimelineItem =
       id: string;
       ts: string;
       tool_name: string;
+      tool_call_id?: string;
       args: string;
       status: ToolStatus;
       output: string | null;
+      exitCode?: number;
+      durationMs?: number;
+      decision?: StepPermissionInfo;
     }
   | {
       kind: "delegation";
       id: string;
       ts: string;
+      tool_call_id?: string;
       agent: string;
       task: string;
       status: ToolStatus;
       summary: string | null;
+      durationMs?: number;
+      decision?: StepPermissionInfo;
+    }
+  | {
+      kind: "assistant_note";
+      id: string;
+      ts: string;
+      text: string;
+      request_index?: number;
+      partial?: boolean;
     }
   | {
       kind: "helper_progress";
@@ -213,7 +256,9 @@ export type TimelineItem =
     };
 
 export function isToolError(output: string): boolean {
-  return /^\s*(error|\[denied\]|traceback)/i.test(output);
+  const bashCode = parseBashExitCode(output);
+  if (bashCode !== null && bashCode !== 0) return true;
+  return /^\s*(error|\[denied\]|permission denied\b|traceback)/i.test(output);
 }
 
 function parseTsMs(ts: string): number | null {
@@ -235,6 +280,8 @@ function resolveDurationMs(
   return undefined;
 }
 
+type ToolOrDelegationItem = Extract<TimelineItem, { kind: "tool" | "delegation" }>;
+
 /** Folds the raw event stream into the cards the chat timeline shows. */
 export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] {
   const items: TimelineItem[] = [];
@@ -246,6 +293,11 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
     cache_read_tokens: number;
     cache_write_tokens: number;
   } | null = null;
+  const startedAtByItemId = new Map<string, number>();
+  const pendingDecisionByCallId = new Map<string, StepPermissionInfo>();
+  const approvalStartByCallId = new Map<string, number>();
+  const approvalWaitMsByCallId = new Map<string, number>();
+  const userDecisionTsByCallId = new Map<string, number>();
 
   const stopRunning = () => {
     for (const item of items) {
@@ -270,16 +322,23 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         pendingTurnUsage = null;
         items.push({ kind: "user", id, ts: ev.ts, prompt: ev.prompt, agent_name: ev.agent_name });
         break;
-      case "ToolCallStarted":
+      case "ToolCallStarted": {
+        const callId = ev.tool_call_id?.trim() || undefined;
+        const earlyDecision = callId ? pendingDecisionByCallId.get(callId) : undefined;
+        if (callId && earlyDecision) pendingDecisionByCallId.delete(callId);
+        const startMs = parseTsMs(ev.ts);
+        if (startMs !== null) startedAtByItemId.set(id, startMs);
         if (ev.tool_name === "delegate_task") {
           items.push({
             kind: "delegation",
             id,
             ts: ev.ts,
+            ...(callId ? { tool_call_id: callId } : {}),
             agent: argString(ev.args, "agent") ?? argString(ev.args, "agent_name") ?? "subagent",
             task: argString(ev.args, "task") ?? ev.args,
             status: "running",
             summary: null,
+            ...(earlyDecision ? { decision: earlyDecision } : {}),
           });
         } else {
           items.push({
@@ -287,12 +346,15 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
             id,
             ts: ev.ts,
             tool_name: ev.tool_name,
+            ...(callId ? { tool_call_id: callId } : {}),
             args: ev.args,
             status: "running",
             output: null,
+            ...(earlyDecision ? { decision: earlyDecision } : {}),
           });
         }
         break;
+      }
       case "ToolCallFinished": {
         pendingTurnUsage = {
           input_tokens: ev.input_tokens,
@@ -301,21 +363,87 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           cache_write_tokens: ev.cache_write_tokens ?? 0,
         };
         const output = ev.full_output ?? ev.output_preview;
-        const status: ToolStatus = isToolError(output) ? "error" : "ok";
-        const open = items.find(
-          (item): item is Extract<TimelineItem, { kind: "tool" | "delegation" }> =>
+        const callId = ev.tool_call_id?.trim() || undefined;
+        // F236: match by tool_call_id first; fall back to tool_name only when an old event has no id.
+        let open: ToolOrDelegationItem | undefined;
+        if (callId) {
+          open = items.find(
+            (item): item is ToolOrDelegationItem =>
+              (item.kind === "tool" || item.kind === "delegation") &&
+              item.status === "running" &&
+              item.tool_call_id === callId,
+          );
+        }
+        if (!open) {
+          open = items.find((item): item is ToolOrDelegationItem =>
             item.kind === "delegation"
               ? item.status === "running" && ev.tool_name === "delegate_task"
               : item.kind === "tool" &&
                 item.status === "running" &&
                 item.tool_name === ev.tool_name,
-        );
+          );
+        }
         if (!open) break;
+        const bashExitCode =
+          open.kind === "tool" && open.tool_name === "run_bash" ? parseBashExitCode(output) : null;
+        if (open.kind === "tool" && bashExitCode !== null) {
+          open.exitCode = bashExitCode;
+        }
+        // F235 & F242: trust the step's PermissionDecision when present (an allowed step
+        // whose output happens to begin with "Permission denied" is neither refused nor
+        // failed); fall back to output text only for old chats with no decision.
+        let status: ToolStatus;
+        if (open.decision) {
+          if (isRefusedOutcome(open.decision.outcome)) {
+            status = "refused";
+          } else if (bashExitCode !== null && bashExitCode !== 0) {
+            status = "error";
+          } else if (isToolRuntimeError(output)) {
+            status = "error";
+          } else {
+            status = "ok";
+          }
+        } else if (isToolRefusalOutput(output)) {
+          status = "refused";
+        } else if (bashExitCode !== null && bashExitCode !== 0) {
+          status = "error";
+        } else if (isToolRuntimeError(output)) {
+          status = "error";
+        } else {
+          status = "ok";
+        }
         open.status = status;
+        const startMs = startedAtByItemId.get(open.id);
+        const endMs = parseTsMs(ev.ts);
+        if (startMs !== undefined && endMs !== null && endMs >= startMs) {
+          // F240: exclude user approval wait time from a step's duration.
+          const effectiveCallId = callId ?? open.tool_call_id;
+          const waitMs = effectiveCallId ? approvalWaitMsByCallId.get(effectiveCallId) : undefined;
+          const decisionTs = effectiveCallId
+            ? userDecisionTsByCallId.get(effectiveCallId)
+            : undefined;
+          if (waitMs !== undefined) {
+            open.durationMs = Math.max(0, endMs - startMs - waitMs);
+          } else if (decisionTs !== undefined && decisionTs >= startMs && decisionTs <= endMs) {
+            open.durationMs = Math.max(0, endMs - decisionTs);
+          } else {
+            open.durationMs = endMs - startMs;
+          }
+        }
         if (open.kind === "delegation") open.summary = output;
         else open.output = output;
         break;
       }
+      case "AssistantNote":
+        items.push({
+          kind: "assistant_note",
+          id,
+          ts: ev.ts,
+          text: ev.text,
+          ...(ev.request_index !== undefined ? { request_index: ev.request_index } : {}),
+          ...(ev.partial !== undefined ? { partial: ev.partial } : {}),
+        });
+        break;
       case "HelperProgress":
         items.push({
           kind: "helper_progress",
@@ -412,14 +540,65 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           });
         }
         break;
-      case "PermissionDecision":
+      case "PermissionDecision": {
+        const decisionInfo: StepPermissionInfo = {
+          outcome: ev.outcome,
+          source: ev.source,
+          reason: ev.reason,
+          decided_by: ev.decided_by,
+          ...(ev.risk_class ? { risk_class: String(ev.risk_class) } : {}),
+          ...(ev.agent_name ? { agent_name: ev.agent_name } : {}),
+        };
+        const callId = ev.tool_call_id?.trim() || undefined;
+        const decisionMs = parseTsMs(ev.ts);
+        if (callId && decisionMs !== null) {
+          const reqStartMs = approvalStartByCallId.get(callId);
+          if (reqStartMs !== undefined) {
+            approvalWaitMsByCallId.set(callId, Math.max(0, decisionMs - reqStartMs));
+            approvalStartByCallId.delete(callId);
+          } else if (
+            ev.decided_by !== "policy" &&
+            (ev.outcome === "approved_once" || ev.outcome === "approved_session")
+          ) {
+            userDecisionTsByCallId.set(callId, decisionMs);
+          }
+        }
+        let matched: ToolOrDelegationItem | undefined;
+        if (callId) {
+          matched = [...items]
+            .reverse()
+            .find(
+              (item): item is ToolOrDelegationItem =>
+                (item.kind === "tool" || item.kind === "delegation") &&
+                item.tool_call_id === callId,
+            );
+        }
+        if (!matched && !callId) {
+          matched = [...items]
+            .reverse()
+            .find(
+              (item): item is ToolOrDelegationItem =>
+                ((item.kind === "delegation" && ev.tool_name === "delegate_task") ||
+                  (item.kind === "tool" && item.tool_name === ev.tool_name)) &&
+                !item.decision &&
+                item.status === "running",
+            );
+        }
+        if (matched) {
+          matched.decision = decisionInfo;
+          if (isRefusedOutcome(ev.outcome) && matched.status !== "running") {
+            matched.status = "refused";
+          }
+        } else if (callId) {
+          pendingDecisionByCallId.set(callId, decisionInfo);
+        }
         items.push({
           kind: "decision",
           id,
           ts: ev.ts,
           tool_name: ev.tool_name,
-          ...(ev.tool_call_id ? { tool_call_id: ev.tool_call_id } : {}),
-          ...(ev.risk_class ? { risk_class: ev.risk_class } : {}),
+          ...(callId ? { tool_call_id: callId } : {}),
+          ...(ev.risk_class ? { risk_class: String(ev.risk_class) } : {}),
           outcome: ev.outcome,
           source: ev.source,
           reason: ev.reason,
@@ -427,6 +606,7 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           ...(ev.agent_name ? { agent_name: ev.agent_name } : {}),
         });
         break;
+      }
       case "RepeatedCall":
         items.push({
           kind: "repeated_call",
@@ -595,12 +775,29 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           permission_mode: ev.permission_mode,
         });
         break;
+      case "ApprovalRequired": {
+        const reqMs = parseTsMs(ev.ts);
+        if (ev.call_id && reqMs !== null) {
+          approvalStartByCallId.set(ev.call_id, reqMs);
+        }
+        break;
+      }
+      case "ApprovalResolved": {
+        const resMs = parseTsMs(ev.ts);
+        const reqStartMs = ev.call_id ? approvalStartByCallId.get(ev.call_id) : undefined;
+        if (ev.call_id && reqStartMs !== undefined && resMs !== null) {
+          approvalWaitMsByCallId.set(ev.call_id, Math.max(0, resMs - reqStartMs));
+          approvalStartByCallId.delete(ev.call_id);
+        }
+        break;
+      }
       case "QuestionAsked":
       case "SleepStarted":
       case "SleepFinished":
       case "QueueUpdated":
-      case "ApprovalRequired":
-      case "ApprovalResolved":
+      case "AssistantTextDelta":
+      case "TurnStage":
+      case "LiveTextReset":
         break;
     }
   });

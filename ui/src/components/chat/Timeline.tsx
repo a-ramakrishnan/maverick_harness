@@ -1,5 +1,6 @@
 import {
   AlertOctagon,
+  Ban,
   Bot,
   Check,
   CheckCircle2,
@@ -9,6 +10,7 @@ import {
   CornerDownRight,
   ListTodo,
   Loader2,
+  MessageSquareText,
   Package,
   Pin,
   Repeat,
@@ -17,8 +19,9 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useState, type ReactNode, type Ref } from "react";
 
+import type { TurnStageKind } from "@/api/client";
 import { Markdown } from "@/components/common/Markdown";
 import { AgentTag, FailureTag, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
@@ -32,7 +35,15 @@ import {
 } from "@/lib/harness/format";
 import { shortModel } from "@/lib/harness/models";
 import { pinRule } from "@/lib/harness/pins";
-import type { TimelineItem, ToolStatus } from "@/lib/harness/timeline";
+import type { StepPermissionInfo, TimelineItem, ToolStatus } from "@/lib/harness/timeline";
+import {
+  formatTurnStageLabel,
+  formatTurnStepSummary,
+  type ChatTurn,
+  type ReadGroupStepRow,
+  type SingleStepRow,
+  type StepRow,
+} from "@/lib/harness/turns";
 import { formatCacheHitPct } from "@/lib/harness/usage";
 import { cn } from "@/lib/utils";
 
@@ -42,6 +53,8 @@ function StatusIcon({ status }: { status: ToolStatus }) {
   }
   if (status === "ok")
     return <Check className="size-3.5 shrink-0 text-success" aria-label="Succeeded" />;
+  if (status === "refused")
+    return <Ban className="size-3.5 shrink-0 text-destructive" aria-label="Refused" />;
   if (status === "error")
     return <X className="size-3.5 shrink-0 text-destructive" aria-label="Failed" />;
   return <CircleSlash className="size-3.5 shrink-0 text-muted-foreground" aria-label="Stopped" />;
@@ -54,7 +67,7 @@ export function ToolOutput({ output }: { output: string }) {
   const at = output.indexOf(DIAGNOSTICS);
   const body = at === -1 ? output : output.slice(0, at).trimEnd();
   return (
-    <div className="overflow-hidden rounded-md border border-border bg-background font-mono text-[11.5px] leading-relaxed">
+    <div className="overflow-hidden rounded-md border border-border bg-background font-mono text-xs leading-relaxed">
       {body && <pre className="overflow-x-auto px-3 py-2 whitespace-pre-wrap">{body}</pre>}
       {at !== -1 && (
         <pre className="overflow-x-auto border-t border-warning/30 bg-warning/10 px-3 py-2 whitespace-pre-wrap text-warning">
@@ -68,11 +81,39 @@ export function ToolOutput({ output }: { output: string }) {
 function Section({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div>
-      <p className="mb-1 text-[10.5px] font-medium tracking-wide text-muted-foreground uppercase">
+      <p className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">
         {label}
       </p>
       {children}
     </div>
+  );
+}
+
+function StepPermissionDetail({ decision }: { decision: StepPermissionInfo }) {
+  const { label, tone } = formatOutcomeLabel(decision.outcome, decision.source);
+  const who = formatDeciderLabel(decision.decided_by);
+  const why =
+    decision.source === "project_allowlist"
+      ? "allowed for this project"
+      : decision.source === "read_only_command"
+        ? "read-only command"
+        : decision.source === "git_viewing_session"
+          ? "Git viewing (session)"
+          : decision.reason || decision.source;
+  return (
+    <Section label="Permission">
+      <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 font-mono text-xs text-muted-foreground">
+        <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" />
+        <Tag tone={tone}>{label}</Tag>
+        {decision.risk_class && <Tag>{decision.risk_class}</Tag>}
+        <span>by {who}</span>
+        {why && (
+          <span className="min-w-0 break-words" title={decision.reason || decision.source}>
+            · {why}
+          </span>
+        )}
+      </div>
+    </Section>
   );
 }
 
@@ -113,7 +154,7 @@ function Collapsible({
 function UserCard({ item }: { item: Extract<TimelineItem, { kind: "user" }> }) {
   return (
     <div className="ml-auto w-[96%] rounded-lg border border-border bg-muted/60 px-4 py-3">
-      <div className="mb-1.5 flex items-center gap-2 text-[11px] text-muted-foreground">
+      <div className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">
         <span className="font-medium text-foreground">You</span>
         <span aria-hidden>→</span>
         <AgentTag agent={item.agent_name} />
@@ -132,7 +173,7 @@ function UserCard({ item }: { item: Extract<TimelineItem, { kind: "user" }> }) {
               <Tag tone="pinned" className="mt-0.5">
                 PINNED
               </Tag>
-              <span className="min-w-0 font-mono text-[12px] text-pinned">{rule}</span>
+              <span className="min-w-0 font-mono text-xs text-pinned">{rule}</span>
             </p>
           ) : (
             <p key={i} className="whitespace-pre-wrap">
@@ -149,27 +190,40 @@ function ToolCard({ item }: { item: Extract<TimelineItem, { kind: "tool" }> }) {
   const hasDiagnostics = item.output?.includes(DIAGNOSTICS) ?? false;
   return (
     <Collapsible
-      className="border-border"
+      className={item.status === "refused" ? "border-destructive/35" : "border-border"}
       header={
         <>
           <StatusIcon status={item.status} />
-          <span className="shrink-0 font-mono text-[12px] font-medium">{item.tool_name}</span>
-          <span className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground">
+          <span className="shrink-0 font-mono text-xs font-medium">{item.tool_name}</span>
+          <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
             {summarizeArgs(item.args)}
           </span>
-          {item.status === "error" && <Tag tone="danger">failed</Tag>}
+          {item.status === "refused" && <Tag tone="danger">refused</Tag>}
+          {item.status === "error" && (
+            <Tag tone="danger">
+              {item.exitCode !== undefined && item.exitCode !== 0
+                ? `exit ${item.exitCode}`
+                : "failed"}
+            </Tag>
+          )}
           {hasDiagnostics && <Tag tone="warning">diagnostics</Tag>}
+          {item.durationMs !== undefined && item.durationMs > 2000 && (
+            <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+              {formatDuration(item.durationMs)}
+            </span>
+          )}
         </>
       }
     >
+      {item.decision && <StepPermissionDetail decision={item.decision} />}
       <Section label="Arguments">
-        <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11.5px] leading-relaxed">
+        <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-xs leading-relaxed">
           {prettyJson(item.args)}
         </pre>
       </Section>
       <Section label="Output">
         {item.output === null ? (
-          <p className="font-mono text-[11.5px] text-muted-foreground">
+          <p className="font-mono text-xs text-muted-foreground">
             {item.status === "running" ? "Running…" : "No output: the call was stopped."}
           </p>
         ) : (
@@ -184,28 +238,32 @@ function DelegationCard({ item }: { item: Extract<TimelineItem, { kind: "delegat
   return (
     <Collapsible
       defaultOpen
-      className="border-delegate/25 bg-card"
+      className={
+        item.status === "refused" ? "border-destructive/35 bg-card" : "border-delegate/25 bg-card"
+      }
       header={
         <>
           <Workflow className="size-3.5 shrink-0 text-delegate" />
-          <span className="shrink-0 font-mono text-[12px] font-medium text-delegate">
+          <span className="shrink-0 font-mono text-xs font-medium text-delegate">
             delegate_task
           </span>
           <span aria-hidden className="text-muted-foreground">
             →
           </span>
           <AgentTag agent={item.agent} />
-          <span className="min-w-0 truncate text-[12px] text-muted-foreground">{item.task}</span>
+          <span className="min-w-0 truncate text-xs text-muted-foreground">{item.task}</span>
+          {item.status === "refused" && <Tag tone="danger">refused</Tag>}
           <StatusIcon status={item.status} />
         </>
       }
     >
+      {item.decision && <StepPermissionDetail decision={item.decision} />}
       <Section label="Delegated task">
         <p className="text-[13px] leading-relaxed">{item.task}</p>
       </Section>
       <Section label="Returned summary">
         {item.summary === null ? (
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-xs text-muted-foreground">
             {item.status === "running"
               ? "Subagent is working…"
               : "Stopped before the subagent returned."}
@@ -218,13 +276,57 @@ function DelegationCard({ item }: { item: Extract<TimelineItem, { kind: "delegat
   );
 }
 
+function AssistantNoteCard({ item }: { item: Extract<TimelineItem, { kind: "assistant_note" }> }) {
+  return (
+    <div
+      className={cn(
+        "rounded-md border px-3 py-2 text-xs",
+        item.partial
+          ? "border-warning/35 bg-warning/5 text-foreground"
+          : "border-border/70 bg-muted/30 text-foreground",
+      )}
+    >
+      <div className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+        <MessageSquareText className="size-3.5 shrink-0" />
+        <span className="font-medium text-foreground">
+          {item.partial ? "Partial answer (before stop)" : "Note"}
+        </span>
+        <span className="ml-auto font-mono" title={formatDateTimeTooltip(item.ts)}>
+          {formatTime(item.ts)}
+        </span>
+      </div>
+      <Markdown>{item.text}</Markdown>
+    </div>
+  );
+}
+
+/**
+ * Live streaming answer text during an active turn.
+ * Deliberately omits aria-live so screen readers do not read out chunks piece by piece.
+ */
+export function LiveAnswerCard({ text }: { text: string }) {
+  if (!text) return null;
+  return (
+    <div data-testid="live-answer-card" className="border-l-2 border-primary/25 pl-4 py-2">
+      <div className="flex items-center gap-2 pb-1 text-xs text-muted-foreground">
+        <Bot className="size-3.5 text-primary" />
+        <span className="font-medium text-foreground">Mel</span>
+        <span className="text-xs text-muted-foreground">writing…</span>
+      </div>
+      <div className="py-2">
+        <Markdown>{text}</Markdown>
+      </div>
+    </div>
+  );
+}
+
 function Pill({ className, children }: { className: string; children: ReactNode }) {
   return (
     <div className="flex items-center gap-3">
       <span className="h-px flex-1 bg-border" />
       <span
         className={cn(
-          "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 font-mono text-[11px] shadow-xs",
+          "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 font-mono text-xs shadow-xs",
           className,
         )}
       >
@@ -246,7 +348,7 @@ function AssistantCard({
 }) {
   return (
     <div className="border-l-2 border-primary/20 pl-4 py-2">
-      <div className="flex items-center gap-2 pb-1 text-[11px] text-muted-foreground">
+      <div className="flex items-center gap-2 pb-1 text-xs text-muted-foreground">
         <Bot className="size-3.5 text-primary" />
         <span className="font-medium text-foreground">Mel</span>
         {item.verify_status && (
@@ -271,7 +373,7 @@ function AssistantCard({
       <div className="py-3">
         <Markdown>{item.text}</Markdown>
       </div>
-      <div className="flex flex-wrap items-center gap-x-2 border-t border-border/60 pt-2 font-mono text-[10px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-2 border-t border-border/60 pt-2 font-mono text-xs text-muted-foreground">
         {item.model_spec && (
           <>
             <span>{shortModel(item.model_spec)}</span>
@@ -291,7 +393,7 @@ function AssistantCard({
           </>
         )}
         <span>
-          {item.steps} step{item.steps === 1 ? "" : "s"}
+          {item.steps} request{item.steps === 1 ? "" : "s"}
         </span>
         <span aria-hidden>·</span>
         <span>
@@ -317,7 +419,7 @@ function AssistantCard({
             aria-label={`Revert to turn ${checkpointTurn}`}
             title={`Restore files and conversation to turn ${checkpointTurn}`}
             onClick={() => onRevert(checkpointTurn)}
-            className="ml-auto h-5 gap-1 px-1.5 font-mono text-[10px] text-muted-foreground hover:text-foreground"
+            className="ml-auto h-6 gap-1 px-2 font-mono text-xs text-muted-foreground hover:text-foreground"
           >
             <Undo2 className="size-3" />
             Revert to turn {checkpointTurn}
@@ -341,17 +443,15 @@ function ErrorCard({ item }: { item: Extract<TimelineItem, { kind: "error" }> })
         <span className="text-sm font-medium text-destructive">Run failed</span>
         <FailureTag kind={item.failure} />
         <span
-          className="ml-auto font-mono text-[11px] text-muted-foreground"
+          className="ml-auto font-mono text-xs text-muted-foreground"
           title={formatDateTimeTooltip(item.ts)}
         >
           {formatTime(item.ts)}
         </span>
       </div>
-      <p className="mt-1.5 font-mono text-[12px] leading-relaxed text-foreground/90">
-        {item.message}
-      </p>
+      <p className="mt-1.5 font-mono text-xs leading-relaxed text-foreground/90">{item.message}</p>
       {hasStats && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-x-2 border-t border-destructive/20 pt-2 font-mono text-[10px] text-muted-foreground">
+        <div className="mt-2.5 flex flex-wrap items-center gap-x-2 border-t border-destructive/20 pt-2 font-mono text-xs text-muted-foreground">
           {item.duration_ms !== undefined && (
             <span className="inline-flex items-center gap-1 tabular-nums">
               <Clock className="size-3" />
@@ -394,6 +494,10 @@ export function RunningTurnTimer({
   outputTokens,
   sleepSeconds,
   sleepReason,
+  liveStage,
+  liveToolName,
+  stageSinceMs,
+  containerRef,
 }: {
   status: "running" | "awaiting_approval" | "awaiting_input";
   startedAtMs: number | null;
@@ -401,6 +505,10 @@ export function RunningTurnTimer({
   outputTokens: number;
   sleepSeconds?: number | null | undefined;
   sleepReason?: string | undefined;
+  liveStage?: TurnStageKind | undefined;
+  liveToolName?: string | undefined;
+  stageSinceMs?: number | undefined;
+  containerRef?: Ref<HTMLDivElement> | undefined;
 }) {
   const [fallbackStartMs] = useState(() => Date.now());
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -412,28 +520,42 @@ export function RunningTurnTimer({
   }, []);
 
   const elapsedMs = Math.max(0, nowMs - anchorMs);
-  const label =
-    status === "awaiting_approval"
-      ? "Waiting for approval…"
-      : status === "awaiting_input"
-        ? "Waiting for your answer…"
-        : sleepSeconds != null && sleepSeconds > 0
-          ? `waiting ${Math.round(sleepSeconds)}s${sleepReason ? ` — ${sleepReason}` : ""}`
-          : "Thinking…";
+  const stageElapsedMs = stageSinceMs !== undefined ? Math.max(0, nowMs - stageSinceMs) : undefined;
+  const showSeparateStageTime =
+    stageElapsedMs !== undefined && Math.abs(elapsedMs - stageElapsedMs) >= 1000;
+  const label = formatTurnStageLabel(status, liveStage, liveToolName, sleepSeconds, sleepReason);
 
   return (
     <div
+      ref={containerRef}
       role="status"
+      aria-live="off"
       aria-label="Turn elapsed timer"
-      className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-card/80 px-3.5 py-2 font-mono text-[11px] text-muted-foreground shadow-xs"
+      className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-card/80 px-3.5 py-2 font-mono text-xs text-muted-foreground shadow-xs"
     >
       <Loader2 className="size-3.5 shrink-0 animate-spin text-info" />
       <span className="text-foreground">{label}</span>
       <span aria-hidden>·</span>
-      <span className="inline-flex items-center gap-1 tabular-nums text-foreground">
-        <Clock className="size-3 text-muted-foreground" />
-        {formatDuration(elapsedMs)}
-      </span>
+      {showSeparateStageTime ? (
+        <>
+          <span className="tabular-nums text-foreground" title="Current stage time">
+            {formatDuration(stageElapsedMs)}
+          </span>
+          <span aria-hidden>·</span>
+          <span
+            className="inline-flex items-center gap-1 tabular-nums text-muted-foreground"
+            title="Total turn duration"
+          >
+            <Clock className="size-3" />
+            {formatDuration(elapsedMs)} total
+          </span>
+        </>
+      ) : (
+        <span className="inline-flex items-center gap-1 tabular-nums text-foreground">
+          <Clock className="size-3 text-muted-foreground" />
+          {formatDuration(elapsedMs)}
+        </span>
+      )}
       {(inputTokens > 0 || outputTokens > 0) && (
         <>
           <span aria-hidden>·</span>
@@ -517,11 +639,11 @@ function DecisionLine({ item }: { item: Extract<TimelineItem, { kind: "decision"
   return (
     <div
       aria-label={`Permission decision for ${item.tool_name}`}
-      className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 bg-muted/35 px-3 py-1.5 font-mono text-[11px] text-muted-foreground"
+      className="flex flex-wrap items-center gap-1.5 rounded-md border border-border/60 bg-muted/35 px-3 py-1.5 font-mono text-xs text-muted-foreground"
     >
-      <ShieldCheck className="size-3 shrink-0 text-muted-foreground" />
+      <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="font-medium text-foreground">{item.tool_name}</span>
-      {item.agent_name && <span className="text-[10px]">[{item.agent_name}]</span>}
+      {item.agent_name && <span className="text-xs">[{item.agent_name}]</span>}
       <Tag tone={tone}>{label}</Tag>
       {item.risk_class && <Tag>{item.risk_class}</Tag>}
       <span>by {who}</span>
@@ -583,25 +705,27 @@ function VerifyCard({ item }: { item: Extract<TimelineItem, { kind: "verify" }> 
               )}
             />
           )}
-          <span className="shrink-0 font-mono text-[12px] font-medium">verify</span>
+          <span className="shrink-0 font-mono text-xs font-medium">verify</span>
           <Tag tone={tone}>{label}</Tag>
           {item.attempt > 1 && <Tag>attempt {item.attempt}</Tag>}
           {item.command && (
-            <span className="min-w-0 truncate font-mono text-[11.5px] text-muted-foreground">
+            <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
               {item.command}
             </span>
           )}
-          {item.duration_ms !== undefined && item.status !== "running" && (
-            <span className="ml-auto shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
-              {formatDuration(item.duration_ms)}
-            </span>
-          )}
+          {item.duration_ms !== undefined &&
+            item.status !== "running" &&
+            item.duration_ms > 2000 && (
+              <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+                {formatDuration(item.duration_ms)}
+              </span>
+            )}
         </>
       }
     >
       {item.command && (
         <Section label="Command">
-          <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11.5px]">
+          <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-xs">
             {item.command}
           </pre>
         </Section>
@@ -610,7 +734,7 @@ function VerifyCard({ item }: { item: Extract<TimelineItem, { kind: "verify" }> 
         {hasOutput ? (
           <ToolOutput output={item.output_preview} />
         ) : (
-          <p className="font-mono text-[11.5px] text-muted-foreground">
+          <p className="font-mono text-xs text-muted-foreground">
             {item.status === "running" ? "Running verify command…" : "(no output)"}
           </p>
         )}
@@ -635,6 +759,8 @@ export function TimelineCard({
       return <ToolCard item={item} />;
     case "delegation":
       return <DelegationCard item={item} />;
+    case "assistant_note":
+      return <AssistantNoteCard item={item} />;
     case "assistant":
       return <AssistantCard item={item} checkpointTurn={checkpointTurn} onRevert={onRevert} />;
     case "error":
@@ -827,7 +953,7 @@ export function TimelineCard({
         <div
           aria-label={`Helper progress from ${item.helper_name}`}
           className={cn(
-            "flex flex-wrap items-center gap-1.5 rounded-md border px-3 py-1.5 font-mono text-[11px]",
+            "flex flex-wrap items-center gap-1.5 rounded-md border px-3 py-1.5 font-mono text-xs",
             item.status === "stopped"
               ? "border-warning/35 bg-warning/10 text-warning"
               : item.status === "error"
@@ -835,16 +961,16 @@ export function TimelineCard({
                 : "border-border/60 bg-muted/30 text-muted-foreground",
           )}
         >
-          <Workflow className="size-3 shrink-0 text-primary" />
+          <Workflow className="size-3.5 shrink-0 text-primary" />
           <span className="font-semibold text-foreground">{item.helper_name}</span>
           {item.step > 0 && item.status !== "stopped" && (
-            <span className="text-[10px] opacity-75">#{item.step}</span>
+            <span className="text-xs opacity-75">#{item.step}</span>
           )}
           <span className="min-w-0 flex-1 break-words">{item.summary}</span>
           {item.status === "stopped" && <Tag tone="warning">stopped</Tag>}
           {item.status === "error" && <Tag tone="danger">failed</Tag>}
           <span
-            className="ml-auto shrink-0 text-[10px] tabular-nums opacity-75"
+            className="ml-auto shrink-0 text-xs tabular-nums opacity-75"
             title={formatDateTimeTooltip(item.ts)}
           >
             {formatTime(item.ts)}
@@ -876,7 +1002,7 @@ export function TimelineCard({
           <p className="font-medium">
             {label} · {dropped.length} {noun} dropped by the restart
           </p>
-          <ul className="mt-1.5 list-disc space-y-0.5 pl-4 font-mono text-[11px] text-foreground/90">
+          <ul className="mt-1.5 list-disc space-y-0.5 pl-4 font-mono text-xs text-foreground/90">
             {dropped.map((prompt, idx) => (
               <li key={idx} className="break-words">
                 {prompt}
@@ -888,3 +1014,271 @@ export function TimelineCard({
     }
   }
 }
+
+function StepDetailBody({ item }: { item: TimelineItem }) {
+  if (item.kind === "tool") {
+    return (
+      <div className="space-y-3 border-t border-border/70 px-3 py-2.5">
+        {item.decision && <StepPermissionDetail decision={item.decision} />}
+        <Section label="Arguments">
+          <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-xs leading-relaxed">
+            {prettyJson(item.args)}
+          </pre>
+        </Section>
+        <Section label="Output">
+          {item.output === null ? (
+            <p className="font-mono text-xs text-muted-foreground">
+              {item.status === "running" ? "Running…" : "No output: the call was stopped."}
+            </p>
+          ) : (
+            <ToolOutput output={item.output} />
+          )}
+        </Section>
+      </div>
+    );
+  }
+  if (item.kind === "delegation") {
+    return (
+      <div className="space-y-3 border-t border-border/70 px-3 py-2.5">
+        {item.decision && <StepPermissionDetail decision={item.decision} />}
+        <Section label="Delegated task">
+          <p className="text-xs leading-relaxed">{item.task}</p>
+        </Section>
+        <Section label="Returned summary">
+          {item.summary === null ? (
+            <p className="text-xs text-muted-foreground">
+              {item.status === "running"
+                ? "Subagent is working…"
+                : "Stopped before the subagent returned."}
+            </p>
+          ) : (
+            <Markdown>{item.summary}</Markdown>
+          )}
+        </Section>
+      </div>
+    );
+  }
+  if (item.kind === "verify") {
+    const hasOutput = Boolean(item.output_preview && item.output_preview.trim().length > 0);
+    return (
+      <div className="space-y-3 border-t border-border/70 px-3 py-2.5">
+        {item.command && (
+          <Section label="Command">
+            <pre className="overflow-x-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-xs">
+              {item.command}
+            </pre>
+          </Section>
+        )}
+        <Section label="Output">
+          {hasOutput ? (
+            <ToolOutput output={item.output_preview} />
+          ) : (
+            <p className="font-mono text-xs text-muted-foreground">
+              {item.status === "running" ? "Running verify command…" : "(no output)"}
+            </p>
+          )}
+        </Section>
+      </div>
+    );
+  }
+  if (item.kind === "assistant_note") {
+    return (
+      <div className="border-t border-border/70 px-3 py-2.5">
+        <Markdown>{item.text}</Markdown>
+      </div>
+    );
+  }
+  return (
+    <div className="border-t border-border/70 px-3 py-2">
+      <TimelineCard item={item} />
+    </div>
+  );
+}
+
+function SingleStepRowView({ row }: { row: SingleStepRow }) {
+  const isPartialNote = row.item.kind === "assistant_note" && Boolean(row.item.partial);
+  const [open, setOpen] = useState(isPartialNote);
+  const hasDiagnostics =
+    row.item.kind === "tool" && Boolean(row.item.output?.includes(DIAGNOSTICS));
+  const showDuration = row.durationMs !== undefined && row.durationMs > 2000;
+
+  return (
+    <div
+      className={cn(
+        "overflow-hidden rounded-md border bg-card",
+        row.status === "refused" || row.status === "error"
+          ? "border-destructive/35"
+          : "border-border/80",
+      )}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-accent/50"
+      >
+        <StatusIcon status={row.status} />
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground">{row.label}</span>
+        {row.detail && (
+          <span className="hidden min-w-0 max-w-[40%] truncate font-mono text-xs text-muted-foreground sm:inline">
+            {row.detail}
+          </span>
+        )}
+        {row.status === "refused" && <Tag tone="danger">refused</Tag>}
+        {row.status === "error" && (
+          <Tag tone="danger">
+            {row.exitCode !== undefined && row.exitCode !== 0 ? `exit ${row.exitCode}` : "failed"}
+          </Tag>
+        )}
+        {row.status === "stopped" && <Tag tone="warning">stopped</Tag>}
+        {hasDiagnostics && <Tag tone="warning">diagnostics</Tag>}
+        {showDuration && (
+          <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+            {formatDuration(row.durationMs!)}
+          </span>
+        )}
+        <ChevronRight
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground transition-transform",
+            open && "rotate-90",
+          )}
+        />
+      </button>
+      {open && <StepDetailBody item={row.item} />}
+    </div>
+  );
+}
+
+function ReadGroupRowView({ row }: { row: ReadGroupStepRow }) {
+  const [open, setOpen] = useState(false);
+  const showDuration = row.durationMs !== undefined && row.durationMs > 2000;
+  return (
+    <div className="overflow-hidden rounded-md border border-border/80 bg-card">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-accent/50"
+      >
+        <StatusIcon status={row.status} />
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground">{row.label}</span>
+        {showDuration && (
+          <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+            {formatDuration(row.durationMs!)}
+          </span>
+        )}
+        <ChevronRight
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground transition-transform",
+            open && "rotate-90",
+          )}
+        />
+      </button>
+      {open && (
+        <div className="space-y-1.5 border-t border-border/70 bg-muted/20 p-2">
+          {row.entries.map((entry) => (
+            <SingleStepRowView key={entry.id} row={entry} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StepRowView({ row }: { row: StepRow }) {
+  return row.kind === "read_group" ? (
+    <ReadGroupRowView row={row} />
+  ) : (
+    <SingleStepRowView row={row} />
+  );
+}
+
+export const TurnStepsGroup = memo(function TurnStepsGroup({
+  turn,
+  keepStepsOpen,
+}: {
+  turn: ChatTurn;
+  keepStepsOpen: boolean;
+}) {
+  const forceOpenDefault =
+    turn.inProgress || Boolean(turn.error) || Boolean(turn.stopped) || keepStepsOpen;
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    setUserExpanded(null);
+  }, [keepStepsOpen, turn.inProgress]);
+
+  if (turn.stepRows.length === 0) return null;
+
+  const open = userExpanded !== null ? userExpanded : forceOpenDefault;
+  const summary = formatTurnStepSummary(turn);
+  const hasAttention = turn.refusedCount > 0 || turn.failedCount > 0 || turn.stoppedCount > 0;
+
+  return (
+    <div
+      data-testid="turn-steps-group"
+      className={cn(
+        "rounded-lg border bg-card/60",
+        hasAttention ? "border-warning/40" : "border-border/80",
+      )}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setUserExpanded(!open)}
+        className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+      >
+        <ChevronRight
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground transition-transform",
+            open && "rotate-90",
+          )}
+        />
+        <span
+          className={cn("font-medium", hasAttention ? "text-foreground" : "text-muted-foreground")}
+        >
+          {turn.inProgress && turn.userItem
+            ? `Working · ${turn.stepCount} ${turn.stepCount === 1 ? "step" : "steps"}`
+            : summary}
+        </span>
+      </button>
+      {open && (
+        <div className="space-y-1.5 border-t border-border/60 px-2.5 py-2">
+          {turn.stepRows.map((row) => (
+            <StepRowView key={row.id} row={row} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+export const TurnGroupView = memo(function TurnGroupView({
+  turn,
+  keepStepsOpen,
+  checkpointTurn,
+  onRevert,
+  liveText,
+}: {
+  turn: ChatTurn;
+  keepStepsOpen: boolean;
+  checkpointTurn?: number | undefined;
+  onRevert?: ((turn: number) => void) | undefined;
+  liveText?: string | undefined;
+}) {
+  return (
+    <div className="flex flex-col gap-2.5" data-turn-id={turn.id}>
+      {turn.userItem && <UserCard item={turn.userItem} />}
+      {turn.stepRows.length > 0 && <TurnStepsGroup turn={turn} keepStepsOpen={keepStepsOpen} />}
+      {turn.chatNotices.map((notice) => (
+        <TimelineCard key={notice.id} item={notice} />
+      ))}
+      {turn.inProgress && liveText ? <LiveAnswerCard text={liveText} /> : null}
+      {turn.reply && (
+        <AssistantCard item={turn.reply} checkpointTurn={checkpointTurn} onRevert={onRevert} />
+      )}
+      {turn.error && <ErrorCard item={turn.error} />}
+      {turn.stopped && <TimelineCard item={turn.stopped} />}
+    </div>
+  );
+});

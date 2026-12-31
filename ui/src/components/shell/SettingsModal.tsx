@@ -94,7 +94,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
               <label htmlFor="openai-key" className="font-medium">
                 OpenAI API Key
               </label>
-              <span className="font-mono text-[10px] text-muted-foreground">
+              <span className="font-mono text-xs text-muted-foreground">
                 {settings?.openai.configured ? settings.openai.masked_key : "Not set"}
               </span>
             </div>
@@ -113,7 +113,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
               <label htmlFor="anthropic-key" className="font-medium">
                 Anthropic API Key
               </label>
-              <span className="font-mono text-[10px] text-muted-foreground">
+              <span className="font-mono text-xs text-muted-foreground">
                 {settings?.anthropic.configured ? settings.anthropic.masked_key : "Not set"}
               </span>
             </div>
@@ -132,7 +132,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
               <label htmlFor="openrouter-key" className="font-medium">
                 OpenRouter API Key
               </label>
-              <span className="font-mono text-[10px] text-muted-foreground">
+              <span className="font-mono text-xs text-muted-foreground">
                 {settings?.openrouter.configured ? settings.openrouter.masked_key : "Not set"}
               </span>
             </div>
@@ -151,7 +151,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
               <label htmlFor="ollama-url" className="font-medium">
                 Local Ollama URL
               </label>
-              <span className="font-mono text-[10px] text-muted-foreground">
+              <span className="font-mono text-xs text-muted-foreground">
                 {settings?.ollama.detected_models.length
                   ? `${settings.ollama.detected_models.length} model(s)`
                   : "Offline"}
@@ -170,9 +170,9 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
           {settings?.roles && settings.roles.length > 0 && (
             <div className="space-y-1.5 rounded-md border border-border/70 bg-muted/20 p-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-foreground">Role Routing</span>
+                <span className="text-xs font-medium text-foreground">Role Routing</span>
                 {settings.fallback && settings.fallback.length > 0 && (
-                  <span className="font-mono text-[10px] text-muted-foreground">
+                  <span className="font-mono text-xs text-muted-foreground">
                     fallback: {settings.fallback.join(", ")}
                   </span>
                 )}
@@ -181,7 +181,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
                 {settings.roles.map((r) => (
                   <div
                     key={r.role}
-                    className="flex items-baseline justify-between gap-2 font-mono text-[11px]"
+                    className="flex items-baseline justify-between gap-2 font-mono text-xs"
                     title={
                       r.skipped.length > 0
                         ? r.skipped.map((s) => `skipped ${s.model_spec}: ${s.reason}`).join("; ")
@@ -191,7 +191,7 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
                     <span className="text-muted-foreground">{r.role}</span>
                     <span className="truncate text-foreground">
                       {r.model_spec || "(none)"}{" "}
-                      <span className="text-[10px] text-muted-foreground">({r.source})</span>
+                      <span className="text-xs text-muted-foreground">({r.source})</span>
                     </span>
                   </div>
                 ))}
@@ -206,8 +206,8 @@ export function SettingsModal({ open, onOpenChange }: SettingsModalProps) {
               onChange={(e) => setSaveToEnv(e.target.checked)}
               className="rounded border-border"
             />
-            Also save changes to <code className="font-mono text-[11px]">~/.maverick/.env</code>{" "}
-            (mode 0600)
+            Also save changes to <code className="font-mono text-xs">~/.maverick/.env</code> (mode
+            0600)
           </label>
         </div>
 

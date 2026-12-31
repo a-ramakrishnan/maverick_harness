@@ -256,9 +256,9 @@ export function EvalsView() {
             >
               Scorecard
             </h2>
-            <span className="truncate font-mono text-[11px] text-muted-foreground">{reportOf}</span>
+            <span className="truncate font-mono text-xs text-muted-foreground">{reportOf}</span>
             {tracesDir && (
-              <span className="truncate font-mono text-[11px] text-muted-foreground">
+              <span className="truncate font-mono text-xs text-muted-foreground">
                 · traces: {tracesDir}
               </span>
             )}
@@ -274,7 +274,7 @@ export function EvalsView() {
                   aria-pressed={kindFilter === opt.value}
                   onClick={() => setKindFilter(opt.value)}
                   className={cn(
-                    "rounded px-2 py-0.5 font-mono text-[11px] transition-colors",
+                    "rounded px-2 py-0.5 font-mono text-xs transition-colors",
                     kindFilter === opt.value
                       ? "bg-primary text-primary-foreground"
                       : "bg-muted/60 text-muted-foreground hover:text-foreground",
@@ -285,7 +285,7 @@ export function EvalsView() {
               ))}
             </div>
             {run.isPending && (
-              <span className="flex items-center gap-1.5 font-mono text-[11px] text-info">
+              <span className="flex items-center gap-1.5 font-mono text-xs text-info">
                 <Loader2 className="size-3 animate-spin" /> {results.length} cases finished
               </span>
             )}
@@ -522,7 +522,7 @@ export function EvalsView() {
                           <TableCell />
                           <TableCell colSpan={colSpanTotal} className="space-y-3 py-3">
                             {r.issue_ids && r.issue_ids.length > 0 && (
-                              <div className="flex flex-wrap items-center gap-1.5 border-b border-border/60 pb-2 font-mono text-[11px]">
+                              <div className="flex flex-wrap items-center gap-1.5 border-b border-border/60 pb-2 font-mono text-xs">
                                 <span className="font-medium text-muted-foreground uppercase">
                                   Issues:
                                 </span>
@@ -535,7 +535,7 @@ export function EvalsView() {
                             )}
                             {r.trials && r.trials.length > 1 && (
                               <div className="border-b border-border/60 pb-2">
-                                <p className="mb-1.5 font-mono text-[11px] font-medium text-muted-foreground uppercase">
+                                <p className="mb-1.5 font-mono text-xs font-medium text-muted-foreground uppercase">
                                   Trials ({r.trials_passed}/{r.trials_total} passed · pass@k:{" "}
                                   {r.pass_at_k ? "yes" : "no"} · pass^k:{" "}
                                   {r.pass_pow_k ? "yes" : "no"})
@@ -544,7 +544,7 @@ export function EvalsView() {
                                   {r.trials.map((t) => (
                                     <li
                                       key={t.trial}
-                                      className="flex flex-wrap items-center gap-2 font-mono text-[11px]"
+                                      className="flex flex-wrap items-center gap-2 font-mono text-xs"
                                     >
                                       <span className="text-muted-foreground">#{t.trial}</span>
                                       <Tag
@@ -601,7 +601,7 @@ export function EvalsView() {
                                     />
                                   )}
                                   <Tag tone={c.passed ? "neutral" : "danger"}>{c.kind}</Tag>
-                                  <span className="min-w-0 font-mono text-[11.5px] text-muted-foreground">
+                                  <span className="min-w-0 font-mono text-xs text-muted-foreground">
                                     {c.detail}
                                   </span>
                                 </li>
@@ -609,14 +609,14 @@ export function EvalsView() {
                             </ul>
                             {r.decisions && r.decisions.length > 0 && (
                               <div className="border-t border-border/60 pt-2">
-                                <p className="mb-1.5 font-mono text-[11px] font-medium text-muted-foreground uppercase">
+                                <p className="mb-1.5 font-mono text-xs font-medium text-muted-foreground uppercase">
                                   Permission decisions ({r.decisions.length})
                                 </p>
                                 <ul className="space-y-1">
                                   {r.decisions.map((d, i) => (
                                     <li
                                       key={i}
-                                      className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]"
+                                      className="flex flex-wrap items-center gap-1.5 font-mono text-xs"
                                     >
                                       <span className="font-semibold text-foreground">
                                         {d.tool_name}

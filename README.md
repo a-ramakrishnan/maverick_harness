@@ -174,6 +174,10 @@ npm run dev
 > git for-each-ref --format='%(refname)' refs/mel/ | xargs -n1 git update-ref -d
 > ```
 
+> **Live streaming, grouped steps, and waiting visibility:** In the Web UI and `Mel.app`, Mel streams its answer text live (with split-secret and private-key redaction) and shows what it is doing right now (`Reading the chat`, `Thinking…`, `Writing`, `Preparing …`, `Running …`, `Waiting for you`). Once a turn finishes cleanly, its steps fold into one line above the answer (e.g. `Worked for 2m · 7 steps`), always naming refused, failed, or stopped steps and keeping failed or stopped turns open. Use the **Keep steps open** switch to keep steps expanded across all chats. While scrolled away during a task, a slim bar above the message box jumps back to the current step, and a changes bar (`N files changed +X −Y`) opens **Changes → This turn** as soon as Mel edits a file.
+>
+> **Local date on messages:** Mel attaches today's local calendar date (`[Current date: YYYY-MM-DD]`) to each new user message sent to the model (keeping the fixed system prompt unchanged across midnight for prompt caching, and hiding the date line from the chat, titles, pinned rules, and restored history). Note for evals: because the date goes with each prompt, eval requests include the date they are run on.
+>
 > **Demo / Offline UI mode:** Run `VITE_USE_MOCK=true npm run dev` inside `ui/` to explore the full UI with mock sessions, approvals, swarm runs, evals, and traces using zero API credits.
 
 #### Mel Desktop App (macOS)
@@ -557,7 +561,7 @@ Interactive terminal sessions are saved automatically to `~/.maverick/tui_sessio
 
 ### 9. Approval Audit Log & Secret Redaction
 
-Every tool call permission decision — across the terminal, Web UI, Zed, headless runs, evals, delegated subagents, and MCP servers — is recorded as a `PermissionDecision` event in the normal event stream (and therefore automatically written to trace files unless `--no-trace` is passed, shown in the Web UI timeline with an Audit filter, and summarized under **Decisions** in `/status`).
+Every tool call permission decision — across the terminal, Web UI, Zed, headless runs, evals, delegated subagents, and MCP servers — is recorded as a `PermissionDecision` event in the normal event stream (and therefore automatically written to trace files unless `--no-trace` is passed, shown inside each step's details in the Web UI and VS Code panel, summarized under **Approvals** in Telemetry, and listed under **Decisions** in `/status`).
 
 - **Fields on `PermissionDecision`:** `tool_name`, `tool_call_id` (matching the corresponding `ToolCallStarted`), redacted `args`, `risk_class`, `outcome` (`allowed_auto`, `approved_once`, `approved_session`, `rejected`, `denied_rule`, or `denied_unattended`), `source` (`read`, `allowed_tools`, `session_allow_zed`, `mode`, `hard_floor`, `hard_deny`, or `evaluator:<name>`), `reason`, `decided_by` (`policy`, `user_terminal`, `user_web`, `user_zed`, `user`, or `unattended`), and `agent_name`.
 - **Querying decisions in a trace file with `jq`:**
@@ -565,7 +569,7 @@ Every tool call permission decision — across the terminal, Web UI, Zed, headle
   jq -c 'select(.event_type == "PermissionDecision") | {tool: .tool_name, call: .tool_call_id, risk: .risk_class, outcome, who: .decided_by, source, agent: .agent_name, reason}' ~/.maverick/traces/<trace>.jsonl
   ```
 - **Secret redaction (`redact_structure`):**
-  - Traces (`~/.maverick/traces/*.jsonl`), Web UI stored events (`sessions.db`), and `PermissionDecision` records recursively redact string values under secret-like keys (`password`, `token`, `api_key`, `secret`, `authorization`, `cookie`, `private_key`, `client_secret`, etc.) at any nesting depth — including inside JSON-encoded argument strings — while leaving numeric fields such as `max_tokens: 4096` and `input_tokens` untouched. Pattern matching for `sk-…`, `ghp_…`, `AKIA…`, and `Bearer …` tokens also runs on all strings.
+  - Traces (`~/.maverick/traces/*.jsonl`), Web UI stored events (`sessions.db`), live streamed text, and `PermissionDecision` records recursively redact string values under secret-like keys (`password`, `token`, `api_key`, `secret`, `authorization`, `cookie`, `private_key`, `client_secret`, etc.) at any nesting depth — including inside JSON-encoded argument strings — while leaving numeric fields such as `max_tokens: 4096` and `input_tokens` untouched. Pattern matching for `sk-…`, `ghp_…`, `AKIA…`, `Bearer …`, and PEM/OpenSSH private key blocks (`-----BEGIN … PRIVATE KEY-----` through `-----END … PRIVATE KEY-----`, including truncated blocks, while keeping public keys intact) also runs on saved and live strings.
   - **Note on session resume:** Saved conversation histories used for session resume (`conversation_json` in `tui_sessions.db`, `sessions.db`, and `acp_sessions.db`, stored `0600`) are **not** redacted, because altering saved model history would change what the model sees when you resume.
 
 ### 10. Verify Before Finishing

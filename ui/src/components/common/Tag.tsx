@@ -30,7 +30,7 @@ export function Tag({
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] leading-3.5 font-medium whitespace-nowrap",
+        "inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-xs leading-3.5 font-medium whitespace-nowrap",
         TONES[tone],
         className,
       )}

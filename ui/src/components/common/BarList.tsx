@@ -15,14 +15,14 @@ export function BarList({
           key={d.label}
           className="grid grid-cols-[minmax(0,7.5rem)_minmax(0,1fr)_2rem] items-center gap-2"
         >
-          <span className="truncate font-mono text-[11px] text-muted-foreground">{d.label}</span>
+          <span className="truncate font-mono text-xs text-muted-foreground">{d.label}</span>
           <span className="h-2 overflow-hidden rounded-full bg-muted">
             <span
               className="block h-full rounded-full bg-primary/70"
               style={{ width: `${(d.value / max) * 100}%` }}
             />
           </span>
-          <span className="text-right font-mono text-[11px] tabular-nums">{d.value}</span>
+          <span className="text-right font-mono text-xs tabular-nums">{d.value}</span>
         </li>
       ))}
     </ul>

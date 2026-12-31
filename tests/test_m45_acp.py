@@ -23,6 +23,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from maverick_harness.acp.server import MelAcpAgent
 from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.context.compaction import is_date_note
 from maverick_harness.permissions.policy import PermissionPolicy
 
 
@@ -124,7 +125,11 @@ def _user_texts(messages: list[ModelMessage]) -> list[str]:
     for m in messages:
         if isinstance(m, ModelRequest):
             for p in m.parts:
-                if isinstance(p, UserPromptPart) and isinstance(p.content, str):
+                if (
+                    isinstance(p, UserPromptPart)
+                    and isinstance(p.content, str)
+                    and not is_date_note(p.content)
+                ):
                     texts.append(p.content)
     return texts
 

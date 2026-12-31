@@ -56,7 +56,7 @@ export function ThemeToggle({ collapsed = false }: { collapsed?: boolean }) {
             title={`${value === "light" ? "Light" : "Dark"} mode`}
             onClick={() => choose(value)}
             className={cn(
-              "flex h-7 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md text-[11px] font-medium capitalize transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+              "flex h-7 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md text-xs font-medium capitalize transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
               collapsed && "size-8 flex-none",
               selected
                 ? "bg-card text-foreground shadow-sm"

@@ -16,6 +16,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 import maverick_harness.agent.loop as agent_loop
 from maverick_harness.acp.server import run_acp_stdio
+from maverick_harness.context.compaction import is_date_note
 
 
 def _stub_model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
@@ -29,7 +30,9 @@ def _stub_model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse
                         for m in messages
                         if isinstance(m, ModelRequest)
                         for p in m.parts
-                        if isinstance(p, UserPromptPart) and isinstance(p.content, str)
+                        if isinstance(p, UserPromptPart)
+                        and isinstance(p.content, str)
+                        and not is_date_note(p.content)
                     ]
                     return ModelResponse(
                         parts=[TextPart(content="history:" + "|".join(prior))]

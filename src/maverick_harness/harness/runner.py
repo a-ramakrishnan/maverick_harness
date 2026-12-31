@@ -30,7 +30,10 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
     ToolCallPart,
+    ToolCallPartDelta,
     ToolReturnPart,
     UserPromptPart,
 )
@@ -68,6 +71,7 @@ from maverick_harness.context.compaction import (
     extract_pinned_instructions,
     extract_pins_from_text,
     extract_todos_from_transcript,
+    format_date_note,
     format_trace_summary,
     maybe_compact_with_report,
     redact_secrets,
@@ -86,6 +90,7 @@ from maverick_harness.harness.cache import (
     normalize_cache_ttl,
 )
 from maverick_harness.harness.events import (
+    AssistantNote,
     AssistantReply,
     AssistantTextDelta,
     BudgetWarning,
@@ -93,6 +98,7 @@ from maverick_harness.harness.events import (
     ContextCompacted,
     HarnessEvent,
     HelperProgress,
+    LiveTextReset,
     ModelRequestStats,
     ModelSwitch,
     PlanModeChanged,
@@ -107,6 +113,7 @@ from maverick_harness.harness.events import (
     TodoUpdated,
     ToolCallFinished,
     ToolCallStarted,
+    TurnStage,
     TurnStarted,
     VerifyFinished,
     VerifyStarted,
@@ -632,23 +639,73 @@ def _safe_reset_context_var(var: Any, token: Any) -> None:
 
 
 async def _stream_request_deltas(
-    node: Any, run_ctx: Any, emitted_text_flag: list[bool]
-) -> AsyncGenerator[AssistantTextDelta, None]:
-    """Stream text deltas from a ModelRequestNode, separating multi-step replies."""
+    node: Any,
+    run_ctx: Any,
+    emitted_text_flag: list[bool],
+    *,
+    emit_stages: bool = False,
+    request_index: int = 0,
+) -> AsyncGenerator[AssistantTextDelta | TurnStage, None]:
+    """Stream text deltas (and optional stage updates) from a ModelRequestNode."""
     async with node.stream(run_ctx) as request_stream:
         first_in_request = True
+        current_stage = "reading"
+        current_tool = ""
         async for ev in request_stream:
+            if emit_stages:
+                if isinstance(ev, PartStartEvent):
+                    if isinstance(ev.part, ThinkingPart):
+                        if current_stage != "thinking":
+                            current_stage = "thinking"
+                            yield TurnStage(
+                                stage="thinking", request_index=request_index
+                            )
+                    elif isinstance(ev.part, ToolCallPart):
+                        tool_name = getattr(ev.part, "tool_name", "") or ""
+                        if current_stage != "preparing_step" or (
+                            tool_name and tool_name != current_tool
+                        ):
+                            current_stage = "preparing_step"
+                            current_tool = tool_name
+                            yield TurnStage(
+                                stage="preparing_step",
+                                tool_name=tool_name,
+                                request_index=request_index,
+                            )
+                elif isinstance(ev, PartDeltaEvent):
+                    if isinstance(ev.delta, ThinkingPartDelta):
+                        if (
+                            getattr(ev.delta, "content_delta", None)
+                            and current_stage != "thinking"
+                        ):
+                            current_stage = "thinking"
+                            yield TurnStage(
+                                stage="thinking", request_index=request_index
+                            )
+                    elif isinstance(ev.delta, ToolCallPartDelta):
+                        tool_name = getattr(ev.delta, "tool_name_delta", None) or ""
+                        if current_stage != "preparing_step":
+                            current_stage = "preparing_step"
+                            current_tool = tool_name
+                            yield TurnStage(
+                                stage="preparing_step",
+                                tool_name=tool_name,
+                                request_index=request_index,
+                            )
             text = ""
             if isinstance(ev, PartStartEvent) and isinstance(ev.part, TextPart):
                 text = ev.part.content
             elif isinstance(ev, PartDeltaEvent) and isinstance(ev.delta, TextPartDelta):
                 text = ev.delta.content_delta
             if text:
-                if first_in_request and emitted_text_flag[0]:
+                if emit_stages and current_stage != "writing":
+                    current_stage = "writing"
+                    yield TurnStage(stage="writing", request_index=request_index)
+                if not emit_stages and first_in_request and emitted_text_flag[0]:
                     text = "\n\n" + text
                 first_in_request = False
                 emitted_text_flag[0] = True
-                yield AssistantTextDelta(text=text)
+                yield AssistantTextDelta(text=text, request_index=request_index)
 
 
 class _ContextLimitExceeded(Exception):
@@ -736,7 +793,10 @@ def _count_model_responses(messages: Sequence[ModelMessage]) -> int:
 def _build_steer_request(item: PendingSteer) -> ModelRequest:
     """Build a ModelRequest tagged with ``item.steer_id`` for exact identity removal."""
     return ModelRequest(
-        parts=[UserPromptPart(content=item.text)],
+        parts=[
+            UserPromptPart(content=item.text),
+            UserPromptPart(content=format_date_note()),
+        ],
         metadata={"mel_steer_id": item.steer_id},
     )
 
@@ -900,6 +960,7 @@ class HarnessRunner:
         compaction_target_tokens: int | None = None,
         stream_text: bool = False,
         *,
+        emit_live_stages: bool = False,
         verify_enabled: bool = True,
         verify_command: str | None = None,
         verify_timeout_seconds: int | None = None,
@@ -916,6 +977,7 @@ class HarnessRunner:
         self._agent = agent
         self._lock = asyncio.Lock()
         self.stream_text = stream_text
+        self.emit_live_stages = emit_live_stages
         self.verify_enabled = verify_enabled
         self.verify_command = verify_command
         self.verify_timeout_seconds = verify_timeout_seconds
@@ -2658,6 +2720,7 @@ class HarnessRunner:
         extra_notes: list[UserPromptPart] = (
             [UserPromptPart(content=plan_note)] if plan_note else []
         )
+        date_part = UserPromptPart(content=format_date_note())
         if next_history and _is_standalone_todo_clear_request(next_history[-1]):
             self._todo_cleared_pending = False
             self._todo_carryover_pending = False
@@ -2666,6 +2729,7 @@ class HarnessRunner:
                     SystemPromptPart(content=TODO_CLEARED_NOTE),
                     *extra_notes,
                     UserPromptPart(content=user_prompt),
+                    date_part,
                 ]
             )
             return next_history, None
@@ -2678,6 +2742,7 @@ class HarnessRunner:
                         SystemPromptPart(content=TODO_CLEARED_NOTE),
                         *extra_notes,
                         UserPromptPart(content=user_prompt),
+                        date_part,
                     ]
                 )
             )
@@ -2692,21 +2757,21 @@ class HarnessRunner:
                         ),
                         *extra_notes,
                         UserPromptPart(content=user_prompt),
+                        date_part,
                     ]
                 )
             )
             return next_history, None
-        if extra_notes:
-            next_history.append(
-                ModelRequest(
-                    parts=[
-                        *extra_notes,
-                        UserPromptPart(content=user_prompt),
-                    ]
-                )
+        next_history.append(
+            ModelRequest(
+                parts=[
+                    *extra_notes,
+                    UserPromptPart(content=user_prompt),
+                    date_part,
+                ]
             )
-            return next_history, None
-        return next_history, user_prompt
+        )
+        return next_history, None
 
     def _process_tool_call_event(
         self,
@@ -3208,6 +3273,7 @@ class HarnessRunner:
         interaction_bridge: HumanInputBridge,
         live_interaction_queue: asyncio.Queue[HarnessEvent],
         emitted_text_flag: list[bool],
+        request_index_ref: list[int],
     ) -> AsyncGenerator[HarnessEvent, None]:
         """Run a single ``agent.iter(...)`` loop with explicit ``aclosing`` cleanup (F179)."""
         closing_gen = False
@@ -3235,6 +3301,25 @@ class HarnessRunner:
                         if Agent.is_call_tools_node(node):
                             fallback_retried_ref[0] = False
                             sync_budget_usage()
+                            has_tool_calls = any(
+                                isinstance(p, ToolCallPart)
+                                for p in node.model_response.parts
+                            )
+                            if self.emit_live_stages and has_tool_calls:
+                                note_text = "\n\n".join(
+                                    p.content.strip()
+                                    for p in node.model_response.parts
+                                    if isinstance(p, TextPart) and p.content.strip()
+                                )
+                                if note_text:
+                                    yield AssistantNote(
+                                        text=note_text,
+                                        request_index=request_index_ref[0],
+                                    )
+                                yield TurnStage(
+                                    stage="running_step",
+                                    request_index=request_index_ref[0],
+                                )
                             for ev in self._drain_pending_events(
                                 pending_budget_warnings=pending_budget_warnings,
                                 pending_cache_events=pending_cache_events,
@@ -3274,16 +3359,23 @@ class HarnessRunner:
                             ) as tool_stream:
                                 async for tool_ev in tool_stream:
                                     yield tool_ev
-                        elif (
-                            self.stream_text
-                            and Agent.is_model_request_node(node)
-                            and _can_stream(self.agent.model)
-                        ):
-                            async with aclosing(
-                                _stream_request_deltas(node, run.ctx, emitted_text_flag)
-                            ) as delta_stream:
-                                async for delta_ev in delta_stream:
-                                    yield delta_ev
+                        elif Agent.is_model_request_node(node):
+                            request_index_ref[0] += 1
+                            req_idx = request_index_ref[0]
+                            if self.emit_live_stages:
+                                yield TurnStage(stage="reading", request_index=req_idx)
+                            if self.stream_text and _can_stream(self.agent.model):
+                                async with aclosing(
+                                    _stream_request_deltas(
+                                        node,
+                                        run.ctx,
+                                        emitted_text_flag,
+                                        emit_stages=self.emit_live_stages,
+                                        request_index=req_idx,
+                                    )
+                                ) as delta_stream:
+                                    async for delta_ev in delta_stream:
+                                        yield delta_ev
                 except GeneratorExit:
                     closing_gen = True
                     self.agent.sandbox.cancel_running()
@@ -3722,6 +3814,7 @@ class HarnessRunner:
             try:
                 next_history, next_prompt = self._prepare_turn_input(user_prompt)
                 emitted_text_flag = [False]
+                request_index_ref = [0]
                 verify_attempt_ref = [0]
                 final_reply_text: str | None = None
                 final_verify_status = ""
@@ -3762,6 +3855,7 @@ class HarnessRunner:
                                 interaction_bridge=interaction_bridge,
                                 live_interaction_queue=live_interaction_queue,
                                 emitted_text_flag=emitted_text_flag,
+                                request_index_ref=request_index_ref,
                             )
                         ) as iter_events:
                             async for iter_ev in iter_events:
@@ -3876,6 +3970,11 @@ class HarnessRunner:
                             if fb_result is not None:
                                 switch_ev, next_history, next_prompt = fb_result
                                 fallback_retried_for_request = True
+                                if self.emit_live_stages:
+                                    yield LiveTextReset(
+                                        reason="model_switch",
+                                        request_index=request_index_ref[0],
+                                    )
                                 yield switch_ev
                                 continue
                         self._save_partial_turn_history(
@@ -3967,6 +4066,15 @@ class HarnessRunner:
                     if post_outcome.get("verify_status") is not None:
                         final_verify_status = post_outcome["verify_status"]
                     if post_outcome.get("should_continue"):
+                        if (
+                            self.emit_live_stages
+                            and final_reply_text
+                            and final_reply_text.strip()
+                        ):
+                            yield AssistantNote(
+                                text=final_reply_text.strip(),
+                                request_index=request_index_ref[0],
+                            )
                         next_history = post_outcome["next_history"]
                         next_prompt = None
                         if post_outcome.get("clear_reply"):

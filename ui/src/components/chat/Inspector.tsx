@@ -20,6 +20,7 @@ import {
   getWorkspaceContext,
   removeAllowedCommand,
   workspaceContext as fallbackWorkspaceContext,
+  type DiffScope,
   type McpServerStatus,
   type PermissionMode,
   type ProjectLspApprovalSummary,
@@ -44,7 +45,7 @@ function Panel({ title, count, children }: { title: string; count?: number; chil
       <h2 className="mb-3 flex items-center gap-2 text-xs font-semibold text-foreground">
         {title}
         {count !== undefined && (
-          <span className="ml-auto rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+          <span className="ml-auto rounded border border-border bg-card px-1.5 py-0.5 font-mono text-xs font-normal text-muted-foreground">
             {count.toString().padStart(2, "0")}
           </span>
         )}
@@ -84,6 +85,7 @@ export function Inspector({
   activeTab,
   onTabChange,
   focusDiffFile = null,
+  requestedDiffScope = null,
   onCommentLine,
 }: {
   sessionId: string;
@@ -106,6 +108,7 @@ export function Inspector({
   activeTab?: "details" | "changes" | undefined;
   onTabChange?: ((next: "details" | "changes") => void) | undefined;
   focusDiffFile?: string | null | undefined;
+  requestedDiffScope?: { scope: DiffScope; seq: number } | null | undefined;
   onCommentLine: (filePath: string, lineNumber: number) => void;
 }) {
   const [localTab, setLocalTab] = useState<"details" | "changes">("details");
@@ -196,6 +199,7 @@ export function Inspector({
           sessionId={sessionId}
           refreshKey={refreshKey}
           focusFile={focusDiffFile}
+          requestedScope={requestedDiffScope}
           onCommentLine={onCommentLine}
         />
       ) : (
@@ -292,10 +296,10 @@ export function Inspector({
                     <AlertTriangle className="size-3.5 shrink-0" />
                     Folder deleted
                   </p>
-                  <p className="break-all font-mono text-[10px] text-foreground/80">
+                  <p className="break-all font-mono text-xs text-foreground/80">
                     {wsCtx.workspace}
                   </p>
-                  <p className="text-[11px] leading-snug text-muted-foreground">
+                  <p className="text-xs leading-snug text-muted-foreground">
                     {wsCtx.missing_reason ||
                       "This chat's folder no longer exists on disk. Start a new session in an existing folder."}
                   </p>
@@ -303,7 +307,7 @@ export function Inspector({
               ) : (
                 <div className="space-y-3">
                   <p
-                    className="flex items-center gap-2 border-b border-border/50 py-1.5 font-mono text-[11px] last:border-0"
+                    className="flex items-center gap-2 border-b border-border/50 py-1.5 font-mono text-xs last:border-0"
                     title={wsCtx.workspace}
                   >
                     <FolderGit2 className="size-3.5 shrink-0 text-muted-foreground" />
@@ -313,7 +317,7 @@ export function Inspector({
                     {wsCtx.instruction_files.map((f) => (
                       <li
                         key={f.name}
-                        className="flex items-center gap-2 border-b border-border/50 py-1.5 font-mono text-[11px] last:border-0"
+                        className="flex items-center gap-2 border-b border-border/50 py-1.5 font-mono text-xs last:border-0"
                       >
                         {f.detected ? (
                           <Check className="size-3.5 text-success" />
@@ -321,14 +325,14 @@ export function Inspector({
                           <Minus className="size-3.5 text-muted-foreground" />
                         )}
                         {f.name}
-                        <span className="ml-auto font-sans text-[10px] text-muted-foreground">
+                        <span className="ml-auto font-sans text-xs text-muted-foreground">
                           {f.detected ? "detected" : "not found"}
                         </span>
                       </li>
                     ))}
                   </ul>
                   <div>
-                    <p className="mb-1.5 font-mono text-[11px] text-muted-foreground">
+                    <p className="mb-1.5 font-mono text-xs text-muted-foreground">
                       .maverick/skills/
                     </p>
                     <div className="flex flex-wrap gap-1">
@@ -339,7 +343,7 @@ export function Inspector({
                           </Tag>
                         ))
                       ) : (
-                        <span className="text-[11px] text-muted-foreground">None detected</span>
+                        <span className="text-xs text-muted-foreground">None detected</span>
                       )}
                     </div>
                   </div>
@@ -360,24 +364,24 @@ export function Inspector({
                     ? "Project MCP config changed"
                     : "Project MCP awaiting approval"}
                 </p>
-                <p className="truncate font-mono text-[10px] text-muted-foreground">
+                <p className="truncate font-mono text-xs text-muted-foreground">
                   {projectMcpApproval.config_path}
                 </p>
                 <ul className="space-y-1.5">
                   {projectMcpApproval.servers
                     .filter((s) => !s.disabled)
                     .map((s) => (
-                      <li key={s.name} className="space-y-0.5 text-[11px]">
+                      <li key={s.name} className="space-y-0.5 text-xs">
                         <div className="font-mono font-medium">
                           {s.name} ({s.transport})
                         </div>
                         {s.command_display && (
-                          <div className="break-all font-mono text-[10px] text-muted-foreground">
+                          <div className="break-all font-mono text-xs text-muted-foreground">
                             {s.command_display}
                           </div>
                         )}
                         {s.url_display && (
-                          <div className="break-all font-mono text-[10px] text-muted-foreground">
+                          <div className="break-all font-mono text-xs text-muted-foreground">
                             {s.url_display}
                           </div>
                         )}
@@ -394,32 +398,30 @@ export function Inspector({
                           </div>
                         )}
                         {s.runs_on_host && (
-                          <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                          <div className="text-xs text-amber-600 dark:text-amber-400">
                             Runs on this machine
                           </div>
                         )}
                         {s.risk_summary && (
-                          <div className="break-words font-mono text-[10px] text-muted-foreground">
+                          <div className="break-words font-mono text-xs text-muted-foreground">
                             risk: {s.risk_summary}
                           </div>
                         )}
                         {s.always_ask && s.always_ask.length > 0 && (
-                          <div className="break-words font-mono text-[10px] text-muted-foreground">
+                          <div className="break-words font-mono text-xs text-muted-foreground">
                             always_ask: {s.always_ask.join(", ")}
                           </div>
                         )}
                         {s.risk_read_warning && (
-                          <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                          <div className="text-xs text-amber-600 dark:text-amber-400">
                             {s.risk_read_warning}
                           </div>
                         )}
                         {s.dynamic_runner_warning && (
-                          <div className="text-[10px] text-destructive">
-                            {s.dynamic_runner_warning}
-                          </div>
+                          <div className="text-xs text-destructive">{s.dynamic_runner_warning}</div>
                         )}
                         {s.repo_code_warning && (
-                          <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                          <div className="text-xs text-amber-600 dark:text-amber-400">
                             {s.repo_code_warning}
                           </div>
                         )}
@@ -461,7 +463,7 @@ export function Inspector({
                   </div>
                   <Tag tone="warning">{projectLspApproval.status}</Tag>
                 </div>
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   Approve once to allow project-local language servers, Python, and TypeScript in
                   this workspace.
                 </p>
@@ -469,10 +471,10 @@ export function Inspector({
                   {projectLspApproval.artifacts.map((art) => (
                     <li
                       key={`${art.kind}-${art.path}`}
-                      className="rounded border border-border/60 bg-background/60 px-2 py-1 text-[11px]"
+                      className="rounded border border-border/60 bg-background/60 px-2 py-1 text-xs"
                     >
                       <span className="font-medium">{art.label}: </span>
-                      <span className="break-all font-mono text-[10px] text-muted-foreground">
+                      <span className="break-all font-mono text-xs text-muted-foreground">
                         {art.path}
                       </span>
                     </li>
@@ -514,7 +516,7 @@ export function Inspector({
                   >
                     <div className="flex items-center gap-1.5">
                       <Plug className="size-3 shrink-0 text-muted-foreground" />
-                      <span className="truncate font-mono text-[11px] font-medium">{srv.name}</span>
+                      <span className="truncate font-mono text-xs font-medium">{srv.name}</span>
                       <Tag
                         className="ml-auto"
                         tone={
@@ -535,12 +537,12 @@ export function Inspector({
                       </Tag>
                     </div>
                     {srv.reason && (
-                      <p className="break-words text-[11px] leading-snug text-muted-foreground">
+                      <p className="break-words text-xs leading-snug text-muted-foreground">
                         {srv.reason}
                       </p>
                     )}
                     {sandbox === "docker" && srv.runs_on_host && (
-                      <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                      <p className="text-xs text-amber-600 dark:text-amber-400">
                         Runs on this machine
                       </p>
                     )}
@@ -568,12 +570,12 @@ export function Inspector({
                       </div>
                     )}
                     {srv.dropped_tools && srv.dropped_tools.length > 0 && (
-                      <p className="break-words text-[10px] text-muted-foreground">
+                      <p className="break-words text-xs text-muted-foreground">
                         Dropped: {srv.dropped_tools.join("; ")}
                       </p>
                     )}
                     {srv.warnings && srv.warnings.length > 0 && (
-                      <p className="break-words text-[10px] text-amber-600 dark:text-amber-400">
+                      <p className="break-words text-xs text-amber-600 dark:text-amber-400">
                         Warning: {srv.warnings.join("; ")}
                       </p>
                     )}
@@ -630,7 +632,7 @@ export function Inspector({
                   {RISK_CLASSES.map((cls) => {
                     const action = policy.class_actions[cls] ?? "ask";
                     return (
-                      <div key={cls} className="flex items-center justify-between text-[11px]">
+                      <div key={cls} className="flex items-center justify-between text-xs">
                         <dt className="font-mono text-muted-foreground">{cls}</dt>
                         <dd>
                           <Tag tone={action === "allow" ? "success" : "warning"}>{action}</Tag>
@@ -642,12 +644,12 @@ export function Inspector({
                 {policy.allowed_commands && policy.allowed_commands.length > 0 && (
                   <div className="space-y-1.5" aria-label="Allowed commands in this project">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="text-[11px] text-muted-foreground">
+                      <p className="text-xs text-muted-foreground">
                         Allowed commands ({policy.allowed_commands.length})
                       </p>
                       <button
                         type="button"
-                        className="text-[10.5px] text-destructive hover:underline"
+                        className="text-xs text-destructive hover:underline"
                         onClick={() => {
                           void clearAllowedCommands(sessionId).then(() =>
                             getSessionPolicy(sessionId).then((res) => setPolicy(res)),
@@ -661,11 +663,11 @@ export function Inspector({
                       {policy.allowed_commands.map((entry) => (
                         <li
                           key={entry.id}
-                          className="flex items-start justify-between gap-1.5 rounded border border-border/60 bg-card/50 px-2 py-1.5 text-[10.5px]"
+                          className="flex items-start justify-between gap-1.5 rounded border border-border/60 bg-card/50 px-2 py-1.5 text-xs"
                         >
                           <div className="min-w-0 flex-1">
                             <p className="break-all font-mono text-foreground">{entry.command}</p>
-                            <p className="mt-0.5 text-[10px] text-muted-foreground">
+                            <p className="mt-0.5 text-xs text-muted-foreground">
                               {entry.cwd_rel !== "." ? `${entry.cwd_rel} · ` : ""}
                               {entry.sandbox_type}
                             </p>
@@ -673,7 +675,7 @@ export function Inspector({
                           <button
                             type="button"
                             aria-label={`Remove allowed command ${entry.command}`}
-                            className="shrink-0 text-[10px] text-muted-foreground hover:text-destructive"
+                            className="shrink-0 text-xs text-muted-foreground hover:text-destructive"
                             onClick={() => {
                               void removeAllowedCommand(entry.id).then(() =>
                                 getSessionPolicy(sessionId).then((res) => setPolicy(res)),
@@ -689,7 +691,7 @@ export function Inspector({
                 )}
                 {policy.allowed_tools.length > 0 && (
                   <div className="space-y-1">
-                    <p className="text-[11px] text-muted-foreground">Allow always</p>
+                    <p className="text-xs text-muted-foreground">Allow always</p>
                     <div className="flex flex-wrap gap-1">
                       {policy.allowed_tools.map((t) => (
                         <Tag key={t} tone="info">
@@ -701,7 +703,7 @@ export function Inspector({
                 )}
                 {policy.always_ask.length > 0 && (
                   <div className="space-y-1">
-                    <p className="text-[11px] text-muted-foreground">Always ask</p>
+                    <p className="text-xs text-muted-foreground">Always ask</p>
                     <div className="flex flex-wrap gap-1">
                       {policy.always_ask.map((t) => (
                         <Tag key={t} tone="danger">
@@ -713,12 +715,12 @@ export function Inspector({
                 )}
                 {policy.evaluators.length > 0 && (
                   <div className="space-y-1">
-                    <p className="text-[11px] text-muted-foreground">Rules &amp; plugins</p>
-                    <ul className="space-y-1 text-[11px] text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">Rules &amp; plugins</p>
+                    <ul className="space-y-1 text-xs text-muted-foreground">
                       {policy.evaluators.map((ev) => (
                         <li
                           key={`${ev.origin}-${ev.name}`}
-                          className="break-words font-mono text-[10px]"
+                          className="break-words font-mono text-xs"
                         >
                           [{ev.origin}] {ev.name}
                           {ev.detail ? `: ${ev.detail}` : ""}
@@ -730,10 +732,7 @@ export function Inspector({
                 {policy.warnings.length > 0 && (
                   <div className="space-y-1">
                     {policy.warnings.map((w, i) => (
-                      <p
-                        key={i}
-                        className="break-words text-[10px] text-amber-600 dark:text-amber-400"
-                      >
+                      <p key={i} className="break-words text-xs text-amber-600 dark:text-amber-400">
                         {w}
                       </p>
                     ))}

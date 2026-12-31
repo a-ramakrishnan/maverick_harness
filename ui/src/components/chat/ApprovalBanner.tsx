@@ -153,7 +153,7 @@ export function ApprovalBanner({
         {approval.risk_class && (
           <Tag tone={riskTone(approval.risk_class)}>{approval.risk_class}</Tag>
         )}
-        {whyLabel && <span className="text-[11px] text-muted-foreground">why: {whyLabel}</span>}
+        {whyLabel && <span className="text-xs text-muted-foreground">why: {whyLabel}</span>}
       </div>
       {provenanceFiles.length > 0 && (
         <div className="mt-2.5 space-y-2" aria-label="Agent-written files">
@@ -165,7 +165,7 @@ export function ApprovalBanner({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="font-medium text-foreground">{item.reason_note}</p>
                 <div className="flex items-center gap-2">
-                  <span className="font-mono text-[10.5px] text-muted-foreground">
+                  <span className="font-mono text-xs text-muted-foreground">
                     {formatFileSize(item.size_bytes)}
                     {item.is_binary ? " · binary" : ""}
                   </span>
@@ -174,7 +174,7 @@ export function ApprovalBanner({
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-6 gap-1 px-1.5 text-[11px] text-primary"
+                      className="h-6 gap-1 px-1.5 text-xs text-primary"
                       onClick={() => onViewDiff(item.rel_path ?? item.display_path)}
                     >
                       <FileDiff className="size-3" /> View diff
@@ -183,11 +183,11 @@ export function ApprovalBanner({
                 </div>
               </div>
               {item.is_binary ? (
-                <p className="mt-1.5 font-mono text-[11px] text-muted-foreground">
+                <p className="mt-1.5 font-mono text-xs text-muted-foreground">
                   Binary file ({formatFileSize(item.size_bytes)}) — no preview
                 </p>
               ) : (
-                <pre className="mt-1.5 max-h-48 overflow-auto rounded border border-border/70 bg-muted/30 px-2.5 py-2 font-mono text-[11px] leading-relaxed">
+                <pre className="mt-1.5 max-h-48 overflow-auto rounded border border-border/70 bg-muted/30 px-2.5 py-2 font-mono text-xs leading-relaxed">
                   {item.preview_lines.length > 0 ? item.preview_lines.join("\n") : "(empty file)"}
                   {item.truncated
                     ? `\n… (${Math.max(0, item.total_lines - item.preview_lines.length)} more lines)`
@@ -204,14 +204,14 @@ export function ApprovalBanner({
           <span className="min-w-0 break-all font-mono text-foreground">{webTarget.value}</span>
         </div>
       )}
-      <pre className="mt-2 max-h-32 overflow-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-[11.5px] leading-relaxed">
+      <pre className="mt-2 max-h-32 overflow-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-xs leading-relaxed">
         {JSON.stringify(approval.args, null, 2)}
       </pre>
       {provenanceFiles.length === 0 && (
         <p className="mt-2 text-xs text-muted-foreground">{approval.reason}</p>
       )}
       {canAlwaysAllowProject && (
-        <p className="mt-1.5 text-[11px] text-muted-foreground">
+        <p className="mt-1.5 text-xs text-muted-foreground">
           Always allow runs exact command{" "}
           <span className="font-mono text-foreground">{commandText}</span> in{" "}
           <span className="font-medium text-foreground">
@@ -293,11 +293,11 @@ export function ApprovalBanner({
         )}
       </div>
       {!isOnceOnly && allowSessionDisabled && (
-        <p className="mt-2 text-[11px] text-muted-foreground">
+        <p className="mt-2 text-xs text-muted-foreground">
           {effectiveSurface === "vscode" ? (
             <>
               Enable{" "}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">
                 mel.allowApiAutoApprove
               </code>{" "}
               in VS Code settings to enable &ldquo;{allowSessionLabel}&rdquo;.
@@ -305,11 +305,11 @@ export function ApprovalBanner({
           ) : effectiveSurface === "desktop" ? (
             <>
               &ldquo;{allowSessionLabel}&rdquo; is off in Mel Desktop (enable{" "}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">
                 allowApiAutoApprove
               </code>{" "}
               in{" "}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">
                 settings.json
               </code>{" "}
               to turn it on).
@@ -317,7 +317,7 @@ export function ApprovalBanner({
           ) : (
             <>
               Restart with{" "}
-              <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10.5px] text-foreground">
+              <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs text-foreground">
                 mel --serve --allow-api-auto-approve
               </code>{" "}
               to enable &ldquo;{allowSessionLabel}&rdquo;.

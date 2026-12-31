@@ -336,7 +336,7 @@ def _last_user_prompt(messages: list[ModelMessage]) -> str:
         if isinstance(msg, ModelRequest):
             for part in reversed(msg.parts):
                 if isinstance(part, UserPromptPart) and isinstance(part.content, str):
-                    if not part.content.startswith("[Mel note:"):
+                    if not part.content.startswith(("[Mel note:", "[Current date:")):
                         return part.content.strip()
     return ""
 

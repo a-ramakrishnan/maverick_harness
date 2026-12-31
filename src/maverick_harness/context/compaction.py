@@ -6,6 +6,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import Any
 
 from maverick_harness.context.output_store import OutputStore
@@ -59,11 +60,24 @@ PIN_KEYWORD = "!PIN"
 MAX_PINNED_RULES = 20
 MAX_PIN_LENGTH = 300
 MEL_NOTE_PREFIX = "[Mel note:"
+DATE_NOTE_PREFIX = "[Current date:"
 
 
 def is_mel_note(text: str) -> bool:
     """Return True if ``text`` is an internal Mel harness note stored in history."""
     return text.lstrip().startswith(MEL_NOTE_PREFIX)
+
+
+def format_date_note(today: date | None = None) -> str:
+    """Format a short local-date note attached to each new user message (F233)."""
+    d = today if today is not None else datetime.now().astimezone().date()
+    return f"{DATE_NOTE_PREFIX} {d.isoformat()}]"
+
+
+def is_date_note(text: str) -> bool:
+    """Return True if ``text`` is a Mel per-message local-date note (F233)."""
+    s = text.strip()
+    return s.startswith(DATE_NOTE_PREFIX) and s.endswith("]") and len(s) <= 40
 
 
 PINNED_HEADER = "[PINNED MEMORY — NEVER COMPACT — READ BEFORE ANY ACTION]"
@@ -172,6 +186,80 @@ class SummarySections:
     def last_test_result(self) -> str:
         """Compact summary of per-tool check/test results."""
         return "; ".join(f"{k}: {v}" for k, v in self.check_results.items())
+
+
+_PEM_BEGIN_PRIVATE_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]{1,20} ){0,4}PRIVATE KEY(?: BLOCK)?-----"
+)
+_PEM_END_PRIVATE_RE = re.compile(
+    r"-----END (?:[A-Z0-9]{1,20} ){0,4}PRIVATE KEY(?: BLOCK)?-----"
+)
+_PEM_NEXT_RE = re.compile(
+    r"-----END (?:[A-Z0-9]{1,20} ){0,4}PRIVATE KEY(?: BLOCK)?-----|[A-Za-z0-9+/]{40,}={0,2}"
+)
+_PEM_TAIL_RE = re.compile(
+    r"(?:[^A-Za-z]|\\n){1,24}?([A-Za-z0-9+/]{4,39}={0,2})(?![A-Za-z0-9+/=])"
+)
+_PEM_TAIL_SIGNAL_RE = re.compile(r"[0-9+/=]|[a-z][A-Z]")
+_PEM_GAP = 160
+# Max length of a valid BEGIN or END marker (11 + 4*21 + 22 = 117 chars).
+_PEM_MARKER_MAX_LEN = 120
+# Max window after `last` needed to decide whether another key run or END marker starts within GAP.
+_PEM_STREAM_HOLD_WINDOW = _PEM_GAP + _PEM_MARKER_MAX_LEN
+
+
+def _find_private_key_block_end(
+    text: str, begin_end: int, *, eof: bool
+) -> tuple[int, bool]:
+    """After BEGIN, follow key runs / END that start within ``_PEM_GAP`` chars of the previous one.
+
+    Returns ``(end_idx, is_complete)``. When ``eof`` is False and a future chunk could still
+    extend the current base64 run, add another run/END within ``_PEM_GAP``, or complete the
+    trailing key tail, returns ``(last, False)`` so ``StreamingSecretRedactor`` keeps buffering.
+    """
+    n = len(text)
+    last = begin_end
+    seen = False
+    while True:
+        limit = min(n, last + _PEM_GAP + 4000)
+        m = _PEM_NEXT_RE.search(text, last, limit)
+        if m is not None and m.start() - last <= _PEM_GAP:
+            if m.group().startswith("-----END"):
+                return (m.end() if seen else last), True
+            # If the matched base64 run reaches the end of the current streaming buffer,
+            # wait for more input so a long key line isn't split prematurely.
+            if not eof and m.end() == n:
+                return last, False
+            seen = True
+            last = m.end()
+            continue
+        if not eof and n <= last + _PEM_STREAM_HOLD_WINDOW:
+            return last, False
+        break
+
+    if seen:
+        if not eof and n <= last + 70:
+            return last, False
+        m_tail = _PEM_TAIL_RE.match(text, last)
+        if m_tail is not None and _PEM_TAIL_SIGNAL_RE.search(m_tail.group(1)):
+            last = m_tail.end()
+    return last, True
+
+
+def _redact_private_key_blocks(text: str) -> str:
+    """Redact complete or truncated PEM/OpenSSH/PGP private key blocks while keeping prose."""
+    if "-----BEGIN" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    m = _PEM_BEGIN_PRIVATE_RE.search(text)
+    while m is not None:
+        parts.append(text[pos : m.start()])
+        parts.append("[REDACTED]")
+        pos, _ = _find_private_key_block_end(text, m.end(), eof=True)
+        m = _PEM_BEGIN_PRIVATE_RE.search(text, pos)
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -563,13 +651,149 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
 
 def redact_secrets(text: str) -> str:
     """Redact common API keys, Bearer/Basic tokens, URL credentials, query secrets, and key assignments."""
-    out = text
+    out = _redact_private_key_blocks(text)
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
     out = _QUERY_PARAM_RE.sub(_redact_query_param_match, out)
     out = _ENV_ASSIGN_RE.sub(_redact_env_assign_match, out)
     out = _COLON_ASSIGN_RE.sub(_redact_colon_assign_match, out)
     return out
+
+
+_STREAM_UNCLOSED_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]{0,8}(["']|\[)"""
+)
+_STREAM_TRAILING_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]{0,8}[:=][ \t]*$"""
+)
+_STREAM_TRAILING_AUTH_RE = re.compile(
+    r"""(?i)(?:(?:\b(?:Proxy-Authorization|Authorization)[ \t]{0,4}:[ \t]{0,4})?\b(?:Bearer|Basic|Token|Digest|ApiKey))[ \t]+$"""
+)
+_STREAM_TRAILING_WORD_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])(["']?)([A-Za-z_][A-Za-z0-9_-]{0,63})\1[ \t]+$"""
+)
+
+
+def _safe_stream_tail_cut(tail: str) -> int:
+    """Return the largest prefix length of a newline-free tail safe to redact and emit."""
+    last_ws = max(tail.rfind(" "), tail.rfind("\t"))
+    if last_ws < 0:
+        return 0
+    cut = last_ws + 1
+
+    # 0. F238: hold back from any unfinished PEM BEGIN header near the end of the tail.
+    pem_search_start = max(0, len(tail) - _PEM_MARKER_MAX_LEN)
+    pem_begin_idx = tail.find("-----BEGIN", pem_search_start)
+    if pem_begin_idx != -1:
+        cut = min(cut, pem_begin_idx)
+
+    # 1. Never cut inside an unclosed quoted/list value of a secret assignment.
+    for m in _STREAM_UNCLOSED_ASSIGN_RE.finditer(tail, 0, cut):
+        if not _is_secret_key(m.group(2)):
+            continue
+        opener = m.group(3)
+        closer = "]" if opener == "[" else opener
+        if closer not in tail[m.end() : cut]:
+            cut = min(cut, m.start())
+            break
+
+    # 2. Never cut right after an incomplete auth scheme, `secret_key = `, or bare `secret_key `.
+    while cut > 0:
+        prefix = tail[:cut]
+        shrunk = False
+        m_auth = _STREAM_TRAILING_AUTH_RE.search(prefix)
+        if m_auth is not None:
+            cut = m_auth.start()
+            shrunk = True
+        else:
+            m_assign = _STREAM_TRAILING_ASSIGN_RE.search(prefix)
+            if m_assign is not None and _is_secret_key(m_assign.group(2)):
+                cut = m_assign.start()
+                shrunk = True
+            else:
+                m_word = _STREAM_TRAILING_WORD_RE.search(prefix)
+                if m_word is not None and _is_secret_key(m_word.group(2)):
+                    cut = m_word.start()
+                    shrunk = True
+        if not shrunk:
+            break
+
+    return cut
+
+
+class StreamingSecretRedactor:
+    """Incrementally redact secrets from streamed text chunks without leaking split secrets.
+
+    Complete lines are redacted and released immediately. On an unfinished line,
+    the trailing incomplete token and any open secret assignment or auth prefix
+    are held back until a safe word/line boundary or ``flush()``.
+    """
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_private_key: bool = False
+
+    def feed(self, chunk: str) -> str:
+        """Append ``chunk`` and return the newly safe, redacted prefix (may be empty)."""
+        if not chunk:
+            return ""
+        self._buf += chunk
+        emitted_parts: list[str] = []
+
+        while True:
+            if self._in_private_key:
+                m_begin = _PEM_BEGIN_PRIVATE_RE.match(self._buf)
+                if m_begin is None:
+                    self._in_private_key = False
+                    continue
+                end_idx, complete = _find_private_key_block_end(
+                    self._buf, m_begin.end(), eof=False
+                )
+                if not complete:
+                    break
+                self._buf = self._buf[end_idx:]
+                self._in_private_key = False
+                emitted_parts.append("[REDACTED]")
+                continue
+
+            m_priv = _PEM_BEGIN_PRIVATE_RE.search(self._buf)
+            if m_priv is not None:
+                before = self._buf[: m_priv.start()]
+                if before:
+                    emitted_parts.append(redact_secrets(before))
+                self._buf = self._buf[m_priv.start() :]
+                self._in_private_key = True
+                continue
+
+            last_nl = self._buf.rfind("\n")
+            if last_nl != -1:
+                complete_lines = self._buf[: last_nl + 1]
+                self._buf = self._buf[last_nl + 1 :]
+                emitted_parts.append(redact_secrets(complete_lines))
+
+            if self._buf:
+                cut = _safe_stream_tail_cut(self._buf)
+                if cut > 0:
+                    safe_prefix = self._buf[:cut]
+                    self._buf = self._buf[cut:]
+                    emitted_parts.append(redact_secrets(safe_prefix))
+            break
+
+        return "".join(emitted_parts)
+
+    def flush(self) -> str:
+        """Redact and release any remaining buffered text."""
+        self._in_private_key = False
+        if not self._buf:
+            return ""
+        out = redact_secrets(self._buf)
+        self._buf = ""
+        return out
+
+    def reset(self) -> None:
+        """Discard any buffered text without releasing it (e.g. on model fallback/error)."""
+        self._buf = ""
+        self._in_private_key = False
 
 
 def redact_structure(value: Any) -> Any:
@@ -887,7 +1111,7 @@ def extract_pinned_instructions(messages: list[TranscriptMessage]) -> list[str]:
             if not isinstance(part, TextItem):
                 continue
             part_text = str(part.content)
-            if is_mel_note(part_text):
+            if is_mel_note(part_text) or is_date_note(part_text):
                 continue
             for directive in extract_pins_from_text(part_text):
                 if directive not in pinned:
@@ -1470,7 +1694,7 @@ def _extract_user_prompts(messages: list[TranscriptMessage]) -> list[str]:
         for part in msg.parts:
             if isinstance(part, TextItem):
                 text = str(part.content).strip()
-                if text and not _is_summary_block(text):
+                if text and not _is_summary_block(text) and not is_date_note(text):
                     prompts.append(text)
     return prompts
 
@@ -1491,7 +1715,9 @@ def compact_messages(
     first_text = ""
     if messages[0].role == "request":
         first_text = "\n".join(
-            str(p.content) for p in messages[0].parts if isinstance(p, TextItem)
+            str(p.content)
+            for p in messages[0].parts
+            if isinstance(p, TextItem) and not is_date_note(str(p.content))
         ).strip()
     prev_summary = parse_summary_block(first_text)
 

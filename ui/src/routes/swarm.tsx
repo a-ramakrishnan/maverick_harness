@@ -166,9 +166,7 @@ function SwarmView() {
             >
               Task Queue
             </h2>
-            <span className="font-mono text-[11px] text-muted-foreground">
-              {tasks.length} tasks
-            </span>
+            <span className="font-mono text-xs text-muted-foreground">{tasks.length} tasks</span>
             {problem && <span className="text-xs text-warning">{problem}</span>}
           </div>
           <ul className="space-y-2">

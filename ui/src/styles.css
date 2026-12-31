@@ -116,7 +116,7 @@
   --ring: oklch(0.57 0.2 258 / 35%);
   /* Status accents: each keeps one meaning across both themes. */
   --success: oklch(0.54 0.135 155);
-  --warning: oklch(0.59 0.135 70);
+  --warning: oklch(0.52 0.135 62);
   --info: oklch(0.52 0.12 225);
   --pinned: oklch(0.52 0.19 300);
   --delegate: oklch(0.53 0.18 278);
@@ -250,7 +250,7 @@
 }
 .markdown :not(pre) > code {
   font-family: var(--font-mono);
-  font-size: 0.8125em;
+  font-size: 0.875em;
   padding: 0.1em 0.35em;
   border-radius: 0.25rem;
   background: var(--color-accent);

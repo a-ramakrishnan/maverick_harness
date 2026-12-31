@@ -19,6 +19,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from maverick_harness.agent.loop import CodingAgent
+from maverick_harness.context.compaction import is_date_note
 from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.server.app import create_app
 from maverick_harness.vcs import (
@@ -118,7 +119,7 @@ def test_two_worktree_sessions_edit_same_file_independently_and_guard_delete(
             str(p.content)
             for m in messages
             for p in m.parts
-            if isinstance(p, UserPromptPart)
+            if isinstance(p, UserPromptPart) and not is_date_note(str(p.content))
         ]
         latest = user_texts[-1] if user_texts else ""
         has_tool_return = any(

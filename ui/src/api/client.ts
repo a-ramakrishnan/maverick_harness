@@ -518,6 +518,9 @@ export interface TraceIssue {
   detected_at?: string;
 }
 
+export type TurnStageKind =
+  "reading" | "thinking" | "writing" | "preparing_step" | "running_step" | "waiting";
+
 /** Token fields on events are treated as the usage of that step, not running totals. */
 export type HarnessEvent =
   | {
@@ -528,11 +531,18 @@ export type HarnessEvent =
       model_spec?: string;
     }
   | { event_type: "RulePinned"; ts: string; rules: string[]; dropped?: string[] }
-  | { event_type: "ToolCallStarted"; ts: string; tool_name: string; args: string }
+  | {
+      event_type: "ToolCallStarted";
+      ts: string;
+      tool_name: string;
+      args: string;
+      tool_call_id?: string;
+    }
   | {
       event_type: "ToolCallFinished";
       ts: string;
       tool_name: string;
+      tool_call_id?: string;
       output_preview: string;
       full_output?: string | null;
       metadata?: Record<string, unknown> | null;
@@ -642,6 +652,30 @@ export type HarnessEvent =
       event_type: "AssistantTextDelta";
       ts: string;
       text: string;
+      request_index?: number;
+      snapshot?: boolean;
+    }
+  | {
+      event_type: "AssistantNote";
+      ts: string;
+      text: string;
+      request_index?: number;
+      partial?: boolean;
+    }
+  | {
+      event_type: "TurnStage";
+      ts: string;
+      stage: TurnStageKind;
+      tool_name?: string;
+      request_index?: number;
+      since_ts?: string;
+      snapshot?: boolean;
+    }
+  | {
+      event_type: "LiveTextReset";
+      ts: string;
+      reason?: string;
+      request_index?: number;
     }
   | {
       event_type: "AssistantReply";
@@ -1678,7 +1712,7 @@ export const streamTurn = (
 ): AsyncGenerator<HarnessEvent> =>
   USE_MOCK_DATA
     ? mock.streamTurn(id, prompt, signal)
-    : sse(`/api/sessions/${id}/turns`, { prompt }, signal);
+    : sse(`/api/sessions/${id}/turns`, { prompt, include_live: true }, signal);
 
 export const streamSessionEvents = (
   id: string,
@@ -1690,7 +1724,7 @@ export const streamSessionEvents = (
         /* no-op in mock mode */
       })()
     : sseGet(
-        `/api/sessions/${encodeURIComponent(id)}/stream?after_seq=${Math.max(0, Math.floor(afterSeq))}`,
+        `/api/sessions/${encodeURIComponent(id)}/stream?after_seq=${Math.max(0, Math.floor(afterSeq))}&live=true`,
         signal,
       );
 

@@ -200,7 +200,7 @@ export function NewSessionMenu({
           <span className="flex items-center gap-1.5">
             <span className="truncate font-medium text-foreground">{entry.name}</span>
             {labelPrefix && (
-              <span className="shrink-0 rounded bg-muted px-1 py-0.2 font-mono text-[9px] text-muted-foreground">
+              <span className="shrink-0 rounded bg-muted px-1 py-0.2 font-mono text-xs text-muted-foreground">
                 {labelPrefix}
               </span>
             )}
@@ -210,12 +210,12 @@ export function NewSessionMenu({
                 aria-label="Git repository"
               />
             ) : worktreeActive ? (
-              <span className="ml-auto shrink-0 font-mono text-[9px] text-amber-600 dark:text-amber-400">
+              <span className="ml-auto shrink-0 font-mono text-xs text-amber-600 dark:text-amber-400">
                 no git
               </span>
             ) : null}
           </span>
-          <span className="block truncate font-mono text-[10px] text-muted-foreground">
+          <span className="block truncate font-mono text-xs text-muted-foreground">
             {shortPathDisplay(entry.path)}
           </span>
         </span>
@@ -244,13 +244,13 @@ export function NewSessionMenu({
       >
         <div className="space-y-2">
           <div>
-            <p className="px-2 pb-1 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+            <p className="px-2 pb-1 font-mono text-xs font-medium tracking-wider text-muted-foreground uppercase">
               Current folder
             </p>
             {effectiveCurrent ? (
               renderFolderRow(effectiveCurrent, "current")
             ) : (
-              <p className="rounded-md bg-muted/60 px-2.5 py-2 text-[11px] leading-snug text-muted-foreground">
+              <p className="rounded-md bg-muted/60 px-2.5 py-2 text-xs leading-snug text-muted-foreground">
                 Mel started in a folder that can&apos;t be used as a project workspace. Choose a
                 project folder below.
               </p>
@@ -259,7 +259,7 @@ export function NewSessionMenu({
 
           {effectiveRecent.length > 0 && (
             <div className="border-t border-border/70 pt-2">
-              <p className="px-2 pb-1 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+              <p className="px-2 pb-1 font-mono text-xs font-medium tracking-wider text-muted-foreground uppercase">
                 Recent folders
               </p>
               <div className="max-h-48 space-y-0.5 overflow-y-auto">
@@ -289,7 +289,7 @@ export function NewSessionMenu({
               onSubmit={(e) => void handleManualSubmit(e)}
               className="space-y-1.5 border-t border-border/70 pt-2"
             >
-              <p className="px-2 font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+              <p className="px-2 font-mono text-xs font-medium tracking-wider text-muted-foreground uppercase">
                 Open folder path
               </p>
               <div className="flex items-center gap-1.5 px-1">
@@ -300,14 +300,14 @@ export function NewSessionMenu({
                   disabled={busy}
                   placeholder="/path/to/project"
                   aria-label="Folder path"
-                  className="h-7 min-w-0 flex-1 rounded-md border border-border bg-card px-2 font-mono text-[11px] text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+                  className="h-7 min-w-0 flex-1 rounded-md border border-border bg-card px-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
                 />
                 <Button
                   type="submit"
                   size="sm"
                   variant="secondary"
                   disabled={busy || !manualPath.trim()}
-                  className="h-7 px-2.5 text-[11px]"
+                  className="h-7 px-2.5 text-xs"
                 >
                   Open
                 </Button>
@@ -318,7 +318,7 @@ export function NewSessionMenu({
           {worktreeConflict && (
             <div
               role="alert"
-              className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px] leading-snug text-foreground"
+              className="space-y-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs leading-snug text-foreground"
             >
               <p className="flex items-start gap-1.5">
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -334,7 +334,7 @@ export function NewSessionMenu({
                 variant="outline"
                 disabled={busy}
                 onClick={() => void startInFolder(worktreeConflict, { disableWorktree: true })}
-                className="h-7 w-full text-[11px]"
+                className="h-7 w-full text-xs"
               >
                 Turn off Worktree &amp; start here
               </Button>
@@ -344,7 +344,7 @@ export function NewSessionMenu({
           {menuError && (
             <div
               role="alert"
-              className="rounded-md border border-destructive/35 bg-destructive/10 p-2.5 text-[11px] leading-snug text-destructive"
+              className="rounded-md border border-destructive/35 bg-destructive/10 p-2.5 text-xs leading-snug text-destructive"
             >
               {menuError}
             </div>

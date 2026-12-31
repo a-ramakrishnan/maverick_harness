@@ -11,13 +11,13 @@ import {
   RefreshCw,
   ScrollText,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { PermissionMode } from "@/api/client";
 import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
 import { InteractionCard } from "@/components/chat/InteractionCard";
-import { RunningTurnTimer, TimelineCard } from "@/components/chat/Timeline";
+import { RunningTurnTimer, TurnGroupView } from "@/components/chat/Timeline";
 import { MonoSelect, type MonoOption } from "@/components/common/MonoSelect";
 import { StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
@@ -26,12 +26,12 @@ import { formatTokens } from "@/lib/harness/format";
 import { AGENTS } from "@/lib/harness/models";
 import {
   activeTurnMetrics,
-  buildTimeline,
   pendingApprovals as findPendingApprovals,
   pendingQuestion as findPendingQuestion,
   pendingSteersFromEvents,
   prependReturnedMessages,
 } from "@/lib/harness/timeline";
+import { buildChatTurns, readKeepStepsOpen, writeKeepStepsOpen } from "@/lib/harness/turns";
 import { formatCacheHitPct, sumUsage } from "@/lib/harness/usage";
 import { useTimelineAutoScroll } from "@/lib/harness/useTimelineAutoScroll";
 import {
@@ -93,6 +93,14 @@ export function VscodePanelApp({
   const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
   const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [keepStepsOpen, setKeepStepsOpen] = useState<boolean>(() => readKeepStepsOpen());
+  const toggleKeepStepsOpen = () => {
+    setKeepStepsOpen((prev) => {
+      const next = !prev;
+      writeKeepStepsOpen(next);
+      return next;
+    });
+  };
   const consumedRestoreTokensRef = useRef<Set<string>>(new Set());
   const pendingRestoresRef = useRef<Map<string, string[]>>(new Map());
   const activeSessionIdRef = useRef<string | null>(
@@ -250,8 +258,19 @@ export function VscodePanelApp({
 
   const session = snapshot.activeSession;
   const events = snapshot.events;
+  const busy =
+    snapshot.streaming ||
+    Boolean(snapshot.reconnecting) ||
+    session?.status === "running" ||
+    session?.status === "awaiting_approval" ||
+    session?.status === "awaiting_input";
 
-  const items = useMemo(() => buildTimeline(events), [events]);
+  const turns = useMemo(() => buildChatTurns(events, { busy }), [events, busy]);
+  const hasAnySteps = useMemo(() => turns.some((t) => t.stepRows.length > 0), [turns]);
+  const handleRevert = useCallback(
+    (turn: number) => api.postMessage({ type: "revertTurn", turn }),
+    [api],
+  );
   const usage = useMemo(() => sumUsage(events), [events]);
   const liveTurn = useMemo(() => activeTurnMetrics(events), [events]);
   const approvals = useMemo(() => {
@@ -311,7 +330,7 @@ export function VscodePanelApp({
   } = useTimelineAutoScroll<HTMLElement>({
     sessionId: session?.session_id,
     eventsLoaded,
-    contentKey: `${events.length}:${items.length}:${lastEventKey}`,
+    contentKey: `${events.length}:${turns.length}:${lastEventKey}`,
     extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${snapshot.streaming ? "1" : "0"}:${session?.status ?? ""}`,
   });
 
@@ -371,12 +390,6 @@ export function VscodePanelApp({
     [snapshot.allowApiAutoApprove],
   );
 
-  const busy =
-    snapshot.streaming ||
-    Boolean(snapshot.reconnecting) ||
-    session?.status === "running" ||
-    session?.status === "awaiting_approval" ||
-    session?.status === "awaiting_input";
   const draftKey = snapshot.activeSessionId ?? "__none__";
   const draft = drafts.get(draftKey) ?? "";
   const setDraft = (value: string) =>
@@ -423,8 +436,7 @@ export function VscodePanelApp({
     setDraft("");
   };
 
-  // Map AssistantCard index to checkpoint turns (turn 1..N) when checkpoints exist.
-  let assistantTurnCounter = 0;
+  const checkpoints = new Set(session?.checkpoints ?? []);
 
   return (
     <div className="flex h-full flex-col bg-background text-foreground">
@@ -481,7 +493,7 @@ export function VscodePanelApp({
                   value={session.agent_name}
                   options={agentOptions}
                   onChange={(v) => api.postMessage({ type: "setAgent", agent_name: v })}
-                  className="h-7 w-full text-[11px]"
+                  className="h-7 w-full text-xs"
                 />
               </div>
               <div className={snapshot.readOnly ? "pointer-events-none opacity-60" : ""}>
@@ -495,7 +507,7 @@ export function VscodePanelApp({
                       permission_mode: v as PermissionMode,
                     })
                   }
-                  className="h-7 w-full text-[11px]"
+                  className="h-7 w-full text-xs"
                 />
               </div>
             </div>
@@ -505,12 +517,12 @@ export function VscodePanelApp({
                 value={session.model_spec}
                 options={modelOptions}
                 onChange={(v) => api.postMessage({ type: "setModel", model_spec: v })}
-                className="h-7 w-full text-[11px]"
+                className="h-7 w-full text-xs"
               />
             </div>
 
             {/* Compact usage, budget & context strip */}
-            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-[10px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5 font-mono text-xs text-muted-foreground">
               <StatusDot status={session.status} />
               {session.plan_mode && <Tag tone="pinned">planning</Tag>}
               <span>{session.turns}t</span>
@@ -664,7 +676,7 @@ export function VscodePanelApp({
               type="button"
               size="sm"
               variant="outline"
-              className="h-6 px-2 text-[11px]"
+              className="h-6 px-2 text-xs"
               onClick={() => api.postMessage({ type: "restartServer" })}
             >
               Restart server
@@ -673,7 +685,7 @@ export function VscodePanelApp({
               type="button"
               size="sm"
               variant="ghost"
-              className="h-6 gap-1 px-2 text-[11px]"
+              className="h-6 gap-1 px-2 text-xs"
               onClick={() => api.postMessage({ type: "showLogs" })}
             >
               <ScrollText className="size-3" /> Logs
@@ -720,7 +732,7 @@ export function VscodePanelApp({
 
       {/* Active todos strip */}
       {todos.length > 0 && (
-        <div className="shrink-0 border-b border-border/60 bg-card/70 px-3 py-1.5 text-[11px]">
+        <div className="shrink-0 border-b border-border/60 bg-card/70 px-3 py-1.5 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
               <ListTodo className="size-3" />
@@ -729,7 +741,7 @@ export function VscodePanelApp({
             {!snapshot.readOnly && (
               <button
                 type="button"
-                className="text-[10.5px] text-muted-foreground hover:text-foreground"
+                className="text-xs text-muted-foreground hover:text-foreground"
                 onClick={() => api.postMessage({ type: "clearTodos" })}
               >
                 Clear
@@ -747,7 +759,7 @@ export function VscodePanelApp({
                         ? "info"
                         : "neutral"
                   }
-                  className="mt-0.5 px-1 py-0 text-[9px]"
+                  className="mt-0.5 px-1 py-0 text-xs"
                 >
                   {item.status === "completed"
                     ? "done"
@@ -794,30 +806,49 @@ export function VscodePanelApp({
               </Button>
             )}
           </div>
-        ) : items.length === 0 ? (
+        ) : turns.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-1.5 text-center text-xs text-muted-foreground">
             <p className="font-medium text-foreground">{session.title}</p>
             <p>Ask Mel to inspect, edit, or test files in this workspace.</p>
           </div>
         ) : (
-          <div className="space-y-2.5">
-            {items.map((item) => {
-              let checkpointTurn: number | undefined;
-              if (item.kind === "assistant") {
-                assistantTurnCounter += 1;
-                if (session.checkpoints?.includes(assistantTurnCounter)) {
-                  checkpointTurn = assistantTurnCounter;
-                }
-              }
+          <div className="space-y-3">
+            {hasAnySteps && (
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={keepStepsOpen}
+                  onClick={toggleKeepStepsOpen}
+                  className="inline-flex items-center gap-2 rounded-md border border-border/80 bg-card px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                >
+                  <span
+                    aria-hidden
+                    className={
+                      keepStepsOpen
+                        ? "inline-flex h-3.5 w-6 items-center justify-end rounded-full bg-primary px-0.5 transition-colors"
+                        : "inline-flex h-3.5 w-6 items-center justify-start rounded-full bg-muted-foreground/30 px-0.5 transition-colors"
+                    }
+                  >
+                    <span className="size-2.5 rounded-full bg-card shadow-xs" />
+                  </span>
+                  <span>Keep steps open</span>
+                </button>
+              </div>
+            )}
+            {turns.map((turn) => {
+              const checkpointTurn =
+                turn.assistantTurnIndex !== undefined && checkpoints.has(turn.assistantTurnIndex)
+                  ? turn.assistantTurnIndex
+                  : undefined;
               return (
-                <TimelineCard
-                  key={item.id}
-                  item={item}
+                <TurnGroupView
+                  key={turn.id}
+                  turn={turn}
+                  keepStepsOpen={keepStepsOpen}
                   checkpointTurn={checkpointTurn}
                   onRevert={
-                    !snapshot.readOnly && checkpointTurn !== undefined
-                      ? (turn) => api.postMessage({ type: "revertTurn", turn })
-                      : undefined
+                    !snapshot.readOnly && checkpointTurn !== undefined ? handleRevert : undefined
                   }
                 />
               );
@@ -870,7 +901,7 @@ export function VscodePanelApp({
             </span>
             <Tag tone="warning">{session.project_lsp_approval.status}</Tag>
           </div>
-          <p className="mt-1 text-[11px] text-muted-foreground">
+          <p className="mt-1 text-xs text-muted-foreground">
             {session.project_lsp_approval.artifacts.map((a) => `${a.label}: ${a.path}`).join(" · ")}
           </p>
           <div className="mt-2 flex items-center gap-1.5">

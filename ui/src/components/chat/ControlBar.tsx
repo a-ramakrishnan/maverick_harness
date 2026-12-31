@@ -112,7 +112,7 @@ export function ControlBar({
     <header className="shrink-0 border-b border-border/80 bg-card">
       <div className="flex items-start gap-3 px-5 pt-5 pb-4 sm:px-7">
         <div className="min-w-0 flex-1">
-          <p className="mb-2 text-[11px] font-medium text-muted-foreground">
+          <p className="mb-2 text-xs font-medium text-muted-foreground">
             Workspace <span className="text-muted-foreground">/ Chat</span>
           </p>
           {editingTitle ? (
@@ -157,7 +157,7 @@ export function ControlBar({
               </Button>
             </div>
           )}
-          <div className="mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
+          <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
             <StatusDot status={session.status} />
             <span className="capitalize">{statusLabel}</span>
             {session.plan_mode && <Tag tone="pinned">planning</Tag>}
@@ -167,7 +167,7 @@ export function ControlBar({
               <>
                 <span aria-hidden>·</span>
                 <span
-                  className="inline-flex max-w-[28ch] items-center gap-1 truncate font-mono text-[10.5px]"
+                  className="inline-flex max-w-[28ch] items-center gap-1 truncate font-mono text-xs"
                   title={session.workspace_root || session.project_root}
                 >
                   <Folder className="size-3 shrink-0" />
@@ -185,7 +185,7 @@ export function ControlBar({
               <>
                 <span aria-hidden>·</span>
                 <span
-                  className="inline-flex items-center gap-1 font-mono text-[10.5px] text-foreground/80"
+                  className="inline-flex items-center gap-1 font-mono text-xs text-foreground/80"
                   title={session.workspace_root || session.worktree_branch}
                 >
                   <GitBranch className="size-3" />
@@ -302,7 +302,7 @@ export function ControlBar({
         </Button>
         <div
           aria-label="Live usage"
-          className="col-span-4 ml-auto flex flex-wrap items-center gap-1.5 py-1 font-mono text-[10px] text-muted-foreground"
+          className="col-span-4 ml-auto flex flex-wrap items-center gap-1.5 py-1 font-mono text-xs text-muted-foreground"
         >
           <span className="font-medium text-foreground">{formatTokens(usage.input_tokens)}</span> in
           ·{" "}
@@ -314,7 +314,10 @@ export function ControlBar({
           </span>{" "}
           cached ·{" "}
           <span className="font-medium text-foreground">{formatTokens(usage.output_tokens)}</span>{" "}
-          out · <Tag>{usage.requests} steps</Tag>
+          out ·{" "}
+          <Tag>
+            {usage.requests} {usage.requests === 1 ? "request" : "requests"}
+          </Tag>
           {session.budget && (
             <span
               aria-label="Session cost and budget"
@@ -366,7 +369,7 @@ export function ControlBar({
                       }}
                     />
                   </span>
-                  <span className="text-[10px]">
+                  <span className="text-xs">
                     {session.budget.progress_label ??
                       `${Math.round(session.budget.progress_ratio * 100)}%`}
                   </span>

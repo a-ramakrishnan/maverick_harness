@@ -75,7 +75,7 @@ export function Composer({
           className="space-y-1 border-b border-border/50 bg-primary/5 px-4 py-2"
           aria-label="Waiting steers"
         >
-          <p className="text-[10px] font-medium uppercase tracking-wide text-primary">
+          <p className="text-xs font-medium uppercase tracking-wide text-primary">
             Waiting for the next step ({pendingSteers.length})
           </p>
           {pendingSteers.map((s) => (
@@ -94,7 +94,7 @@ export function Composer({
           className="space-y-1 border-b border-border/50 bg-muted/30 px-4 py-2"
           aria-label="Queued messages"
         >
-          <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
             Queued ({queuedPrompts.length})
           </p>
           {queuedPrompts.map((q, idx) => (
@@ -103,9 +103,7 @@ export function Composer({
               className="flex items-center justify-between gap-2 rounded bg-background/80 px-2.5 py-1 text-xs"
             >
               <span className="truncate text-foreground/90">
-                <span className="mr-1.5 font-mono text-[10px] text-muted-foreground">
-                  #{idx + 1}
-                </span>
+                <span className="mr-1.5 font-mono text-xs text-muted-foreground">#{idx + 1}</span>
                 {q.prompt}
               </span>
               {onRemoveQueued && (
@@ -169,7 +167,7 @@ export function Composer({
           <Pin className="size-3.5" />
         </Button>
         <Tag className="hidden sm:inline-flex">{shortModel(model)}</Tag>
-        <span className="ml-1 hidden text-[10px] text-muted-foreground md:inline">
+        <span className="ml-1 hidden text-xs text-muted-foreground md:inline">
           {busy ? (supportsSteer ? "⌘ Enter to steer" : "⌘ Enter to queue") : "⌘ Enter to send"}
         </span>
         {busy ? (

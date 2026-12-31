@@ -24,6 +24,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
+from maverick_harness.context.compaction import is_date_note
 from maverick_harness.server.app import create_app
 
 
@@ -52,7 +53,11 @@ def _user_texts(messages: list[ModelMessage]) -> list[str]:
     for m in messages:
         if isinstance(m, ModelRequest):
             for p in m.parts:
-                if isinstance(p, UserPromptPart) and isinstance(p.content, str):
+                if (
+                    isinstance(p, UserPromptPart)
+                    and isinstance(p.content, str)
+                    and not is_date_note(p.content)
+                ):
                     out.append(p.content)
     return out
 

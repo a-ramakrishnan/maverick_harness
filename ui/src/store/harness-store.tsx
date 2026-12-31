@@ -15,10 +15,19 @@ import * as mock from "@/api/mock/engine";
 import { applyEvent } from "@/lib/harness/session";
 import { pendingApproval, pendingApprovals, type TimelineEntry } from "@/lib/harness/timeline";
 
+export interface LiveTurnState {
+  stage: api.TurnStageKind;
+  toolName?: string;
+  stageSinceMs: number;
+  requestIndex?: number;
+  text: string;
+}
+
 export interface HarnessState {
   sessions: SessionInfo[];
   terminalSessions?: TerminalSessionInfo[];
   events: Record<string, TimelineEntry[]>;
+  liveTurnState?: Record<string, LiveTurnState>;
   sandbox: Sandbox;
   useWorktree: boolean;
   permissionMode: PermissionMode;
@@ -84,6 +93,7 @@ function initialState(): HarnessState {
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
     terminalSessions: api.USE_MOCK_DATA ? [...mock.SEED_TERMINAL_SESSIONS] : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
+    liveTurnState: {},
     sandbox: "local",
     useWorktree: false,
     permissionMode: "supervised",
@@ -175,6 +185,29 @@ export class HarnessStore {
     }));
   }
 
+  private setLiveTurn(
+    id: string,
+    updater: (prev: LiveTurnState | undefined) => LiveTurnState | undefined,
+  ) {
+    this.set((s) => {
+      const curMap = s.liveTurnState ?? {};
+      const prev = curMap[id];
+      const next = updater(prev);
+      if (next === prev) return s;
+      const nextMap = { ...curMap };
+      if (next === undefined) {
+        delete nextMap[id];
+      } else {
+        nextMap[id] = next;
+      }
+      return { ...s, liveTurnState: nextMap };
+    });
+  }
+
+  private clearLiveTurn(id: string) {
+    this.setLiveTurn(id, () => undefined);
+  }
+
   private append(id: string, ev: TimelineEntry) {
     this.set((s) => {
       const existing = s.events[id] ?? [];
@@ -186,6 +219,24 @@ export class HarnessStore {
       ) {
         return s;
       }
+      // Clear ephemeral live state atomically when a turn ends, or clear live text when
+      // intermediate prose is promoted to a saved AssistantNote (never double-render text).
+      let nextLive = s.liveTurnState;
+      if (
+        ev.event_type === "AssistantReply" ||
+        ev.event_type === "RunError" ||
+        ev.event_type === "TurnStopped"
+      ) {
+        if (nextLive && id in nextLive) {
+          nextLive = { ...nextLive };
+          delete nextLive[id];
+        }
+      } else if (ev.event_type === "AssistantNote") {
+        const curLive = nextLive?.[id];
+        if (curLive && curLive.text) {
+          nextLive = { ...(nextLive ?? {}), [id]: { ...curLive, text: "" } };
+        }
+      }
       if (
         ev.event_type === "ApprovalResolved" &&
         existing.some(
@@ -194,6 +245,7 @@ export class HarnessStore {
       ) {
         return {
           ...s,
+          ...(nextLive !== s.liveTurnState ? { liveTurnState: nextLive } : {}),
           sessions: s.sessions.map((info) =>
             info.session_id === id ? applyEvent(info, ev) : info,
           ),
@@ -201,6 +253,7 @@ export class HarnessStore {
       }
       return {
         ...s,
+        ...(nextLive !== s.liveTurnState ? { liveTurnState: nextLive } : {}),
         sessions: s.sessions.map((info) => (info.session_id === id ? applyEvent(info, ev) : info)),
         events: { ...s.events, [id]: [...existing, ev] },
       };
@@ -767,6 +820,41 @@ export class HarnessStore {
             this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
             continue;
           }
+          // Ephemeral live-streaming events: never persisted into s.events[id].
+          if (ev.event_type === "TurnStage") {
+            const parsedSince = Date.parse(ev.since_ts || ev.ts);
+            const stageSinceMs = Number.isFinite(parsedSince) ? parsedSince : Date.now();
+            this.setLiveTurn(id, (prev) => ({
+              stage: ev.stage,
+              ...(ev.tool_name ? { toolName: ev.tool_name } : {}),
+              stageSinceMs,
+              ...(ev.request_index !== undefined
+                ? { requestIndex: ev.request_index }
+                : prev?.requestIndex !== undefined
+                  ? { requestIndex: prev.requestIndex }
+                  : {}),
+              text: prev?.text ?? "",
+            }));
+            continue;
+          }
+          if (ev.event_type === "AssistantTextDelta") {
+            this.setLiveTurn(id, (prev) => ({
+              stage: prev?.stage ?? "writing",
+              ...(prev?.toolName ? { toolName: prev.toolName } : {}),
+              stageSinceMs: prev?.stageSinceMs ?? Date.now(),
+              ...(ev.request_index !== undefined
+                ? { requestIndex: ev.request_index }
+                : prev?.requestIndex !== undefined
+                  ? { requestIndex: prev.requestIndex }
+                  : {}),
+              text: ev.snapshot ? ev.text : `${prev?.text ?? ""}${ev.text}`,
+            }));
+            continue;
+          }
+          if (ev.event_type === "LiveTextReset") {
+            this.setLiveTurn(id, (prev) => (prev ? { ...prev, text: "" } : undefined));
+            continue;
+          }
           if (ev.event_type === "TurnStopped" && ev.reason === "cancelled") {
             if (this.stopRequestedInWindow.has(id)) {
               const already = this.stopRestoredCount.get(id) ?? 0;
@@ -845,6 +933,7 @@ export class HarnessStore {
         } else {
           this.pendingSends.delete(id);
           if (!controller.signal.aborted || api.USE_MOCK_DATA) {
+            this.clearLiveTurn(id);
             this.updateInfo(id, (i) => ({
               ...i,
               status:
@@ -1420,10 +1509,13 @@ export class HarnessStore {
       this.set((s) => {
         const nextEvents = { ...s.events };
         delete nextEvents[id];
+        const nextLive = s.liveTurnState ? { ...s.liveTurnState } : undefined;
+        if (nextLive) delete nextLive[id];
         return {
           ...s,
           sessions: s.sessions.filter((i) => i.session_id !== id),
           events: nextEvents,
+          ...(nextLive ? { liveTurnState: nextLive } : {}),
         };
       });
       return true;
@@ -1562,6 +1654,7 @@ export class HarnessStore {
     }
     try {
       const res = await api.revertSession(id, turn, opts);
+      this.clearLiveTurn(id);
       this.set((s) => ({
         ...s,
         sessions: s.sessions.map((i) => (i.session_id === id ? res.session : i)),
@@ -1587,6 +1680,7 @@ export class HarnessStore {
     this.beginSessionMutation();
     try {
       await api.resetSession(id);
+      this.clearLiveTurn(id);
       this.set((s) => ({
         ...s,
         events: { ...s.events, [id]: [] },
