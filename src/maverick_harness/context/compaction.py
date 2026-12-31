@@ -585,7 +585,7 @@ def _is_line_start_progress_marks(text: str, pos: int) -> bool:
     i = pos - 1
     while i >= 0 and text[i] not in ("\n", "\r"):
         if text[i] not in _PROGRESS_MARK_CHARS:
-            return False
+            return text[i] == " " and i < pos - 1 and text[max(0, i - 3) : i] == ".py"
         i -= 1
     return True
 
@@ -684,6 +684,12 @@ def _starts_with_secret_inner_assign(val: str, *, _depth: int = 0) -> bool:
     return _starts_with_secret_inner_assign(i_rest, _depth=_depth + 1)
 
 
+def _redact_quoted_text(val: str) -> str | None:
+    out = _ENV_ASSIGN_RE.sub(_redact_env_assign_match, val) if "=" in val else val
+    out = _COLON_ASSIGN_RE.sub(_redact_colon_assign_match, out) if ":" in out else out
+    return out if out != val else None
+
+
 def _redact_query_param_match(m: re.Match[str]) -> str:
     prefix, key, eq, val = m.group(1), m.group(2), m.group(3), m.group(4)
     if not _is_secret_key(key) or val == "[REDACTED]":
@@ -702,10 +708,10 @@ def _redact_env_assign_match(m: re.Match[str]) -> str:
     )
     if matched_key is None:
         if dq_val is not None:
-            nested = _redact_nested_assign_value(dq_val, "")
+            nested = _redact_quoted_text(dq_val)
             return f'{key}{sep}"{nested}"' if nested is not None else m.group(0)
         if sq_val is not None:
-            nested = _redact_nested_assign_value(sq_val, "")
+            nested = _redact_quoted_text(sq_val)
             return f"{key}{sep}'{nested}'" if nested is not None else m.group(0)
         if bare_val is not None:
             nested = _redact_nested_assign_value(bare_val, next_char)
@@ -741,14 +747,14 @@ def _redact_colon_assign_match(m: re.Match[str]) -> str:
     )
     if matched_key is None:
         if dq_val is not None:
-            nested = _redact_nested_assign_value(dq_val, "")
+            nested = _redact_quoted_text(dq_val)
             return (
                 f'{quote}{key}{quote}{sep}"{nested}"'
                 if nested is not None
                 else m.group(0)
             )
         if sq_val is not None:
-            nested = _redact_nested_assign_value(sq_val, "")
+            nested = _redact_quoted_text(sq_val)
             return (
                 f"{quote}{key}{quote}{sep}'{nested}'"
                 if nested is not None

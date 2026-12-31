@@ -1928,3 +1928,146 @@ def test_f248_real_pytest_q_s_redacts_password_api_key_and_db_url_live_and_saved
         deltas = [e for e in events if e.get("event_type") == "ToolOutputDelta"]
         assert deltas, "Expected live ToolOutputDelta events from real pytest -q -s"
         assert "[REDACTED]" in "".join(d["text"] for d in deltas)
+
+
+def test_f248_check1_quoted_text_and_pytest_filename_prefix_full_and_live(
+    tmp_path: Path,
+) -> None:
+    """F248 Check 1: quoted secrets in non-secret assignments and `<path>.py ` pytest prefixes."""
+    # 1. Quoted text under non-secret outer names redacts secrets anywhere inside the quotes
+    quoted_secret_cases = (
+        (
+            'self.dsn = "host=db password=abc"',
+            'self.dsn = "host=db password=[REDACTED]"',
+            "abc",
+        ),
+        (
+            'dsn = "host=db password=abc"',
+            'dsn = "host=db password=[REDACTED]"',
+            "abc",
+        ),
+        (
+            "r.x = 'pw secret=abc'",
+            "r.x = 'pw secret=[REDACTED]'",
+            "abc",
+        ),
+        (
+            'cfg: "host=db password=abc"',
+            'cfg: "host=db password=[REDACTED]"',
+            "abc",
+        ),
+    )
+    for raw, expected, secret in quoted_secret_cases:
+        assert redact_secrets(raw) == expected
+        for pos in range(1, len(raw)):
+            r_split = StreamingSecretRedactor(command_output=True)
+            live = r_split.feed(raw[:pos]) + r_split.feed(raw[pos:]) + r_split.flush()
+            assert secret not in live
+            assert live == expected
+        r_char = StreamingSecretRedactor(command_output=True)
+        live_c = "".join(r_char.feed(ch) for ch in raw) + r_char.flush()
+        assert secret not in live_c
+        assert live_c == expected
+
+    # Code snippets inside or outside quotes must stay unchanged
+    unchanged_cases = (
+        '"key: ApiKey = Depends(require_key)"',
+        '"token: str = Field(...)"',
+        'sig = "key: ApiKey = Depends(require_key)"',
+        'sig = "token: str = Field(...)"',
+        "config.password = value",
+    )
+    for raw in unchanged_cases:
+        assert redact_secrets(raw) == raw
+        for pos in range(1, len(raw)):
+            r_split = StreamingSecretRedactor(command_output=True)
+            live = r_split.feed(raw[:pos]) + r_split.feed(raw[pos:]) + r_split.flush()
+            assert live == raw
+
+    # 2. Progress marks after `<path>.py ` (plain `pytest -s` output)
+    pytest_path_cases = (
+        (
+            "tests/test_a.py .password=abc",
+            "tests/test_a.py .password=[REDACTED]",
+            "abc",
+        ),
+        (
+            "tests/test_a.py ..F.password=abc",
+            "tests/test_a.py ..F.password=[REDACTED]",
+            "abc",
+        ),
+        (
+            "tests/test_a.py ..FAPI_KEY=abc",
+            "tests/test_a.py ..FAPI_KEY=[REDACTED]",
+            "abc",
+        ),
+        (
+            "tests/test_a.py ...postgres://al:abc@db.x/app",
+            "tests/test_a.py ...postgres://al:[REDACTED]@db.x/app",
+            "abc",
+        ),
+    )
+    for raw, expected, secret in pytest_path_cases:
+        assert redact_secrets(raw) == expected
+        for pos in range(1, len(raw)):
+            r_split = StreamingSecretRedactor(command_output=True)
+            live = r_split.feed(raw[:pos]) + r_split.feed(raw[pos:]) + r_split.flush()
+            assert secret not in live
+            assert live == expected
+        r_char = StreamingSecretRedactor(command_output=True)
+        live_c = "".join(r_char.feed(ch) for ch in raw) + r_char.flush()
+        assert secret not in live_c
+        assert live_c == expected
+
+    # 3. Real `pytest -s` run WITHOUT `-q` (prints `test_plain.py .password=...`)
+    repo = tmp_path / "plain_pytest"
+    repo.mkdir()
+    pw_val = "plain_pw_secret_8877"
+    api_val = "plain_api_secret_6655"
+    db_val = "plain_db_secret_4433"
+    test_file = repo / "test_plain.py"
+    test_file.write_text(
+        "def test_1_pass():\n"
+        "    assert True\n\n"
+        "def test_2_password():\n"
+        f"    print('password={pw_val}', flush=True)\n\n"
+        "def test_3_api_key():\n"
+        f"    print('API_KEY={api_val}', flush=True)\n\n"
+        "def test_4_db():\n"
+        f"    print('postgres://alice:{db_val}@db.internal/app', flush=True)\n",
+        encoding="utf-8",
+    )
+
+    sb = LocalSandbox(workspace_root=repo)
+    live_redactor = StreamingSecretRedactor(command_output=True)
+    raw_chunks: list[str] = []
+    live_chunks: list[str] = []
+    try:
+        res = sb.run(
+            f"{sys.executable} -m pytest -s {test_file.name}",
+            timeout_seconds=30,
+            on_output=lambda stream, chunk: (
+                (
+                    raw_chunks.append(chunk),
+                    live_chunks.append(live_redactor.feed(chunk)),
+                )
+                if stream == "stdout"
+                else None
+            ),
+        )
+    finally:
+        sb.close()
+
+    live_chunks.append(live_redactor.flush())
+    raw_stdout = "".join(raw_chunks)
+    assert f"test_plain.py .password={pw_val}" in raw_stdout
+
+    live_joined = "".join(live_chunks)
+    saved_redacted = redact_secrets(res.stdout)
+    for secret in (pw_val, api_val, db_val):
+        for chunk in live_chunks:
+            assert secret not in chunk, f"Leaked {secret!r} in live chunk {chunk!r}"
+        assert secret not in live_joined
+        assert secret not in saved_redacted
+    assert "[REDACTED]" in live_joined
+    assert "[REDACTED]" in saved_redacted
