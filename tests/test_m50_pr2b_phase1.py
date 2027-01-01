@@ -626,3 +626,123 @@ def test_workspace_files_endpoint_excludes_ignored_secrets_and_outside_symlinks(
         asyncio.run(_run())
     finally:
         app.state.session_store.close()
+
+
+def test_queued_behind_paused_runs_in_order_on_new_turn_and_never_autostarts_on_reload(
+    tmp_path: Path,
+) -> None:
+    """Check 1 fix: saving a paused message leaves it idle across reloads; starting a new turn
+    unpauses non-held paused messages so they and newly queued items run after it in order.
+    """
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    turn_entered = asyncio.Event()
+    turn_gate = asyncio.Event()
+    executed: list[str] = []
+
+    async def model_fn(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        latest = _user_texts(messages)[-1]
+        executed.append(latest)
+        if latest in {"Turn 1", "New turn"}:
+            turn_entered.set()
+            await turn_gate.wait()
+        return ModelResponse(parts=[TextPart(content=f"ok: {latest}")])
+
+    app = _make_app(tmp_path, ws)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        headers = {"Authorization": f"Bearer {app.state.api_token}"}
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8420", headers=headers
+        ) as client:
+            with patch(
+                "maverick_harness.agent.loop.create_model",
+                return_value=FunctionModel(model_fn),
+            ):
+                sid = (
+                    await client.post("/api/sessions", json={"workspace_root": str(ws)})
+                ).json()["session_id"]
+
+                async def _stream_turn(prompt: str) -> list[dict[str, Any]]:
+                    async with client.stream(
+                        "POST", f"/api/sessions/{sid}/turns", json={"prompt": prompt}
+                    ) as resp:
+                        assert resp.status_code == 200
+                        return await _collect_sse(resp)
+
+                t1 = asyncio.create_task(_stream_turn("Turn 1"))
+                await asyncio.wait_for(turn_entered.wait(), timeout=5.0)
+
+                q1_id = (
+                    await client.post(
+                        f"/api/sessions/{sid}/queue", json={"prompt": "Paused Q1"}
+                    )
+                ).json()["queue_id"]
+                await client.patch(
+                    f"/api/sessions/{sid}/queue/{q1_id}", json={"held": True}
+                )
+
+                turn_gate.set()
+                await asyncio.wait_for(t1, timeout=5.0)
+                assert executed == ["Turn 1"]
+
+                # Save Q1 (unheld, still paused while idle)
+                save_resp = await client.patch(
+                    f"/api/sessions/{sid}/queue/{q1_id}",
+                    json={"prompt": "Saved Q1", "held": False},
+                )
+                assert save_resp.status_code == 200
+                assert save_resp.json()["item"]["paused"] is True
+                assert save_resp.json()["item"]["held"] is False
+
+                # Reload while idle: nothing starts by itself
+                reloaded = (await client.get(f"/api/sessions/{sid}")).json()
+                assert reloaded["status"] == "idle"
+                assert [q["prompt"] for q in reloaded["queued_prompts"]] == ["Saved Q1"]
+                assert executed == ["Turn 1"]
+
+                # Start a new turn and queue Q2 while it runs -> Saved Q1 then Q2 run in order
+                turn_entered.clear()
+                turn_gate.clear()
+                t2 = asyncio.create_task(_stream_turn("New turn"))
+                await asyncio.wait_for(turn_entered.wait(), timeout=5.0)
+
+                await client.post(
+                    f"/api/sessions/{sid}/queue", json={"prompt": "Queued Q2"}
+                )
+                turn_gate.set()
+                await asyncio.wait_for(t2, timeout=5.0)
+
+                assert executed == ["Turn 1", "New turn", "Saved Q1", "Queued Q2"]
+
+    try:
+        asyncio.run(_run())
+    finally:
+        app.state.session_store.close()
+
+
+def test_workspace_files_finds_last_file_in_9000_file_project(tmp_path: Path) -> None:
+    """Check 1 fix: list_workspace_files searches all file names before limiting, so a
+    9,000-file project finds the last file by name.
+    """
+    from maverick_harness.tools.files import list_workspace_files
+
+    ws = tmp_path / "big_project"
+    ws.mkdir()
+    # Create 9,000 files across 90 subdirectories (100 files per dir)
+    for d in range(90):
+        sub = ws / f"dir_{d:02d}"
+        sub.mkdir()
+        for f in range(100):
+            idx = d * 100 + f
+            (sub / f"file_{idx:04d}.txt").write_text("", encoding="utf-8")
+
+    files, truncated = list_workspace_files(ws, query="file_8999.txt", limit=20)
+    assert files == ["dir_89/file_8999.txt"]
+    assert truncated is False
+
+    # Unfiltered query still respects the cap and sets truncated=True
+    top, top_trunc = list_workspace_files(ws, query="", limit=25)
+    assert len(top) == 25
+    assert top_trunc is True

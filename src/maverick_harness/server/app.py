@@ -4969,6 +4969,24 @@ def create_app(
         if initial_subscriber is not None:
             sess.subscribers.add(initial_subscriber)
         sess.status = "running"
+        # M50 PR 2B Check 1: when a new turn starts, paused messages that are no
+        # longer being edited count as waiting again in their order; only items
+        # still held for editing hold up themselves and items after them.
+        unpaused_any = False
+        for q_item in sess.queued_prompts:
+            if q_item.paused and not q_item.held:
+                q_item.paused = False
+                unpaused_any = True
+        if unpaused_any:
+            q_rec = _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "QueueUpdated",
+                    "queued": sess.queued_list(),
+                },
+            )
+            sess.publish_event(q_rec)
         _persist_session(sess, touch_updated_at=True)
 
         async def _run_single_turn(prompt_text: str) -> bool:

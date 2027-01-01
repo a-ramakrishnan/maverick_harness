@@ -2356,6 +2356,17 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     const client = this.serverManager.getClient();
     const sid = this.activeSessionId;
     if (!client || !sid || this.readOnly) return;
+    // F260: ask before clearing, with the same explanation as F219 in the Web UI.
+    const confirmed = await vscode.window.showWarningMessage(
+      "Clear this chat?",
+      {
+        modal: true,
+        detail:
+          "This removes all messages, steps, saved thinking, and undo checkpoints from this chat. Files already saved on disk are not changed.",
+      },
+      "Clear chat",
+    );
+    if (confirmed !== "Clear chat") return;
     try {
       const updated = await client.resetSession(sid);
       this.activeSession = updated;

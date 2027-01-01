@@ -145,17 +145,23 @@ def _rank_workspace_file_match(
     return None
 
 
-def _is_safe_workspace_file(root: Path, rel_posix: str) -> bool:
-    """Verify ``rel_posix`` resolves to a regular non-secret file strictly inside ``root``."""
+def _is_lexically_safe_rel_path(rel_posix: str) -> bool:
+    """Fast lexical pre-filter (no disk I/O) before ranking large file lists."""
     if not rel_posix or rel_posix.startswith("/"):
         return False
-    rel_path = Path(rel_posix)
-    parts = rel_path.parts
+    parts = Path(rel_posix).parts
     if not parts or ".." in parts:
         return False
     if any(part in IGNORED_DIRS for part in parts):
         return False
-    candidate = root / rel_path
+    return not _is_secret_path(Path(rel_posix))
+
+
+def _is_safe_workspace_file(root: Path, rel_posix: str) -> bool:
+    """Verify ``rel_posix`` resolves to a regular non-secret file strictly inside ``root``."""
+    if not _is_lexically_safe_rel_path(rel_posix):
+        return False
+    candidate = root / Path(rel_posix)
     try:
         resolved = candidate.resolve(strict=True)
     except OSError:
@@ -176,10 +182,9 @@ def list_workspace_files(
 ) -> tuple[list[str], bool]:
     """List non-ignored, non-secret files strictly inside ``workspace_root`` for ``@`` mentions.
 
-    Uses ``git ls-files`` when inside a Git repository so ``.gitignore`` and
-    exclude rules are honoured accurately; falls back to a safe non-following
-    directory walk otherwise. Symlinks resolving outside ``workspace_root`` are
-    always excluded.
+    Searches all file names first (pure lexical/query matching) before checking
+    filesystem symlink safety and capping results, so large repositories with
+    10,000+ files still find exact matches reliably.
     """
     try:
         root = workspace_root.expanduser().resolve()
@@ -190,8 +195,11 @@ def list_workspace_files(
 
     clamped_limit = max(1, min(int(limit), MAX_WORKSPACE_FILE_LIST_LIMIT))
     query_lower = query.strip().lower()
-    candidates: list[str] = []
+    ranked: list[tuple[int, int, str]] = []
     scan_truncated = False
+    # For non-git walks without a query, still cap raw entries to avoid walking huge trees
+    # forever; when a query is present (or in git repos), scan all names before limiting.
+    effective_walk_cap = max(max_scan, 200_000)
 
     used_git = False
     try:
@@ -208,7 +216,7 @@ def list_workspace_files(
                 ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
                 cwd=str(root),
                 capture_output=True,
-                timeout=2.5,
+                timeout=5.0,
                 check=False,
             )
             if proc.returncode == 0:
@@ -220,17 +228,17 @@ def list_workspace_files(
                     rel_posix = raw_entry.decode("utf-8", errors="surrogateescape")
                     if any(0xD800 <= ord(c) <= 0xDFFF for c in rel_posix):
                         continue
-                    if not _is_safe_workspace_file(root, rel_posix):
+                    if not _is_lexically_safe_rel_path(rel_posix):
                         continue
-                    candidates.append(rel_posix)
-                    if len(candidates) >= max_scan:
-                        scan_truncated = True
-                        break
+                    key = _rank_workspace_file_match(rel_posix, query_lower)
+                    if key is not None:
+                        ranked.append(key)
     except (OSError, subprocess.SubprocessError):
         used_git = False
 
     if not used_git:
         patterns = _load_simple_gitignore_patterns(root)
+        scanned = 0
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             cur_dir = Path(dirpath)
             rel_dir = cur_dir.relative_to(root)
@@ -250,6 +258,10 @@ def list_workspace_files(
             dirnames[:] = kept_dirs
 
             for fname in sorted(filenames):
+                scanned += 1
+                if scanned > effective_walk_cap:
+                    scan_truncated = True
+                    break
                 rel_posix = (
                     (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
                 )
@@ -257,23 +269,25 @@ def list_workspace_files(
                     rel_posix, fname, is_dir=False, patterns=patterns
                 ):
                     continue
-                if not _is_safe_workspace_file(root, rel_posix):
+                if not _is_lexically_safe_rel_path(rel_posix):
                     continue
-                candidates.append(rel_posix)
-                if len(candidates) >= max_scan:
-                    scan_truncated = True
-                    break
+                key = _rank_workspace_file_match(rel_posix, query_lower)
+                if key is not None:
+                    ranked.append(key)
             if scan_truncated:
                 break
 
-    ranked: list[tuple[int, int, str]] = []
-    for rel_posix in candidates:
-        key = _rank_workspace_file_match(rel_posix, query_lower)
-        if key is not None:
-            ranked.append(key)
     ranked.sort()
-    truncated = scan_truncated or len(ranked) > clamped_limit
-    return [item[2] for item in ranked[:clamped_limit]], truncated
+    results: list[str] = []
+    truncated = scan_truncated
+    for _, _, rel_posix in ranked:
+        if not _is_safe_workspace_file(root, rel_posix):
+            continue
+        if len(results) >= clamped_limit:
+            truncated = True
+            break
+        results.append(rel_posix)
+    return results, truncated
 
 
 def _resolve_path(

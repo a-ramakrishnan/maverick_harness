@@ -2340,4 +2340,100 @@ describe("F237: live text, thinking, stage, and command output in MelPanelProvid
     await turnPromise;
     await panel.dispose();
   });
+
+  it("F260: clearTimeline asks for confirmation first; Cancel changes nothing and Confirm clears", async () => {
+    const s1 = makeSession("s-clear", "Chat to clear");
+    const resetSession = vi.fn().mockResolvedValue({ ...s1, turns: 0 });
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.14.0",
+        api_version: 1,
+        capabilities: {
+          interaction: true,
+          plan_mode: true,
+          sleep: true,
+          steer: true,
+          interrupt: true,
+          detached_turns: true,
+        },
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-4o",
+        models: ["openai:gpt-4o"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-4o",
+        models: ["openai:gpt-4o"],
+      }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1]),
+      getSession: vi.fn().mockResolvedValue(s1),
+      getSessionEvents: vi.fn().mockResolvedValue([
+        {
+          event_type: "TurnStarted",
+          ts: "2027-01-01T10:00:00Z",
+          prompt: "hello",
+          agent_name: "build",
+        },
+      ]),
+      getSessionThinking: vi.fn().mockResolvedValue([]),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      resetSession,
+      releaseSession: vi.fn().mockResolvedValue({ released: "s-clear" }),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.14.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 1234,
+      }),
+      getClient: () => client,
+      start: vi.fn().mockResolvedValue(client),
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+    });
+    const mockView = makeMockWebviewView();
+    panel.resolveWebviewView(mockView.view as never);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    // Cancel -> resetSession is NOT called and events remain intact
+    showWarningMock.mockReset();
+    showWarningMock.mockResolvedValueOnce(undefined);
+    await dispatch({ type: "clearTimeline" });
+    expect(showWarningMock).toHaveBeenCalledTimes(1);
+    expect(resetSession).not.toHaveBeenCalled();
+
+    // Confirm ("Clear chat") -> resetSession IS called
+    showWarningMock.mockResolvedValueOnce("Clear chat");
+    await dispatch({ type: "clearTimeline" });
+    expect(resetSession).toHaveBeenCalledWith("s-clear");
+
+    await panel.dispose();
+  });
 });

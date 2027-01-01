@@ -15,7 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { PermissionMode } from "@/api/client";
 import { ApprovalQueue } from "@/components/chat/ApprovalBanner";
-import { Composer } from "@/components/chat/Composer";
+import { Composer, type QueueEditDraft } from "@/components/chat/Composer";
 import { InteractionCard } from "@/components/chat/InteractionCard";
 import {
   LiveAnswerCard,
@@ -193,6 +193,7 @@ export function VscodePanelApp({
     (initialSnapshot ?? INITIAL_SNAPSHOT).liveTurnState ?? null,
   );
   const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
+  const [queueEdits, setQueueEdits] = useState<Map<string, QueueEditDraft | null>>(() => new Map());
   const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [awaitingStreamCloseAfterReply, setAwaitingStreamCloseAfterReply] = useState(false);
@@ -1240,6 +1241,14 @@ export function VscodePanelApp({
               api.postMessage({ type: "reorderQueuedPrompts", queueIds })
             }
             onSendQueued={(queueId) => api.postMessage({ type: "sendQueuedPrompt", queueId })}
+            editingQueue={queueEdits.get(draftKey) ?? null}
+            onEditingQueueChange={(next) =>
+              setQueueEdits((prev) => {
+                const copy = new Map(prev);
+                copy.set(draftKey, next);
+                return copy;
+              })
+            }
             supportsSteer={supportsSteer}
             supportsInterrupt={supportsInterrupt}
             busy={busy}

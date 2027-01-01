@@ -112,6 +112,11 @@ function ContextRing({ ratio }: { ratio: number | null }) {
 
 type OpenMenuKind = "plus" | "model" | "permission" | "usage" | "send" | null;
 
+export interface QueueEditDraft {
+  queueId: string;
+  draft: string;
+}
+
 export function Composer({
   value,
   onChange,
@@ -126,6 +131,8 @@ export function Composer({
   onEditQueued,
   onReorderQueued,
   onSendQueued,
+  editingQueue: editingQueueProp,
+  onEditingQueueChange,
   supportsSteer = true,
   supportsInterrupt = true,
   busy,
@@ -175,6 +182,8 @@ export function Composer({
     | undefined;
   onReorderQueued?: ((queueIds: string[]) => Promise<boolean> | void) | undefined;
   onSendQueued?: ((queueId: string) => Promise<boolean> | void) | undefined;
+  editingQueue?: QueueEditDraft | null | undefined;
+  onEditingQueueChange?: ((next: QueueEditDraft | null) => void) | undefined;
   supportsSteer?: boolean | undefined;
   supportsInterrupt?: boolean | undefined;
   busy: boolean;
@@ -221,13 +230,28 @@ export function Composer({
 
   const [openMenu, setOpenMenu] = useState<OpenMenuKind>(null);
   const activeMenuRef = useRef<HTMLDivElement | null>(null);
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
-  const [editQueueDraft, setEditQueueDraft] = useState("");
-  const editInputRef = useRef<HTMLInputElement>(null);
+  const [internalEditingQueue, setInternalEditingQueue] = useState<QueueEditDraft | null>(null);
+  const isControlledQueueEdit = onEditingQueueChange !== undefined;
+  const activeQueueEdit = isControlledQueueEdit ? (editingQueueProp ?? null) : internalEditingQueue;
+  const setActiveQueueEdit = useCallback(
+    (next: QueueEditDraft | null) => {
+      if (onEditingQueueChange) {
+        onEditingQueueChange(next);
+      } else {
+        setInternalEditingQueue(next);
+      }
+    },
+    [onEditingQueueChange],
+  );
+  const editingQueueId = activeQueueEdit?.queueId ?? null;
+  const editQueueDraft = activeQueueEdit?.draft ?? "";
+  const [savingQueueEdit, setSavingQueueEdit] = useState(false);
+  const editInputRef = useRef<HTMLTextAreaElement>(null);
 
   // @ file mention state
   const [mentionMatch, setMentionMatch] = useState<MentionMatch | null>(null);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [mentionResultsQuery, setMentionResultsQuery] = useState<string | null>(null);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const mentionReqIdRef = useRef(0);
@@ -254,17 +278,21 @@ export function Composer({
   // If the queued message being edited disappears (e.g. removed elsewhere), close inline editor
   useEffect(() => {
     if (!editingQueueId) return;
-    if (!queuedPrompts?.some((q) => q.queue_id === editingQueueId)) {
-      setEditingQueueId(null);
-      setEditQueueDraft("");
+    if (queuedPrompts && !queuedPrompts.some((q) => q.queue_id === editingQueueId)) {
+      setActiveQueueEdit(null);
     }
-  }, [editingQueueId, queuedPrompts]);
+  }, [editingQueueId, queuedPrompts, setActiveQueueEdit]);
 
   useEffect(() => {
     if (editingQueueId) {
       editInputRef.current?.focus();
     }
   }, [editingQueueId]);
+
+  const closeMenuAndFocusBox = useCallback(() => {
+    setOpenMenu(null);
+    textareaRef.current?.focus();
+  }, []);
 
   // Focus first item when a role="menu" popover opens
   useEffect(() => {
@@ -289,22 +317,26 @@ export function Composer({
   useEffect(() => {
     if (!mentionMatch || !onListFiles || disabled) {
       setMentionFiles([]);
+      setMentionResultsQuery(null);
       setMentionLoading(false);
       return;
     }
+    const query = mentionMatch.query;
     const reqId = ++mentionReqIdRef.current;
     setMentionLoading(true);
     const timer = window.setTimeout(() => {
-      void onListFiles(mentionMatch.query)
+      void onListFiles(query)
         .then((res) => {
           if (mentionReqIdRef.current !== reqId) return;
           setMentionFiles(res.files);
+          setMentionResultsQuery(query);
           setMentionIndex(0);
           setMentionLoading(false);
         })
         .catch(() => {
           if (mentionReqIdRef.current !== reqId) return;
           setMentionFiles([]);
+          setMentionResultsQuery(query);
           setMentionLoading(false);
         });
     }, 40);
@@ -312,6 +344,65 @@ export function Composer({
   }, [mentionMatch, onListFiles, disabled]);
 
   const mentionOpen = Boolean(mentionMatch && onListFiles && !disabled);
+  const mentionResultsCurrent = Boolean(
+    mentionOpen &&
+    !mentionLoading &&
+    mentionMatch !== null &&
+    mentionResultsQuery === mentionMatch.query,
+  );
+
+  // F261: Esc stops Mel from anywhere on the chat page when no menu, dialog, input, or card uses it.
+  useEffect(() => {
+    if (!busy || disabled) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (mentionOpen) {
+        e.preventDefault();
+        setMentionMatch(null);
+        textareaRef.current?.focus();
+        return;
+      }
+      if (openMenu) {
+        e.preventDefault();
+        closeMenuAndFocusBox();
+        return;
+      }
+      if (editingQueueId || hasOpenCard) return;
+      if (document.querySelector('[role="alertdialog"], [role="dialog"][aria-modal="true"]')) {
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && activeEl !== textareaRef.current) {
+        const tag = activeEl.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          activeEl.isContentEditable
+        ) {
+          return;
+        }
+        if (
+          activeEl.closest('[role="menu"], [role="listbox"], [role="dialog"], [role="alertdialog"]')
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+      onStop();
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [
+    busy,
+    disabled,
+    mentionOpen,
+    openMenu,
+    editingQueueId,
+    hasOpenCard,
+    onStop,
+    closeMenuAndFocusBox,
+  ]);
 
   const insertPin = useCallback(() => {
     const prefix = value && !value.endsWith("\n") ? `${value}\n` : value;
@@ -394,21 +485,29 @@ export function Composer({
         setMentionMatch(null);
         return;
       }
-      if (e.key === "ArrowDown" && mentionFiles.length > 0) {
+      if (e.key === "ArrowDown" && mentionResultsCurrent && mentionFiles.length > 0) {
         e.preventDefault();
         setMentionIndex((idx) => (idx + 1) % mentionFiles.length);
         return;
       }
-      if (e.key === "ArrowUp" && mentionFiles.length > 0) {
+      if (e.key === "ArrowUp" && mentionResultsCurrent && mentionFiles.length > 0) {
         e.preventDefault();
         setMentionIndex((idx) => (idx - 1 + mentionFiles.length) % mentionFiles.length);
         return;
       }
-      if ((e.key === "Enter" || e.key === "Tab") && mentionFiles.length > 0) {
-        e.preventDefault();
-        const chosen = mentionFiles[mentionIndex] ?? mentionFiles[0];
-        if (chosen) insertMentionFile(chosen);
-        return;
+      if (e.key === "Enter" || e.key === "Tab") {
+        // While results are loading or belong to an older query, Enter/Tab must
+        // neither send the message nor pick a stale result.
+        if (!mentionResultsCurrent) {
+          e.preventDefault();
+          return;
+        }
+        if (mentionFiles.length > 0) {
+          e.preventDefault();
+          const chosen = mentionFiles[mentionIndex] ?? mentionFiles[0];
+          if (chosen) insertMentionFile(chosen);
+          return;
+        }
       }
     }
 
@@ -417,7 +516,7 @@ export function Composer({
       if (openMenu) {
         e.preventDefault();
         e.stopPropagation();
-        setOpenMenu(null);
+        closeMenuAndFocusBox();
         return;
       }
       if (hasOpenCard) {
@@ -485,25 +584,31 @@ export function Composer({
 
   // Waiting-message edit helpers
   const startEditQueued = (q: QueuedPrompt) => {
-    setEditingQueueId(q.queue_id);
-    setEditQueueDraft(q.prompt);
+    setActiveQueueEdit({ queueId: q.queue_id, draft: q.prompt });
     void onEditQueued?.(q.queue_id, { held: true });
   };
 
   const cancelEditQueued = (q: QueuedPrompt) => {
-    setEditingQueueId(null);
-    setEditQueueDraft("");
+    setActiveQueueEdit(null);
     void onEditQueued?.(q.queue_id, { held: false });
   };
 
   const saveEditQueued = async (q: QueuedPrompt, alsoSend = false) => {
     const trimmed = editQueueDraft.trim();
-    if (!trimmed) return;
-    setEditingQueueId(null);
-    setEditQueueDraft("");
-    await onEditQueued?.(q.queue_id, { prompt: trimmed, held: false });
-    if (alsoSend) {
-      await onSendQueued?.(q.queue_id);
+    if (!trimmed || savingQueueEdit) return;
+    setSavingQueueEdit(true);
+    try {
+      const ok = await onEditQueued?.(q.queue_id, { prompt: trimmed, held: false });
+      if (ok === false) {
+        // Keep the editor and unsaved draft intact when Save fails.
+        return;
+      }
+      setActiveQueueEdit(null);
+      if (alsoSend) {
+        await onSendQueued?.(q.queue_id);
+      }
+    } finally {
+      setSavingQueueEdit(false);
     }
   };
 
@@ -667,31 +772,34 @@ export function Composer({
               >
                 {isEditing ? (
                   <div className="space-y-1.5">
-                    <input
+                    <textarea
                       ref={editInputRef}
-                      type="text"
+                      rows={Math.min(6, Math.max(2, editQueueDraft.split("\n").length))}
                       aria-label={`Edit text for waiting message ${idx + 1}`}
                       value={editQueueDraft}
-                      onChange={(e) => setEditQueueDraft(e.target.value)}
+                      onChange={(e) =>
+                        setActiveQueueEdit({ queueId: q.queue_id, draft: e.target.value })
+                      }
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === "Escape") {
                           e.preventDefault();
                           e.stopPropagation();
                           cancelEditQueued(q);
-                        } else if (e.key === "Enter") {
+                        } else if (e.key === "Enter" && !e.shiftKey) {
                           e.preventDefault();
                           e.stopPropagation();
                           void saveEditQueued(q, false);
                         }
                       }}
-                      className="w-full rounded border border-primary/50 bg-background px-2 py-1 text-xs text-foreground outline-none"
+                      className="w-full resize-y rounded border border-primary/50 bg-background px-2 py-1 text-xs leading-relaxed text-foreground outline-none"
                     />
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Button
                         type="button"
                         size="sm"
                         className="h-6 px-2 text-xs"
-                        disabled={!editQueueDraft.trim()}
+                        disabled={!editQueueDraft.trim() || savingQueueEdit}
                         onClick={() => void saveEditQueued(q, false)}
                       >
                         Save
@@ -702,7 +810,7 @@ export function Composer({
                           size="sm"
                           variant="secondary"
                           className="h-6 px-2 text-xs"
-                          disabled={!editQueueDraft.trim()}
+                          disabled={!editQueueDraft.trim() || savingQueueEdit}
                           onClick={() => void saveEditQueued(q, true)}
                         >
                           Save &amp; Send
@@ -713,6 +821,7 @@ export function Composer({
                         size="sm"
                         variant="ghost"
                         className="h-6 px-2 text-xs"
+                        disabled={savingQueueEdit}
                         onClick={() => cancelEditQueued(q)}
                       >
                         Cancel
@@ -720,74 +829,76 @@ export function Composer({
                     </div>
                   </div>
                 ) : (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-foreground/90">
+                  <div className="flex flex-col gap-1.5" data-testid="waiting-message-row">
+                    <div className="w-full min-w-0 break-words whitespace-pre-wrap [overflow-wrap:anywhere] text-foreground/90">
                       <span className="mr-1.5 font-mono text-xs text-muted-foreground">
                         #{idx + 1}
                       </span>
                       {q.prompt}
-                    </span>
-                    {isPausedRow && <Tag tone="warning">Paused</Tag>}
-                    {busy && q.held && <Tag tone="info">Held</Tag>}
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      {onSendQueued && (
-                        <button
-                          type="button"
-                          onClick={() => void onSendQueued(q.queue_id)}
-                          aria-label={`Send waiting message ${idx + 1}`}
-                          title={busy ? "Send now as a correction" : "Start this message now"}
-                          className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-xs font-medium text-primary hover:bg-primary/10"
-                        >
-                          <Send className="size-3" />
-                          <span>{busy ? "Send now" : "Send"}</span>
-                        </button>
-                      )}
-                      {onEditQueued && (
-                        <button
-                          type="button"
-                          onClick={() => startEditQueued(q)}
-                          aria-label={`Edit waiting message ${idx + 1}`}
-                          title="Edit waiting message (holds it until saved)"
-                          className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
-                        >
-                          <Pencil className="size-3" />
-                        </button>
-                      )}
-                      {onReorderQueued && queuedPrompts.length > 1 && (
-                        <>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {isPausedRow && <Tag tone="warning">Paused</Tag>}
+                      {busy && q.held && <Tag tone="info">Held</Tag>}
+                      <div className="ml-auto flex shrink-0 items-center gap-0.5">
+                        {onSendQueued && (
                           <button
                             type="button"
-                            disabled={idx === 0}
-                            onClick={() => moveQueued(idx, -1)}
-                            aria-label={`Move waiting message ${idx + 1} up`}
-                            title="Move up"
-                            className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+                            onClick={() => void onSendQueued(q.queue_id)}
+                            aria-label={`Send waiting message ${idx + 1}`}
+                            title={busy ? "Send now as a correction" : "Start this message now"}
+                            className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-xs font-medium text-primary hover:bg-primary/10"
                           >
-                            <ArrowUp className="size-3" />
+                            <Send className="size-3" />
+                            <span>{busy ? "Send now" : "Send"}</span>
                           </button>
+                        )}
+                        {onEditQueued && (
                           <button
                             type="button"
-                            disabled={idx === queuedPrompts.length - 1}
-                            onClick={() => moveQueued(idx, 1)}
-                            aria-label={`Move waiting message ${idx + 1} down`}
-                            title="Move down"
-                            className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+                            onClick={() => startEditQueued(q)}
+                            aria-label={`Edit waiting message ${idx + 1}`}
+                            title="Edit waiting message (holds it until saved)"
+                            className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
                           >
-                            <ArrowDown className="size-3" />
+                            <Pencil className="size-3" />
                           </button>
-                        </>
-                      )}
-                      {onRemoveQueued && (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveQueued(q.queue_id)}
-                          aria-label={`Remove queued message ${idx + 1}`}
-                          title="Remove"
-                          className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
-                        >
-                          <X className="size-3" />
-                        </button>
-                      )}
+                        )}
+                        {onReorderQueued && queuedPrompts.length > 1 && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveQueued(idx, -1)}
+                              aria-label={`Move waiting message ${idx + 1} up`}
+                              title="Move up"
+                              className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+                            >
+                              <ArrowUp className="size-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === queuedPrompts.length - 1}
+                              onClick={() => moveQueued(idx, 1)}
+                              aria-label={`Move waiting message ${idx + 1} down`}
+                              title="Move down"
+                              className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+                            >
+                              <ArrowDown className="size-3" />
+                            </button>
+                          </>
+                        )}
+                        {onRemoveQueued && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveQueued(q.queue_id)}
+                            aria-label={`Remove queued message ${idx + 1}`}
+                            title="Remove"
+                            className="inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}
@@ -804,7 +915,7 @@ export function Composer({
           aria-label="Project files"
           className="absolute right-2 bottom-full left-2 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-lg"
         >
-          {mentionLoading && mentionFiles.length === 0 ? (
+          {!mentionResultsCurrent ? (
             <div className="px-2.5 py-2 text-xs text-muted-foreground">Searching files…</div>
           ) : mentionFiles.length === 0 ? (
             <div className="px-2.5 py-2 text-xs text-muted-foreground">
@@ -896,7 +1007,7 @@ export function Composer({
                 ref={activeMenuRef}
                 role="menu"
                 aria-label="More actions menu"
-                onKeyDown={(e) => handleMenuKeyDown(e, () => setOpenMenu(null))}
+                onKeyDown={(e) => handleMenuKeyDown(e, closeMenuAndFocusBox)}
                 className="absolute bottom-full left-0 z-30 mb-1.5 w-64 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-popover p-1.5 shadow-lg"
               >
                 {planModeSupported && onTogglePlanMode && (
@@ -1068,7 +1179,7 @@ export function Composer({
                 ref={activeMenuRef}
                 role="menu"
                 aria-label="Select model"
-                onKeyDown={(e) => handleMenuKeyDown(e, () => setOpenMenu(null))}
+                onKeyDown={(e) => handleMenuKeyDown(e, closeMenuAndFocusBox)}
                 className="absolute bottom-full left-0 z-30 mb-1.5 max-h-64 w-72 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-lg"
               >
                 {busy && (
@@ -1139,7 +1250,7 @@ export function Composer({
                 ref={activeMenuRef}
                 role="menu"
                 aria-label="Select permission level"
-                onKeyDown={(e) => handleMenuKeyDown(e, () => setOpenMenu(null))}
+                onKeyDown={(e) => handleMenuKeyDown(e, closeMenuAndFocusBox)}
                 className="absolute bottom-full left-0 z-30 mb-1.5 w-64 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-popover p-1 shadow-lg"
               >
                 {(
@@ -1392,7 +1503,7 @@ export function Composer({
                 ref={activeMenuRef}
                 role="menu"
                 aria-label="Send options"
-                onKeyDown={(e) => handleMenuKeyDown(e, () => setOpenMenu(null))}
+                onKeyDown={(e) => handleMenuKeyDown(e, closeMenuAndFocusBox)}
                 className="absolute right-0 bottom-full z-30 mb-1.5 w-60 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-popover p-1 shadow-lg"
               >
                 {onSteer && supportsSteer && (

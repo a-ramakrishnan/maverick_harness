@@ -10,7 +10,7 @@ import {
   type PermissionMode,
 } from "@/api/client";
 import { ApprovalQueue } from "@/components/chat/ApprovalBanner";
-import { Composer } from "@/components/chat/Composer";
+import { Composer, type QueueEditDraft } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
 import { Inspector } from "@/components/chat/Inspector";
 import { InteractionCard } from "@/components/chat/InteractionCard";
@@ -144,6 +144,7 @@ function ChatView() {
   const liveState = activeId ? state.liveTurnState?.[activeId] : undefined;
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [queueEdits, setQueueEdits] = useState<Record<string, QueueEditDraft | null>>({});
   const [focusTick, setFocusTick] = useState(0);
   const approvalFocusRef = useRef<(() => boolean) | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -692,6 +693,8 @@ function ChatView() {
                 onEditQueued={(qid, patch) => store.editQueued(id, qid, patch)}
                 onReorderQueued={(qids) => store.reorderQueued(id, qids)}
                 onSendQueued={(qid) => store.sendQueuedNow(id, qid)}
+                editingQueue={queueEdits[id] ?? null}
+                onEditingQueueChange={(next) => setQueueEdits((prev) => ({ ...prev, [id]: next }))}
                 supportsSteer={supportsSteer}
                 supportsInterrupt={supportsInterrupt}
                 busy={busy}

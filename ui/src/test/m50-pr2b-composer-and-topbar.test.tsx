@@ -672,3 +672,327 @@ describe("M50 PR 2B Phase 2 — Waiting messages UI, toolbar controls, F219 & F2
     expect(sent).toContainEqual({ type: "editQueuedPrompt", queueId: "vq2", held: true });
   });
 });
+
+describe("M50 PR 2B Check 1 fixes & F261–F262", () => {
+  it("@ list: Enter/Tab never sends or picks stale results while new query loads", async () => {
+    const onSend = vi.fn();
+    let resolveFirst!: (res: { files: string[]; truncated: boolean }) => void;
+    let resolveCart!: (res: { files: string[]; truncated: boolean }) => void;
+    const onListFiles = vi.fn((q: string) => {
+      if (q === "") {
+        return new Promise<{ files: string[]; truncated: boolean }>((r) => {
+          resolveFirst = r;
+        });
+      }
+      return new Promise<{ files: string[]; truncated: boolean }>((r) => {
+        resolveCart = r;
+      });
+    });
+
+    let current = "";
+    const { rerender } = render(
+      <Composer
+        value={current}
+        onChange={(v) => {
+          current = v;
+        }}
+        onSend={onSend}
+        onStop={() => {}}
+        busy={false}
+        model="ollama:qwen3.5:9b"
+        onListFiles={onListFiles}
+      />,
+    );
+    const box = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+
+    // Type "@" and press Enter while the FIRST list is still loading -> must NOT send or pick
+    current = "@";
+    fireEvent.change(box, { target: { value: current, selectionStart: 1 } });
+    rerender(
+      <Composer
+        value={current}
+        onChange={(v) => {
+          current = v;
+        }}
+        onSend={onSend}
+        onStop={() => {}}
+        busy={false}
+        model="ollama:qwen3.5:9b"
+        onListFiles={onListFiles}
+      />,
+    );
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(current).toBe("@");
+
+    // Wait for first fetch to be invoked, then resolve it with old.py
+    await waitFor(() => expect(onListFiles).toHaveBeenCalledWith(""));
+    act(() => {
+      resolveFirst({ files: ["old.py"], truncated: false });
+    });
+    await screen.findByRole("option", { name: "old.py" });
+
+    // Now type "cart" and press Enter immediately (before "cart" fetch finishes)
+    current = "@cart";
+    fireEvent.change(box, { target: { value: current, selectionStart: 5 } });
+    rerender(
+      <Composer
+        value={current}
+        onChange={(v) => {
+          current = v;
+        }}
+        onSend={onSend}
+        onStop={() => {}}
+        busy={false}
+        model="ollama:qwen3.5:9b"
+        onListFiles={onListFiles}
+      />,
+    );
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.keyDown(box, { key: "Tab" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(current).toBe("@cart");
+    expect(screen.queryByRole("option", { name: "old.py" })).not.toBeInTheDocument();
+
+    // Once "cart" resolves, Enter picks src/cart.py
+    await waitFor(() => expect(onListFiles).toHaveBeenCalledWith("cart"));
+    act(() => {
+      resolveCart({ files: ["src/cart.py"], truncated: false });
+    });
+    await screen.findByRole("option", { name: "src/cart.py" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(current).toBe("src/cart.py ");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("waiting-message editor uses multiline textarea, preserves line breaks, keeps edit on failed Save, and survives chat switch even when turn ends", async () => {
+    const onEditQueued = vi
+      .fn()
+      .mockResolvedValueOnce(true) // hold
+      .mockResolvedValueOnce(false) // failed save!
+      .mockResolvedValueOnce(true); // successful save!
+
+    const twoLine = "first line\nsecond line";
+    let editingA: { queueId: string; draft: string } | null = null;
+    const renderChat = (
+      rerenderFn: ReturnType<typeof render>["rerender"] | null,
+      opts: {
+        busy: boolean;
+        queued: QueuedPrompt[];
+        editing: { queueId: string; draft: string } | null;
+        onEditChange: (n: { queueId: string; draft: string } | null) => void;
+      },
+    ) => {
+      const ui = (
+        <Composer
+          value=""
+          onChange={() => {}}
+          onSend={() => {}}
+          onStop={() => {}}
+          busy={opts.busy}
+          model="ollama:qwen3.5:9b"
+          queuedPrompts={opts.queued}
+          onEditQueued={onEditQueued}
+          editingQueue={opts.editing}
+          onEditingQueueChange={opts.onEditChange}
+        />
+      );
+      return rerenderFn ? rerenderFn(ui) : render(ui);
+    };
+
+    const queuedA: QueuedPrompt[] = [{ queue_id: "q-ml", prompt: twoLine, created_at: "" }];
+    const rendered = renderChat(null, {
+      busy: true,
+      queued: queuedA,
+      editing: editingA,
+      onEditChange: (n) => {
+        editingA = n;
+      },
+    }) as ReturnType<typeof render>;
+
+    // Click Edit -> opens multiline textarea with two lines preserved
+    fireEvent.click(screen.getByLabelText("Edit waiting message 1"));
+    expect(editingA).toEqual({ queueId: "q-ml", draft: twoLine });
+    renderChat(rendered.rerender, {
+      busy: true,
+      queued: queuedA,
+      editing: editingA,
+      onEditChange: (n) => {
+        editingA = n;
+      },
+    });
+    const editor = screen.getByLabelText("Edit text for waiting message 1") as HTMLTextAreaElement;
+    expect(editor.tagName).toBe("TEXTAREA");
+    expect(editor.value).toBe(twoLine);
+
+    // Shift+Enter does NOT trigger save
+    fireEvent.keyDown(editor, { key: "Enter", shiftKey: true });
+    expect(onEditQueued).toHaveBeenCalledTimes(1); // only the initial hold
+
+    // Change one letter in the two-line message
+    const updatedTwoLine = "First line\nsecond line";
+    fireEvent.change(editor, { target: { value: updatedTwoLine } });
+    renderChat(rendered.rerender, {
+      busy: true,
+      queued: queuedA,
+      editing: editingA,
+      onEditChange: (n) => {
+        editingA = n;
+      },
+    });
+
+    // Failed Save keeps the editor open and preserves the draft text
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onEditQueued).toHaveBeenCalledTimes(2));
+    expect(editingA).toEqual({ queueId: "q-ml", draft: updatedTwoLine });
+    expect(screen.getByLabelText("Edit text for waiting message 1")).toBeInTheDocument();
+
+    // Switch to chat B (no editing), then turn ends on chat A (item becomes paused), then switch back to chat A
+    renderChat(rendered.rerender, {
+      busy: false,
+      queued: [],
+      editing: null,
+      onEditChange: () => {},
+    });
+    expect(screen.queryByLabelText("Edit text for waiting message 1")).not.toBeInTheDocument();
+
+    const pausedQueuedA: QueuedPrompt[] = [
+      { queue_id: "q-ml", prompt: twoLine, created_at: "", held: true, paused: true },
+    ];
+    renderChat(rendered.rerender, {
+      busy: false,
+      queued: pausedQueuedA,
+      editing: editingA,
+      onEditChange: (n) => {
+        editingA = n;
+      },
+    });
+    const restored = screen.getByLabelText(
+      "Edit text for waiting message 1",
+    ) as HTMLTextAreaElement;
+    expect(restored.value).toBe(updatedTwoLine);
+
+    // Successful Save preserves newline in saved prompt and closes editor
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(onEditQueued).toHaveBeenLastCalledWith("q-ml", {
+        prompt: updatedTwoLine,
+        held: false,
+      }),
+    );
+    expect(editingA).toBeNull();
+  });
+
+  it("F261: Esc stops Mel after closing a menu or clicking a step, but never when a dialog, title input, or card is open", () => {
+    const onStop = vi.fn();
+    const { rerender } = render(
+      <div>
+        <button type="button">Worked for 5s</button>
+        <input aria-label="Chat title" defaultValue="Title" />
+        <Composer
+          value="draft"
+          onChange={() => {}}
+          onSend={() => {}}
+          onStop={onStop}
+          busy={true}
+          hasOpenCard={false}
+          model="ollama:qwen3.5:9b"
+          onVerifyNow={() => {}}
+        />
+      </div>,
+    );
+
+    // 1. Open + menu, press Esc -> closes menu and puts cursor back in message box; second Esc stops Mel
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.getByRole("menu", { name: "More actions menu" })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("menu", { name: "More actions menu" }), { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "More actions menu" })).not.toBeInTheDocument();
+    expect(onStop).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(screen.getByLabelText("Prompt"));
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    // 2. After clicking a step button (focus outside textarea) -> Esc still stops Mel
+    const stepBtn = screen.getByRole("button", { name: "Worked for 5s" });
+    stepBtn.focus();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onStop).toHaveBeenCalledTimes(2);
+
+    // 3. When focus is in title edit input -> Esc does NOT stop Mel
+    screen.getByLabelText("Chat title").focus();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onStop).toHaveBeenCalledTimes(2);
+
+    // 4. When an approval/question card is open -> Esc does NOT stop Mel
+    stepBtn.focus();
+    rerender(
+      <div>
+        <button type="button">Worked for 5s</button>
+        <Composer
+          value="draft"
+          onChange={() => {}}
+          onSend={() => {}}
+          onStop={onStop}
+          busy={true}
+          hasOpenCard={true}
+          model="ollama:qwen3.5:9b"
+          onVerifyNow={() => {}}
+        />
+      </div>,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onStop).toHaveBeenCalledTimes(2);
+
+    // 5. When a modal alertdialog is open -> Esc does NOT stop Mel
+    rerender(
+      <div>
+        <div role="alertdialog" aria-modal="true">
+          Confirm dialog
+        </div>
+        <Composer
+          value="draft"
+          onChange={() => {}}
+          onSend={() => {}}
+          onStop={onStop}
+          busy={true}
+          hasOpenCard={false}
+          model="ollama:qwen3.5:9b"
+          onVerifyNow={() => {}}
+        />
+      </div>,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onStop).toHaveBeenCalledTimes(2);
+  });
+
+  it("F262: renders waiting message text on its own full-width line with action buttons underneath at 320px", () => {
+    render(
+      <div style={{ width: 320 }}>
+        <Composer
+          value=""
+          onChange={() => {}}
+          onSend={() => {}}
+          onStop={() => {}}
+          busy={true}
+          model="ollama:qwen3.5:9b"
+          queuedPrompts={[
+            { queue_id: "q1", prompt: "First narrow waiting message", created_at: "" },
+            { queue_id: "q2", prompt: "Second narrow waiting message", created_at: "" },
+          ]}
+          onEditQueued={() => {}}
+          onReorderQueued={() => {}}
+          onSendQueued={() => {}}
+          onRemoveQueued={() => {}}
+        />
+      </div>,
+    );
+    const rows = screen.getAllByTestId("waiting-message-row");
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.className).toContain("flex-col");
+      const textEl = row.firstElementChild as HTMLElement;
+      expect(textEl.className).toContain("w-full");
+      expect(textEl.className).toContain("whitespace-pre-wrap");
+    }
+  });
+});
