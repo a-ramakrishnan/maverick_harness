@@ -841,11 +841,16 @@ export function ApprovalBanner({
             </div>
           )}
           {hasDiffLines ? (
-            <DiffLinesView
-              lines={cardDiffLines}
-              footerNote={cardFooterNote}
-              maxHeightClass="max-h-52"
-            />
+            <>
+              <DiffLinesView
+                lines={cardDiffLines}
+                footerNote={cardFooterNote}
+                maxHeightClass="max-h-52"
+              />
+              {preview?.hidden_secrets_changed && (
+                <p className="text-xs text-muted-foreground">Hidden secrets change too</p>
+              )}
+            </>
           ) : (
             <p className="rounded-md border border-border bg-background px-3 py-2 text-xs text-muted-foreground">
               {renderUnavailableDiffMessage(filePath, preview)}
@@ -868,7 +873,11 @@ export function ApprovalBanner({
       )}
 
       {/* Three action buttons: Allow once, Allow more (when wider choices exist), Deny */}
-      <div className="mt-3 flex flex-wrap items-center gap-2" onKeyDown={handleActionBarKeyDown}>
+      <div
+        ref={menuContainerRef}
+        className="relative mt-3 flex flex-wrap items-center gap-2"
+        onKeyDown={handleActionBarKeyDown}
+      >
         <Button
           ref={allowOnceRef}
           type="button"
@@ -881,67 +890,22 @@ export function ApprovalBanner({
         </Button>
 
         {widerChoices.length > 0 && (
-          <div ref={menuContainerRef} className="relative">
-            <Button
-              ref={allowMoreRef}
-              type="button"
-              size="sm"
-              variant="outline"
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              aria-disabled={isGuarded || undefined}
-              className={cn("h-8 gap-1 text-xs", isGuarded && "opacity-75")}
-              onClick={handleToggleMenu}
-            >
-              Allow more
-              <ChevronDown
-                className={cn("size-3.5 transition-transform", menuOpen && "rotate-180")}
-              />
-            </Button>
-            {menuOpen && (
-              <div
-                role="menu"
-                aria-label="More approval choices"
-                onKeyDown={handleMenuKeyDown}
-                className="absolute bottom-full left-0 z-30 mb-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-card p-1 shadow-lg"
-              >
-                {widerChoices.map((choice, idx) => (
-                  <div key={choice.id} className="rounded-md">
-                    <button
-                      ref={(el) => {
-                        menuItemRefs.current[idx] = el;
-                      }}
-                      type="button"
-                      role="menuitem"
-                      disabled={choice.disabled}
-                      className={cn(
-                        "flex w-full flex-col items-start rounded-md px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
-                        choice.disabled
-                          ? "cursor-not-allowed opacity-60"
-                          : "hover:bg-accent hover:text-accent-foreground",
-                      )}
-                      onClick={() => {
-                        if (choice.disabled) return;
-                        handleDecide(choice.decision);
-                      }}
-                    >
-                      <span className="font-medium text-foreground">{choice.label}</span>
-                      {choice.description && (
-                        <span className="mt-0.5 text-xs text-muted-foreground">
-                          {choice.description}
-                        </span>
-                      )}
-                    </button>
-                    {choice.disabled && choice.disabledNote && (
-                      <p className="px-2.5 pb-2 text-xs text-muted-foreground">
-                        {choice.disabledNote}
-                      </p>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <Button
+            ref={allowMoreRef}
+            type="button"
+            size="sm"
+            variant="outline"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            aria-disabled={isGuarded || undefined}
+            className={cn("h-8 gap-1 text-xs", isGuarded && "opacity-75")}
+            onClick={handleToggleMenu}
+          >
+            Allow more
+            <ChevronDown
+              className={cn("size-3.5 transition-transform", menuOpen && "rotate-180")}
+            />
+          </Button>
         )}
 
         <Button
@@ -958,6 +922,48 @@ export function ApprovalBanner({
         >
           Deny
         </Button>
+
+        {widerChoices.length > 0 && menuOpen && (
+          <div
+            role="menu"
+            aria-label="More approval choices"
+            onKeyDown={handleMenuKeyDown}
+            className="absolute bottom-full left-0 z-30 mb-1.5 w-full max-w-72 rounded-lg border border-border bg-card p-1 shadow-lg"
+          >
+            {widerChoices.map((choice, idx) => (
+              <div key={choice.id} className="rounded-md">
+                <button
+                  ref={(el) => {
+                    menuItemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="menuitem"
+                  disabled={choice.disabled}
+                  className={cn(
+                    "flex w-full flex-col items-start rounded-md px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+                    choice.disabled
+                      ? "cursor-not-allowed opacity-60"
+                      : "hover:bg-accent hover:text-accent-foreground",
+                  )}
+                  onClick={() => {
+                    if (choice.disabled) return;
+                    handleDecide(choice.decision);
+                  }}
+                >
+                  <span className="font-medium text-foreground">{choice.label}</span>
+                  {choice.description && (
+                    <span className="mt-0.5 text-xs text-muted-foreground">
+                      {choice.description}
+                    </span>
+                  )}
+                </button>
+                {choice.disabled && choice.disabledNote && (
+                  <p className="px-2.5 pb-2 text-xs text-muted-foreground">{choice.disabledNote}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Built-in full diff modal for Browser / Mel.app when onOpenPreviewDiff is not supplied */}
@@ -996,6 +1002,9 @@ export function ApprovalBanner({
               footerNote={modalFooterNote}
               maxHeightClass="max-h-[70vh]"
             />
+            {preview?.hidden_secrets_changed && (
+              <p className="mt-2 text-xs text-muted-foreground">Hidden secrets change too</p>
+            )}
           </div>
         </div>
       )}

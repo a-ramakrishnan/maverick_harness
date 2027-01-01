@@ -114,6 +114,7 @@ export interface FileEditPreview {
   diff_truncated?: boolean;
   diff_omitted_lines?: number;
   change_summary?: string;
+  hidden_secrets_changed?: boolean;
   reason?: string;
   error?: string;
 }

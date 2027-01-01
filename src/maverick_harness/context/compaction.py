@@ -262,6 +262,28 @@ def _redact_private_key_blocks(text: str) -> str:
     return "".join(parts)
 
 
+def mask_private_key_blocks_for_compare(text: str) -> str:
+    """Replace private key blocks with a single-line content digest for internal diff checks.
+
+    Keeps exact line-for-line alignment with ``redact_secrets(text)`` without ever
+    emitting the key data. Only for internal equality comparisons (F257).
+    """
+    if "-----BEGIN" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    m = _PEM_BEGIN_PRIVATE_RE.search(text)
+    while m is not None:
+        parts.append(text[pos : m.start()])
+        end, _ = _find_private_key_block_end(text, m.end(), eof=True)
+        digest = hashlib.sha256(text[m.start() : end].encode("utf-8")).hexdigest()[:16]
+        parts.append(f"[REDACTED_PEM_{digest}]")
+        pos = end
+        m = _PEM_BEGIN_PRIVATE_RE.search(text, pos)
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 _TOKEN_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?<![A-DG-WYZa-rt-wyz0-9_])sk-(?:ant-|or-|proj-)?[A-Za-z0-9_-]{16,}\b"

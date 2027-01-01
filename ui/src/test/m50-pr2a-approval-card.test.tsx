@@ -955,4 +955,182 @@ describe("M50 PR 2A Phase 5: F253 (no Thinking… after final answer) and F255 (
     expect(screen.queryByText(/Thinking…/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Running verify/i)).not.toBeInTheDocument();
   });
+
+  it("Check 2: at 320px width, Allow more menu stays inside the card (anchored to full-width action bar)", () => {
+    vi.useFakeTimers();
+    render(
+      <div style={{ width: "320px" }}>
+        <ApprovalBanner
+          approval={makeApproval({
+            tool_name: "run_bash",
+            args: { command: "git status" },
+            always_allow_eligible: true,
+            git_viewing_session_eligible: true,
+            project_name: "maverick_harness",
+          })}
+          allowSession={false}
+          surface="browser"
+          onDecide={vi.fn()}
+        />
+      </div>,
+    );
+    act(() => {
+      vi.advanceTimersByTime(APPROVAL_GUARD_MS);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+
+    const card = screen.getByLabelText("Approval required");
+    const menu = screen.getByRole("menu", { name: "More approval choices" });
+    const allowOnce = screen.getByRole("button", { name: "Allow once" });
+    const deny = screen.getByRole("button", { name: "Deny" });
+
+    // Menu must share the full-width relative action-bar parent with Allow once & Deny
+    // (NOT be anchored inside a narrow wrapper after Allow once), using left-0 + w-full + max-w-72.
+    expect(menu.parentElement).toBe(allowOnce.parentElement);
+    expect(menu.parentElement).toBe(deny.parentElement);
+    expect(menu.parentElement?.parentElement).toBe(card);
+    expect(menu.parentElement?.className).toContain("relative");
+    const menuClasses = menu.className.split(/\s+/);
+    expect(menuClasses).toContain("left-0");
+    expect(menuClasses).toContain("w-full");
+    expect(menuClasses).toContain("max-w-72");
+    expect(menuClasses).not.toContain("w-72");
+  });
+
+  it("F257: shows 'Hidden secrets change too' under the diff when hidden_secrets_changed is true, and hides it otherwise", () => {
+    const basePreview = {
+      path: "app.env",
+      is_new: false,
+      additions: 1,
+      deletions: 1,
+      diff_lines: [
+        { kind: "del" as const, old_line: 1, new_line: null, text: "MODE=dev" },
+        { kind: "add" as const, old_line: null, new_line: 1, text: "MODE=prod" },
+      ],
+    };
+
+    // 1. With hidden_secrets_changed: true -> note appears under card diff AND inside Open full diff modal
+    const { rerender } = render(
+      <ApprovalBanner
+        approval={makeApproval({
+          call_id: "c_f257_yes",
+          tool_name: "write_file",
+          args: { path: "app.env", content: "MODE=prod" },
+          preview: { ...basePreview, hidden_secrets_changed: true },
+        })}
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Hidden secrets change too")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Open full diff/i }));
+    expect(screen.getAllByText("Hidden secrets change too")).toHaveLength(2);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // 2. Without hidden_secrets_changed -> note is NOT shown
+    rerender(
+      <ApprovalBanner
+        approval={makeApproval({
+          call_id: "c_f257_no",
+          tool_name: "write_file",
+          args: { path: "app.env", content: "MODE=prod" },
+          preview: basePreview,
+        })}
+        onDecide={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("Hidden secrets change too")).not.toBeInTheDocument();
+  });
+
+  it("F258: web_search step says 'Search web for …' before and after refusal, and 'Searched web for …' only after success", () => {
+    // 1. Waiting / running
+    const waitingTurns = buildChatTurns(
+      [
+        {
+          event_type: "TurnStarted",
+          ts: "2027-01-01T10:00:00Z",
+          prompt: "Search docs",
+          agent_name: "build",
+        },
+        {
+          event_type: "ToolCallStarted",
+          ts: "2027-01-01T10:00:01Z",
+          tool_call_id: "ws_1",
+          tool_name: "web_search",
+          args: JSON.stringify({ query: "python docs" }),
+        },
+      ],
+      { busy: true },
+    );
+    expect(
+      waitingTurns[0]?.stepRows[0]?.kind === "single" ? waitingTurns[0].stepRows[0].label : "",
+    ).toBe("Search web for python docs");
+
+    // 2. After success
+    const okTurns = buildChatTurns(
+      [
+        {
+          event_type: "TurnStarted",
+          ts: "2027-01-01T10:00:00Z",
+          prompt: "Search docs",
+          agent_name: "build",
+        },
+        {
+          event_type: "ToolCallStarted",
+          ts: "2027-01-01T10:00:01Z",
+          tool_call_id: "ws_1",
+          tool_name: "web_search",
+          args: JSON.stringify({ query: "python docs" }),
+        },
+        {
+          event_type: "ToolCallFinished",
+          ts: "2027-01-01T10:00:02Z",
+          tool_call_id: "ws_1",
+          tool_name: "web_search",
+          output_preview: "1. Python Documentation — https://docs.python.org/3/",
+          input_tokens: 10,
+          output_tokens: 5,
+          cache_read_tokens: 0,
+          requests: 1,
+        },
+      ],
+      { busy: false },
+    );
+    expect(okTurns[0]?.stepRows[0]?.kind === "single" ? okTurns[0].stepRows[0].label : "").toBe(
+      "Searched web for python docs",
+    );
+
+    // 3. After refusal
+    const deniedTurns = buildChatTurns(
+      [
+        {
+          event_type: "TurnStarted",
+          ts: "2027-01-01T10:00:00Z",
+          prompt: "Search docs",
+          agent_name: "build",
+        },
+        {
+          event_type: "ToolCallStarted",
+          ts: "2027-01-01T10:00:01Z",
+          tool_call_id: "ws_1",
+          tool_name: "web_search",
+          args: JSON.stringify({ query: "python docs" }),
+        },
+        {
+          event_type: "ToolCallFinished",
+          ts: "2027-01-01T10:00:02Z",
+          tool_call_id: "ws_1",
+          tool_name: "web_search",
+          output_preview: "Error: Permission denied by user for web_search",
+          input_tokens: 10,
+          output_tokens: 5,
+          cache_read_tokens: 0,
+          requests: 1,
+        },
+      ],
+      { busy: false },
+    );
+    expect(
+      deniedTurns[0]?.stepRows[0]?.kind === "single" ? deniedTurns[0].stepRows[0].label : "",
+    ).toBe("Search web for python docs");
+  });
 });

@@ -1548,18 +1548,12 @@ def create_app(
                 return denied_reply if return_decision else False
             sess = session_ref[0]
             call_id = f"appr_{uuid.uuid4().hex[:10]}"
-            loop = asyncio.get_running_loop()
-            fut: asyncio.Future[ApprovalReply] = loop.create_future()
-            sess.pending_approvals[call_id] = fut
-            sess.status = "awaiting_approval"
             policy = sess.runner.agent.policy
             eval_res = (
                 policy_result
                 if policy_result is not None
                 else policy.evaluate_detailed(tool_name, args)
             )
-            sess.pending_approval_results[call_id] = eval_res
-            sess.pending_approval_args[call_id] = (tool_name, dict(args))
             record: dict[str, Any] = {
                 "event_type": "ApprovalRequired",
                 "ts": _utc_now(),
@@ -1609,6 +1603,9 @@ def create_app(
                 record["provenance"] = [
                     m.to_dict() for m in eval_res.provenance_matches
                 ]
+            # Build the edit preview BEFORE registering the pending approval or changing
+            # session status so cancellation during preview generation leaves no stale
+            # pending request and emits no ApprovalResolved for an unshown prompt.
             if tool_name in {"write_file", "edit_file"}:
                 preview = await asyncio.to_thread(
                     build_file_edit_preview,
@@ -1619,23 +1616,31 @@ def create_app(
                 )
                 if preview is not None:
                     record["preview"] = preview
-            redacted_record = _record_and_persist_event(sess, record)
-            sess.publish_event(redacted_record)
-            sess.set_live_stage("waiting", tool_name=tool_name)
-            _persist_session(
-                sess,
-                conversation_override=(
-                    sess.runner.live_messages or sess.runner.agent.message_history
-                ),
-            )
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[ApprovalReply] = loop.create_future()
+            published_approval = False
+            sess.pending_approvals[call_id] = fut
+            sess.pending_approval_results[call_id] = eval_res
+            sess.pending_approval_args[call_id] = (tool_name, dict(args))
+            sess.status = "awaiting_approval"
             try:
+                redacted_record = _record_and_persist_event(sess, record)
+                sess.publish_event(redacted_record)
+                published_approval = True
+                sess.set_live_stage("waiting", tool_name=tool_name)
+                _persist_session(
+                    sess,
+                    conversation_override=(
+                        sess.runner.live_messages or sess.runner.agent.message_history
+                    ),
+                )
                 reply = await fut
                 return reply if return_decision else bool(reply)
             finally:
                 sess.pending_approvals.pop(call_id, None)
                 sess.pending_approval_results.pop(call_id, None)
                 sess.pending_approval_args.pop(call_id, None)
-                if not fut.done() or fut.cancelled():
+                if published_approval and (not fut.done() or fut.cancelled()):
                     resolved_rec = {
                         "ts": _utc_now(),
                         "event_type": "ApprovalResolved",

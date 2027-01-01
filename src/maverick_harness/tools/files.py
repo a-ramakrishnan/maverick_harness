@@ -11,7 +11,10 @@ if TYPE_CHECKING:
     from maverick_harness.context.output_store import OutputStore
     from maverick_harness.lsp.manager import LspManager
 
-from maverick_harness.context.compaction import redact_secrets
+from maverick_harness.context.compaction import (
+    mask_private_key_blocks_for_compare,
+    redact_secrets,
+)
 from maverick_harness.context.diagnostics import check_file_diagnostics
 
 MAX_OUTPUT_CHARS = 12_000
@@ -597,6 +600,71 @@ def _classify_invisible_change(
     return "Only the last newline changes"
 
 
+def _extract_line_secret_values(raw_line: str, safe_line: str) -> list[str]:
+    """Extract the raw substrings masked by '[REDACTED]' on a single line (internal only)."""
+    if raw_line == safe_line or "[REDACTED]" not in safe_line:
+        return []
+    parts = safe_line.split("[REDACTED]")
+    if not raw_line.startswith(parts[0]):
+        return [raw_line]
+    pos = len(parts[0])
+    secrets: list[str] = []
+    for idx in range(len(parts) - 1):
+        nxt = parts[idx + 1]
+        if idx == len(parts) - 2 and nxt == "":
+            secrets.append(raw_line[pos:])
+            break
+        if nxt:
+            end = raw_line.find(nxt, pos)
+            if end == -1:
+                secrets.append(raw_line[pos:])
+                break
+            secrets.append(raw_line[pos:end])
+            pos = end + len(nxt)
+        else:
+            secrets.append("")
+    return secrets
+
+
+def _hidden_secrets_changed_alongside_diff(
+    original_text: str,
+    proposed_text: str,
+    safe_original: str,
+    safe_proposed: str,
+    old_lines: list[str],
+    new_lines: list[str],
+    full_opcodes: list[tuple[str, int, int, int, int]],
+) -> bool:
+    """Return True if redacted secret values changed alongside visible diff lines (F257)."""
+    if safe_original == original_text and safe_proposed == proposed_text:
+        return False
+    orig_aligned = mask_private_key_blocks_for_compare(original_text).splitlines()
+    prop_aligned = mask_private_key_blocks_for_compare(proposed_text).splitlines()
+    if len(orig_aligned) != len(old_lines) or len(prop_aligned) != len(new_lines):
+        # Fallback if alignment ever diverges: compare raw vs safe secret presence
+        return orig_aligned != prop_aligned
+
+    for tag, i1, i2, j1, j2 in full_opcodes:
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                if "[REDACTED]" not in old_lines[i1 + offset]:
+                    continue
+                if orig_aligned[i1 + offset] != prop_aligned[j1 + offset]:
+                    return True
+        elif tag == "replace" and (i2 - i1) == (j2 - j1):
+            for offset in range(i2 - i1):
+                ol = old_lines[i1 + offset]
+                nl = new_lines[j1 + offset]
+                if (
+                    "[REDACTED]" in ol
+                    and "[REDACTED]" in nl
+                    and _extract_line_secret_values(orig_aligned[i1 + offset], ol)
+                    != _extract_line_secret_values(prop_aligned[j1 + offset], nl)
+                ):
+                    return True
+    return False
+
+
 def _build_preview_diff_lines(
     original_text: str,
     proposed_text: str,
@@ -604,10 +672,10 @@ def _build_preview_diff_lines(
     is_new: bool,
     max_lines: int | None = None,
     max_bytes: int = PREVIEW_MAX_BYTES,
-) -> tuple[list[dict[str, Any]], int, int, bool, int, str | None]:
+) -> tuple[list[dict[str, Any]], int, int, bool, int, str | None, bool]:
     """Compute fast, size-capped, secret-redacted diff lines with line numbers (M50 PR 2A).
 
-    Returns ``(diff_lines, additions, deletions, truncated, omitted_lines, change_summary)``.
+    Returns ``(diff_lines, additions, deletions, truncated, omitted_lines, change_summary, hidden_secrets_changed)``.
     """
     safe_original = redact_secrets(original_text)
     safe_proposed = redact_secrets(proposed_text)
@@ -643,7 +711,7 @@ def _build_preview_diff_lines(
                 {"kind": "add", "old_line": None, "new_line": idx, "text": line}
             )
         omitted = max(0, total_emitted - len(diff_lines))
-        return diff_lines, additions, deletions, omitted > 0, omitted, None
+        return diff_lines, additions, deletions, omitted > 0, omitted, None, False
 
     # Trim common prefix and suffix in O(N) before invoking SequenceMatcher.
     prefix = 0
@@ -661,7 +729,7 @@ def _build_preview_diff_lines(
 
     if not mid_old and not mid_new:
         change_summary = _classify_invisible_change(original_text, proposed_text)
-        return [], 0, 0, False, 0, change_summary
+        return [], 0, 0, False, 0, change_summary, False
 
     # Guard against quadratic blowup when many repeated lines match across A and B.
     ca = Counter(mid_old)
@@ -766,8 +834,25 @@ def _build_preview_diff_lines(
                             }
                         )
 
+    hidden_secrets_changed = _hidden_secrets_changed_alongside_diff(
+        original_text,
+        proposed_text,
+        safe_original,
+        safe_proposed,
+        old_lines,
+        new_lines,
+        full_opcodes,
+    )
     omitted = max(0, total_emitted - len(diff_lines))
-    return diff_lines, additions, deletions, omitted > 0, omitted, None
+    return (
+        diff_lines,
+        additions,
+        deletions,
+        omitted > 0,
+        omitted,
+        None,
+        hidden_secrets_changed,
+    )
 
 
 def build_file_edit_preview(
@@ -938,6 +1023,7 @@ def build_file_edit_preview(
             diff_truncated,
             diff_omitted_lines,
             change_summary,
+            hidden_secrets_changed,
         ) = _build_preview_diff_lines(
             original_text,
             content,
@@ -958,6 +1044,8 @@ def build_file_edit_preview(
         }
         if change_summary is not None:
             res["change_summary"] = change_summary
+        if hidden_secrets_changed:
+            res["hidden_secrets_changed"] = True
         return res
 
     # tool_name == "edit_file"
@@ -1023,6 +1111,7 @@ def build_file_edit_preview(
         diff_truncated,
         diff_omitted_lines,
         change_summary,
+        hidden_secrets_changed,
     ) = _build_preview_diff_lines(
         original_text,
         updated,
@@ -1043,6 +1132,8 @@ def build_file_edit_preview(
     }
     if change_summary is not None:
         res_edit["change_summary"] = change_summary
+    if hidden_secrets_changed:
+        res_edit["hidden_secrets_changed"] = True
     return res_edit
 
 

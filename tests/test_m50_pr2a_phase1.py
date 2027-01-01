@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from io import StringIO
 from pathlib import Path
@@ -786,7 +787,7 @@ def test_check1_fast_diff_300_json_entries_and_60000_equal_lines_no_freeze(
     orig_60k = "x\n" * 60_000
     prop_60k = "y\n" + orig_60k
     t1 = time.monotonic()
-    lines_60k, adds_60k, dels_60k, trunc_60k, omitted_60k, summary_60k = (
+    lines_60k, adds_60k, dels_60k, trunc_60k, omitted_60k, summary_60k, _hid_60k = (
         _build_preview_diff_lines(orig_60k, prop_60k, is_new=False)
     )
     elapsed_60k = time.monotonic() - t1
@@ -802,7 +803,7 @@ def test_check1_fast_diff_300_json_entries_and_60000_equal_lines_no_freeze(
     old_rep = "\n".join(["def foo():", "    return 1", "", ""] * 2000)
     new_rep = "\n".join(["def foo():", "    return 2", "", ""] * 2000)
     t2 = time.monotonic()
-    lines_rep, adds_rep, dels_rep, _tr, _om, _sum = _build_preview_diff_lines(
+    lines_rep, adds_rep, dels_rep, _tr, _om, _sum, _hid_rep = _build_preview_diff_lines(
         old_rep, new_rep, is_new=False
     )
     elapsed_rep = time.monotonic() - t2
@@ -1031,6 +1032,258 @@ reason = "Confirm every deploy command."
             assert ev_out["command_cwd"] == "/tmp"
 
     asyncio.run(_run())
+
+
+def test_check2_cancel_during_preview_leaves_no_stale_pending_and_allows_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check 2 fix: Stop during build_file_edit_preview leaves all 3 pending dicts empty,
+    emits no ApprovalRequired/ApprovalResolved, keeps next command 'running', and allows release."""
+    import maverick_harness.server.app as server_app_mod
+
+    (tmp_path / "target.py").write_text("x = 1\n", encoding="utf-8")
+    real_build = server_app_mod.build_file_edit_preview
+    preview_started = threading.Event()
+    release_preview = threading.Event()
+    second_cmd_started = asyncio.Event()
+    second_cmd_seen_status: list[str] = []
+
+    def _blocking_preview(*a: Any, **kw: Any) -> dict[str, Any] | None:
+        preview_started.set()
+        release_preview.wait(timeout=5.0)
+        return real_build(*a, **kw)
+
+    monkeypatch.setattr(server_app_mod, "build_file_edit_preview", _blocking_preview)
+
+    second_cmd_dispatched = False
+
+    def _model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        nonlocal second_cmd_dispatched
+        prompt_parts: list[str] = []
+        for m in messages:
+            for p in getattr(m, "parts", []):
+                if getattr(p, "part_kind", "") == "user-prompt":
+                    prompt_parts.append(str(getattr(p, "content", "")))
+        prompt_text = "\n".join(prompt_parts)
+        if "second-cmd" in prompt_text:
+            if not second_cmd_dispatched:
+                second_cmd_dispatched = True
+                second_cmd_started.set()
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            tool_name="run_bash", args={"command": "sleep 0.35"}
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(content="all done")])
+        if "first-edit" in prompt_text:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="edit_file",
+                        args={
+                            "path": "target.py",
+                            "old_text": "x = 1",
+                            "new_text": "x = 2",
+                        },
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="all done")])
+
+    monkeypatch.setattr(
+        "maverick_harness.agent.loop.create_model",
+        lambda _spec: FunctionModel(_model),
+    )
+    app = create_app(
+        default_workspace_root=tmp_path,
+        api_token="test-tok",
+        default_model="openai:gpt-4o",
+        allow_api_auto_approve=True,
+        sessions_db_path=tmp_path / "sessions.db",
+        traces_dir=tmp_path / "traces",
+        outputs_dir=tmp_path / "outputs",
+        provenance_db_path=tmp_path / "provenance.db",
+        mcp_enabled=False,
+        session_locks=True,
+    )
+    headers = {"Authorization": "Bearer test-tok"}
+
+    # Capture the internal SessionRecord via the route closure's sessions dict
+    sessions_dict: dict[str, Any] | None = None
+    for route in app.routes:
+        ep = getattr(route, "endpoint", None)
+        if ep is not None and getattr(ep, "__closure__", None):
+            for cell in ep.__closure__:
+                val = cell.cell_contents
+                if isinstance(val, dict) and not val:
+                    # Will hold SessionRecord instances once created
+                    sessions_dict = val
+                    break
+        if sessions_dict is not None:
+            break
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8787"
+        ) as client:
+            r = await client.post(
+                "/api/sessions",
+                json={"model_spec": "openai:gpt-4o", "permission_mode": "supervised"},
+                headers=headers,
+            )
+            assert r.status_code == 200
+            sid = r.json()["session_id"]
+
+            # 1. Start turn 1 that enters build_file_edit_preview in the worker thread
+            turn1 = asyncio.create_task(
+                client.post(
+                    f"/api/sessions/{sid}/turns",
+                    json={"prompt": "first-edit"},
+                    headers=headers,
+                )
+            )
+            # Wait until worker thread is inside _blocking_preview
+            for _ in range(200):
+                if preview_started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert preview_started.is_set(), "Preview never started"
+
+            # 2. Cancel the turn while preview is still running!
+            cancel_resp = await client.post(
+                f"/api/sessions/{sid}/cancel",
+                headers=headers,
+            )
+            assert cancel_resp.status_code == 200
+            release_preview.set()
+            await turn1
+
+            # 3. Verify NO ApprovalRequired and NO ApprovalResolved were emitted!
+            events = (
+                await client.get(f"/api/sessions/{sid}/events", headers=headers)
+            ).json()
+            assert not any(e.get("event_type") == "ApprovalRequired" for e in events)
+            assert not any(e.get("event_type") == "ApprovalResolved" for e in events)
+
+            # Verify all three pending dicts on the session are completely empty!
+            # Locate the SessionRecord reliably from any route closure containing sid
+            sess_rec = None
+            for route in app.routes:
+                ep = getattr(route, "endpoint", None)
+                if ep is not None and getattr(ep, "__closure__", None):
+                    for cell in ep.__closure__:
+                        val = cell.cell_contents
+                        if isinstance(val, dict) and sid in val:
+                            sess_rec = val[sid]
+                            break
+                if sess_rec is not None:
+                    break
+            assert sess_rec is not None
+            assert sess_rec.pending_approvals == {}
+            assert sess_rec.pending_approval_results == {}
+            assert sess_rec.pending_approval_args == {}
+
+            # 4. Switch to full_access and run a second command: status must show 'running', NOT 'awaiting_approval'
+            patch_resp = await client.patch(
+                f"/api/sessions/{sid}",
+                json={"permission_mode": "full_access"},
+                headers=headers,
+            )
+            assert patch_resp.status_code == 200
+
+            turn2 = asyncio.create_task(
+                client.post(
+                    f"/api/sessions/{sid}/turns",
+                    json={"prompt": "second-cmd"},
+                    headers=headers,
+                )
+            )
+            await asyncio.wait_for(second_cmd_started.wait(), timeout=3.0)
+            await asyncio.sleep(0.05)
+            info_during = (
+                await client.get(f"/api/sessions/{sid}", headers=headers)
+            ).json()
+            second_cmd_seen_status.append(info_during["status"])
+            await turn2
+            assert second_cmd_seen_status == ["running"]
+
+            # 5. Chat can be released cleanly!
+            rel_resp = await client.post(
+                f"/api/sessions/{sid}/release",
+                headers=headers,
+            )
+            assert rel_resp.status_code == 200, rel_resp.text
+
+    asyncio.run(_run())
+
+
+def test_f257_hidden_secrets_changed_alongside_visible_lines(tmp_path: Path) -> None:
+    """F257: when a secret and visible line both change, hidden_secrets_changed is True and secrets never leak."""
+    key_old = "sk-ant-api03-1111111111111111111111111111111111111111111111"
+    key_new = "sk-ant-api03-2222222222222222222222222222222222222222222222"
+
+    # 1. Key + visible line change together -> hidden_secrets_changed=True, key never appears
+    (tmp_path / "app.env").write_text(
+        f"MODE=dev\nAPI_KEY={key_old}\n", encoding="utf-8"
+    )
+    p_both = build_file_edit_preview(
+        "write_file",
+        {"path": "app.env", "content": f"MODE=prod\nAPI_KEY={key_new}\n"},
+        workspace_root=tmp_path,
+    )
+    assert p_both is not None
+    assert p_both.get("hidden_secrets_changed") is True
+    dumped = json.dumps(p_both["diff_lines"])
+    assert "MODE=prod" in dumped
+    assert key_old not in dumped
+    assert key_new not in dumped
+
+    # 2. Visible line changes while existing key stays UNCHANGED -> NO hidden_secrets_changed
+    p_vis_only = build_file_edit_preview(
+        "write_file",
+        {"path": "app.env", "content": f"MODE=staging\nAPI_KEY={key_old}\n"},
+        workspace_root=tmp_path,
+    )
+    assert p_vis_only is not None
+    assert not p_vis_only.get("hidden_secrets_changed")
+
+    # 3. Multiline PEM private key + visible line both change -> hidden_secrets_changed=True, key never appears
+    pem_old = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7oldkey00000\n"
+        "-----END PRIVATE KEY-----\n"
+    )
+    pem_new = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC7newkey99999\n"
+        "-----END PRIVATE KEY-----\n"
+    )
+    (tmp_path / "cert.txt").write_text(f"ENV=dev\n{pem_old}", encoding="utf-8")
+    p_pem = build_file_edit_preview(
+        "write_file",
+        {"path": "cert.txt", "content": f"ENV=prod\n{pem_new}"},
+        workspace_root=tmp_path,
+    )
+    assert p_pem is not None
+    assert p_pem.get("hidden_secrets_changed") is True
+    dumped_pem = json.dumps(p_pem["diff_lines"])
+    assert "oldkey00000" not in dumped_pem
+    assert "newkey99999" not in dumped_pem
+
+    # 4. Same-line visible + secret change -> hidden_secrets_changed=True
+    (tmp_path / "dsn.txt").write_text(f"HOST=a API_KEY={key_old}\n", encoding="utf-8")
+    p_same_line = build_file_edit_preview(
+        "write_file",
+        {"path": "dsn.txt", "content": f"HOST=b API_KEY={key_new}\n"},
+        workspace_root=tmp_path,
+    )
+    assert p_same_line is not None
+    assert p_same_line.get("hidden_secrets_changed") is True
+    assert key_new not in json.dumps(p_same_line["diff_lines"])
 
 
 # ---------------------------------------------------------------------------

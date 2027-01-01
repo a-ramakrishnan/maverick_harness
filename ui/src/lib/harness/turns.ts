@@ -229,8 +229,14 @@ export function formatToolStepLabel(
     }
     case "web_search": {
       const query = argString(args, "query");
+      const target = query ? truncateText(query, 44) : "";
+      if (status === "ok") {
+        return {
+          label: target ? `Searched web for ${target}` : "Searched web",
+        };
+      }
       return {
-        label: query ? `Searched web for ${truncateText(query, 44)}` : "Searched web",
+        label: target ? `Search web for ${target}` : "Search web",
       };
     }
     case "web_fetch": {
