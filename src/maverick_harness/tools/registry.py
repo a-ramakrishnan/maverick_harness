@@ -33,6 +33,7 @@ def get_tools(
     container_mode: bool = False,
     store: OutputStore | None = None,
     workspace_root: Path | None = None,
+    no_workspace: bool = False,
     web_download_fn: DownloadFn | None = None,
     web_search_fn: SearchFn | None = None,
     include_todo: bool = True,
@@ -45,10 +46,43 @@ def get_tools(
 ) -> list[Callable]:
     """Return the tool functions to expose to an agent.
 
+    When ``no_workspace`` is True (M50 PR 2B), no file, command, code, or
+    project tools are registered at all — only web and chat/control tools.
+
     When ``allowed_tools`` is provided (M8 worker profiles), it strictly narrows
     the tools that would otherwise be offered and never grants tools outside the
     normal read-only/full set.
     """
+    fallback_web_state = WebTurnState()
+    if no_workspace:
+        offered: list[Callable] = [
+            make_web_fetch_tool(
+                store=store,
+                download_fn=web_download_fn,
+                turn_state=fallback_web_state,
+            )
+        ]
+        search_tool = make_web_search_tool(
+            search_fn=web_search_fn,
+            turn_state=fallback_web_state,
+        )
+        if search_tool is not None:
+            offered.append(search_tool)
+        if store is not None:
+            offered.append(make_recall_tool(store))
+        if include_todo:
+            offered.append(make_todo_write_tool())
+        if include_ask_user:
+            offered.append(make_ask_user_tool())
+        if include_sleep:
+            offered.append(make_sleep_tool(workspace_root=None))
+        if not read_only and include_plan_mode:
+            offered.extend(make_plan_mode_tools())
+        if allowed_tools is not None:
+            allowed_set = set(allowed_tools)
+            return [fn for fn in offered if getattr(fn, "__name__", "") in allowed_set]
+        return offered
+
     effective_root: Path | None = (
         workspace_root.resolve()
         if workspace_root is not None
@@ -72,7 +106,6 @@ def get_tools(
         lsp_manager=active_lsp_mgr,
         store=store,
     )
-    fallback_web_state = WebTurnState()
     read_only_tools: list[Callable] = [
         *ro_file_tools,
         make_load_skill_tool(effective_root),

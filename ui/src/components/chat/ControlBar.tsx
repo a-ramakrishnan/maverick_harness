@@ -11,6 +11,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { MAX_SESSION_TITLE_LEN, type SessionInfo } from "@/api/client";
+import { AttachFolderPopover } from "@/components/chat/AttachFolderPopover";
 import { StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { focusFirstMenuItem, handleMenuKeyDown } from "@/lib/harness/menuNav";
@@ -98,8 +99,11 @@ export function ControlBar({
     session.status === "running" ||
     session.status === "awaiting_approval" ||
     session.status === "awaiting_input";
-  const canRevertToStart = Boolean(session.checkpoints?.includes(0) && session.turns > 0);
-  const projectPath = session.project_root || session.workspace_root || "";
+  const hasWorkspace = session.has_workspace !== false;
+  const canRevertToStart = Boolean(
+    hasWorkspace && session.checkpoints?.includes(0) && session.turns > 0,
+  );
+  const projectPath = hasWorkspace ? session.project_root || session.workspace_root || "" : "";
   const projectName = projectPath.split("/").filter(Boolean).pop() ?? "";
 
   const handleConfirm = () => {
@@ -118,19 +122,36 @@ export function ControlBar({
         {/* Project / Chat title */}
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <StatusDot status={session.status} />
-          {projectName && (
+          {!hasWorkspace ? (
             <>
-              <span
-                className="inline-flex max-w-[18ch] shrink-0 items-center gap-1 truncate font-mono text-xs text-muted-foreground"
-                title={session.workspace_root || session.project_root}
-              >
-                <Folder className="size-3.5 shrink-0" />
-                <span className="truncate">{projectName}</span>
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/80 bg-muted/50 px-2 py-0.5 font-mono text-xs text-muted-foreground">
+                No folder
               </span>
+              <AttachFolderPopover
+                sessionId={id}
+                sandbox={session.sandbox}
+                disabled={busy}
+                buttonLabel="Choose folder"
+              />
               <span aria-hidden className="shrink-0 text-xs text-muted-foreground/60">
                 /
               </span>
             </>
+          ) : (
+            projectName && (
+              <>
+                <span
+                  className="inline-flex max-w-[18ch] shrink-0 items-center gap-1 truncate font-mono text-xs text-muted-foreground"
+                  title={session.workspace_root || session.project_root}
+                >
+                  <Folder className="size-3.5 shrink-0" />
+                  <span className="truncate">{projectName}</span>
+                </span>
+                <span aria-hidden className="shrink-0 text-xs text-muted-foreground/60">
+                  /
+                </span>
+              </>
+            )
           )}
           {editingTitle ? (
             <input

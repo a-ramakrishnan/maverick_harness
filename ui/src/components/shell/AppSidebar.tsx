@@ -12,6 +12,7 @@ import {
   Network,
   PanelLeft,
   Pencil,
+  Plus,
   RefreshCw,
   Settings2,
   Terminal,
@@ -38,7 +39,6 @@ import { shortModel } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 import { Logo } from "./Logo";
-import { NewSessionMenu } from "./NewSessionMenu";
 import { SettingsModal } from "./SettingsModal";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -92,10 +92,12 @@ function writeSidebarSettingsOpen(open: boolean): void {
 const SANDBOXES: Sandbox[] = ["local", "docker"];
 
 function sessionProjectKey(s: SessionInfo): string {
+  if (s.has_workspace === false) return "";
   return (s.project_root || s.workspace_root || "").trim();
 }
 
-function projectDisplayName(projectPath: string): string {
+function projectDisplayName(projectPath: string, folderless = false): string {
+  if (folderless) return "No folder";
   if (!projectPath) return "Workspace";
   return projectPath.split("/").filter(Boolean).pop() ?? projectPath;
 }
@@ -111,16 +113,18 @@ function groupSessionsByProject(sessions: SessionInfo[]): SessionProjectGroup[] 
   const byKey = new Map<string, SessionProjectGroup>();
   const ordered: SessionProjectGroup[] = [];
   for (const s of sessions) {
+    const folderless = s.has_workspace === false;
     const key = sessionProjectKey(s);
-    let group = byKey.get(key);
+    const groupKey = folderless ? "__no_folder__" : key || "__default__";
+    let group = byKey.get(groupKey);
     if (!group) {
       group = {
-        key: key || "__default__",
-        name: projectDisplayName(key),
+        key: groupKey,
+        name: projectDisplayName(key, folderless),
         path: key,
         sessions: [],
       };
-      byKey.set(key, group);
+      byKey.set(groupKey, group);
       ordered.push(group);
     }
     group.sessions.push(s);
@@ -195,13 +199,10 @@ export function AppSidebar() {
   }, []);
 
   const onChat = location.pathname === "/";
-  const activeSession = onChat
-    ? ((location.search as { session?: string }).session ?? sessions[0]?.session_id)
-    : undefined;
-  const activeSessionInfo = useMemo(
-    () => sessions.find((s) => s.session_id === activeSession) ?? sessions[0] ?? null,
-    [sessions, activeSession],
-  );
+  const searchObj = location.search as { session?: string; new?: boolean };
+  const isNewChatView = onChat && Boolean(searchObj.new);
+  const activeSession =
+    onChat && !isNewChatView ? (searchObj.session ?? sessions[0]?.session_id) : undefined;
   const sessionGroups = useMemo(() => groupSessionsByProject(sessions), [sessions]);
 
   const applyToken = (value: string) => {
@@ -342,12 +343,19 @@ export function AppSidebar() {
                 </span>
               </div>
               <div className="shrink-0 px-3">
-                <NewSessionMenu
-                  activeSession={activeSessionInfo}
-                  onCreated={(info) => {
-                    void navigate({ to: "/", search: { session: info.session_id } });
+                <Button
+                  variant="outline"
+                  type="button"
+                  onClick={() => {
+                    void navigate({ to: "/", search: { new: true } });
                   }}
-                />
+                  className={cn(
+                    "mt-1.5 h-8 w-full justify-start gap-2 border-dashed bg-transparent px-3 text-xs text-muted-foreground hover:border-primary/50 hover:bg-primary/5 hover:text-primary",
+                    isNewChatView && "border-primary/60 bg-primary/5 text-primary",
+                  )}
+                >
+                  <Plus className="size-3.5" /> New Session
+                </Button>
               </div>
               <div
                 aria-label="Sessions grouped by project"

@@ -85,6 +85,7 @@ def test_server_health_exposes_interaction_capabilities(tmp_path: Path) -> None:
             "queue_edit": True,
             "pending_model": True,
             "file_mentions": True,
+            "no_workspace": True,
         }
 
 

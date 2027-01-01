@@ -196,6 +196,7 @@ export interface ServerCapabilities {
   queue_edit?: boolean;
   pending_model?: boolean;
   file_mentions?: boolean;
+  no_workspace?: boolean;
 }
 
 export interface HealthInfo {
@@ -360,6 +361,7 @@ export interface SessionInfo {
   model_spec: string;
   pending_model_spec?: string | null;
   sandbox: "local" | "docker";
+  has_workspace?: boolean;
   workspace_root?: string;
   project_root?: string;
   workspace_missing?: boolean;
@@ -835,6 +837,15 @@ export type HarnessEvent =
       message: string;
     }
   | {
+      event_type: "WorkspaceAttached";
+      ts: string;
+      workspace_root: string;
+      project_root?: string;
+      use_worktree?: boolean;
+      worktree_branch?: string;
+      note: string;
+    }
+  | {
       event_type: "ModelSwitched";
       ts: string;
       model_spec: string;
@@ -1024,10 +1035,16 @@ export interface CreateSessionRequest {
   model_spec?: string;
   sandbox: Sandbox;
   workspace_root?: string;
+  no_workspace?: boolean;
   use_worktree?: boolean;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
   trace_summaries?: boolean;
+}
+
+export interface AttachWorkspaceRequest {
+  workspace_root: string;
+  use_worktree?: boolean;
 }
 
 export interface PatchSessionRequest {
@@ -1315,6 +1332,7 @@ export interface PickWorkspaceResponse {
 export interface WorkspaceContext {
   workspace: string;
   project_root?: string;
+  has_workspace?: boolean;
   exists?: boolean;
   is_git_repo?: boolean;
   instruction_files: { name: string; detected: boolean }[];
@@ -1795,6 +1813,14 @@ export async function getSessionThinking(id: string): Promise<SavedThinkingEntry
 
 export const createSession = (req: CreateSessionRequest): Promise<SessionInfo> =>
   USE_MOCK_DATA ? mock.createSession(req) : post("/api/sessions", req);
+
+export const attachSessionWorkspace = (
+  id: string,
+  req: AttachWorkspaceRequest,
+): Promise<SessionInfo> =>
+  USE_MOCK_DATA
+    ? mock.attachSessionWorkspace(id, req)
+    : post(`/api/sessions/${encodeURIComponent(id)}/workspace`, req);
 
 export const patchSession = (id: string, req: PatchSessionRequest): Promise<SessionInfo | void> =>
   USE_MOCK_DATA

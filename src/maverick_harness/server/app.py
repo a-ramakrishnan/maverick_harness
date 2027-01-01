@@ -179,7 +179,7 @@ from maverick_harness.permissions.readonly_commands import (
 )
 from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 from maverick_harness.permissions.summary import describe_policy
-from maverick_harness.sandbox.base import SandboxBackend
+from maverick_harness.sandbox.base import NoWorkspaceSandbox, SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.server.workspaces import (
@@ -361,6 +361,7 @@ class CreateSessionRequest(BaseModel):
     model_spec: str | None = None
     sandbox: Literal["local", "docker"] = "local"
     workspace_root: str | None = None
+    no_workspace: bool = False
     use_worktree: bool = False
     permission_mode: PermissionMode | None = None
     auto_approve: bool = False
@@ -369,6 +370,11 @@ class CreateSessionRequest(BaseModel):
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
     trace_summaries: bool | None = None
+
+
+class AttachWorkspaceRequest(BaseModel):
+    workspace_root: str
+    use_worktree: bool = False
 
 
 class UpdateSessionRequest(BaseModel):
@@ -548,6 +554,7 @@ class SessionInfo(BaseModel):
     model_spec: str
     pending_model_spec: str | None = None
     sandbox: Literal["local", "docker"]
+    has_workspace: bool = True
     workspace_root: str = ""
     project_root: str = ""
     workspace_missing: bool = False
@@ -619,7 +626,7 @@ class _ManagedSession:
     max_steps_override: int | None
     runner: HarnessRunner
     title_user_set: bool = False
-    workspace_root: Path = field(default_factory=lambda: Path.cwd().resolve())
+    workspace_root: Path | None = None
     worktree_path: Path | None = None
     worktree_repo_root: Path | None = None
     worktree_branch: str = ""
@@ -768,10 +775,17 @@ class _ManagedSession:
             context_window_override=self.runner.agent.context_window,
         )
 
+    @property
+    def has_workspace(self) -> bool:
+        return self.workspace_root is not None
+
     def to_info(self, *, stripped_parts: int = 0) -> SessionInfo:
+        has_ws = self.workspace_root is not None
         project_approval_info: dict[str, Any] | None = None
         if (
-            self.mcp_session is not None
+            has_ws
+            and self.workspace_root is not None
+            and self.mcp_session is not None
             and self.mcp_session.has_pending_project_approval
             and self.mcp_session.project_config_path is not None
             and self.mcp_session.project_config_path.is_file()
@@ -783,7 +797,7 @@ class _ManagedSession:
         project_root = (
             str(self.worktree_repo_root)
             if self.worktree_repo_root is not None
-            else str(self.workspace_root)
+            else (str(self.workspace_root) if self.workspace_root is not None else "")
         )
         return SessionInfo(
             session_id=self.session_id,
@@ -793,9 +807,16 @@ class _ManagedSession:
             model_spec=self.runner.agent.model_spec,
             pending_model_spec=self.pending_model_spec,
             sandbox=self.sandbox_type,
-            workspace_root=str(self.workspace_root),
+            has_workspace=has_ws,
+            workspace_root=str(self.workspace_root)
+            if self.workspace_root is not None
+            else "",
             project_root=project_root,
-            workspace_missing=not self.workspace_root.is_dir(),
+            workspace_missing=(
+                not self.workspace_root.is_dir()
+                if self.workspace_root is not None
+                else False
+            ),
             use_worktree=self.worktree_path is not None,
             worktree_branch=self.worktree_branch,
             permission_mode=self.runner.agent.policy.mode,
@@ -829,16 +850,24 @@ class _ManagedSession:
                 else []
             ),
             project_mcp_approval=project_approval_info,
-            project_lsp_approval=build_project_lsp_approval_info(
-                self.workspace_root,
-                is_docker_sandbox=(self.sandbox_type == "docker"),
+            project_lsp_approval=(
+                build_project_lsp_approval_info(
+                    self.workspace_root,
+                    is_docker_sandbox=(self.sandbox_type == "docker"),
+                )
+                if self.workspace_root is not None
+                else None
             ),
-            verify_enabled=self.runner.verify_enabled,
-            verify_status=format_verify_status_line(
-                self.workspace_root,
-                explicit_command=self.runner.verify_command,
-                enabled=self.runner.verify_enabled,
-                store_path=self.runner.verify_approvals_path,
+            verify_enabled=self.runner.verify_enabled if has_ws else False,
+            verify_status=(
+                format_verify_status_line(
+                    self.workspace_root,
+                    explicit_command=self.runner.verify_command,
+                    enabled=self.runner.verify_enabled,
+                    store_path=self.runner.verify_approvals_path,
+                )
+                if self.workspace_root is not None
+                else "No folder attached"
             ),
             todos=[item.model_dump() for item in self.runner.todos],
             budget=self.runner.budget_tracker.snapshot(),
@@ -971,7 +1000,7 @@ def create_app(
         )
 
     def _make_budget_tracker(
-        workspace_root: Path,
+        workspace_root: Path | None,
         *,
         seed_surface: str | None = None,
         seed_session_id: str | None = None,
@@ -1318,6 +1347,7 @@ def create_app(
         system_prompt_override: str | None = None,
         catalog: dict[str, Any] | None = None,
         model_override_explicit: bool | None = None,
+        no_workspace: bool = False,
         **kwargs: Any,
     ) -> CodingAgent:
         extra: dict[str, Any] = {}
@@ -1335,6 +1365,8 @@ def create_app(
             "model_override_explicit"
         ):
             extra["model_override_explicit"] = model_override_explicit
+        if no_workspace and _builder_accepts_kwarg("no_workspace"):
+            extra["no_workspace"] = True
         return builder(agent_name, **extra, **kwargs)
 
     def _make_session_tracer(
@@ -1377,7 +1409,10 @@ def create_app(
                 agent_name=sess.runner.agent.agent_name,
                 model_spec=sess.runner.agent.model_spec,
                 sandbox_type=sess.sandbox_type,
-                workspace_root=str(sess.workspace_root),
+                workspace_root=(
+                    str(sess.workspace_root) if sess.workspace_root is not None else ""
+                ),
+                has_workspace=sess.has_workspace,
                 worktree_path=str(sess.worktree_path) if sess.worktree_path else "",
                 worktree_repo_root=(
                     str(sess.worktree_repo_root) if sess.worktree_repo_root else ""
@@ -1422,6 +1457,8 @@ def create_app(
         return redacted
 
     async def _record_checkpoint(sess: _ManagedSession, turn: int) -> None:
+        if sess.workspace_root is None:
+            return
         try:
             cp = await asyncio.to_thread(
                 create_checkpoint, sess.workspace_root, sess.session_id, turn
@@ -1447,6 +1484,8 @@ def create_app(
         sess.checkpoints = [c.turn for c in store.list_checkpoints(sess.session_id)]
 
     async def _record_turn_start(sess: _ManagedSession, turn: int) -> bool:
+        if sess.workspace_root is None:
+            return False
         try:
             cp = await asyncio.to_thread(
                 create_turn_start, sess.workspace_root, sess.session_id, turn
@@ -1456,6 +1495,8 @@ def create_app(
         return cp is not None
 
     async def _delete_turn_start_safe(sess: _ManagedSession, turn: int) -> None:
+        if sess.workspace_root is None:
+            return
         try:
             await asyncio.to_thread(
                 delete_turn_start, sess.workspace_root, sess.session_id, turn
@@ -1483,10 +1524,11 @@ def create_app(
             )
         )
         effective_mode = _effective_stored_mode(stored)
-        stored_ws = stored.workspace_root
-        stored_project = stored.worktree_repo_root or stored_ws
+        has_ws = bool(stored.has_workspace)
+        stored_ws = stored.workspace_root if has_ws else ""
+        stored_project = (stored.worktree_repo_root or stored_ws) if has_ws else ""
         ws_missing = False
-        if stored_ws:
+        if has_ws and stored_ws:
             try:
                 ws_missing = not Path(stored_ws).expanduser().is_dir()
             except OSError:
@@ -1498,6 +1540,7 @@ def create_app(
             agent_name=stored.agent_name,
             model_spec=stored.model_spec,
             sandbox=stored.sandbox_type,
+            has_workspace=has_ws,
             workspace_root=stored_ws,
             project_root=stored_project,
             workspace_missing=ws_missing,
@@ -1584,7 +1627,7 @@ def create_app(
                 "once_only": eval_res.once_only,
                 "policy_source": eval_res.source,
             }
-            if tool_name == "run_bash":
+            if tool_name == "run_bash" and sess.workspace_root is not None:
                 raw_cmd = str(args.get("command", ""))
                 raw_wd_val = args.get("workdir")
                 raw_wd = (
@@ -1623,7 +1666,10 @@ def create_app(
             # Build the edit preview BEFORE registering the pending approval or changing
             # session status so cancellation during preview generation leaves no stale
             # pending request and emits no ApprovalResolved for an unshown prompt.
-            if tool_name in {"write_file", "edit_file"}:
+            if (
+                tool_name in {"write_file", "edit_file"}
+                and sess.workspace_root is not None
+            ):
                 preview = await asyncio.to_thread(
                     build_file_edit_preview,
                     tool_name,
@@ -1719,64 +1765,85 @@ def create_app(
                 sess_lock = session_lock_mgr.acquire(stored.session_id)
             except SessionLockedError as e:
                 raise HTTPException(status_code=409, detail=str(e)) from e
-        raw_root = Path(stored.workspace_root).expanduser().resolve()
-        if not raw_root.is_dir():
-            if sess_lock is not None:
-                sess_lock.release()
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"This chat's folder no longer exists: '{stored.workspace_root}'. "
-                    "Start a new session in an existing folder."
-                ),
-            )
-        if raw_root == server_workspace_root and server_workspace_root.is_dir():
-            session_root = server_workspace_root
-        else:
-            try:
-                session_root = validate_workspace_root(stored.workspace_root)
-            except ValueError as e:
+        is_folderless = not stored.has_workspace
+        session_root: Path | None = None
+        if not is_folderless:
+            raw_root = Path(stored.workspace_root).expanduser().resolve()
+            if not raw_root.is_dir():
                 if sess_lock is not None:
                     sess_lock.release()
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Saved session workspace_root is unavailable: {e}",
-                ) from e
+                    detail=(
+                        f"This chat's folder no longer exists: '{stored.workspace_root}'. "
+                        "Start a new session in an existing folder."
+                    ),
+                )
+            if raw_root == server_workspace_root and server_workspace_root.is_dir():
+                session_root = server_workspace_root
+            else:
+                try:
+                    session_root = validate_workspace_root(stored.workspace_root)
+                except ValueError as e:
+                    if sess_lock is not None:
+                        sess_lock.release()
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Saved session workspace_root is unavailable: {e}",
+                    ) from e
         session_ref: list[_ManagedSession] = []
         effective_mode = _effective_stored_mode(stored)
-        policy = build_policy(
-            mode=effective_mode,
-            sandbox_type="docker" if stored.sandbox_type == "docker" else "local",
-            workspace_root=session_root,
-            provenance_check=provenance_check,
-            provenance_tracker=_make_provenance_tracker(
-                stored.session_id, session_root
-            ),
-            project_command_store=cmd_store,
-        )
+        if is_folderless or session_root is None:
+            policy = build_policy(
+                mode=effective_mode,
+                sandbox_type="docker" if stored.sandbox_type == "docker" else "local",
+                workspace_root=None,
+                load_project_file=False,
+                provenance_check=provenance_check,
+                provenance_tracker=None,
+                project_command_store=None,
+                allow_project_commands=False,
+            )
+        else:
+            policy = build_policy(
+                mode=effective_mode,
+                sandbox_type="docker" if stored.sandbox_type == "docker" else "local",
+                workspace_root=session_root,
+                provenance_check=provenance_check,
+                provenance_tracker=_make_provenance_tracker(
+                    stored.session_id, session_root
+                ),
+                project_command_store=cmd_store,
+            )
         if stored.plan_mode:
             policy.plan_mode = True
             policy.pre_plan_mode = None
-        sandbox = _make_sandbox(stored.sandbox_type, session_root)
+        sandbox: SandboxBackend = (
+            NoWorkspaceSandbox()
+            if (is_folderless or session_root is None)
+            else _make_sandbox(stored.sandbox_type, session_root)
+        )
         approver_cb = _make_async_approver(session_ref)
-        mcp_cfg = resolve_mcp_config(
-            workspace_root=session_root,
-            mcp_config_path=mcp_config_path,
-            mcp_enabled=mcp_enabled,
-        )
-        _emit_mcp_warnings(mcp_cfg)
-        proj_approval: ApprovalState | None = approval_state_for_config(
-            mcp_cfg, session_root
-        )
-        mcp_session = McpSession.from_config(
-            mcp_cfg,
-            policy=policy,
-            approver=approver_cb,
-            project_approval=proj_approval,
-            interactive_project_approval=True,
-            client_overrides=mcp_client_overrides,
-        )
-        await mcp_session.connect()
+        mcp_session: McpSession | None = None
+        if not is_folderless and session_root is not None:
+            mcp_cfg = resolve_mcp_config(
+                workspace_root=session_root,
+                mcp_config_path=mcp_config_path,
+                mcp_enabled=mcp_enabled,
+            )
+            _emit_mcp_warnings(mcp_cfg)
+            proj_approval: ApprovalState | None = approval_state_for_config(
+                mcp_cfg, session_root
+            )
+            mcp_session = McpSession.from_config(
+                mcp_cfg,
+                policy=policy,
+                approver=approver_cb,
+                project_approval=proj_approval,
+                interactive_project_approval=True,
+                client_overrides=mcp_client_overrides,
+            )
+            await mcp_session.connect()
         effective_cache_ttl = resolve_cache_ttl(
             "web", cli_override=cache_ttl, workspace_root=session_root
         )
@@ -1795,6 +1862,7 @@ def create_app(
                 approver=approver_cb,
                 sandbox=sandbox,
                 workspace_root=session_root,
+                no_workspace=is_folderless,
                 autonomous=False,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
@@ -1802,7 +1870,8 @@ def create_app(
                 model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as e:
-            await mcp_session.aclose()
+            if mcp_session is not None:
+                await mcp_session.aclose()
             sandbox.close()
             if sess_lock is not None:
                 sess_lock.release()
@@ -1866,7 +1935,8 @@ def create_app(
                 stream_text=True,
                 emit_live_stages=True,
                 thinking_quiet_seconds=thinking_quiet_interval,
-                verify_command=verify_command,
+                verify_command=None if is_folderless else verify_command,
+                verify_enabled=not is_folderless,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
                 session_id=stored.session_id,
@@ -1968,7 +2038,7 @@ def create_app(
             )
 
     def _resolve_session_summarizer(
-        session_root: Path, main_model: str
+        session_root: Path | None, main_model: str
     ) -> HistorySummarizer | None:
         if default_summarizer is not None:
             return default_summarizer
@@ -2050,6 +2120,7 @@ def create_app(
                 "queue_edit": True,
                 "pending_model": True,
                 "file_mentions": True,
+                "no_workspace": True,
             },
             "session_locks": session_locks,
             "active_turns": active_total,
@@ -2187,7 +2258,8 @@ def create_app(
 
     @app.get("/api/workspace")
     async def workspace_context(session_id: str | None = None) -> dict[str, Any]:
-        project_root: Path = server_workspace_root
+        root: Path | None = server_workspace_root
+        project_root: Path | None = server_workspace_root
         if session_id is not None:
             live = sessions.get(session_id)
             if live is not None:
@@ -2199,19 +2271,33 @@ def create_app(
                     raise HTTPException(
                         status_code=404, detail=f"Session '{session_id}' not found."
                     )
-                root = Path(stored.workspace_root).expanduser()
-                with suppress(OSError):
-                    root = root.resolve()
-                proj_raw = stored.worktree_repo_root or stored.workspace_root
-                project_root = Path(proj_raw).expanduser()
-                with suppress(OSError):
-                    project_root = project_root.resolve()
-        else:
-            root = server_workspace_root
+                if not stored.has_workspace:
+                    root = None
+                    project_root = None
+                else:
+                    root = Path(stored.workspace_root).expanduser()
+                    with suppress(OSError):
+                        root = root.resolve()
+                    proj_raw = stored.worktree_repo_root or stored.workspace_root
+                    project_root = Path(proj_raw).expanduser()
+                    with suppress(OSError):
+                        project_root = project_root.resolve()
+        if root is None:
+            return {
+                "workspace": "",
+                "project_root": "",
+                "has_workspace": False,
+                "exists": False,
+                "is_git_repo": False,
+                "instruction_files": [],
+                "skills": [],
+                "missing_reason": "",
+            }
         exists = root.is_dir()
         return {
             "workspace": str(root),
-            "project_root": str(project_root),
+            "project_root": str(project_root or root),
+            "has_workspace": True,
             "exists": exists,
             "is_git_repo": is_git_project(root) if exists else False,
             "instruction_files": (
@@ -2531,14 +2617,22 @@ def create_app(
                 status_code=403,
                 detail="full_access (auto_approve) over API is disabled (start with --allow-api-auto-approve to enable).",
             )
-        session_root = _resolve_workspace_root(req.workspace_root)
+        is_folderless = bool(req.no_workspace)
+        if is_folderless and req.use_worktree:
+            raise HTTPException(
+                status_code=400,
+                detail="Own copy (worktree) requires a Git project folder.",
+            )
+        session_root: Path | None = (
+            None if is_folderless else _resolve_workspace_root(req.workspace_root)
+        )
         loaded_workers = load_worker_catalog(session_root)
         if req.agent_name not in loaded_workers.workers:
             raise HTTPException(
                 status_code=400, detail=f"Unknown agent '{req.agent_name}'."
             )
         resolved_model = (req.model_spec or "").strip()
-        if not resolved_model:
+        if not resolved_model and session_root is not None:
             session_cfg = load_models_config(session_root)
             if session_cfg.source_for_key(
                 "main"
@@ -2570,7 +2664,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail=str(e)) from e
         session_ref: list[_ManagedSession] = []
         wt_info: WorktreeInfo | None = None
-        if req.use_worktree:
+        if req.use_worktree and session_root is not None:
             if req.sandbox == "docker":
                 if sess_lock is not None:
                     sess_lock.release()
@@ -2612,34 +2706,49 @@ def create_app(
                         "new worktree. Commit it first, or turn off Worktree."
                     ),
                 )
-        policy = build_policy(
-            mode=requested_mode,
-            sandbox_type="docker" if req.sandbox == "docker" else "local",
-            workspace_root=session_root,
-            provenance_check=provenance_check,
-            provenance_tracker=_make_provenance_tracker(session_id, session_root),
-            project_command_store=cmd_store,
-        )
-        sandbox = _make_sandbox(req.sandbox, session_root)
+        if is_folderless or session_root is None:
+            policy = build_policy(
+                mode=requested_mode,
+                sandbox_type="docker" if req.sandbox == "docker" else "local",
+                workspace_root=None,
+                load_project_file=False,
+                provenance_check=provenance_check,
+                provenance_tracker=None,
+                project_command_store=None,
+                allow_project_commands=False,
+            )
+            sandbox: SandboxBackend = NoWorkspaceSandbox()
+        else:
+            policy = build_policy(
+                mode=requested_mode,
+                sandbox_type="docker" if req.sandbox == "docker" else "local",
+                workspace_root=session_root,
+                provenance_check=provenance_check,
+                provenance_tracker=_make_provenance_tracker(session_id, session_root),
+                project_command_store=cmd_store,
+            )
+            sandbox = _make_sandbox(req.sandbox, session_root)
         approver_cb = _make_async_approver(session_ref)
-        mcp_cfg = resolve_mcp_config(
-            workspace_root=session_root,
-            mcp_config_path=mcp_config_path,
-            mcp_enabled=mcp_enabled,
-        )
-        _emit_mcp_warnings(mcp_cfg)
-        proj_approval: ApprovalState | None = approval_state_for_config(
-            mcp_cfg, session_root
-        )
-        mcp_session = McpSession.from_config(
-            mcp_cfg,
-            policy=policy,
-            approver=approver_cb,
-            project_approval=proj_approval,
-            interactive_project_approval=True,
-            client_overrides=mcp_client_overrides,
-        )
-        await mcp_session.connect()
+        mcp_session: McpSession | None = None
+        if not is_folderless and session_root is not None:
+            mcp_cfg = resolve_mcp_config(
+                workspace_root=session_root,
+                mcp_config_path=mcp_config_path,
+                mcp_enabled=mcp_enabled,
+            )
+            _emit_mcp_warnings(mcp_cfg)
+            proj_approval: ApprovalState | None = approval_state_for_config(
+                mcp_cfg, session_root
+            )
+            mcp_session = McpSession.from_config(
+                mcp_cfg,
+                policy=policy,
+                approver=approver_cb,
+                project_approval=proj_approval,
+                interactive_project_approval=True,
+                client_overrides=mcp_client_overrides,
+            )
+            await mcp_session.connect()
         effective_cache_ttl = resolve_cache_ttl(
             "web", cli_override=cache_ttl, workspace_root=session_root
         )
@@ -2652,13 +2761,15 @@ def create_app(
                 approver=approver_cb,
                 sandbox=sandbox,
                 workspace_root=session_root,
+                no_workspace=is_folderless,
                 autonomous=False,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
                 model_override_explicit=bool(req.model_spec and req.model_spec.strip()),
             )
         except (ValueError, RuntimeError) as e:
-            await mcp_session.aclose()
+            if mcp_session is not None:
+                await mcp_session.aclose()
             sandbox.close()
             if wt_info is not None:
                 try:
@@ -2727,7 +2838,8 @@ def create_app(
                 stream_text=True,
                 emit_live_stages=True,
                 thinking_quiet_seconds=thinking_quiet_interval,
-                verify_command=verify_command,
+                verify_command=None if is_folderless else verify_command,
+                verify_enabled=not is_folderless,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
                 session_id=session_id,
@@ -2747,7 +2859,221 @@ def create_app(
         session_ref.append(sess)
         sessions[session_id] = sess
         _persist_session(sess)
-        await _record_checkpoint(sess, 0)
+        if not is_folderless:
+            await _record_checkpoint(sess, 0)
+        return sess.to_info()
+
+    @app.post("/api/sessions/{session_id}/workspace", response_model=SessionInfo)
+    async def attach_session_workspace(
+        session_id: str, req: AttachWorkspaceRequest
+    ) -> SessionInfo:
+        """Attach a project folder once to a folderless chat (M50 PR 2B, Phase 4)."""
+        sess = await _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot choose a folder while Mel is working.",
+            )
+        if sess.workspace_root is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="This chat already has a folder. Start a new chat to work in a different folder.",
+            )
+        raw_ws = (req.workspace_root or "").strip()
+        if not raw_ws:
+            raise HTTPException(
+                status_code=400, detail="A project folder path is required."
+            )
+        try:
+            target_root = validate_workspace_root(raw_ws)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        wt_info: WorktreeInfo | None = None
+        session_root = target_root
+        if req.use_worktree:
+            if sess.sandbox_type == "docker":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Worktrees aren't supported with the Docker sandbox yet; use sandbox=local.",
+                )
+            if not is_git_project(target_root):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Own copy requires a Git project, but '{target_root.name or target_root}' "
+                        "is not a Git repository. Turn off Own copy or choose a Git folder."
+                    ),
+                )
+            try:
+                wt_info = create_session_worktree(target_root, session_id)
+            except (WorktreeError, ValueError) as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            rel = target_root.resolve().relative_to(wt_info.repo_root.resolve())
+            session_root = (wt_info.worktree_path / rel).resolve()
+            if not session_root.is_dir():
+                with suppress(WorktreeError, DirtyWorktreeError):
+                    remove_session_worktree(
+                        wt_info.repo_root,
+                        wt_info.worktree_path,
+                        branch_name=wt_info.branch_name,
+                    )
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"'{rel.as_posix()}' isn't committed yet, so it isn't in the "
+                        "new worktree. Commit it first, or turn off Own copy."
+                    ),
+                )
+
+        old_agent = sess.runner.agent
+        old_mcp = sess.mcp_session
+        session_ref = [sess]
+        # Choosing a folder gives no permission by itself: rebuild fresh project policy
+        # keeping the current mode and plan_mode, with project MCP/LSP/verify requiring approval.
+        new_policy = build_policy(
+            mode=old_agent.policy.mode,
+            sandbox_type="docker" if sess.sandbox_type == "docker" else "local",
+            workspace_root=session_root,
+            provenance_check=provenance_check,
+            provenance_tracker=_make_provenance_tracker(session_id, session_root),
+            project_command_store=cmd_store,
+        )
+        if old_agent.policy.plan_mode:
+            new_policy.plan_mode = True
+            new_policy.pre_plan_mode = old_agent.policy.pre_plan_mode
+        # Preserve only web-access session approvals from before the folder was attached;
+        # never carry over any project/file/command permissions.
+        web_allowed = old_agent.policy.allowed_tools & WEB_ACCESS_TOOLS
+        if web_allowed:
+            new_policy.allowed_tools.update(web_allowed)
+        new_sandbox = _make_sandbox(sess.sandbox_type, session_root)
+        new_approver = _make_async_approver(session_ref)
+        mcp_cfg = resolve_mcp_config(
+            workspace_root=session_root,
+            mcp_config_path=mcp_config_path,
+            mcp_enabled=mcp_enabled,
+        )
+        _emit_mcp_warnings(mcp_cfg)
+        proj_approval: ApprovalState | None = approval_state_for_config(
+            mcp_cfg, session_root
+        )
+        new_mcp_session = McpSession.from_config(
+            mcp_cfg,
+            policy=new_policy,
+            approver=new_approver,
+            project_approval=proj_approval,
+            interactive_project_approval=True,
+            client_overrides=mcp_client_overrides,
+        )
+        await new_mcp_session.connect()
+        effective_cache_ttl = resolve_cache_ttl(
+            "web", cli_override=cache_ttl, workspace_root=session_root
+        )
+        loaded_workers = load_worker_catalog(session_root)
+        target_agent_name = (
+            old_agent.agent_name
+            if old_agent.agent_name in loaded_workers.workers
+            else "build"
+        )
+        try:
+            new_agent = _build_session_agent(
+                target_agent_name,
+                model_spec=old_agent.model_spec,
+                max_steps_override=sess.max_steps_override,
+                policy=new_policy,
+                approver=new_approver,
+                sandbox=new_sandbox,
+                workspace_root=session_root,
+                no_workspace=False,
+                catalog=loaded_workers.workers,
+                autonomous=False,
+                mcp_session=new_mcp_session,
+                cache_ttl=effective_cache_ttl,
+                model_override_explicit=True,
+            )
+        except (ValueError, RuntimeError) as e:
+            await new_mcp_session.aclose()
+            new_sandbox.close()
+            if wt_info is not None:
+                with suppress(WorktreeError, DirtyWorktreeError):
+                    remove_session_worktree(
+                        wt_info.repo_root,
+                        wt_info.worktree_path,
+                        branch_name=wt_info.branch_name,
+                    )
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        new_agent.message_history = list(old_agent.message_history)
+        new_agent.approved_plan = old_agent.approved_plan
+        new_agent.context_window = sess.context_window
+        new_agent.max_context_tokens = sess.max_context_tokens
+        new_agent.compaction_target_tokens = sess.compaction_target_tokens
+        new_agent.trace_summaries = bool(sess.trace_summaries)
+        new_agent.summarizer = _resolve_session_summarizer(
+            session_root, new_agent.model_spec
+        )
+        if old_agent.output_store.is_disk_backed:
+            new_agent.output_store.rebind_session_dir(
+                old_agent.output_store.session_dir,
+                base_dir=old_agent.output_store.base_dir,
+            )
+
+        sess.workspace_root = session_root
+        sess.worktree_path = wt_info.worktree_path if wt_info is not None else None
+        sess.worktree_repo_root = wt_info.repo_root if wt_info is not None else None
+        sess.worktree_branch = wt_info.branch_name if wt_info is not None else ""
+        sess.mcp_session = new_mcp_session
+        sess.runner.agent = new_agent
+        sess.runner.verify_command = verify_command
+        sess.runner.verify_enabled = True
+        # Re-resolve project budget limits while preserving accumulated session totals.
+        prev_budget = sess.runner.budget_tracker
+        new_budget = _make_budget_tracker(session_root, cache_ttl=new_agent.cache_ttl)
+        new_budget.seed_session_totals(
+            cost_usd=prev_budget.session_cost_usd,
+            tokens=prev_budget.session_tokens,
+            has_priced_calls=prev_budget.session_cost_usd_or_none is not None,
+            warning=prev_budget.telemetry_warning,
+        )
+        sess.runner.budget_tracker = new_budget
+        new_agent.budget_tracker = new_budget
+
+        if old_mcp is not None:
+            await old_mcp.aclose()
+        old_agent.close()
+
+        display_name = (
+            (wt_info.repo_root.name or str(wt_info.repo_root))
+            if wt_info is not None
+            else (session_root.name or str(session_root))
+        )
+        note_prefix = (
+            f"Folder attached: {display_name} (own copy on {wt_info.branch_name})."
+            if wt_info is not None
+            else f"Folder attached: {display_name}."
+        )
+        note_text = (
+            f"{note_prefix} Project tools are now available. "
+            "Local models may reread the chat once, and undo points start from here."
+        )
+        attached_ev = _record_and_persist_event(
+            sess,
+            {
+                "ts": _utc_now(),
+                "event_type": "WorkspaceAttached",
+                "workspace_root": str(session_root),
+                "project_root": (
+                    str(wt_info.repo_root) if wt_info is not None else str(session_root)
+                ),
+                "use_worktree": wt_info is not None,
+                "worktree_branch": wt_info.branch_name if wt_info is not None else "",
+                "note": note_text,
+            },
+        )
+        sess.publish_event(attached_ev)
+        _persist_session(sess)
+        await _record_checkpoint(sess, sess.turns)
         return sess.to_info()
 
     def _tui_db_path() -> Path:
@@ -3122,6 +3448,8 @@ def create_app(
         if not all_projects:
             if session_id:
                 sess = await _get_session(session_id)
+                if sess.workspace_root is None:
+                    return {"project_root": None, "entries": [], "warning": None}
                 target_root = sess.workspace_root
             elif workspace_root:
                 target_root = _resolve_workspace_root(workspace_root)
@@ -3157,6 +3485,8 @@ def create_app(
         if not all_projects:
             if session_id:
                 sess = await _get_session(session_id)
+                if sess.workspace_root is None:
+                    return {"removed": 0}
                 target_root = sess.workspace_root
             elif workspace_root:
                 target_root = _resolve_workspace_root(workspace_root)
@@ -3290,7 +3620,12 @@ def create_app(
                 )
             session_ref = [sess]
             old_agent = sess.runner.agent
-            new_sandbox = _make_sandbox(sess.sandbox_type, sess.workspace_root)
+            is_folderless = sess.workspace_root is None
+            new_sandbox: SandboxBackend = (
+                NoWorkspaceSandbox()
+                if is_folderless or sess.workspace_root is None
+                else _make_sandbox(sess.sandbox_type, sess.workspace_root)
+            )
             new_approver = _make_async_approver(session_ref)
             if sess.mcp_session is not None:
                 sess.mcp_session.set_policy(old_agent.policy)
@@ -3304,9 +3639,10 @@ def create_app(
                     approver=new_approver,
                     sandbox=new_sandbox,
                     workspace_root=sess.workspace_root,
+                    no_workspace=is_folderless,
                     catalog=loaded_workers.workers,
                     autonomous=False,
-                    mcp_session=sess.mcp_session,
+                    mcp_session=None if is_folderless else sess.mcp_session,
                     cache_ttl=old_agent.cache_ttl,
                 )
             except (ValueError, RuntimeError) as e:
@@ -3419,8 +3755,14 @@ def create_app(
             if sess is not None
             else (stored.worktree_branch if stored else "")
         )
-        ws_path = (
-            sess.workspace_root if sess is not None else Path(stored.workspace_root)  # type: ignore[union-attr]
+        ws_path: Path | None = (
+            sess.workspace_root
+            if sess is not None
+            else (
+                Path(stored.workspace_root)
+                if stored and stored.has_workspace and stored.workspace_root
+                else None
+            )
         )
 
         # Refuse deleting a dirty worktree BEFORE removing the session or its records;
@@ -3437,7 +3779,7 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(e)) from e
 
         ref_cleanup_root = wt_repo_root if wt_repo_root is not None else ws_path
-        if ref_cleanup_root.is_dir():
+        if ref_cleanup_root is not None and ref_cleanup_root.is_dir():
             try:
                 delete_session_checkpoints(ref_cleanup_root, session_id)
             except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
@@ -3495,6 +3837,7 @@ def create_app(
         scope: DiffScope = "uncommitted",
     ) -> dict[str, Any]:
         live = sessions.get(session_id)
+        ws_root: Path | None
         if live is not None:
             ws_root = live.workspace_root
         else:
@@ -3503,7 +3846,20 @@ def create_app(
                 raise HTTPException(
                     status_code=404, detail=f"Session '{session_id}' not found."
                 )
-            ws_root = Path(stored.workspace_root)
+            ws_root = (
+                Path(stored.workspace_root)
+                if stored.has_workspace and stored.workspace_root
+                else None
+            )
+        if ws_root is None:
+            return {
+                "is_git_repo": False,
+                "scope": scope,
+                "base_ref": "",
+                "head_object": "",
+                "files": [],
+                "truncated": False,
+            }
         if not ws_root.is_dir():
             raise HTTPException(
                 status_code=400,
@@ -3520,6 +3876,7 @@ def create_app(
 
     def _session_workspace_path(session_id: str) -> Path:
         live = sessions.get(session_id)
+        ws_root: Path | None
         if live is not None:
             ws_root = live.workspace_root
         else:
@@ -3528,7 +3885,16 @@ def create_app(
                 raise HTTPException(
                     status_code=404, detail=f"Session '{session_id}' not found."
                 )
-            ws_root = Path(stored.workspace_root)
+            ws_root = (
+                Path(stored.workspace_root)
+                if stored.has_workspace and stored.workspace_root
+                else None
+            )
+        if ws_root is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No project folder is attached to this chat yet.",
+            )
         if not ws_root.is_dir():
             raise HTTPException(
                 status_code=400,
@@ -3681,6 +4047,11 @@ def create_app(
             raise HTTPException(
                 status_code=409, detail="Cannot revert while a turn is running."
             )
+        if sess.workspace_root is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No project folder is attached to this chat yet.",
+            )
         stored_cp = store.get_checkpoint(session_id, turn)
         if stored_cp is None:
             raise HTTPException(
@@ -3787,10 +4158,11 @@ def create_app(
         sess.next_seq = 1
         store.clear_events(session_id)
         store.clear_thinking(session_id)
-        try:
-            delete_session_checkpoints(sess.workspace_root, session_id)
-        except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
-            pass
+        if sess.workspace_root is not None:
+            try:
+                delete_session_checkpoints(sess.workspace_root, session_id)
+            except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
+                pass
         store.clear_checkpoints(session_id)
         sess.checkpoints.clear()
         sess.queued_prompts.clear()
@@ -3819,7 +4191,7 @@ def create_app(
                 status_code=409,
                 detail="Cannot change project MCP approval while a turn is running.",
             )
-        if sess.mcp_session is None:
+        if sess.mcp_session is None or sess.workspace_root is None:
             raise HTTPException(
                 status_code=404,
                 detail="No MCP session available for this session.",
@@ -3947,6 +4319,11 @@ def create_app(
                 status_code=400,
                 detail="LSP is disabled in the Docker sandbox.",
             )
+        if sess.workspace_root is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No project folder is attached to this chat yet.",
+            )
         artifacts = discover_project_lsp_artifacts(sess.workspace_root)
         if not artifacts.has_any:
             raise HTTPException(
@@ -4072,7 +4449,7 @@ def create_app(
                     status_code=400,
                     detail="This prompt is once-only and cannot enable session Git viewing commands.",
                 )
-            if not policy.allow_project_commands:
+            if not policy.allow_project_commands or sess.workspace_root is None:
                 raise HTTPException(
                     status_code=400,
                     detail="Session Git viewing allowance is not available in this session.",
@@ -4107,7 +4484,7 @@ def create_app(
             cmd_text = str(approval_args.get("command", ""))
             workdir_text = str(approval_args.get("workdir", "."))
             eligible, elig_reason = is_always_allow_eligible(cmd_text)
-            if not eligible:
+            if not eligible or sess.workspace_root is None:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Cannot always-allow this command ({elig_reason or 'not eligible'}).",
@@ -4313,7 +4690,9 @@ def create_app(
             target_sbx = added_command_entry["sandbox_type"]
             for other_sess in list(sessions.values()):
                 if (
-                    str(resolve_project_root(other_sess.workspace_root)) != target_proj
+                    other_sess.workspace_root is None
+                    or str(resolve_project_root(other_sess.workspace_root))
+                    != target_proj
                     or other_sess.sandbox_type != target_sbx
                 ):
                     continue
@@ -4463,7 +4842,7 @@ def create_app(
     ) -> dict[str, Any]:
         """List non-ignored workspace files inside the session's folder for ``@`` mentions."""
         sess = await _get_session(session_id)
-        if not sess.workspace_root.is_dir():
+        if sess.workspace_root is None or not sess.workspace_root.is_dir():
             return {"files": [], "truncated": False}
         files, truncated = await asyncio.to_thread(
             list_workspace_files, sess.workspace_root, query=q, limit=limit
@@ -4595,7 +4974,7 @@ def create_app(
                 "pending_steers": sess.pending_steers_list(),
             }
         # Idle (paused queue): validate workspace before popping so nothing is lost on error.
-        if not sess.workspace_root.is_dir():
+        if sess.workspace_root is not None and not sess.workspace_root.is_dir():
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -5062,7 +5441,24 @@ def create_app(
             if trimmed == "/verify" or trimmed.startswith("/verify "):
                 arg = trimmed[len("/verify") :].strip().lower()
                 try:
-                    if arg == "now":
+                    if sess.workspace_root is None:
+                        reply_ev = AssistantReply(
+                            text=(
+                                "No project folder is attached to this chat yet. "
+                                "Choose a folder first to run checks."
+                            ),
+                            model_spec=sess.runner.agent.model_spec,
+                        )
+                        record = {
+                            "ts": _utc_now(),
+                            "event_type": "AssistantReply",
+                            **reply_ev.model_dump(),
+                            "context_tokens": sess.current_context_tokens(),
+                            "context_window": sess.current_context_window(),
+                        }
+                        redacted_record = _record_and_persist_event(sess, record)
+                        sess.publish_event(redacted_record)
+                    elif arg == "now":
                         async for event in sess.runner.run_verify_now():
                             if sess.tracer is not None:
                                 sess.tracer.log_event(event)
@@ -5918,7 +6314,7 @@ def create_app(
         live: bool = Query(default=False),
     ) -> StreamingResponse:
         sess = await _get_session(session_id)
-        if not sess.workspace_root.is_dir():
+        if sess.workspace_root is not None and not sess.workspace_root.is_dir():
             raise HTTPException(
                 status_code=400,
                 detail=(

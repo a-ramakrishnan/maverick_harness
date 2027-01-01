@@ -1189,8 +1189,11 @@ export class HarnessStore {
   }
 
   async createSession(opts?: {
+    agent_name?: AgentName;
+    model_spec?: string;
     permission_mode?: PermissionMode;
     workspace_root?: string;
+    no_workspace?: boolean;
     use_worktree?: boolean;
     throwOnError?: boolean;
   }): Promise<SessionInfo | null> {
@@ -1201,12 +1204,21 @@ export class HarnessStore {
         requestedMode === "full_access" && !this.state.allowApiAutoApprove
           ? "supervised"
           : requestedMode;
-      const requestedWorktree =
-        opts?.use_worktree !== undefined ? opts.use_worktree : this.state.useWorktree;
+      const isNoWorkspace = Boolean(opts?.no_workspace);
+      const requestedWorktree = isNoWorkspace
+        ? false
+        : opts?.use_worktree !== undefined
+          ? opts.use_worktree
+          : this.state.useWorktree;
+      const effectiveModel = opts?.model_spec || this.state.defaultModel;
       const info = await api.createSession({
-        agent_name: "build",
-        ...(this.state.defaultModel ? { model_spec: this.state.defaultModel } : {}),
-        ...(opts?.workspace_root ? { workspace_root: opts.workspace_root } : {}),
+        agent_name: opts?.agent_name ?? "build",
+        ...(effectiveModel ? { model_spec: effectiveModel } : {}),
+        ...(isNoWorkspace
+          ? { no_workspace: true }
+          : opts?.workspace_root
+            ? { workspace_root: opts.workspace_root }
+            : {}),
         sandbox: this.state.sandbox,
         use_worktree: this.state.sandbox === "docker" ? false : requestedWorktree,
         permission_mode: effectiveMode,
@@ -1224,6 +1236,42 @@ export class HarnessStore {
     } catch (error) {
       const msg = api.extractApiErrorMessage(error, "Failed to create session");
       if (opts?.throwOnError) {
+        throw new Error(msg);
+      }
+      toast.error(msg);
+      return null;
+    } finally {
+      this.finishSessionMutation();
+    }
+  }
+
+  async attachWorkspace(
+    id: string,
+    opts: {
+      workspace_root: string;
+      use_worktree?: boolean;
+      throwOnError?: boolean;
+    },
+  ): Promise<SessionInfo | null> {
+    this.beginSessionMutation();
+    try {
+      const updated = await api.attachSessionWorkspace(id, {
+        workspace_root: opts.workspace_root,
+        use_worktree: Boolean(opts.use_worktree),
+      });
+      const latestEvents = api.USE_MOCK_DATA
+        ? (this.state.events[id] ?? [])
+        : await api.getSessionEvents(id).catch(() => this.state.events[id] ?? []);
+      this.set((s) => ({
+        ...s,
+        sessions: s.sessions.map((item) => (item.session_id === id ? updated : item)),
+        events: { ...s.events, [id]: latestEvents },
+      }));
+      void this.refreshWorkspaces();
+      return updated;
+    } catch (error) {
+      const msg = api.extractApiErrorMessage(error, "Could not attach folder");
+      if (opts.throwOnError) {
         throw new Error(msg);
       }
       toast.error(msg);

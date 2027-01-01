@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, FileDiff, Loader2, Terminal } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -10,8 +10,10 @@ import {
   type PermissionMode,
 } from "@/api/client";
 import { ApprovalQueue } from "@/components/chat/ApprovalBanner";
+import { AttachFolderPopover } from "@/components/chat/AttachFolderPopover";
 import { Composer, type QueueEditDraft } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
+import { FirstScreen } from "@/components/chat/FirstScreen";
 import { Inspector } from "@/components/chat/Inspector";
 import { InteractionCard } from "@/components/chat/InteractionCard";
 import {
@@ -21,7 +23,6 @@ import {
   TurnGroupView,
 } from "@/components/chat/Timeline";
 import type { MonoOption } from "@/components/common/MonoSelect";
-import { Button } from "@/components/ui/button";
 import { resolvePermissionMode } from "@/lib/harness/approval";
 import { formatDuration } from "@/lib/harness/format";
 import { AGENTS } from "@/lib/harness/models";
@@ -37,6 +38,7 @@ import {
   buildChatTurns,
   formatTurnStageLabel,
   readKeepStepsOpen,
+  replySuggestsChoosingFolder,
   writeKeepStepsOpen,
 } from "@/lib/harness/turns";
 import { sumUsage } from "@/lib/harness/usage";
@@ -44,9 +46,15 @@ import { isNearBottom, useTimelineAutoScroll } from "@/lib/harness/useTimelineAu
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
 export const Route = createFileRoute("/")({
-  validateSearch: (search: Record<string, unknown>): { session?: string } => {
+  validateSearch: (search: Record<string, unknown>): { session?: string; new?: boolean } => {
+    const out: { session?: string; new?: boolean } = {};
     const session = search["session"];
-    return typeof session === "string" ? { session } : {};
+    if (typeof session === "string" && session) out.session = session;
+    const isNew = search["new"];
+    if (isNew === true || isNew === "1" || isNew === "true" || isNew === 1) {
+      out.new = true;
+    }
+    return out;
   },
   head: () => ({
     meta: [
@@ -66,12 +74,6 @@ export const Route = createFileRoute("/")({
   }),
   component: ChatView,
 });
-
-const SUGGESTIONS = [
-  "Add request metrics to the batch worker and run its tests",
-  "Explain how the pipeline package is structured",
-  "Search for leftover TODOs in a loop until none remain",
-];
 
 const NO_EVENTS: never[] = [];
 const NO_THINKING: never[] = [];
@@ -136,8 +138,11 @@ function SlimProgressBar({
 function ChatView() {
   const store = useHarnessStore();
   const state = useHarnessState();
-  const { session: sessionId } = Route.useSearch();
-  const session = state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0];
+  const navigate = useNavigate();
+  const { session: sessionId, new: isNewChat } = Route.useSearch();
+  const session = isNewChat
+    ? undefined
+    : (state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0]);
   const events = (session && state.events[session.session_id]) ?? NO_EVENTS;
   const savedThinking = (session && state.thinking?.[session.session_id]) ?? NO_THINKING;
   const activeId = session?.session_id;
@@ -273,7 +278,12 @@ function ChatView() {
   }, [events]);
 
   useEffect(() => {
-    if (!activeId || !hasTurnEditSignal || session?.workspace_missing) {
+    if (
+      !activeId ||
+      !hasTurnEditSignal ||
+      session?.workspace_missing ||
+      session?.has_workspace === false
+    ) {
       setTurnDiffSummary(null);
       return;
     }
@@ -295,7 +305,13 @@ function ChatView() {
     return () => {
       active = false;
     };
-  }, [activeId, changesRefreshKey, hasTurnEditSignal, session?.workspace_missing]);
+  }, [
+    activeId,
+    changesRefreshKey,
+    hasTurnEditSignal,
+    session?.workspace_missing,
+    session?.has_workspace,
+  ]);
 
   useEffect(() => {
     if (window.innerWidth < 1100) setInspectorOpen(false);
@@ -395,23 +411,27 @@ function ChatView() {
   );
 
   if (!session) {
-    return (
-      <div className="flex flex-1 items-center justify-center p-8 text-center">
-        <div>
-          <p className="text-sm font-medium">
-            {state.connectionError ? "Unable to connect to Mel engine" : "No sessions yet"}
-          </p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {state.connectionError
-              ? state.connectionError
-              : "Create one with New Session in the sidebar."}
-          </p>
+    if (state.connectionError) {
+      return (
+        <div className="flex flex-1 items-center justify-center p-8 text-center">
+          <div>
+            <p className="text-sm font-medium">Unable to connect to Mel engine</p>
+            <p className="mt-1 text-xs text-muted-foreground">{state.connectionError}</p>
+          </div>
         </div>
-      </div>
+      );
+    }
+    return (
+      <FirstScreen
+        onCreatedAndSent={(newSessionId) => {
+          void navigate({ to: "/", search: { session: newSessionId } });
+        }}
+      />
     );
   }
 
   const id = session.session_id;
+  const hasWorkspace = session.has_workspace !== false;
   const draft = drafts[id] ?? "";
   const setDraft = (value: string) => setDrafts((d) => ({ ...d, [id]: value }));
   const supportsSteer = Boolean(state.serverCapabilities?.steer);
@@ -532,31 +552,28 @@ function ChatView() {
                   <Terminal className="mx-auto size-8 text-muted-foreground" />
                   <p className="mt-3 text-sm font-medium">Start a turn</p>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Ask the <span className="font-mono">{session.agent_name}</span> agent to
-                    inspect, edit or test the workspace.
+                    {hasWorkspace ? (
+                      <>
+                        Ask the <span className="font-mono">{session.agent_name}</span> agent to
+                        inspect, edit or test the workspace.
+                      </>
+                    ) : (
+                      "Ask anything, or choose a folder above when you want Mel to work on files."
+                    )}
                   </p>
-                  <div className="mt-5 flex flex-col items-center gap-2">
-                    {SUGGESTIONS.map((s) => (
-                      <Button
-                        variant="outline"
-                        key={s}
-                        type="button"
-                        onClick={() => setDraft(s)}
-                        className="h-auto rounded-lg border border-border bg-card px-4 py-2.5 whitespace-normal text-xs text-muted-foreground shadow-xs transition-all hover:border-primary/40 hover:text-foreground hover:shadow-panel"
-                      >
-                        {s}
-                      </Button>
-                    ))}
-                  </div>
                 </div>
               ) : (
                 turns.map((turn) => {
                   const checkpointTurn =
+                    hasWorkspace &&
                     !busy &&
                     turn.assistantTurnIndex !== undefined &&
                     checkpoints.has(turn.assistantTurnIndex)
                       ? turn.assistantTurnIndex
                       : undefined;
+                  const showChooseFolderInChat =
+                    !hasWorkspace &&
+                    Boolean(turn.reply && replySuggestsChoosingFolder(turn.reply.text));
                   return (
                     <TurnGroupView
                       key={`${id}-${turn.id}`}
@@ -567,6 +584,19 @@ function ChatView() {
                       liveText={turn.inProgress ? liveState?.text : undefined}
                       liveThinking={turn.inProgress ? liveState?.thinking : undefined}
                       liveToolOutputs={turn.inProgress ? liveState?.toolOutputs : undefined}
+                      chooseFolderAction={
+                        showChooseFolderInChat ? (
+                          <div className="flex items-center gap-2 pl-1">
+                            <AttachFolderPopover
+                              sessionId={id}
+                              sandbox={session.sandbox}
+                              disabled={busy}
+                              buttonLabel="Choose folder"
+                              buttonVariant="default"
+                            />
+                          </div>
+                        ) : undefined
+                      }
                     />
                   );
                 })
@@ -705,7 +735,9 @@ function ChatView() {
                 focusTick={focusTick}
                 onArrowUpFromEmpty={() => approvalFocusRef.current?.() ?? false}
                 hasOpenCard={approvals.length > 0 || Boolean(openQuestion)}
-                onListFiles={session.workspace_missing ? undefined : handleListFiles}
+                onListFiles={
+                  !hasWorkspace || session.workspace_missing ? undefined : handleListFiles
+                }
                 agentName={session.agent_name}
                 agentOptions={agentOptions}
                 onChangeAgent={(agent: AgentName) => void store.setAgent(id, agent)}
@@ -719,7 +751,7 @@ function ChatView() {
                 planMode={Boolean(session.plan_mode)}
                 planModeSupported={state.serverCapabilities?.plan_mode !== false}
                 onTogglePlanMode={(active: boolean) => void store.setPlanMode(id, active)}
-                onVerifyNow={() => void store.verifyNow(id)}
+                onVerifyNow={hasWorkspace ? () => void store.verifyNow(id) : undefined}
                 verifyStatus={session.verify_status}
                 onCompact={() => void store.compact(id)}
                 hasEvents={events.length > 0}
@@ -752,6 +784,7 @@ function ChatView() {
             }
             sandbox={session.sandbox}
             permissionMode={session.permission_mode}
+            hasWorkspace={hasWorkspace}
             workspaceMissing={Boolean(session.workspace_missing)}
             activeTab={inspectorTab}
             onTabChange={setInspectorTab}

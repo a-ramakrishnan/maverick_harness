@@ -2133,7 +2133,7 @@ class HarnessRunner:
             # and some .py/.pyi files changed, run the trusted Python check on those
             # files once instead of skipping.
             py_fb: FallbackVerifySpec | None = None
-            if fb_spec.kind != "python":
+            if fb_spec.kind != "python" and self.agent.workspace_root is not None:
                 changed_files = self._collect_turn_changed_files(
                     list(mutated_paths), turn_start_snapshot
                 )
@@ -2630,7 +2630,7 @@ class HarnessRunner:
             if p not in seen:
                 seen.add(p)
                 found.append(p)
-        if turn_start_snapshot is not None:
+        if turn_start_snapshot is not None and self.agent.workspace_root is not None:
             after_snap = workspace_snapshot(self.agent.workspace_root)
             if after_snap is not None and after_snap != turn_start_snapshot:
                 for gf in self.agent.detect_git_changed_files() or []:
@@ -2640,6 +2640,10 @@ class HarnessRunner:
         return found
 
     def _is_verify_configured_for_changes(self) -> bool:
+        if self.agent.workspace_root is None or getattr(
+            self.agent, "no_workspace", False
+        ):
+            return False
         try:
             rv = resolve_verify_config(
                 self.agent.workspace_root,
@@ -2925,7 +2929,7 @@ class HarnessRunner:
         )
         if event.part.tool_name == "run_bash" and call_id:
             before_snap = bash_pre_snapshots.pop(call_id, None)
-            if before_snap is not None:
+            if before_snap is not None and self.agent.workspace_root is not None:
                 after_snap = workspace_snapshot(self.agent.workspace_root)
                 if after_snap is not None:
                     bash_workspace_changed[call_id] = after_snap != before_snap
@@ -3073,7 +3077,7 @@ class HarnessRunner:
                 todo_call_args[call_id] = event.part.args_as_dict()
             except Exception:  # noqa: BLE001
                 todo_call_args[call_id] = None
-        if sig[0] == "run_bash" and call_id:
+        if sig[0] == "run_bash" and call_id and self.agent.workspace_root is not None:
             bash_pre_snapshots[call_id] = workspace_snapshot(self.agent.workspace_root)
         self.live_messages = list(all_messages)
         return ToolCallStarted(tool_name=sig[0], args=sig[1], tool_call_id=call_id)
@@ -3090,7 +3094,13 @@ class HarnessRunner:
 
         Returns ``(cfg_to_run, fallback_spec, final_status, early_event)``.
         """
-        if self.is_subagent or self.agent.read_only or not self.verify_enabled:
+        if (
+            self.is_subagent
+            or self.agent.read_only
+            or not self.verify_enabled
+            or self.agent.workspace_root is None
+            or getattr(self.agent, "no_workspace", False)
+        ):
             return None, None, "", None
         try:
             resolved_verify = resolve_verify_config(
@@ -3954,7 +3964,11 @@ class HarnessRunner:
                 model_spec=self.agent.model_spec,
                 surface=self.surface,
                 session_id=self.session_id,
-                workspace=str(self.agent.workspace_root.resolve()),
+                workspace=(
+                    str(self.agent.workspace_root.resolve())
+                    if self.agent.workspace_root is not None
+                    else ""
+                ),
                 cache_ttl=self.agent.cache_ttl,
                 prefix_hash=self.agent.prefix_fingerprint()[0],
             )
@@ -4006,7 +4020,11 @@ class HarnessRunner:
             self.last_verify_status = ""
             turn_start_snapshot = (
                 workspace_snapshot(self.agent.workspace_root)
-                if (not self.is_subagent and not self.agent.read_only)
+                if (
+                    self.agent.workspace_root is not None
+                    and not self.is_subagent
+                    and not self.agent.read_only
+                )
                 else None
             )
             mutated_in_turn = False
@@ -4542,6 +4560,21 @@ class HarnessRunner:
     async def run_verify_now(self) -> AsyncIterator[HarnessEvent]:
         """Run the configured verify command immediately (for `/verify now` & Web UI button)."""
         async with self._lock:
+            if self.agent.workspace_root is None or getattr(
+                self.agent, "no_workspace", False
+            ):
+                yield VerifyFinished(
+                    command="",
+                    status="skipped_no_changes",
+                    exit_code=None,
+                    duration_ms=0,
+                    output_preview=(
+                        "No project folder is attached to this chat yet. "
+                        "Choose a folder first to run checks."
+                    ),
+                    attempt=0,
+                )
+                return
             try:
                 resolved = resolve_verify_config(
                     self.agent.workspace_root,

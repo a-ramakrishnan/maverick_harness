@@ -120,6 +120,7 @@ const EVENT_TONES: Record<HarnessEvent["event_type"], Tone> = {
   ModelRequestStats: "neutral",
   CacheBreak: "warning",
   MelNote: "neutral",
+  WorkspaceAttached: "info",
   ModelSwitch: "warning",
   ModelSwitched: "info",
   PendingModelChanged: "info",
@@ -217,6 +218,8 @@ function summarize(ev: HarnessEvent): string {
       return `[${ev.reason}] ${ev.detail}`;
     case "MelNote":
       return ev.message;
+    case "WorkspaceAttached":
+      return ev.note;
     case "ModelSwitched":
       return `Switched model to ${ev.model_spec}`;
     case "PendingModelChanged":

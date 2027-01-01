@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionInfo, WorkspaceContext, WorkspaceEntry } from "@/api/client";
 import { Inspector } from "@/components/chat/Inspector";
 import { AppSidebar } from "@/components/shell/AppSidebar";
+import { NewSessionMenu } from "@/components/shell/NewSessionMenu";
 import type { HarnessState } from "@/store/harness-store";
 
 const mockNavigate = vi.fn();
@@ -140,7 +141,13 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
     mockCreateSession.mockResolvedValue(
       makeSession({ session_id: "sess-beta", workspace_root: RECENT_GIT_WS.path }),
     );
-    render(<AppSidebar />);
+    render(
+      <NewSessionMenu
+        onCreated={(info) => {
+          void mockNavigate({ to: "/", search: { session: info.session_id } });
+        }}
+      />,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
     expect(screen.getByText("Current folder")).toBeInTheDocument();
@@ -163,7 +170,13 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
       path: null,
       workspace: null,
     });
-    render(<AppSidebar />);
+    render(
+      <NewSessionMenu
+        onCreated={(info) => {
+          void mockNavigate({ to: "/", search: { session: info.session_id } });
+        }}
+      />,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
     fireEvent.click(screen.getByRole("button", { name: /Choose folder…/i }));
@@ -191,7 +204,13 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
     mockCreateSession.mockResolvedValue(
       makeSession({ session_id: "sess-notes", workspace_root: RECENT_NONGIT_WS.path }),
     );
-    render(<AppSidebar />);
+    render(
+      <NewSessionMenu
+        onCreated={(info) => {
+          void mockNavigate({ to: "/", search: { session: info.session_id } });
+        }}
+      />,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
     fireEvent.click(screen.getByRole("button", { name: /notes/i }));
@@ -331,7 +350,7 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
       currentWorkspace: null,
       recentWorkspaces: [RECENT_GIT_WS],
     };
-    render(<AppSidebar />);
+    render(<NewSessionMenu onCreated={vi.fn()} />);
 
     fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
     expect(screen.queryByRole("button", { name: /Default workspace/i })).not.toBeInTheDocument();
@@ -357,7 +376,14 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
     mockCreateSession.mockResolvedValueOnce(
       makeSession({ session_id: "sess-manual", workspace_root: "/Users/dev/gamma" }),
     );
-    render(<AppSidebar />);
+    render(
+      <NewSessionMenu
+        activeSession={mockState.sessions[0]}
+        onCreated={(info) => {
+          void mockNavigate({ to: "/", search: { session: info.session_id } });
+        }}
+      />,
+    );
 
     fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
     // Open chat is in beta, so beta is tagged "current" instead of alpha

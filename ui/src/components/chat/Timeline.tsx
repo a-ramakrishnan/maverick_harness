@@ -9,6 +9,7 @@ import {
   CircleSlash,
   Clock,
   CornerDownRight,
+  Folder,
   ListTodo,
   Loader2,
   MessageSquareText,
@@ -1030,6 +1031,13 @@ export function TimelineCard({
           <span>{item.message}</span>
         </Pill>
       );
+    case "workspace_attached":
+      return (
+        <Pill className="border-primary/30 bg-primary/5 text-foreground">
+          <Folder className="size-3 shrink-0 text-primary" />
+          <span>{item.note}</span>
+        </Pill>
+      );
     case "question_answered": {
       const prefix =
         item.question_kind === "plan_approval"
@@ -1460,6 +1468,7 @@ export const TurnGroupView = memo(function TurnGroupView({
   liveText,
   liveThinking,
   liveToolOutputs,
+  chooseFolderAction,
 }: {
   turn: ChatTurn;
   keepStepsOpen: boolean;
@@ -1468,6 +1477,7 @@ export const TurnGroupView = memo(function TurnGroupView({
   liveText?: string | undefined;
   liveThinking?: string | undefined;
   liveToolOutputs?: Record<string, string> | undefined;
+  chooseFolderAction?: ReactNode | undefined;
 }) {
   return (
     <div className="flex flex-col gap-2.5" data-turn-id={turn.id}>
@@ -1487,6 +1497,7 @@ export const TurnGroupView = memo(function TurnGroupView({
       {turn.reply && (
         <AssistantCard item={turn.reply} checkpointTurn={checkpointTurn} onRevert={onRevert} />
       )}
+      {chooseFolderAction}
       {turn.error && <ErrorCard item={turn.error} />}
       {turn.stopped && <TimelineCard item={turn.stopped} />}
     </div>

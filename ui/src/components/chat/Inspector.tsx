@@ -81,6 +81,7 @@ export function Inspector({
   onResolveProjectLsp,
   sandbox = "local",
   permissionMode,
+  hasWorkspace = true,
   workspaceMissing = false,
   activeTab,
   onTabChange,
@@ -104,6 +105,7 @@ export function Inspector({
     ((decision: "approve" | "decline", fingerprint: string) => void) | undefined;
   sandbox?: Sandbox | undefined;
   permissionMode?: PermissionMode | undefined;
+  hasWorkspace?: boolean | undefined;
   workspaceMissing?: boolean | undefined;
   activeTab?: "details" | "changes" | undefined;
   onTabChange?: ((next: "details" | "changes") => void) | undefined;
@@ -135,7 +137,8 @@ export function Inspector({
     };
   }, [sessionId, refreshKey]);
 
-  const folderMissing = workspaceMissing || wsCtx?.exists === false;
+  const folderless = !hasWorkspace || wsCtx?.has_workspace === false;
+  const folderMissing = !folderless && (workspaceMissing || wsCtx?.exists === false);
 
   useEffect(() => {
     if (folderMissing) {
@@ -195,13 +198,20 @@ export function Inspector({
         </Button>
       </div>
       {tab === "changes" ? (
-        <ChangesPanel
-          sessionId={sessionId}
-          refreshKey={refreshKey}
-          focusFile={focusDiffFile}
-          requestedScope={requestedDiffScope}
-          onCommentLine={onCommentLine}
-        />
+        folderless ? (
+          <div className="px-4 py-6 text-xs text-muted-foreground">
+            No folder is attached to this chat yet. Choose a folder to inspect or track file
+            changes.
+          </div>
+        ) : (
+          <ChangesPanel
+            sessionId={sessionId}
+            refreshKey={refreshKey}
+            focusFile={focusDiffFile}
+            requestedScope={requestedDiffScope}
+            onCommentLine={onCommentLine}
+          />
+        )
       ) : (
         <>
           <Panel title="Pinned Rules" count={pins.length}>
@@ -286,7 +296,15 @@ export function Inspector({
           </Panel>
 
           <Panel title="Loaded Context">
-            {wsCtx ? (
+            {folderless ? (
+              <div className="space-y-1 text-xs text-muted-foreground">
+                <p className="font-medium text-foreground">No folder attached</p>
+                <p className="leading-snug">
+                  This chat can talk and use the web. Choose a folder when you want Mel to work on
+                  files or run commands.
+                </p>
+              </div>
+            ) : wsCtx ? (
               wsCtx.exists === false ? (
                 <div
                   role="alert"

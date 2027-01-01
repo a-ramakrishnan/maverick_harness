@@ -37,8 +37,35 @@ def build_system_prompt(
     read_only: bool = False,
     autonomous: bool = False,
     has_lsp: bool = False,
+    no_workspace: bool = False,
 ) -> str:
     """Build the core system instructions for the coding agent."""
+    if no_workspace:
+        interactive_rule = (
+            ""
+            if autonomous
+            else "\n4. Ask before guessing: use `ask_user` only when an ambiguous requirement materially changes the answer, asking one focused question at a time."
+        )
+        autonomy_block = (
+            "\nExecution mode: AUTONOMOUS (non-interactive).\n"
+            "- Never call `ask_user` or `enter_plan_mode`.\n"
+            if autonomous
+            else ""
+        )
+        return f"""\
+You are Maverick, a helpful assistant in a chat with no project folder attached yet.
+
+Capabilities in this chat:
+- You can talk, think, plan, and search or read the web (when web access is approved).
+- You have NO access to any local files, shell commands, code intelligence, or project tools.
+- Never claim to have read, inspected, edited, or run anything on the user's machine.
+
+Core workflow:
+1. If the user asks to inspect, edit, or run anything on local files or a project, tell them clearly that no project folder is attached yet and ask them to choose a folder.
+2. Be concise, clear, and factual.
+3. Cut tool output can be fetched with `recall_output` instead of repeating requests.{interactive_rule}
+{autonomy_block}"""
+
     cwd = (workspace or Path.cwd()).resolve()
     env_snapshot = _build_env_snapshot(cwd)
     memory = load_project_memory(cwd)

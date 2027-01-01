@@ -1,4 +1,5 @@
 import type {
+  AgentName,
   ApprovalDecision,
   ApprovalSubmitResult,
   CreateSessionRequest,
@@ -409,11 +410,13 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionI
     messages: 0,
     contextTokens: 6000,
   });
-  const wsRoot = req.workspace_root || WORKSPACE_CONTEXT.workspace;
+  const hasWorkspace = !req.no_workspace;
+  const wsRoot = hasWorkspace ? req.workspace_root || WORKSPACE_CONTEXT.workspace : "";
   return {
     session_id,
     title: "New session",
     ...req,
+    has_workspace: hasWorkspace,
     workspace_root: wsRoot,
     project_root: wsRoot,
     workspace_missing: false,
@@ -422,6 +425,35 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionI
     auto_approve,
     status: "idle",
     turns: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    requests: 0,
+  };
+}
+
+export async function attachSessionWorkspace(
+  id: string,
+  req: { workspace_root: string; use_worktree?: boolean },
+): Promise<SessionInfo> {
+  const s = sessions.get(id);
+  const wsRoot = req.workspace_root || WORKSPACE_CONTEXT.workspace;
+  return {
+    session_id: id,
+    title: "Session",
+    agent_name: (s?.agent_name as AgentName | undefined) ?? "build",
+    model_spec: s?.model_spec ?? SEED_SESSION_INFOS[0]?.model_spec ?? "",
+    sandbox: "local",
+    has_workspace: true,
+    workspace_root: wsRoot,
+    project_root: wsRoot,
+    workspace_missing: false,
+    use_worktree: Boolean(req.use_worktree),
+    worktree_branch: req.use_worktree ? `mel/${id}` : "",
+    permission_mode: s?.permission_mode ?? "supervised",
+    auto_approve: s?.auto_approve ?? false,
+    status: "idle",
+    turns: s?.messages ?? 0,
     input_tokens: 0,
     output_tokens: 0,
     cache_read_tokens: 0,
