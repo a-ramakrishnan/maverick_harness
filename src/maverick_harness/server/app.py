@@ -1575,12 +1575,20 @@ def create_app(
             }
             if tool_name == "run_bash":
                 raw_cmd = str(args.get("command", ""))
+                raw_wd_val = args.get("workdir")
+                raw_wd = (
+                    raw_wd_val.strip()
+                    if isinstance(raw_wd_val, str) and raw_wd_val.strip()
+                    else "."
+                )
                 if command_can_delete_files(raw_cmd):
                     record["command_deletes_files"] = True
+                cwd_rel = normalize_cwd_rel(sess.workspace_root, raw_wd)
+                # Always expose command_cwd (including for once-only commands);
+                # show the folder as given when it lies outside the project.
+                record["command_cwd"] = cwd_rel if cwd_rel is not None else raw_wd
                 if not eval_res.once_only:
-                    raw_wd = str(args.get("workdir", "."))
                     cmd_eligible, _elig_reason = is_always_allow_eligible(raw_cmd)
-                    cwd_rel = normalize_cwd_rel(sess.workspace_root, raw_wd)
                     proj_root = resolve_project_root(sess.workspace_root)
                     record["always_allow_eligible"] = bool(
                         cmd_eligible and cwd_rel is not None
@@ -1597,14 +1605,13 @@ def create_app(
                     )
                     record["project_root"] = str(proj_root)
                     record["project_name"] = proj_root.name or str(proj_root)
-                    if cwd_rel is not None:
-                        record["command_cwd"] = cwd_rel
             if eval_res.provenance_matches:
                 record["provenance"] = [
                     m.to_dict() for m in eval_res.provenance_matches
                 ]
             if tool_name in {"write_file", "edit_file"}:
-                preview = build_file_edit_preview(
+                preview = await asyncio.to_thread(
+                    build_file_edit_preview,
                     tool_name,
                     args,
                     workspace_root=sess.workspace_root,

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,8 +16,8 @@ from maverick_harness.context.diagnostics import check_file_diagnostics
 
 MAX_OUTPUT_CHARS = 12_000
 PREVIEW_MAX_BYTES = 256 * 1024  # 256 KiB cap for write/edit approval previews (M38)
-PREVIEW_DIFF_MAX_LINES = 200
 PREVIEW_DIFF_CONTEXT_LINES = 3
+PREVIEW_DIFF_EQUAL_PAIR_LIMIT = 200_000
 IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
 SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
 SECRET_NAMES = {"id_rsa", "id_ed25519", "credentials.json"}
@@ -546,15 +547,68 @@ def preflight_edit_file(
     return err
 
 
+def _group_opcodes(
+    opcodes: list[tuple[str, int, int, int, int]],
+    n: int = PREVIEW_DIFF_CONTEXT_LINES,
+) -> list[list[tuple[str, int, int, int, int]]]:
+    """Group raw difflib opcodes into context hunks in O(len(opcodes)) time."""
+    if not opcodes:
+        return []
+    codes = list(opcodes)
+    if codes[0][0] == "equal":
+        tag, i1, i2, j1, j2 = codes[0]
+        codes[0] = (tag, max(i1, i2 - n), i2, max(j1, j2 - n), j2)
+    if codes[-1][0] == "equal":
+        tag, i1, i2, j1, j2 = codes[-1]
+        codes[-1] = (tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n))
+
+    nn = n + n
+    groups: list[list[tuple[str, int, int, int, int]]] = []
+    group: list[tuple[str, int, int, int, int]] = []
+    for tag, i1, i2, j1, j2 in codes:
+        if tag == "equal" and i2 - i1 > nn:
+            group.append((tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n)))
+            if any(c[0] != "equal" for c in group):
+                groups.append(group)
+            group = []
+            i1, j1 = max(i1, i2 - n), max(j1, j2 - n)
+        group.append((tag, i1, i2, j1, j2))
+    if group and any(c[0] != "equal" for c in group):
+        groups.append(group)
+    return groups
+
+
+def _classify_invisible_change(
+    raw_original: str,
+    raw_proposed: str,
+) -> str | None:
+    """Explain why a file changed when visible post-redaction lines are identical."""
+    if raw_original == raw_proposed:
+        return None
+    raw_orig_norm = raw_original.replace("\r\n", "\n").replace("\r", "\n")
+    raw_prop_norm = raw_proposed.replace("\r\n", "\n").replace("\r", "\n")
+    if raw_orig_norm.rstrip("\n") != raw_prop_norm.rstrip("\n"):
+        # Visible lines matched only because redact_secrets masked the difference.
+        return "Only hidden secrets change"
+    if raw_orig_norm == raw_prop_norm:
+        return "Only line endings change"
+    if ("\r" in raw_original) != ("\r" in raw_proposed):
+        return "Only line endings change"
+    return "Only the last newline changes"
+
+
 def _build_preview_diff_lines(
     original_text: str,
     proposed_text: str,
     *,
     is_new: bool,
-    max_lines: int = PREVIEW_DIFF_MAX_LINES,
+    max_lines: int | None = None,
     max_bytes: int = PREVIEW_MAX_BYTES,
-) -> tuple[list[dict[str, Any]], int, int, bool]:
-    """Compute size-capped, secret-redacted diff lines with line numbers (M50 PR 2A)."""
+) -> tuple[list[dict[str, Any]], int, int, bool, int, str | None]:
+    """Compute fast, size-capped, secret-redacted diff lines with line numbers (M50 PR 2A).
+
+    Returns ``(diff_lines, additions, deletions, truncated, omitted_lines, change_summary)``.
+    """
     safe_original = redact_secrets(original_text)
     safe_proposed = redact_secrets(proposed_text)
     old_lines = safe_original.splitlines()
@@ -565,32 +619,81 @@ def _build_preview_diff_lines(
     deletions = 0
     truncated = False
     used_bytes = 0
+    total_emitted = 0
 
-    def _append_line(entry: dict[str, Any]) -> bool:
-        nonlocal truncated, used_bytes
-        if len(diff_lines) >= max_lines:
+    def _try_append(entry: dict[str, Any]) -> None:
+        nonlocal truncated, used_bytes, total_emitted
+        total_emitted += 1
+        if truncated:
+            return
+        if max_lines is not None and len(diff_lines) >= max_lines:
             truncated = True
-            return False
-        line_bytes = len(str(entry.get("text", "")).encode("utf-8")) + 24
+            return
+        line_bytes = len(str(entry.get("text", "")).encode("utf-8")) + 1
         if used_bytes + line_bytes > max_bytes and diff_lines:
             truncated = True
-            return False
+            return
         diff_lines.append(entry)
         used_bytes += line_bytes
-        return True
 
     if is_new:
         additions = len(new_lines)
         for idx, line in enumerate(new_lines, start=1):
-            if not _append_line(
+            _try_append(
                 {"kind": "add", "old_line": None, "new_line": idx, "text": line}
-            ):
-                break
-        return diff_lines, additions, deletions, truncated
+            )
+        omitted = max(0, total_emitted - len(diff_lines))
+        return diff_lines, additions, deletions, omitted > 0, omitted, None
 
-    matcher = SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-    groups = list(matcher.get_grouped_opcodes(n=PREVIEW_DIFF_CONTEXT_LINES))
-    # Count exact total additions and deletions across all hunks before line capping.
+    # Trim common prefix and suffix in O(N) before invoking SequenceMatcher.
+    prefix = 0
+    min_len = min(len(old_lines), len(new_lines))
+    while prefix < min_len and old_lines[prefix] == new_lines[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < min_len - prefix and old_lines[-1 - suffix] == new_lines[-1 - suffix]
+    ):
+        suffix += 1
+
+    mid_old = old_lines[prefix : len(old_lines) - suffix]
+    mid_new = new_lines[prefix : len(new_lines) - suffix]
+
+    if not mid_old and not mid_new:
+        change_summary = _classify_invisible_change(original_text, proposed_text)
+        return [], 0, 0, False, 0, change_summary
+
+    # Guard against quadratic blowup when many repeated lines match across A and B.
+    ca = Counter(mid_old)
+    cb = Counter(mid_new)
+    junk_limit = len(mid_new) // 100 + 1 if len(mid_new) >= 200 else 10**9
+    equal_pairs = sum(ca[x] * n for x, n in cb.items() if n <= junk_limit)
+    if equal_pairs > PREVIEW_DIFF_EQUAL_PAIR_LIMIT:
+        mid_opcodes: Sequence[tuple[str, int, int, int, int]] = [
+            ("replace", 0, len(mid_old), 0, len(mid_new))
+        ]
+    else:
+        sm = SequenceMatcher(None, mid_old, mid_new, autojunk=True)
+        mid_opcodes = sm.get_opcodes()
+
+    full_opcodes: list[tuple[str, int, int, int, int]] = []
+    if prefix > 0:
+        full_opcodes.append(("equal", 0, prefix, 0, prefix))
+    for tag, i1, i2, j1, j2 in mid_opcodes:
+        full_opcodes.append((tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix))
+    if suffix > 0:
+        full_opcodes.append(
+            (
+                "equal",
+                len(old_lines) - suffix,
+                len(old_lines),
+                len(new_lines) - suffix,
+                len(new_lines),
+            )
+        )
+
+    groups = _group_opcodes(full_opcodes, n=PREVIEW_DIFF_CONTEXT_LINES)
+    # Count exact total additions and deletions across all hunks.
     for group in groups:
         for tag, i1, i2, j1, j2 in group:
             if tag in {"delete", "replace"}:
@@ -599,8 +702,6 @@ def _build_preview_diff_lines(
                 additions += j2 - j1
 
     for group_idx, group in enumerate(groups):
-        if truncated:
-            break
         first = group[0]
         last = group[-1]
         if group_idx > 0 or first[1] > 0 or first[3] > 0:
@@ -608,59 +709,65 @@ def _build_preview_diff_lines(
                 f"@@ -{first[1] + 1},{last[2] - first[1]} "
                 f"+{first[3] + 1},{last[4] - first[3]} @@"
             )
-            if not _append_line(
+            _try_append(
                 {"kind": "hunk", "old_line": None, "new_line": None, "text": header}
-            ):
-                break
+            )
         for tag, i1, i2, j1, j2 in group:
-            if truncated:
-                break
             if tag == "equal":
-                for offset in range(i2 - i1):
-                    if not _append_line(
-                        {
-                            "kind": "context",
-                            "old_line": i1 + offset + 1,
-                            "new_line": j1 + offset + 1,
-                            "text": old_lines[i1 + offset],
-                        }
-                    ):
-                        break
+                if truncated:
+                    total_emitted += i2 - i1
+                else:
+                    for offset in range(i2 - i1):
+                        _try_append(
+                            {
+                                "kind": "context",
+                                "old_line": i1 + offset + 1,
+                                "new_line": j1 + offset + 1,
+                                "text": old_lines[i1 + offset],
+                            }
+                        )
             elif tag in {"delete", "replace"}:
-                for old_idx in range(i1, i2):
-                    if not _append_line(
-                        {
-                            "kind": "del",
-                            "old_line": old_idx + 1,
-                            "new_line": None,
-                            "text": old_lines[old_idx],
-                        }
-                    ):
-                        break
-                if tag == "replace" and not truncated:
+                if truncated:
+                    total_emitted += i2 - i1
+                else:
+                    for old_idx in range(i1, i2):
+                        _try_append(
+                            {
+                                "kind": "del",
+                                "old_line": old_idx + 1,
+                                "new_line": None,
+                                "text": old_lines[old_idx],
+                            }
+                        )
+                if tag == "replace":
+                    if truncated:
+                        total_emitted += j2 - j1
+                    else:
+                        for new_idx in range(j1, j2):
+                            _try_append(
+                                {
+                                    "kind": "add",
+                                    "old_line": None,
+                                    "new_line": new_idx + 1,
+                                    "text": new_lines[new_idx],
+                                }
+                            )
+            elif tag == "insert":
+                if truncated:
+                    total_emitted += j2 - j1
+                else:
                     for new_idx in range(j1, j2):
-                        if not _append_line(
+                        _try_append(
                             {
                                 "kind": "add",
                                 "old_line": None,
                                 "new_line": new_idx + 1,
                                 "text": new_lines[new_idx],
                             }
-                        ):
-                            break
-            elif tag == "insert":
-                for new_idx in range(j1, j2):
-                    if not _append_line(
-                        {
-                            "kind": "add",
-                            "old_line": None,
-                            "new_line": new_idx + 1,
-                            "text": new_lines[new_idx],
-                        }
-                    ):
-                        break
+                        )
 
-    return diff_lines, additions, deletions, truncated
+    omitted = max(0, total_emitted - len(diff_lines))
+    return diff_lines, additions, deletions, omitted > 0, omitted, None
 
 
 def build_file_edit_preview(
@@ -824,13 +931,20 @@ def build_file_edit_preview(
                     f"Proposed content exceeds preview limit ({proposed_bytes} > {max_bytes} bytes)."
                 ),
             }
-        diff_lines, additions, deletions, diff_truncated = _build_preview_diff_lines(
+        (
+            diff_lines,
+            additions,
+            deletions,
+            diff_truncated,
+            diff_omitted_lines,
+            change_summary,
+        ) = _build_preview_diff_lines(
             original_text,
             content,
             is_new=is_new,
             max_bytes=max_bytes,
         )
-        return {
+        res: dict[str, Any] = {
             **base_info,
             "original_bytes": original_bytes,
             "proposed_bytes": proposed_bytes,
@@ -840,7 +954,11 @@ def build_file_edit_preview(
             "additions": additions,
             "deletions": deletions,
             "diff_truncated": diff_truncated,
+            "diff_omitted_lines": diff_omitted_lines,
         }
+        if change_summary is not None:
+            res["change_summary"] = change_summary
+        return res
 
     # tool_name == "edit_file"
     if is_new:
@@ -898,13 +1016,20 @@ def build_file_edit_preview(
                 f"Proposed file exceeds preview limit ({proposed_bytes} > {max_bytes} bytes)."
             ),
         }
-    diff_lines, additions, deletions, diff_truncated = _build_preview_diff_lines(
+    (
+        diff_lines,
+        additions,
+        deletions,
+        diff_truncated,
+        diff_omitted_lines,
+        change_summary,
+    ) = _build_preview_diff_lines(
         original_text,
         updated,
         is_new=False,
         max_bytes=max_bytes,
     )
-    return {
+    res_edit: dict[str, Any] = {
         **base_info,
         "original_bytes": original_bytes,
         "proposed_bytes": proposed_bytes,
@@ -914,7 +1039,11 @@ def build_file_edit_preview(
         "additions": additions,
         "deletions": deletions,
         "diff_truncated": diff_truncated,
+        "diff_omitted_lines": diff_omitted_lines,
     }
+    if change_summary is not None:
+        res_edit["change_summary"] = change_summary
+    return res_edit
 
 
 def make_file_tools(

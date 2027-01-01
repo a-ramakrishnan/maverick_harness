@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from io import StringIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import pytest
@@ -31,14 +34,18 @@ from maverick_harness.permissions.policy import PermissionPolicy
 from maverick_harness.permissions.project_commands import command_can_delete_files
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.server.app import create_app
-from maverick_harness.tools.files import build_file_edit_preview
+from maverick_harness.tools.files import (
+    _build_preview_diff_lines,
+    build_file_edit_preview,
+)
 from maverick_harness.tui.app import make_terminal_approver
 
 
 def _make_staging_host_evaluator() -> NamedPolicyEvaluator:
     def _eval(ctx: PolicyContext) -> tuple[Decision, str] | None:
-        if ctx.tool_name == "web_fetch" and "staging.example.com" in str(
-            ctx.args.get("url", "")
+        if (
+            ctx.tool_name == "web_fetch"
+            and urlparse(str(ctx.args.get("url", ""))).hostname == "staging.example.com"
         ):
             return (Decision.ASK, "Confirm staging fetches every time.")
         return None
@@ -382,7 +389,10 @@ reason = "Confirm staging fetches every time."
                     by_key["search"] = ev
                 elif ev["tool_name"] == "run_bash":
                     by_key["bash"] = ev
-                elif "staging.example.com" in str(ev["args"].get("url", "")):
+                elif (
+                    urlparse(str(ev["args"].get("url", ""))).hostname
+                    == "staging.example.com"
+                ):
                     by_key["staging"] = ev
                 else:
                     by_key["public_fetch"] = ev
@@ -715,17 +725,312 @@ def test_edit_preview_diff_lines_redacts_secrets_and_caps_large_diffs(
     )
     assert "[REDACTED" in joined
 
-    # Truncation cap on > 200 diff lines while keeping exact total counts
+    # Full diff within 256 KB returns all 300 lines (card caps at 200; Open full diff shows all)
     many_lines = "\n".join(f"line_{i} = {i}" for i in range(300)) + "\n"
-    p_trunc = build_file_edit_preview(
+    p_all = build_file_edit_preview(
         "write_file",
         {"path": "many.py", "content": many_lines},
         workspace_root=tmp_path,
     )
+    assert p_all is not None
+    assert p_all["additions"] == 300
+    assert p_all["diff_truncated"] is False
+    assert p_all["diff_omitted_lines"] == 0
+    assert len(p_all["diff_lines"]) == 300
+
+    # When diff bytes exceed max_bytes, diff_truncated is True and diff_omitted_lines is exact
+    orig_big = "\n".join(f"old_line_{i:04d} = 'aaaa'" for i in range(40)) + "\n"
+    prop_big = "\n".join(f"new_line_{i:04d} = 'bbbb'" for i in range(40)) + "\n"
+    (tmp_path / "capped.py").write_text(orig_big, encoding="utf-8")
+    p_trunc = build_file_edit_preview(
+        "write_file",
+        {"path": "capped.py", "content": prop_big},
+        workspace_root=tmp_path,
+        max_bytes=1200,
+    )
     assert p_trunc is not None
-    assert p_trunc["additions"] == 300
+    assert p_trunc["additions"] == 40
+    assert p_trunc["deletions"] == 40
     assert p_trunc["diff_truncated"] is True
-    assert len(p_trunc["diff_lines"]) == 200
+    assert p_trunc["diff_omitted_lines"] > 0
+    assert len(p_trunc["diff_lines"]) + p_trunc["diff_omitted_lines"] == 80
+
+
+def test_check1_fast_diff_300_json_entries_and_60000_equal_lines_no_freeze(
+    tmp_path: Path,
+) -> None:
+    """Check 1 fix: 300 JSON entries with every price changed & 60,000 equal lines finish fast."""
+    old_json = json.dumps(
+        [{"id": i, "active": True, "tags": ["a", "b"], "price": 1} for i in range(300)],
+        indent=2,
+    )
+    new_json = json.dumps(
+        [{"id": i, "active": True, "tags": ["a", "b"], "price": 2} for i in range(300)],
+        indent=2,
+    )
+    (tmp_path / "items.json").write_text(old_json, encoding="utf-8")
+    t0 = time.monotonic()
+    preview = build_file_edit_preview(
+        "write_file",
+        {"path": "items.json", "content": new_json},
+        workspace_root=tmp_path,
+    )
+    elapsed_json = time.monotonic() - t0
+    assert preview is not None
+    assert elapsed_json < 1.0, f"300 JSON entries diff took {elapsed_json:.2f}s"
+    assert preview["additions"] >= 300
+    assert preview["deletions"] >= 300
+    assert len(preview["diff_lines"]) >= 600
+
+    # 60,000 equal lines + 1 changed line
+    orig_60k = "x\n" * 60_000
+    prop_60k = "y\n" + orig_60k
+    t1 = time.monotonic()
+    lines_60k, adds_60k, dels_60k, trunc_60k, omitted_60k, summary_60k = (
+        _build_preview_diff_lines(orig_60k, prop_60k, is_new=False)
+    )
+    elapsed_60k = time.monotonic() - t1
+    assert elapsed_60k < 1.0, f"60,000 equal lines diff took {elapsed_60k:.2f}s"
+    assert adds_60k == 1
+    assert dels_60k == 0
+    assert trunc_60k is False
+    assert omitted_60k == 0
+    assert summary_60k is None
+    assert any(d["kind"] == "add" and d["text"] == "y" for d in lines_60k)
+
+    # High equal-pair fallback (single removed + single added block, no quadratic freeze)
+    old_rep = "\n".join(["def foo():", "    return 1", "", ""] * 2000)
+    new_rep = "\n".join(["def foo():", "    return 2", "", ""] * 2000)
+    t2 = time.monotonic()
+    lines_rep, adds_rep, dels_rep, _tr, _om, _sum = _build_preview_diff_lines(
+        old_rep, new_rep, is_new=False
+    )
+    elapsed_rep = time.monotonic() - t2
+    assert elapsed_rep < 1.0, f"High equal-pair diff took {elapsed_rep:.2f}s"
+    assert adds_rep > 0 and dels_rep > 0 and len(lines_rep) > 0
+
+
+def test_check1_preview_runs_in_worker_thread_so_server_keeps_answering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check 1 fix: slow preview calculation runs off the event loop so /api/health stays fast."""
+    import maverick_harness.server.app as server_app_mod
+
+    (tmp_path / "slow.py").write_text("x = 1\n", encoding="utf-8")
+    real_build = server_app_mod.build_file_edit_preview
+    entered = asyncio.Event()
+
+    def _slow_preview(*a: Any, **kw: Any) -> dict[str, Any] | None:
+        # Running inside asyncio.to_thread worker thread — sleeping here must NOT block the loop!
+        time.sleep(0.35)
+        return real_build(*a, **kw)
+
+    monkeypatch.setattr(server_app_mod, "build_file_edit_preview", _slow_preview)
+
+    def _model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        tool_returns = sum(
+            1
+            for m in messages
+            for p in getattr(m, "parts", [])
+            if getattr(p, "part_kind", "") == "tool-return"
+        )
+        if tool_returns == 0:
+            entered.set()
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="edit_file",
+                        args={
+                            "path": "slow.py",
+                            "old_text": "x = 1",
+                            "new_text": "x = 2",
+                        },
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="done")])
+
+    app, headers = _make_async_server(tmp_path, monkeypatch, _model)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8787"
+        ) as client:
+            r = await client.post(
+                "/api/sessions",
+                json={"model_spec": "openai:gpt-4o", "permission_mode": "supervised"},
+                headers=headers,
+            )
+            sid = r.json()["session_id"]
+
+            turn = asyncio.create_task(
+                client.post(
+                    f"/api/sessions/{sid}/turns",
+                    json={"prompt": "edit slow file"},
+                    headers=headers,
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+
+            # While _slow_preview is sleeping 0.35s in the worker thread, /api/health answers immediately!
+            h_start = time.monotonic()
+            health = await client.get("/api/health", headers=headers)
+            h_elapsed = time.monotonic() - h_start
+            assert health.status_code == 200
+            assert h_elapsed < 0.2, f"/api/health blocked for {h_elapsed:.2f}s"
+
+            pending = await _wait_for_pending_approvals(client, sid, headers, count=1)
+            await client.post(
+                f"/api/sessions/{sid}/approvals/{pending[0]['call_id']}",
+                json={"decision": "deny"},
+                headers=headers,
+            )
+            await turn
+
+    asyncio.run(_run())
+
+
+def test_check1_hidden_changes_secrets_line_endings_and_last_newline(
+    tmp_path: Path,
+) -> None:
+    """Check 1 fix: explain hidden secret, line ending, or trailing newline changes without leaking secrets."""
+    secret_old = "sk-ant-api03-1111111111111111111111111111111111111111111111"
+    secret_new = "sk-ant-api03-2222222222222222222222222222222222222222222222"
+
+    # 1. Only hidden secrets change
+    (tmp_path / "cfg.txt").write_text(f"KEY={secret_old}\n", encoding="utf-8")
+    p_sec = build_file_edit_preview(
+        "write_file",
+        {"path": "cfg.txt", "content": f"KEY={secret_new}\n"},
+        workspace_root=tmp_path,
+    )
+    assert p_sec is not None
+    assert p_sec["diff_lines"] == []
+    assert p_sec["change_summary"] == "Only hidden secrets change"
+    assert secret_old not in json.dumps(p_sec["diff_lines"])
+    assert secret_new not in json.dumps(p_sec["diff_lines"])
+
+    # 2. Only line endings change (CRLF -> LF)
+    (tmp_path / "eol.txt").write_bytes(b"alpha\r\nbeta\r\n")
+    p_eol = build_file_edit_preview(
+        "write_file",
+        {"path": "eol.txt", "content": "alpha\nbeta\n"},
+        workspace_root=tmp_path,
+    )
+    assert p_eol is not None
+    assert p_eol["diff_lines"] == []
+    assert p_eol["change_summary"] == "Only line endings change"
+
+    # 3. Only the last newline changes
+    (tmp_path / "nl.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    p_nl = build_file_edit_preview(
+        "write_file",
+        {"path": "nl.txt", "content": "alpha\nbeta"},
+        workspace_root=tmp_path,
+    )
+    assert p_nl is not None
+    assert p_nl["diff_lines"] == []
+    assert p_nl["change_summary"] == "Only the last newline changes"
+
+    # 4. Truly identical -> no change_summary
+    p_same = build_file_edit_preview(
+        "write_file",
+        {"path": "nl.txt", "content": "alpha\nbeta\n"},
+        workspace_root=tmp_path,
+    )
+    assert p_same is not None
+    assert p_same["diff_lines"] == []
+    assert "change_summary" not in p_same
+
+
+def test_check1_command_cwd_set_for_once_only_and_outside_project_folders(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check 1 fix: command_cwd is included for once-only commands and shows outside folders as given."""
+    (tmp_path / "sub").mkdir()
+    pol_dir = tmp_path / ".maverick"
+    pol_dir.mkdir()
+    (pol_dir / "policy.toml").write_text(
+        """
+[[rules]]
+name = "ask-deploy"
+tools = ["run_bash"]
+commands = ["*deploy*"]
+decision = "ask"
+reason = "Confirm every deploy command."
+""",
+        encoding="utf-8",
+    )
+
+    def _model(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        tool_returns = sum(
+            1
+            for m in messages
+            for p in getattr(m, "parts", [])
+            if getattr(p, "part_kind", "") == "tool-return"
+        )
+        if tool_returns == 0:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={"command": "echo deploy-in-sub", "workdir": "sub"},
+                    ),
+                    ToolCallPart(
+                        tool_name="run_bash",
+                        args={"command": "echo deploy-outside", "workdir": "/tmp"},
+                    ),
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="done")])
+
+    app, headers = _make_async_server(tmp_path, monkeypatch, _model)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8787"
+        ) as client:
+            r = await client.post(
+                "/api/sessions",
+                json={"model_spec": "openai:gpt-4o", "permission_mode": "supervised"},
+                headers=headers,
+            )
+            sid = r.json()["session_id"]
+
+            turn = asyncio.create_task(
+                client.post(
+                    f"/api/sessions/{sid}/turns",
+                    json={"prompt": "run once-only commands"},
+                    headers=headers,
+                )
+            )
+            seen: list[dict[str, Any]] = []
+            for _ in range(2):
+                pending = await _wait_for_pending_approvals(
+                    client, sid, headers, count=1
+                )
+                ev = pending[0]
+                seen.append(ev)
+                await client.post(
+                    f"/api/sessions/{sid}/approvals/{ev['call_id']}",
+                    json={"decision": "deny"},
+                    headers=headers,
+                )
+            await turn
+
+            ev_sub = next(e for e in seen if "deploy-in-sub" in e["args"]["command"])
+            ev_out = next(e for e in seen if "deploy-outside" in e["args"]["command"])
+            assert ev_sub["once_only"] is True
+            assert ev_sub["command_cwd"] == "sub"
+            assert ev_out["once_only"] is True
+            assert ev_out["command_cwd"] == "/tmp"
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------
