@@ -752,7 +752,9 @@ describe("M50 PR 2A Phase 3 & 4: keyboard navigation, 500 ms guard, and stacked 
 
     // First is open, second and third are collapsed one-line rows
     expect(screen.getByText("1 of 3")).toBeInTheDocument();
-    const row2 = screen.getByRole("button", { name: /example\.com\/second/i });
+    const row2 = screen.getByRole("button", {
+      name: "Mel wants to open a web page — https://example.com/second 2 of 3",
+    });
     const row3 = screen.getByRole("button", { name: /rm -rf third/i });
     expect(row2).toHaveAttribute("aria-expanded", "false");
     expect(row3).toHaveAttribute("aria-expanded", "false");
