@@ -68,6 +68,9 @@ export interface ServerCapabilities {
   steer?: boolean;
   interrupt?: boolean;
   detached_turns?: boolean;
+  queue_edit?: boolean;
+  pending_model?: boolean;
+  file_mentions?: boolean;
 }
 
 export interface HumanInputSubmitRequest {
@@ -155,6 +158,8 @@ export interface QueuedPrompt {
   queue_id: string;
   prompt: string;
   created_at: string;
+  held?: boolean;
+  paused?: boolean;
 }
 
 export interface PendingSteer {
@@ -192,6 +197,7 @@ export interface SessionInfo {
   title: string;
   agent_name: string;
   model_spec: string;
+  pending_model_spec?: string | null;
   sandbox: "local" | "docker";
   workspace_root?: string;
   use_worktree?: boolean;
@@ -433,6 +439,10 @@ export type WebviewToExtensionMessage =
   | { type: "sendPrompt"; prompt: string }
   | { type: "queuePrompt"; prompt: string }
   | { type: "removeQueuedPrompt"; queueId: string }
+  | { type: "editQueuedPrompt"; queueId: string; prompt?: string; held?: boolean }
+  | { type: "reorderQueuedPrompts"; queueIds: string[] }
+  | { type: "sendQueuedPrompt"; queueId: string }
+  | { type: "listFiles"; requestId: number; query: string }
   | { type: "steerPrompt"; prompt: string }
   | { type: "interruptPrompt"; prompt: string }
   | { type: "cancelTurn" }
@@ -458,4 +468,5 @@ export type ExtensionToWebviewMessage =
   | { type: "liveState"; sessionId: string | null; live: LiveTurnState | null }
   | { type: "thinking"; sessionId: string; entry: SavedThinkingEntry }
   | { type: "restoreInput"; sessionId: string; messages: string[]; token: string }
+  | { type: "fileList"; requestId: number; files: string[]; truncated: boolean }
   | { type: "error"; message: string };

@@ -804,6 +804,14 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
         model = ev.model_spec;
         items.push({ kind: "model_switch", id, ts: ev.ts, model_spec: ev.model_spec });
         break;
+      case "ModelSwitchFailed":
+        items.push({
+          kind: "mel_note",
+          id,
+          ts: ev.ts,
+          message: ev.error,
+        });
+        break;
       case "SteerQueued":
         items.push({
           kind: "steer_queued",

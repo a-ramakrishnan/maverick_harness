@@ -637,7 +637,8 @@ describe("PR #149 check 2 fixes", () => {
     render(<ChatView />);
 
     expect(screen.getByRole("button", { name: /1 step/i })).toBeInTheDocument();
-    // Both answer footer and top ControlBar say "2 requests"
+    // Both answer footer and Composer usage popover say "2 requests"
+    fireEvent.click(screen.getByRole("button", { name: "Context and usage" }));
     expect(screen.getAllByText("2 requests")).toHaveLength(2);
     expect(screen.queryByText("2 steps")).not.toBeInTheDocument();
   });
@@ -778,7 +779,7 @@ describe("PR #149 check 2 fixes", () => {
       // Model name sits on its own dedicated block line (not sharing a flex row with sandbox/mode)
       expect(modelEl.tagName).toBe("DIV");
       expect(modelEl.textContent).toBe("qwen3.5:9b");
-      expect(within(statusBox).getByText(/local · supervised/)).toBeInTheDocument();
+      expect(within(statusBox).getByText(/local · ask first/)).toBeInTheDocument();
       expect(screen.getByTestId("sidebar-bottom-panel").className).toContain("shrink-0");
       unmount();
     }

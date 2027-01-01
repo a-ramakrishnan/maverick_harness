@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { HarnessEvent, SessionInfo } from "@/api/client";
-import { ControlBar } from "@/components/chat/ControlBar";
+import { Composer } from "@/components/chat/Composer";
 import { TimelineCard } from "@/components/chat/Timeline";
 import { buildTimeline } from "@/lib/harness/timeline";
 import { analyzeTrace } from "@/lib/harness/trace";
@@ -115,66 +115,46 @@ describe("M5 Verify UI rendering and controls", () => {
     expect(screen.getByText("verify: verify failed")).toBeInTheDocument();
   });
 
-  it("wires the Verify button in ControlBar to store.verifyNow and disables it while running", () => {
+  it("wires the Verify action in Composer + menu to store.verifyNow and disables it while running", () => {
     const store = new HarnessStore();
     const verifySpy = vi.spyOn(store, "verifyNow").mockResolvedValue(undefined);
-    const session: SessionInfo = {
-      session_id: "sess-1",
-      title: "Demo",
-      agent_name: "build",
-      model_spec: "openai:gpt-4o",
-      sandbox: "local",
-      auto_approve: false,
-      status: "idle",
-      turns: 1,
-      input_tokens: 100,
-      output_tokens: 50,
-      cache_read_tokens: 0,
-      requests: 1,
-      verify_enabled: true,
-      verify_status: "on (approved): pytest -q",
-    };
 
     const { rerender } = render(
       <HarnessContext.Provider value={store}>
-        <ControlBar
-          session={session}
-          usage={{
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_read_tokens: 0,
-            requests: 1,
-            tool_calls: [],
-          }}
-          hasEvents
-          inspectorOpen={false}
-          onToggleInspector={() => undefined}
+        <Composer
+          value=""
+          onChange={() => undefined}
+          onSend={() => undefined}
+          onStop={() => undefined}
+          busy={false}
+          model="openai:gpt-4o"
+          onVerifyNow={() => void store.verifyNow("sess-1")}
+          verifyStatus="on (approved): pytest -q"
         />
       </HarnessContext.Provider>,
     );
 
-    const btn = screen.getByRole("button", { name: "Verify" });
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    const btn = screen.getByRole("menuitem", { name: /Run project checks/i });
     expect(btn).not.toBeDisabled();
     fireEvent.click(btn);
     expect(verifySpy).toHaveBeenCalledWith("sess-1");
 
     rerender(
       <HarnessContext.Provider value={store}>
-        <ControlBar
-          session={{ ...session, status: "running" }}
-          usage={{
-            input_tokens: 100,
-            output_tokens: 50,
-            cache_read_tokens: 0,
-            requests: 1,
-            tool_calls: [],
-          }}
-          hasEvents
-          inspectorOpen={false}
-          onToggleInspector={() => undefined}
+        <Composer
+          value=""
+          onChange={() => undefined}
+          onSend={() => undefined}
+          onStop={() => undefined}
+          busy={true}
+          model="openai:gpt-4o"
+          onVerifyNow={() => void store.verifyNow("sess-1")}
+          verifyStatus="on (approved): pytest -q"
         />
       </HarnessContext.Provider>,
     );
-    expect(screen.getByRole("button", { name: "Verify" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.getByRole("menuitem", { name: /Run project checks/i })).toBeDisabled();
   });
 });

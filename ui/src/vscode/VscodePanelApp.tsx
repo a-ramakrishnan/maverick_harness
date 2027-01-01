@@ -207,6 +207,10 @@ export function VscodePanelApp({
   };
   const consumedRestoreTokensRef = useRef<Set<string>>(new Set());
   const pendingRestoresRef = useRef<Map<string, string[]>>(new Map());
+  const fileListReqIdRef = useRef(0);
+  const pendingFileRequestsRef = useRef<
+    Map<number, (res: { files: string[]; truncated: boolean }) => void>
+  >(new Map());
   const activeSessionIdRef = useRef<string | null>(
     (initialSnapshot ?? INITIAL_SNAPSHOT).activeSessionId,
   );
@@ -416,6 +420,12 @@ export function VscodePanelApp({
                   : (prev.pendingQuestion ?? null),
           };
         });
+      } else if (msg.type === "fileList") {
+        const resolver = pendingFileRequestsRef.current.get(msg.requestId);
+        if (resolver) {
+          pendingFileRequestsRef.current.delete(msg.requestId);
+          resolver({ files: msg.files, truncated: msg.truncated });
+        }
       } else if (msg.type === "error") {
         setBannerError(msg.message);
       }
@@ -650,6 +660,17 @@ export function VscodePanelApp({
     setDraft("");
   };
 
+  const listFiles = useCallback(
+    (query: string): Promise<{ files: string[]; truncated: boolean }> => {
+      const requestId = ++fileListReqIdRef.current;
+      return new Promise((resolve) => {
+        pendingFileRequestsRef.current.set(requestId, resolve);
+        api.postMessage({ type: "listFiles", requestId, query });
+      });
+    },
+    [api],
+  );
+
   const checkpoints = new Set(session?.checkpoints ?? []);
 
   return (
@@ -728,11 +749,16 @@ export function VscodePanelApp({
             <div className={snapshot.readOnly ? "pointer-events-none opacity-60" : ""}>
               <MonoSelect
                 label="Model"
-                value={session.model_spec}
+                value={session.pending_model_spec || session.model_spec}
                 options={modelOptions}
                 onChange={(v) => api.postMessage({ type: "setModel", model_spec: v })}
                 className="h-7 w-full text-xs"
               />
+              {session.pending_model_spec && (
+                <p className="mt-0.5 text-xs text-info">
+                  Using {session.pending_model_spec} from the next message
+                </p>
+              )}
             </div>
 
             {/* Compact usage, budget & context strip */}
@@ -1199,12 +1225,22 @@ export function VscodePanelApp({
             pendingSteers={waitingSteers}
             queuedPrompts={session.queued_prompts}
             onRemoveQueued={(queueId) => api.postMessage({ type: "removeQueuedPrompt", queueId })}
+            onEditQueued={(queueId, patch) =>
+              api.postMessage({ type: "editQueuedPrompt", queueId, ...patch })
+            }
+            onReorderQueued={(queueIds) =>
+              api.postMessage({ type: "reorderQueuedPrompts", queueIds })
+            }
+            onSendQueued={(queueId) => api.postMessage({ type: "sendQueuedPrompt", queueId })}
             supportsSteer={supportsSteer}
             supportsInterrupt={supportsInterrupt}
             busy={busy}
             model={session.model_spec}
+            pendingModel={session.pending_model_spec ?? null}
             focusTick={focusTick}
             onArrowUpFromEmpty={() => approvalFocusRef.current?.() ?? false}
+            hasOpenCard={approvals.length > 0 || Boolean(openQuestion)}
+            onListFiles={listFiles}
           />
         </footer>
       )}

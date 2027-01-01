@@ -193,6 +193,9 @@ export interface ServerCapabilities {
   workspaces?: boolean;
   workspace_picker?: boolean;
   detached_turns?: boolean;
+  queue_edit?: boolean;
+  pending_model?: boolean;
+  file_mentions?: boolean;
 }
 
 export interface HealthInfo {
@@ -251,6 +254,8 @@ export interface QueuedPrompt {
   queue_id: string;
   prompt: string;
   created_at: string;
+  held?: boolean;
+  paused?: boolean;
 }
 
 export interface PendingSteer {
@@ -353,6 +358,7 @@ export interface SessionInfo {
   title_user_set?: boolean;
   agent_name: AgentName;
   model_spec: string;
+  pending_model_spec?: string | null;
   sandbox: "local" | "docker";
   workspace_root?: string;
   project_root?: string;
@@ -827,6 +833,23 @@ export type HarnessEvent =
       event_type: "MelNote";
       ts: string;
       message: string;
+    }
+  | {
+      event_type: "ModelSwitched";
+      ts: string;
+      model_spec: string;
+    }
+  | {
+      event_type: "PendingModelChanged";
+      ts: string;
+      pending_model_spec: string | null;
+    }
+  | {
+      event_type: "ModelSwitchFailed";
+      ts: string;
+      requested_model_spec: string;
+      model_spec: string;
+      error: string;
     }
   | {
       event_type: "SteerQueued";
@@ -1773,12 +1796,10 @@ export async function getSessionThinking(id: string): Promise<SavedThinkingEntry
 export const createSession = (req: CreateSessionRequest): Promise<SessionInfo> =>
   USE_MOCK_DATA ? mock.createSession(req) : post("/api/sessions", req);
 
-export const patchSession = (id: string, req: PatchSessionRequest): Promise<void> =>
+export const patchSession = (id: string, req: PatchSessionRequest): Promise<SessionInfo | void> =>
   USE_MOCK_DATA
     ? mock.patchSession(id, req)
-    : http<unknown>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify(req) }).then(
-        () => undefined,
-      );
+    : http<SessionInfo>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify(req) });
 
 export const streamTurn = (
   id: string,
@@ -1909,6 +1930,61 @@ export const removeQueuedPrompt = (
   USE_MOCK_DATA
     ? Promise.resolve({ removed: queueId, queued: [] })
     : http(`/api/sessions/${id}/queue/${encodeURIComponent(queueId)}`, { method: "DELETE" });
+
+export const updateQueuedPrompt = (
+  id: string,
+  queueId: string,
+  patch: { prompt?: string; held?: boolean },
+): Promise<{ item: QueuedPrompt; queued: QueuedPrompt[] }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        item: {
+          queue_id: queueId,
+          prompt: patch.prompt ?? "",
+          created_at: new Date().toISOString(),
+          held: patch.held ?? false,
+          paused: false,
+        },
+        queued: [],
+      })
+    : http(`/api/sessions/${id}/queue/${encodeURIComponent(queueId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+
+export const reorderQueuedPrompts = (
+  id: string,
+  queueIds: string[],
+): Promise<{ queued: QueuedPrompt[] }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ queued: [] })
+    : post(`/api/sessions/${id}/queue/reorder`, { queue_ids: queueIds });
+
+export const sendQueuedPromptNow = (
+  id: string,
+  queueId: string,
+): Promise<{
+  status: "steering" | "queued" | "started";
+  steer_id?: string;
+  queue_id: string;
+  queued: QueuedPrompt[];
+  pending_steers?: PendingSteer[];
+  session?: SessionInfo;
+}> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ status: "started", queue_id: queueId, queued: [] })
+    : post(`/api/sessions/${id}/queue/${encodeURIComponent(queueId)}/send`);
+
+export const listSessionFiles = (
+  id: string,
+  query = "",
+  limit = 50,
+): Promise<{ files: string[]; truncated: boolean }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ files: [], truncated: false })
+    : http(
+        `/api/sessions/${id}/files?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`,
+      );
 
 export const steerSession = (
   id: string,

@@ -203,8 +203,10 @@
 
 /* Assistant replies rendered from Markdown. */
 .markdown {
+  min-width: 0;
   font-size: 0.875rem;
   line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 .markdown > * + * {
   margin-top: 0.75rem;

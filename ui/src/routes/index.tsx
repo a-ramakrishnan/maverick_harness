@@ -2,7 +2,13 @@ import { createFileRoute } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, FileDiff, Loader2, Terminal } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { getSessionDiff, type DiffScope } from "@/api/client";
+import {
+  getSessionDiff,
+  listSessionFiles,
+  type AgentName,
+  type DiffScope,
+  type PermissionMode,
+} from "@/api/client";
 import { ApprovalQueue } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
@@ -14,8 +20,11 @@ import {
   RunningTurnTimer,
   TurnGroupView,
 } from "@/components/chat/Timeline";
+import type { MonoOption } from "@/components/common/MonoSelect";
 import { Button } from "@/components/ui/button";
+import { resolvePermissionMode } from "@/lib/harness/approval";
 import { formatDuration } from "@/lib/harness/format";
+import { AGENTS } from "@/lib/harness/models";
 import { collectPins } from "@/lib/harness/pins";
 import {
   activeTurnMetrics,
@@ -349,6 +358,41 @@ function ChatView() {
     return () => observer.disconnect();
   }, [busy, activeId, timelineRef]);
 
+  const modelOptions: MonoOption[] = useMemo(() => {
+    const base =
+      session?.model_spec && !state.models.includes(session.model_spec)
+        ? [session.model_spec, ...state.models]
+        : state.models;
+    const withPending =
+      session?.pending_model_spec && !base.includes(session.pending_model_spec)
+        ? [session.pending_model_spec, ...base]
+        : base;
+    const opts: MonoOption[] = withPending.map((value) => ({ value }));
+    for (const [provider, reason] of Object.entries(state.unavailableProviders ?? {})) {
+      opts.push({
+        value: `__unavailable__${provider}`,
+        label: `${provider} (unavailable)`,
+        description: reason,
+        title: `${provider}: ${reason}`,
+        disabled: true,
+      });
+    }
+    return opts;
+  }, [session?.model_spec, session?.pending_model_spec, state.models, state.unavailableProviders]);
+
+  const agentOptions: MonoOption[] = useMemo(
+    () => AGENTS.map((a) => ({ value: a.name, description: a.description })),
+    [],
+  );
+
+  const handleListFiles = useCallback(
+    (query: string) => {
+      if (!activeId) return Promise.resolve({ files: [], truncated: false });
+      return listSessionFiles(activeId, query, 50);
+    },
+    [activeId],
+  );
+
   if (!session) {
     return (
       <div className="flex flex-1 items-center justify-center p-8 text-center">
@@ -445,7 +489,6 @@ function ChatView() {
     <div className="flex min-h-0 flex-1 flex-col">
       <ControlBar
         session={session}
-        usage={usage}
         hasEvents={events.length > 0}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((o) => !o)}
@@ -646,14 +689,42 @@ function ChatView() {
                 pendingSteers={waitingSteers}
                 queuedPrompts={session.queued_prompts}
                 onRemoveQueued={(qid) => void store.removeQueued(id, qid)}
+                onEditQueued={(qid, patch) => store.editQueued(id, qid, patch)}
+                onReorderQueued={(qids) => store.reorderQueued(id, qids)}
+                onSendQueued={(qid) => store.sendQueuedNow(id, qid)}
                 supportsSteer={supportsSteer}
                 supportsInterrupt={supportsInterrupt}
                 busy={busy}
                 disabled={Boolean(session.workspace_missing)}
                 disabledReason="This chat's folder was deleted. Start a new session in an existing folder."
                 model={session.model_spec}
+                pendingModel={session.pending_model_spec ?? null}
                 focusTick={focusTick}
                 onArrowUpFromEmpty={() => approvalFocusRef.current?.() ?? false}
+                hasOpenCard={approvals.length > 0 || Boolean(openQuestion)}
+                onListFiles={session.workspace_missing ? undefined : handleListFiles}
+                agentName={session.agent_name}
+                agentOptions={agentOptions}
+                onChangeAgent={(agent: AgentName) => void store.setAgent(id, agent)}
+                modelOptions={modelOptions}
+                onChangeModel={(modelSpec: string) => void store.setModel(id, modelSpec)}
+                permissionMode={resolvePermissionMode(session)}
+                allowApiAutoApprove={state.allowApiAutoApprove}
+                onChangePermissionMode={(mode: PermissionMode) =>
+                  void store.setSessionPermissionMode(id, mode)
+                }
+                planMode={Boolean(session.plan_mode)}
+                planModeSupported={state.serverCapabilities?.plan_mode !== false}
+                onTogglePlanMode={(active: boolean) => void store.setPlanMode(id, active)}
+                onVerifyNow={() => void store.verifyNow(id)}
+                verifyStatus={session.verify_status}
+                onCompact={() => void store.compact(id)}
+                hasEvents={events.length > 0}
+                usage={usage}
+                contextTokens={session.context_tokens}
+                contextWindow={session.context_window}
+                turns={session.turns}
+                budget={session.budget}
               />
             </div>
           </div>

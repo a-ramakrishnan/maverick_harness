@@ -76,7 +76,7 @@ function makePanelSnapshot(overrides: Partial<PanelSnapshot> = {}): PanelSnapsho
 }
 
 describe("M45 Phase 4 — Composer buttons, ⌘Enter, waiting steers & older servers", () => {
-  it("shows Steer, Queue, Interrupt (with tooltip) and Stop while busy; ⌘Enter triggers Steer", () => {
+  it("shows single Send with Steer/Queue/Interrupt menu and Stop while busy; Enter steers and ⌘Enter queues", () => {
     const onSteer = vi.fn();
     const onQueue = vi.fn();
     const onInterrupt = vi.fn();
@@ -106,28 +106,25 @@ describe("M45 Phase 4 — Composer buttons, ⌘Enter, waiting steers & older ser
     expect(screen.getByLabelText("Waiting steers")).toHaveTextContent("use sqlite");
     expect(screen.getByLabelText("Queued messages")).toHaveTextContent("run tests next");
 
-    const interruptBtn = screen.getByLabelText("Interrupt turn");
-    expect(interruptBtn).toHaveAttribute(
-      "title",
-      expect.stringMatching(/Stops the running command and runs your message now/i),
-    );
-
-    fireEvent.click(screen.getByLabelText("Steer turn"));
-    fireEvent.click(screen.getByLabelText("Queue message"));
-    fireEvent.click(interruptBtn);
-    fireEvent.click(screen.getByRole("button", { name: /Stop/i }));
+    // Primary Send steers; menu offers Queue and Interrupt; Stop is always visible
+    fireEvent.click(screen.getByLabelText("Correct Mel now"));
+    fireEvent.click(screen.getByLabelText("More send options"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Wait until done/i }));
+    fireEvent.click(screen.getByLabelText("More send options"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Stop and do this instead/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     expect(onSteer).toHaveBeenCalledTimes(1);
     expect(onQueue).toHaveBeenCalledTimes(1);
     expect(onInterrupt).toHaveBeenCalledTimes(1);
     expect(onStop).toHaveBeenCalledTimes(1);
 
-    // ⌘Enter while busy triggers Steer (matching terminal Enter = steer)
+    // ⌘Enter while busy queues in default Enter-sends mode
     fireEvent.keyDown(screen.getByLabelText("Prompt"), { key: "Enter", metaKey: true });
-    expect(onSteer).toHaveBeenCalledTimes(2);
-    expect(onQueue).toHaveBeenCalledTimes(1);
+    expect(onQueue).toHaveBeenCalledTimes(2);
+    expect(onSteer).toHaveBeenCalledTimes(1);
   });
 
-  it("hides Interrupt and preserves old Steer wording + ⌘Enter=Queue on 0.11.0 servers", () => {
+  it("hides Interrupt and falls back to Queue on 0.11.0 servers", () => {
     const onSteer = vi.fn();
     const onQueue = vi.fn();
     const onInterrupt = vi.fn();
@@ -148,12 +145,11 @@ describe("M45 Phase 4 — Composer buttons, ⌘Enter, waiting steers & older ser
       />,
     );
 
-    expect(screen.queryByLabelText("Interrupt turn")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Steer turn")).toHaveAttribute(
-      "title",
-      expect.stringMatching(/Stop the current turn/i),
-    );
-    expect(screen.getByText(/⌘ Enter to queue/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("More send options"));
+    expect(
+      screen.queryByRole("menuitem", { name: /Stop and do this instead/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Queue message")).toBeInTheDocument();
 
     fireEvent.keyDown(screen.getByLabelText("Prompt"), { key: "Enter", metaKey: true });
     expect(onQueue).toHaveBeenCalledTimes(1);
@@ -280,7 +276,8 @@ describe("M45 Phase 4 — VscodePanelApp live steer, interrupt, restoreInput, an
 
     const input = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: "interrupt now" } });
-    fireEvent.click(screen.getByLabelText("Interrupt turn"));
+    fireEvent.click(screen.getByLabelText("More send options"));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Stop and do this instead/i }));
     expect(sent).toContainEqual({ type: "interruptPrompt", prompt: "interrupt now" });
     expect(input.value).toBe("");
 
@@ -438,7 +435,7 @@ describe("M45 Phase 4 — VscodePanelApp live steer, interrupt, restoreInput, an
     expect(input.value).toBe("");
   });
 
-  it("works with a 0.11.0 server (hides Interrupt and keeps old Steer wording)", () => {
+  it("works with a 0.11.0 server (hides Interrupt and falls back to Queue)", () => {
     const api: VsCodeApi = {
       postMessage: () => {},
       getState: () => undefined,
@@ -454,10 +451,12 @@ describe("M45 Phase 4 — VscodePanelApp live steer, interrupt, restoreInput, an
       />,
     );
 
-    expect(screen.queryByLabelText("Interrupt turn")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Steer turn")).toHaveAttribute(
-      "title",
-      expect.stringMatching(/Stop the current turn/i),
-    );
+    const input = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "queued follow-up" } });
+    fireEvent.click(screen.getByLabelText("More send options"));
+    expect(
+      screen.queryByRole("menuitem", { name: /Stop and do this instead/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Queue message")).toBeInTheDocument();
   });
 });

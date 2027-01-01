@@ -908,6 +908,10 @@ export class HarnessStore {
             this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
             continue;
           }
+          if (ev.event_type === "PendingModelChanged") {
+            this.updateInfo(id, (i) => ({ ...i, pending_model_spec: ev.pending_model_spec }));
+            continue;
+          }
           // Ephemeral live-streaming events: never persisted into s.events[id].
           if (ev.event_type === "TurnStage") {
             const parsedSince = Date.parse(ev.since || ev.since_ts || ev.ts);
@@ -1025,7 +1029,25 @@ export class HarnessStore {
             this.emitRestore(id, ev.returned_messages);
           }
           if (ev.event_type === "ModelSwitch") {
-            this.updateInfo(id, (i) => ({ ...i, model_spec: ev.to_model }));
+            this.updateInfo(id, (i) => ({
+              ...i,
+              model_spec: ev.to_model,
+              pending_model_spec: null,
+            }));
+          }
+          if (ev.event_type === "ModelSwitched") {
+            this.updateInfo(id, (i) => ({
+              ...i,
+              model_spec: ev.model_spec,
+              pending_model_spec: null,
+            }));
+          }
+          if (ev.event_type === "ModelSwitchFailed") {
+            this.updateInfo(id, (i) => ({
+              ...i,
+              model_spec: ev.model_spec,
+              pending_model_spec: null,
+            }));
           }
           if (ev.event_type === "ProviderUnavailable") {
             this.set((s) => ({
@@ -1086,6 +1108,7 @@ export class HarnessStore {
           this.pendingSends.delete(id);
           if (!controller.signal.aborted || api.USE_MOCK_DATA) {
             this.clearLiveTurn(id);
+            const wasStopped = this.stopRequestedInWindow.has(id);
             this.updateInfo(id, (i) => ({
               ...i,
               status:
@@ -1094,7 +1117,9 @@ export class HarnessStore {
                 i.status === "awaiting_input"
                   ? "idle"
                   : i.status,
-              queued_prompts: [],
+              queued_prompts: wasStopped
+                ? []
+                : (i.queued_prompts ?? []).filter((q) => q.held || q.paused),
               pending_steers: [],
             }));
           }
@@ -1434,6 +1459,53 @@ export class HarnessStore {
     }
   }
 
+  async editQueued(
+    id: string,
+    queueId: string,
+    patch: { prompt?: string; held?: boolean },
+  ): Promise<boolean> {
+    try {
+      const res = await api.updateQueuedPrompt(id, queueId, patch);
+      this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to update waiting message";
+      toast.error(msg);
+      return false;
+    }
+  }
+
+  async reorderQueued(id: string, queueIds: string[]): Promise<boolean> {
+    try {
+      const res = await api.reorderQueuedPrompts(id, queueIds);
+      this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to reorder waiting messages";
+      toast.error(msg);
+      return false;
+    }
+  }
+
+  async sendQueuedNow(id: string, queueId: string): Promise<boolean> {
+    try {
+      const res = await api.sendQueuedPromptNow(id, queueId);
+      this.updateInfo(id, (i) => ({
+        ...(res.session ? res.session : i),
+        queued_prompts: res.queued,
+        ...(res.pending_steers !== undefined ? { pending_steers: res.pending_steers } : {}),
+      }));
+      if (res.status === "started" && !api.USE_MOCK_DATA) {
+        this.attachLiveStream(id);
+      }
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to send waiting message";
+      toast.error(msg);
+      return false;
+    }
+  }
+
   stop(id: string) {
     this.stopRequestedInWindow.add(id);
     this.stopRestoredCount.set(id, 0);
@@ -1557,11 +1629,21 @@ export class HarnessStore {
 
   async setModel(id: string, model_spec: string) {
     const info = this.info(id);
-    if (!info || info.model_spec === model_spec) return;
+    if (!info) return;
+    if (info.model_spec === model_spec && !info.pending_model_spec) return;
     this.beginSessionMutation();
     try {
-      await api.patchSession(id, { model_spec });
-      this.append(id, { event_type: "ModelSwitched", ts: now(), model_spec });
+      const updated = await api.patchSession(id, { model_spec });
+      const nextPending = updated?.pending_model_spec ?? null;
+      const nextModel = updated?.model_spec ?? model_spec;
+      this.updateInfo(id, (i) => ({
+        ...i,
+        model_spec: nextModel,
+        pending_model_spec: nextPending,
+      }));
+      if (!nextPending && nextModel !== info.model_spec) {
+        this.append(id, { event_type: "ModelSwitched", ts: now(), model_spec: nextModel });
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Cannot switch model";
       toast.error(msg);

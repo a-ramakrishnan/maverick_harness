@@ -156,7 +156,7 @@ function Collapsible({
 
 function UserCard({ item }: { item: Extract<TimelineItem, { kind: "user" }> }) {
   return (
-    <div className="ml-auto w-[96%] rounded-lg border border-border bg-muted/60 px-4 py-3">
+    <div className="ml-auto w-[96%] min-w-0 max-w-full overflow-hidden rounded-lg border border-border bg-muted/60 px-4 py-3">
       <div className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">
         <span className="font-medium text-foreground">You</span>
         <span aria-hidden>→</span>
@@ -165,21 +165,23 @@ function UserCard({ item }: { item: Extract<TimelineItem, { kind: "user" }> }) {
           {formatTime(item.ts)}
         </span>
       </div>
-      <div className="space-y-1 text-sm leading-relaxed">
+      <div className="min-w-0 space-y-1 text-sm leading-relaxed">
         {item.prompt.split("\n").map((line, i) => {
           const rule = pinRule(line);
           return rule ? (
             <p
               key={i}
-              className="flex items-start gap-2 rounded-md border border-pinned/30 bg-pinned/10 px-2 py-1"
+              className="flex min-w-0 items-start gap-2 rounded-md border border-pinned/30 bg-pinned/10 px-2 py-1"
             >
-              <Tag tone="pinned" className="mt-0.5">
+              <Tag tone="pinned" className="mt-0.5 shrink-0">
                 PINNED
               </Tag>
-              <span className="min-w-0 font-mono text-xs text-pinned">{rule}</span>
+              <span className="min-w-0 break-words [overflow-wrap:anywhere] font-mono text-xs text-pinned">
+                {rule}
+              </span>
             </p>
           ) : (
-            <p key={i} className="whitespace-pre-wrap">
+            <p key={i} className="break-words [overflow-wrap:anywhere] whitespace-pre-wrap">
               {line}
             </p>
           );

@@ -1274,6 +1274,25 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         await this.removeQueuedPrompt(msg.queueId);
         return;
 
+      case "editQueuedPrompt":
+        await this.editQueuedPrompt(msg.queueId, {
+          ...(msg.prompt !== undefined ? { prompt: msg.prompt } : {}),
+          ...(msg.held !== undefined ? { held: msg.held } : {}),
+        });
+        return;
+
+      case "reorderQueuedPrompts":
+        await this.reorderQueuedPrompts(msg.queueIds);
+        return;
+
+      case "sendQueuedPrompt":
+        await this.sendQueuedPromptNow(msg.queueId);
+        return;
+
+      case "listFiles":
+        await this.handleListFiles(msg.requestId, msg.query);
+        return;
+
       case "steerPrompt":
         await this.steerPrompt(msg.prompt);
         return;
@@ -1691,6 +1710,33 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       }
       this.pushState();
       return;
+    } else if (ev.event_type === "PendingModelChanged") {
+      if (this.activeSession) {
+        const pending =
+          typeof ev["pending_model_spec"] === "string" ? ev["pending_model_spec"] : null;
+        this.activeSession = {
+          ...this.activeSession,
+          pending_model_spec: pending,
+        };
+      }
+      this.pushState();
+      return;
+    } else if (ev.event_type === "ModelSwitched" && typeof ev["model_spec"] === "string") {
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          model_spec: ev["model_spec"],
+          pending_model_spec: null,
+        };
+      }
+    } else if (ev.event_type === "ModelSwitchFailed" && typeof ev["model_spec"] === "string") {
+      if (this.activeSession) {
+        this.activeSession = {
+          ...this.activeSession,
+          model_spec: ev["model_spec"],
+          pending_model_spec: null,
+        };
+      }
     } else if (ev.event_type === "SteerQueued") {
       const steerId = typeof ev["steer_id"] === "string" ? ev["steer_id"] : "";
       const text = typeof ev["text"] === "string" ? ev["text"] : "";
@@ -1933,10 +1979,15 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
             this.activeSession &&
             MelPanelProvider.isActiveStatus(this.activeSession.status)
           ) {
+            const wasStopped = this.stopRequestedForSession.has(sid);
             this.activeSession = {
               ...this.activeSession,
               status: "idle",
-              queued_prompts: [],
+              queued_prompts: wasStopped
+                ? []
+                : (this.activeSession.queued_prompts ?? []).filter(
+                    (q) => q.held || q.paused,
+                  ),
               pending_steers: [],
             };
           }
@@ -2097,6 +2148,83 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       this.pushState();
     } catch (err) {
       this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async editQueuedPrompt(
+    queueId: string,
+    patch: { prompt?: string; held?: boolean },
+  ): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const res = await client.updateQueuedPrompt(sid, queueId, patch);
+      if (this.activeSession) {
+        this.activeSession = { ...this.activeSession, queued_prompts: res.queued };
+      }
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async reorderQueuedPrompts(queueIds: string[]): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const res = await client.reorderQueuedPrompts(sid, queueIds);
+      if (this.activeSession) {
+        this.activeSession = { ...this.activeSession, queued_prompts: res.queued };
+      }
+      this.pushState();
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async sendQueuedPromptNow(queueId: string): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || this.readOnly) return;
+    try {
+      const res = await client.sendQueuedPromptNow(sid, queueId);
+      if (this.activeSession) {
+        this.activeSession = {
+          ...(res.session ? res.session : this.activeSession),
+          queued_prompts: res.queued,
+          ...(res.pending_steers !== undefined
+            ? { pending_steers: res.pending_steers }
+            : {}),
+        };
+      }
+      this.pushState();
+      if (res.status === "started") {
+        void this.attachToSessionStream(client, sid);
+      }
+    } catch (err) {
+      this.pushError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async handleListFiles(requestId: number, query: string): Promise<void> {
+    const client = this.serverManager.getClient();
+    const sid = this.activeSessionId;
+    if (!client || !sid || typeof client.listSessionFiles !== "function") {
+      this.post({ type: "fileList", requestId, files: [], truncated: false });
+      return;
+    }
+    try {
+      const res = await client.listSessionFiles(sid, query, 50);
+      this.post({
+        type: "fileList",
+        requestId,
+        files: res.files,
+        truncated: res.truncated,
+      });
+    } catch {
+      this.post({ type: "fileList", requestId, files: [], truncated: false });
     }
   }
 

@@ -150,7 +150,8 @@ describe("ChatView stale approval banner guard", () => {
     const ChatView = Route.options.component!;
     render(<ChatView />);
 
-    expect(screen.getByRole("button", { name: "Revert to start" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Chat actions" }));
+    expect(screen.getByRole("menuitem", { name: "Revert to start" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Revert to turn 1" })).toBeInTheDocument();
   });
 
@@ -327,6 +328,7 @@ describe("ChatView stale approval banner guard", () => {
       defaultModel: "openai:gpt-6.1-terra",
       models: ["openai:gpt-6.1-terra"],
       allowApiAutoApprove: false,
+      serverCapabilities: { steer: true, interrupt: true, plan_mode: true },
       connectionError: null,
     };
 
@@ -336,15 +338,16 @@ describe("ChatView stale approval banner guard", () => {
     expect(screen.getByText("Run tests next")).toBeInTheDocument();
     const promptBox = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
 
-    // Queue a message
+    // Queue a message via Send options menu
     fireEvent.change(promptBox, { target: { value: "Follow up later" } });
-    fireEvent.click(screen.getByRole("button", { name: "Queue message" }));
+    fireEvent.click(screen.getByRole("button", { name: "More send options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Wait until done/i }));
     expect(mockQueuePrompt).toHaveBeenCalledWith("sess-1", "Follow up later");
     expect(promptBox.value).toBe("");
 
-    // Steer the running turn
+    // Steer the running turn via primary Send button
     fireEvent.change(promptBox, { target: { value: "Change direction now" } });
-    fireEvent.click(screen.getByRole("button", { name: "Steer turn" }));
+    fireEvent.click(screen.getByRole("button", { name: "Correct Mel now" }));
     expect(mockSteerPrompt).toHaveBeenCalledWith("sess-1", "Change direction now");
     expect(promptBox.value).toBe("");
 
