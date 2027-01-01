@@ -157,9 +157,14 @@ from maverick_harness.mcp.session import McpSession
 from maverick_harness.mcp.toolsets import BUILTIN_TOOL_NAMES, extract_toolset_schemas
 from maverick_harness.permissions.evaluators import Decision, PolicyResult
 from maverick_harness.permissions.gate import ApprovalReply
-from maverick_harness.permissions.policy import PermissionMode, build_policy
+from maverick_harness.permissions.policy import (
+    WEB_ACCESS_TOOLS,
+    PermissionMode,
+    build_policy,
+)
 from maverick_harness.permissions.project_commands import (
     ProjectCommandStore,
+    command_can_delete_files,
     is_always_allow_eligible,
     normalize_cwd_rel,
     resolve_project_root,
@@ -627,6 +632,9 @@ class _ManagedSession:
         default_factory=dict
     )
     pending_approval_results: dict[str, PolicyResult] = field(default_factory=dict)
+    pending_approval_args: dict[str, tuple[str, dict[str, Any]]] = field(
+        default_factory=dict
+    )
     pending_inputs: dict[str, asyncio.Future[HumanInputResponse]] = field(
         default_factory=dict
     )
@@ -1551,6 +1559,7 @@ def create_app(
                 else policy.evaluate_detailed(tool_name, args)
             )
             sess.pending_approval_results[call_id] = eval_res
+            sess.pending_approval_args[call_id] = (tool_name, dict(args))
             record: dict[str, Any] = {
                 "event_type": "ApprovalRequired",
                 "ts": _utc_now(),
@@ -1564,29 +1573,32 @@ def create_app(
                 "once_only": eval_res.once_only,
                 "policy_source": eval_res.source,
             }
-            if tool_name == "run_bash" and not eval_res.once_only:
+            if tool_name == "run_bash":
                 raw_cmd = str(args.get("command", ""))
-                raw_wd = str(args.get("workdir", "."))
-                cmd_eligible, _elig_reason = is_always_allow_eligible(raw_cmd)
-                cwd_rel = normalize_cwd_rel(sess.workspace_root, raw_wd)
-                proj_root = resolve_project_root(sess.workspace_root)
-                record["always_allow_eligible"] = bool(
-                    cmd_eligible and cwd_rel is not None
-                )
-                git_view_ok, _git_view_reason = is_git_viewing_command_eligible(
-                    raw_cmd,
-                    workspace_root=sess.workspace_root,
-                    workdir=raw_wd,
-                )
-                record["git_viewing_session_eligible"] = bool(
-                    git_view_ok
-                    and policy.allow_project_commands
-                    and not policy.allow_git_viewing_session
-                )
-                record["project_root"] = str(proj_root)
-                record["project_name"] = proj_root.name or str(proj_root)
-                if cwd_rel is not None:
-                    record["command_cwd"] = cwd_rel
+                if command_can_delete_files(raw_cmd):
+                    record["command_deletes_files"] = True
+                if not eval_res.once_only:
+                    raw_wd = str(args.get("workdir", "."))
+                    cmd_eligible, _elig_reason = is_always_allow_eligible(raw_cmd)
+                    cwd_rel = normalize_cwd_rel(sess.workspace_root, raw_wd)
+                    proj_root = resolve_project_root(sess.workspace_root)
+                    record["always_allow_eligible"] = bool(
+                        cmd_eligible and cwd_rel is not None
+                    )
+                    git_view_ok, _git_view_reason = is_git_viewing_command_eligible(
+                        raw_cmd,
+                        workspace_root=sess.workspace_root,
+                        workdir=raw_wd,
+                    )
+                    record["git_viewing_session_eligible"] = bool(
+                        git_view_ok
+                        and policy.allow_project_commands
+                        and not policy.allow_git_viewing_session
+                    )
+                    record["project_root"] = str(proj_root)
+                    record["project_name"] = proj_root.name or str(proj_root)
+                    if cwd_rel is not None:
+                        record["command_cwd"] = cwd_rel
             if eval_res.provenance_matches:
                 record["provenance"] = [
                     m.to_dict() for m in eval_res.provenance_matches
@@ -1615,6 +1627,7 @@ def create_app(
             finally:
                 sess.pending_approvals.pop(call_id, None)
                 sess.pending_approval_results.pop(call_id, None)
+                sess.pending_approval_args.pop(call_id, None)
                 if not fut.done() or fut.cancelled():
                     resolved_rec = {
                         "ts": _utc_now(),
@@ -3987,6 +4000,7 @@ def create_app(
         released_call_ids: list[str] = []
 
         git_viewing_enabled = False
+        web_access_enabled = False
 
         if req.decision == "allow_git_viewing_session":
             if tool != "run_bash":
@@ -4071,9 +4085,12 @@ def create_app(
                 if tool in {"write_file", "edit_file"}:
                     if policy.mode == "supervised":
                         policy.mode = "auto_edits"
-                elif tool in {"web_fetch", "web_search"} or (
-                    tool and tool not in BUILTIN_TOOL_NAMES
-                ):
+                elif tool in WEB_ACCESS_TOOLS:
+                    # F232: allowing web access for this session covers both web_search and web_fetch.
+                    policy.allowed_tools.update(WEB_ACCESS_TOOLS)
+                    web_access_enabled = True
+                    reason_override = "Allowed web access for this session"
+                elif tool and tool not in BUILTIN_TOOL_NAMES:
                     policy.allowed_tools.add(tool)
                 else:
                     policy.mode = "full_access"
@@ -4121,6 +4138,64 @@ def create_app(
             },
         )
         sess.publish_event(resolved_rec)
+
+        # F232: when web access is allowed for this session, release any sibling waiting
+        # web requests in THIS session only, re-checking each against the policy rules
+        # first and never releasing once-only requests.
+        if web_access_enabled:
+            for other_cid, other_fut in list(sess.pending_approvals.items()):
+                if other_cid == call_id or other_fut.done():
+                    continue
+                other_ev = next(
+                    (
+                        e
+                        for e in reversed(sess.events)
+                        if e.get("event_type") == "ApprovalRequired"
+                        and e.get("call_id") == other_cid
+                    ),
+                    None,
+                )
+                raw_entry = sess.pending_approval_args.get(other_cid)
+                if raw_entry is not None:
+                    other_tool, other_args = raw_entry
+                elif other_ev is not None:
+                    other_tool = str(other_ev.get("tool_name", ""))
+                    ev_args = other_ev.get("args")
+                    if not isinstance(ev_args, dict):
+                        continue
+                    other_args = ev_args
+                else:
+                    continue
+                if other_tool not in WEB_ACCESS_TOOLS:
+                    continue
+                other_pending_eval = sess.pending_approval_results.get(other_cid)
+                if (
+                    other_ev is not None
+                    and (other_ev.get("once_only") or other_ev.get("hard_floor"))
+                ) or (other_pending_eval is not None and other_pending_eval.once_only):
+                    continue
+                recheck = policy.evaluate_detailed(other_tool, other_args)
+                if recheck.decision is not Decision.ALLOW or recheck.once_only:
+                    continue
+                other_fut.set_result(
+                    ApprovalReply(
+                        decision="allow_session",
+                        decided_by="user_web",
+                        source_override="allowed_tools",
+                        reason_override="Allowed web access for this session",
+                    )
+                )
+                other_resolved = _record_and_persist_event(
+                    sess,
+                    {
+                        "ts": _utc_now(),
+                        "event_type": "ApprovalResolved",
+                        "call_id": other_cid,
+                        "decision": "allow_session",
+                    },
+                )
+                sess.publish_event(other_resolved)
+                released_call_ids.append(other_cid)
 
         # When Git viewing commands are allowed for this session, release any sibling
         # pending Git viewing approvals in THIS session only.

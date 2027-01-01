@@ -868,6 +868,8 @@ def _render_approval_panel(
         prompt_text = "[bold yellow]Allow? \\[y (once) / g (Allow Git viewing commands in this session) / a (session) / N (deny)]: [/bold yellow]"
     elif can_always_project:
         prompt_text = "[bold yellow]Allow? \\[y (once) / p (always in this project) / a (session) / N (deny)]: [/bold yellow]"
+    elif tool_name in {"web_fetch", "web_search"}:
+        prompt_text = "[bold yellow]Allow? \\[y (once) / a (Allow web access for this session) / N (deny)]: [/bold yellow]"
     else:
         prompt_text = "[bold yellow]Allow? \\[y/N/a (always)]: [/bold yellow]"
     return is_once_only, False, prompt_text
@@ -989,10 +991,13 @@ def _apply_approval_answer(
             )
             reply = ApprovalReply(decision="allow_once", decided_by="user_terminal")
             return reply if return_decision else True
-        if (
-            tool_name in {"web_fetch", "web_search"}
-            or tool_name not in BUILTIN_TOOL_NAMES
-        ):
+        if tool_name in {"web_fetch", "web_search"}:
+            # F232: one web-access choice covers both web_search and web_fetch for this session.
+            policy.allowed_tools.update({"web_fetch", "web_search"})
+            console.print(
+                "[dim]Always allowing web access (web_search, web_fetch) for the rest of this session.[/dim]"
+            )
+        elif tool_name not in BUILTIN_TOOL_NAMES:
             policy.allowed_tools.add(tool_name)
             console.print(
                 f"[dim]Always allowing '{tool_name}' for the rest of this session.[/dim]"

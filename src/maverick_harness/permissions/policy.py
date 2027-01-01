@@ -45,6 +45,9 @@ VALID_PERMISSION_MODES: frozenset[str] = frozenset(
     {"supervised", "auto_edits", "full_access"}
 )
 
+# F232: one session-level web-access choice covers both searching and opening pages.
+WEB_ACCESS_TOOLS: frozenset[str] = frozenset({"web_fetch", "web_search"})
+
 # Higher rank = stricter permission mode (used by M8 tighten-only worker enforcement).
 PERMISSION_MODE_STRICTNESS: dict[PermissionMode, int] = {
     "full_access": 0,

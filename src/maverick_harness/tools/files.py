@@ -10,10 +10,13 @@ if TYPE_CHECKING:
     from maverick_harness.context.output_store import OutputStore
     from maverick_harness.lsp.manager import LspManager
 
+from maverick_harness.context.compaction import redact_secrets
 from maverick_harness.context.diagnostics import check_file_diagnostics
 
 MAX_OUTPUT_CHARS = 12_000
 PREVIEW_MAX_BYTES = 256 * 1024  # 256 KiB cap for write/edit approval previews (M38)
+PREVIEW_DIFF_MAX_LINES = 200
+PREVIEW_DIFF_CONTEXT_LINES = 3
 IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
 SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
 SECRET_NAMES = {"id_rsa", "id_ed25519", "credentials.json"}
@@ -543,6 +546,123 @@ def preflight_edit_file(
     return err
 
 
+def _build_preview_diff_lines(
+    original_text: str,
+    proposed_text: str,
+    *,
+    is_new: bool,
+    max_lines: int = PREVIEW_DIFF_MAX_LINES,
+    max_bytes: int = PREVIEW_MAX_BYTES,
+) -> tuple[list[dict[str, Any]], int, int, bool]:
+    """Compute size-capped, secret-redacted diff lines with line numbers (M50 PR 2A)."""
+    safe_original = redact_secrets(original_text)
+    safe_proposed = redact_secrets(proposed_text)
+    old_lines = safe_original.splitlines()
+    new_lines = safe_proposed.splitlines()
+
+    diff_lines: list[dict[str, Any]] = []
+    additions = 0
+    deletions = 0
+    truncated = False
+    used_bytes = 0
+
+    def _append_line(entry: dict[str, Any]) -> bool:
+        nonlocal truncated, used_bytes
+        if len(diff_lines) >= max_lines:
+            truncated = True
+            return False
+        line_bytes = len(str(entry.get("text", "")).encode("utf-8")) + 24
+        if used_bytes + line_bytes > max_bytes and diff_lines:
+            truncated = True
+            return False
+        diff_lines.append(entry)
+        used_bytes += line_bytes
+        return True
+
+    if is_new:
+        additions = len(new_lines)
+        for idx, line in enumerate(new_lines, start=1):
+            if not _append_line(
+                {"kind": "add", "old_line": None, "new_line": idx, "text": line}
+            ):
+                break
+        return diff_lines, additions, deletions, truncated
+
+    matcher = SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    groups = list(matcher.get_grouped_opcodes(n=PREVIEW_DIFF_CONTEXT_LINES))
+    # Count exact total additions and deletions across all hunks before line capping.
+    for group in groups:
+        for tag, i1, i2, j1, j2 in group:
+            if tag in {"delete", "replace"}:
+                deletions += i2 - i1
+            if tag in {"insert", "replace"}:
+                additions += j2 - j1
+
+    for group_idx, group in enumerate(groups):
+        if truncated:
+            break
+        first = group[0]
+        last = group[-1]
+        if group_idx > 0 or first[1] > 0 or first[3] > 0:
+            header = (
+                f"@@ -{first[1] + 1},{last[2] - first[1]} "
+                f"+{first[3] + 1},{last[4] - first[3]} @@"
+            )
+            if not _append_line(
+                {"kind": "hunk", "old_line": None, "new_line": None, "text": header}
+            ):
+                break
+        for tag, i1, i2, j1, j2 in group:
+            if truncated:
+                break
+            if tag == "equal":
+                for offset in range(i2 - i1):
+                    if not _append_line(
+                        {
+                            "kind": "context",
+                            "old_line": i1 + offset + 1,
+                            "new_line": j1 + offset + 1,
+                            "text": old_lines[i1 + offset],
+                        }
+                    ):
+                        break
+            elif tag in {"delete", "replace"}:
+                for old_idx in range(i1, i2):
+                    if not _append_line(
+                        {
+                            "kind": "del",
+                            "old_line": old_idx + 1,
+                            "new_line": None,
+                            "text": old_lines[old_idx],
+                        }
+                    ):
+                        break
+                if tag == "replace" and not truncated:
+                    for new_idx in range(j1, j2):
+                        if not _append_line(
+                            {
+                                "kind": "add",
+                                "old_line": None,
+                                "new_line": new_idx + 1,
+                                "text": new_lines[new_idx],
+                            }
+                        ):
+                            break
+            elif tag == "insert":
+                for new_idx in range(j1, j2):
+                    if not _append_line(
+                        {
+                            "kind": "add",
+                            "old_line": None,
+                            "new_line": new_idx + 1,
+                            "text": new_lines[new_idx],
+                        }
+                    ):
+                        break
+
+    return diff_lines, additions, deletions, truncated
+
+
 def build_file_edit_preview(
     tool_name: str,
     args: Mapping[str, Any],
@@ -704,12 +824,22 @@ def build_file_edit_preview(
                     f"Proposed content exceeds preview limit ({proposed_bytes} > {max_bytes} bytes)."
                 ),
             }
+        diff_lines, additions, deletions, diff_truncated = _build_preview_diff_lines(
+            original_text,
+            content,
+            is_new=is_new,
+            max_bytes=max_bytes,
+        )
         return {
             **base_info,
             "original_bytes": original_bytes,
             "proposed_bytes": proposed_bytes,
             "original": original_text,
             "proposed": content,
+            "diff_lines": diff_lines,
+            "additions": additions,
+            "deletions": deletions,
+            "diff_truncated": diff_truncated,
         }
 
     # tool_name == "edit_file"
@@ -768,12 +898,22 @@ def build_file_edit_preview(
                 f"Proposed file exceeds preview limit ({proposed_bytes} > {max_bytes} bytes)."
             ),
         }
+    diff_lines, additions, deletions, diff_truncated = _build_preview_diff_lines(
+        original_text,
+        updated,
+        is_new=False,
+        max_bytes=max_bytes,
+    )
     return {
         **base_info,
         "original_bytes": original_bytes,
         "proposed_bytes": proposed_bytes,
         "original": original_text,
         "proposed": updated,
+        "diff_lines": diff_lines,
+        "additions": additions,
+        "deletions": deletions,
+        "diff_truncated": diff_truncated,
     }
 
 

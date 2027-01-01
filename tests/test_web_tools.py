@@ -783,12 +783,13 @@ def test_tui_approver_shows_url_and_allows_web_tool_per_session() -> None:
     allowed = approver("web_fetch", {"url": "https://docs.python.org/3/"})
     assert allowed is True
     assert "web_fetch" in policy.allowed_tools
+    assert "web_search" in policy.allowed_tools
     assert policy.mode == "supervised"  # did NOT escalate to full_access
 
     rendered = buf.getvalue()
     assert "https://docs.python.org/3/" in rendered
     assert "egress" in rendered
-    assert "Always allowing 'web_fetch'" in rendered
+    assert "Always allowing web access" in rendered
 
 
 def test_acp_tool_title_kind_and_always_allow_key() -> None:

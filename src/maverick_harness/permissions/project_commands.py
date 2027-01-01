@@ -935,6 +935,119 @@ def _contains_download_command(command: str) -> bool:
     return False
 
 
+_DELETE_FILE_BINARIES: frozenset[str] = frozenset({"rm", "rmdir", "unlink"})
+
+
+def _segment_can_delete_files(prog: str, args: list[str]) -> bool:
+    """Return True if ``(prog, args)`` can delete files (M50 PR 2A warning mark only)."""
+    low = prog.lower()
+    if low in _DELETE_FILE_BINARIES:
+        return True
+
+    if low == "find":
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "-delete":
+                return True
+            if tok in {"-exec", "-execdir", "-ok", "-okdir"} and i + 1 < len(args):
+                end = i + 1
+                while end < len(args) and args[end] not in {";", "+"}:
+                    end += 1
+                sub_tokens = args[i + 1 : end]
+                if sub_tokens:
+                    exec_prog = sub_tokens[0].rsplit("/", 1)[-1]
+                    if _segment_can_delete_files(exec_prog, sub_tokens[1:]):
+                        return True
+                i = end + 1
+                continue
+            i += 1
+        return False
+
+    if low == "git":
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return tok.lower() in {"clean", "rm"}
+        return False
+
+    if low == "xargs":
+        i = 0
+        xargs_val_flags = {"-n", "-I", "-L", "-P", "-d", "-E", "-s", "-a", "-R"}
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in xargs_val_flags:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            target_prog = tok.rsplit("/", 1)[-1]
+            return _segment_can_delete_files(target_prog, args[i + 1 :])
+        return False
+
+    unwrapped = _unwrap_runner_prefix(prog, args)
+    if unwrapped is not None:
+        inner_prog, inner_args = unwrapped
+        return _segment_can_delete_files(inner_prog, inner_args)
+
+    if low in _SHELL_INTERPRETERS:
+        for i, tok in enumerate(args):
+            if tok == "--":
+                break
+            if tok == "--command" or _SHORT_C_FLAG_RE.match(tok):
+                if i + 1 < len(args):
+                    return command_can_delete_files(args[i + 1])
+                break
+
+    return False
+
+
+def command_can_delete_files(command: str) -> bool:
+    """Return True when ``command`` contains a file-deleting command (M50 PR 2A).
+
+    Covers ``rm``, ``rmdir``, ``unlink``, ``find -delete``, ``git clean``, and
+    ``git rm`` (including behind common wrappers, pipelines, and command
+    substitutions). Used strictly as a visual warning mark on approval cards —
+    never changes whether Mel asks for permission.
+    """
+    text = (command or "").strip()
+    if not text:
+        return False
+    try:
+        clauses, nested = _parse_shell_clauses(text)
+    except _ShellParseError:
+        return False
+    for _kind, inner in nested:
+        if inner.strip() and command_can_delete_files(inner):
+            return True
+    for clause in clauses:
+        for part in clause:
+            try:
+                parsed = _extract_command_and_args(part)
+            except _ShellParseError:
+                continue
+            if parsed is None:
+                continue
+            prog, args, _redir_targets, here_strings = parsed
+            if prog.lower() in _SHELL_INTERPRETERS and here_strings:
+                for hs in here_strings:
+                    if command_can_delete_files(hs):
+                        return True
+            if _segment_can_delete_files(prog, args):
+                return True
+    return False
+
+
 def is_always_allow_eligible(command: str) -> tuple[bool, str | None]:
     """Return ``(eligible, reason_if_not)`` for 'Always allow this command in this project'.
 
