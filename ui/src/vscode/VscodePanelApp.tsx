@@ -421,10 +421,18 @@ export function VscodePanelApp({
           };
         });
       } else if (msg.type === "fileList") {
-        const resolver = pendingFileRequestsRef.current.get(msg.requestId);
-        if (resolver) {
+        if (
+          typeof msg.requestId === "number" &&
+          pendingFileRequestsRef.current.has(msg.requestId)
+        ) {
+          const resolver = pendingFileRequestsRef.current.get(msg.requestId);
           pendingFileRequestsRef.current.delete(msg.requestId);
-          resolver({ files: msg.files, truncated: msg.truncated });
+          if (typeof resolver === "function") {
+            const safeFiles = Array.isArray(msg.files)
+              ? msg.files.filter((f): f is string => typeof f === "string")
+              : [];
+            resolver({ files: safeFiles, truncated: Boolean(msg.truncated) });
+          }
         }
       } else if (msg.type === "error") {
         setBannerError(msg.message);
