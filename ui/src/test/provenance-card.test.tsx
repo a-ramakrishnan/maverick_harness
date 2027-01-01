@@ -59,17 +59,16 @@ describe("M11 provenance ApprovalBanner", () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/print\('hello from agent'\)/)).toBeInTheDocument();
     expect(screen.getByText("128 B")).toBeInTheDocument();
-    expect(screen.getByText(/why: agent-written file/i)).toBeInTheDocument();
-
-    // No allow-for-session button
-    expect(screen.queryByRole("button", { name: /for this session/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Approval required")).toHaveAttribute("data-risky", "true");
 
     // Diff link triggers callback with workspace-relative path
     fireEvent.click(screen.getByRole("button", { name: /view diff/i }));
     expect(onViewDiff).toHaveBeenCalledWith("hello.py");
 
-    // Allow this file until it changes submits allow_until_changed
-    fireEvent.click(screen.getByRole("button", { name: /allow this file until it changes/i }));
+    // Open Allow more menu: Allow this file until it changes is present, no allow-for-session
+    fireEvent.click(screen.getByRole("button", { name: /allow more/i }));
+    expect(screen.queryByRole("menuitem", { name: /for this session/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: /allow this file until it changes/i }));
     expect(onDecide).toHaveBeenCalledWith("allow_until_changed");
 
     // Allow once and Deny also work
@@ -131,8 +130,9 @@ describe("M11 provenance ApprovalBanner", () => {
       screen.getByText("Runs `/tmp/helper.sh`, downloaded by the agent just now, not reviewed"),
     ).toBeInTheDocument();
     expect(screen.getByText(/echo helper/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /allow more/i }));
     expect(
-      screen.getByRole("button", { name: /allow these files until they change/i }),
+      screen.getByRole("menuitem", { name: /allow these files until they change/i }),
     ).toBeInTheDocument();
     // Only the in-workspace file gets a View diff button
     expect(screen.getAllByRole("button", { name: /view diff/i })).toHaveLength(1);

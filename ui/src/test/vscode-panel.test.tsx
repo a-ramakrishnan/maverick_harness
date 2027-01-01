@@ -153,10 +153,10 @@ describe("VscodePanelApp", () => {
       window.dispatchEvent(new MessageEvent("message", { data: approvalMsg }));
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Open diff/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Open full diff/i }));
     expect(sent).toContainEqual({ type: "openApprovalDiff", callId: "call_diff_1" });
 
-    fireEvent.click(screen.getByRole("button", { name: /Allow Once/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Allow once/i }));
     expect(sent).toContainEqual({
       type: "resolveApproval",
       callId: "call_diff_1",

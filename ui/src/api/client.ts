@@ -91,14 +91,28 @@ export interface PolicyEvaluatorEntry {
   detail: string;
 }
 
+export interface FileEditPreviewDiffLine {
+  kind: "context" | "add" | "del" | "hunk";
+  old_line: number | null;
+  new_line: number | null;
+  text: string;
+}
+
 export interface FileEditPreview {
   path: string;
-  is_new: boolean;
-  is_binary: boolean;
-  too_large: boolean;
+  is_new?: boolean;
+  is_binary?: boolean;
+  too_large?: boolean;
   truncated?: boolean;
-  original: string | null;
-  proposed: string | null;
+  original?: string | null;
+  proposed?: string | null;
+  original_bytes?: number;
+  proposed_bytes?: number;
+  diff_lines?: FileEditPreviewDiffLine[];
+  additions?: number;
+  deletions?: number;
+  diff_truncated?: boolean;
+  reason?: string;
   error?: string;
 }
 
@@ -642,6 +656,7 @@ export type HarnessEvent =
       policy_source?: string;
       always_allow_eligible?: boolean;
       git_viewing_session_eligible?: boolean;
+      command_deletes_files?: boolean;
       project_root?: string;
       project_name?: string;
       command_cwd?: string;

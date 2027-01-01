@@ -394,8 +394,9 @@ describe("ChatView stale approval banner guard", () => {
 
     mockState = { ...baseState, events: { "sess-1": staleApprovalEvents } };
     const { unmount } = render(<ChatView />);
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     expect(
-      screen.getByRole("button", { name: "Allow everything for this session" }),
+      screen.getByRole("menuitem", { name: "Allow everything for this session" }),
     ).toBeInTheDocument();
     unmount();
 
@@ -415,8 +416,9 @@ describe("ChatView stale approval banner guard", () => {
       },
     };
     render(<ChatView />);
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     expect(
-      screen.getByRole("button", { name: "Allow edits for this session" }),
+      screen.getByRole("menuitem", { name: "Allow edits for this session" }),
     ).toBeInTheDocument();
   });
 

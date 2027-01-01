@@ -193,8 +193,9 @@ describe("M49 PR 2 UI: read-only command label, failed web_search badge (F163), 
           onDecide={onDecide}
         />,
       );
-      const btn = screen.getByRole("button", {
-        name: "Allow Git viewing commands in this session",
+      fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+      const btn = screen.getByRole("menuitem", {
+        name: /Allow Git viewing commands in this session/i,
       });
       fireEvent.click(btn);
       expect(onDecide).toHaveBeenCalledWith("allow_git_viewing_session");
@@ -208,9 +209,10 @@ describe("M49 PR 2 UI: read-only command label, failed web_search badge (F163), 
         onDecide={vi.fn()}
       />,
     );
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     expect(
-      screen.queryByRole("button", {
-        name: "Allow Git viewing commands in this session",
+      screen.queryByRole("menuitem", {
+        name: /Allow Git viewing commands in this session/i,
       }),
     ).toBeNull();
   });
