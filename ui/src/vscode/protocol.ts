@@ -85,7 +85,13 @@ export type WebviewToExtensionMessage =
   | { type: "sendPrompt"; prompt: string }
   | { type: "queuePrompt"; prompt: string }
   | { type: "removeQueuedPrompt"; queueId: string }
-  | { type: "editQueuedPrompt"; queueId: string; prompt?: string; held?: boolean }
+  | {
+      type: "editQueuedPrompt";
+      requestId?: number;
+      queueId: string;
+      prompt?: string;
+      held?: boolean;
+    }
   | { type: "reorderQueuedPrompts"; queueIds: string[] }
   | { type: "sendQueuedPrompt"; queueId: string }
   | { type: "listFiles"; requestId: number; query: string }
@@ -114,6 +120,7 @@ export type ExtensionToWebviewMessage =
   | { type: "thinking"; sessionId: string; entry: SavedThinkingEntry }
   | { type: "restoreInput"; sessionId: string; messages: string[]; token: string }
   | { type: "fileList"; requestId: number; files: string[]; truncated: boolean }
+  | { type: "queueEditResult"; requestId: number; ok: boolean }
   | { type: "error"; message: string };
 
 export interface VsCodeApi {

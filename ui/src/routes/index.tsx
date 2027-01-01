@@ -148,7 +148,25 @@ function ChatView() {
   const activeId = session?.session_id;
   const liveState = activeId ? state.liveTurnState?.[activeId] : undefined;
 
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [localDrafts, setLocalDrafts] = useState<Record<string, string>>({});
+  const hasStoreDrafts = typeof store.setSessionDraft === "function";
+  const drafts = hasStoreDrafts ? (state.drafts ?? {}) : localDrafts;
+  const updateDraftForSession = useCallback(
+    (sid: string, updater: string | ((prev: string) => string)) => {
+      if (hasStoreDrafts) {
+        const cur = (state.drafts ?? {})[sid] ?? "";
+        const nextVal = typeof updater === "function" ? updater(cur) : updater;
+        store.setSessionDraft(sid, nextVal);
+      } else {
+        setLocalDrafts((prev) => {
+          const cur = prev[sid] ?? "";
+          const nextVal = typeof updater === "function" ? updater(cur) : updater;
+          return { ...prev, [sid]: nextVal };
+        });
+      }
+    },
+    [hasStoreDrafts, state.drafts, store],
+  );
   const [queueEdits, setQueueEdits] = useState<Record<string, QueueEditDraft | null>>({});
   const [focusTick, setFocusTick] = useState(0);
   const approvalFocusRef = useRef<(() => boolean) | null>(null);
@@ -221,13 +239,10 @@ function ChatView() {
     if (!activeId || !activeRestore) return;
     if (consumedRestoreTokensRef.current.has(activeRestore.token)) return;
     consumedRestoreTokensRef.current.add(activeRestore.token);
-    setDrafts((prev) => ({
-      ...prev,
-      [activeId]: prependReturnedMessages(activeRestore.messages, prev[activeId] ?? ""),
-    }));
+    updateDraftForSession(activeId, (cur) => prependReturnedMessages(activeRestore.messages, cur));
     setFocusTick((t) => t + 1);
     store.consumeRestore(activeId, activeRestore.token);
-  }, [activeId, activeRestore, store]);
+  }, [activeId, activeRestore, store, updateDraftForSession]);
 
   const pins = useMemo(() => collectPins(events), [events]);
   const todos = useMemo(() => {
@@ -410,7 +425,26 @@ function ChatView() {
     [activeId],
   );
 
+  // Wait for the initial store refresh before showing the First Screen so typed text
+  // isn't wiped when chats arrive and folder/model/permission defaults are loaded first.
+  const waitingForInitialLoad = state.loaded === false && !state.connectionError;
+
   if (!session) {
+    if (waitingForInitialLoad) {
+      return (
+        <div
+          data-testid="chat-loading"
+          role="status"
+          aria-live="polite"
+          className="flex flex-1 items-center justify-center p-8 text-center"
+        >
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="size-4 animate-spin text-primary" />
+            <span>Loading chats…</span>
+          </div>
+        </div>
+      );
+    }
     if (state.connectionError) {
       return (
         <div className="flex flex-1 items-center justify-center p-8 text-center">
@@ -433,7 +467,7 @@ function ChatView() {
   const id = session.session_id;
   const hasWorkspace = session.has_workspace !== false;
   const draft = drafts[id] ?? "";
-  const setDraft = (value: string) => setDrafts((d) => ({ ...d, [id]: value }));
+  const setDraft = (value: string) => updateDraftForSession(id, value);
   const supportsSteer = Boolean(state.serverCapabilities?.steer);
   const supportsInterrupt = Boolean(state.serverCapabilities?.interrupt);
   const checkpoints = new Set(session.checkpoints ?? []);
@@ -470,10 +504,9 @@ function ChatView() {
   };
 
   const commentOnLine = (filePath: string, lineNumber: number) => {
-    setDrafts((prev) => {
-      const cur = prev[id] ?? "";
+    updateDraftForSession(id, (cur) => {
       const prefix = cur && !cur.endsWith("\n") ? `${cur}\n` : cur;
-      return { ...prev, [id]: `${prefix}${filePath}:${lineNumber} — ` };
+      return `${prefix}${filePath}:${lineNumber} — `;
     });
     setFocusTick((t) => t + 1);
   };

@@ -777,3 +777,186 @@ def test_schema_v8_migrates_to_v9_and_older_mel_refuses_v10(tmp_path: Path) -> N
         raise AssertionError("Expected NewerSchemaError for schema 99")
     except NewerSchemaError as exc:
         assert "Update Mel" in str(exc)
+
+
+def test_attach_workspace_locks_session_during_slow_mcp_connect(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Check 2: locking during attach_session_workspace rejects concurrent attach, turns, verify, and settings edits with 409."""
+    import asyncio
+    import concurrent.futures
+
+    import maverick_harness.agent.loop as loop_mod
+    from maverick_harness.mcp.session import McpSession
+
+    server_ws = tmp_path / "server_ws"
+    server_ws.mkdir()
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    monkeypatch.setattr(
+        loop_mod,
+        "create_model",
+        lambda spec, **kw: FunctionModel(
+            lambda m, i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    )
+
+    connect_entered = threading.Event()
+    orig_connect = McpSession.connect
+
+    async def _slow_connect(self: Any) -> None:
+        connect_entered.set()
+        await asyncio.sleep(2.0)
+        await orig_connect(self)
+
+    monkeypatch.setattr(McpSession, "connect", _slow_connect)
+
+    app = create_app(
+        default_model="openai:gpt-4o",
+        api_token="test-tok",
+        default_workspace_root=server_ws,
+        sessions_db_path=tmp_path / "sessions.db",
+        traces_dir=tmp_path / "traces",
+        trace_sessions=False,
+        mcp_enabled=False,
+    )
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        sid = client.post(
+            "/api/sessions",
+            json={"no_workspace": True},
+            headers=AUTH_HEADERS,
+        ).json()["session_id"]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            first_fut = ex.submit(
+                client.post,
+                f"/api/sessions/{sid}/workspace",
+                json={"workspace_root": str(proj_a)},
+                headers=AUTH_HEADERS,
+            )
+            assert connect_entered.wait(timeout=5), "Expected slow MCP connect to start"
+
+            # Concurrent second folder choice -> 409
+            r_second = client.post(
+                f"/api/sessions/{sid}/workspace",
+                json={"workspace_root": str(proj_b)},
+                headers=AUTH_HEADERS,
+            )
+            assert r_second.status_code == 409
+
+            # Message, verify, and agent/model/permission edits during attach -> 409
+            r_turn = client.post(
+                f"/api/sessions/{sid}/turns",
+                json={"prompt": "hi during attach"},
+                headers=AUTH_HEADERS,
+            )
+            assert r_turn.status_code == 409
+
+            r_verify = client.post(
+                f"/api/sessions/{sid}/verify",
+                headers=AUTH_HEADERS,
+            )
+            assert r_verify.status_code == 409
+
+            for patch_body in (
+                {"agent_name": "explore"},
+                {"model_spec": "openai:gpt-4o"},
+                {"permission_mode": "auto_edits"},
+            ):
+                r_patch = client.patch(
+                    f"/api/sessions/{sid}",
+                    json=patch_body,
+                    headers=AUTH_HEADERS,
+                )
+                assert r_patch.status_code == 409, f"Expected 409 for {patch_body}"
+
+            first_resp = first_fut.result(timeout=10)
+            assert first_resp.status_code == 200, first_resp.text
+            assert (
+                Path(first_resp.json()["workspace_root"]).resolve() == proj_a.resolve()
+            )
+
+
+def test_create_session_plan_mode_atomic_and_f264_f265(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Check 2: plan_mode set atomically on create; F264 workspace inspect; F265 folderless prompt."""
+    import maverick_harness.agent.loop as loop_mod
+    from maverick_harness.agent.prompts import build_system_prompt
+
+    server_ws = tmp_path / "server_ws"
+    server_ws.mkdir()
+    git_dir = tmp_path / "git_proj"
+    _init_git_repo(git_dir)
+    plain_dir = tmp_path / "plain_dir"
+    plain_dir.mkdir()
+
+    monkeypatch.setattr(
+        loop_mod,
+        "create_model",
+        lambda spec, **kw: FunctionModel(
+            lambda m, i: ModelResponse(parts=[TextPart(content="ok")])
+        ),
+    )
+
+    app = create_app(
+        default_model="openai:gpt-4o",
+        api_token="test-tok",
+        default_workspace_root=server_ws,
+        sessions_db_path=tmp_path / "sessions.db",
+        traces_dir=tmp_path / "traces",
+        trace_sessions=False,
+        mcp_enabled=False,
+    )
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # Plan mode fails on read-only agent -> creates NO chat
+        bad_plan = client.post(
+            "/api/sessions",
+            json={"agent_name": "explore", "plan_mode": True, "no_workspace": True},
+            headers=AUTH_HEADERS,
+        )
+        assert bad_plan.status_code == 400
+        assert client.get("/api/sessions", headers=AUTH_HEADERS).json() == []
+
+        # Plan mode succeeds atomically on build agent
+        ok_plan = client.post(
+            "/api/sessions",
+            json={"agent_name": "build", "plan_mode": True, "no_workspace": True},
+            headers=AUTH_HEADERS,
+        )
+        assert ok_plan.status_code == 200
+        assert ok_plan.json()["plan_mode"] is True
+
+        # F264: inspect workspace reports is_git_repo accurately and refuses invalid paths
+        r_git = client.post(
+            "/api/workspaces/inspect",
+            json={"path": str(git_dir)},
+            headers=AUTH_HEADERS,
+        )
+        assert r_git.status_code == 200
+        assert r_git.json()["workspace"]["is_git_repo"] is True
+
+        r_plain = client.post(
+            "/api/workspaces/inspect",
+            json={"path": str(plain_dir)},
+            headers=AUTH_HEADERS,
+        )
+        assert r_plain.status_code == 200
+        assert r_plain.json()["workspace"]["is_git_repo"] is False
+
+        r_root = client.post(
+            "/api/workspaces/inspect",
+            json={"path": "/"},
+            headers=AUTH_HEADERS,
+        )
+        assert r_root.status_code == 400
+
+    # F265: folderless prompt instructs answering general questions first AND points to "Choose folder"
+    prompt = build_system_prompt(workspace=None, no_workspace=True)
+    assert "answer general questions" in prompt.lower()
+    assert "choose folder" in prompt.lower()

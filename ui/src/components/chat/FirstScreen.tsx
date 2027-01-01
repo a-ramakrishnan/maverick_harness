@@ -12,6 +12,7 @@ import { useMemo, useRef, useState, type FormEvent } from "react";
 
 import {
   extractApiErrorMessage,
+  inspectWorkspaceFolder,
   pickWorkspaceFolder,
   type AgentName,
   type PermissionMode,
@@ -23,10 +24,13 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { AGENTS } from "@/lib/harness/models";
 import { cn } from "@/lib/utils";
-import { useHarnessState, useHarnessStore } from "@/store/harness-store";
-
-type FolderChoice =
-  { kind: "none" } | { kind: "folder"; path: string; name: string; isGitRepo: boolean };
+import {
+  emptyFirstScreenDraft,
+  useHarnessState,
+  useHarnessStore,
+  type FirstScreenDraft,
+  type FirstScreenFolderChoice,
+} from "@/store/harness-store";
 
 function shortPathDisplay(fullPath: string): string {
   const parts = fullPath.split("/").filter(Boolean);
@@ -44,6 +48,30 @@ export function FirstScreen({
   const store = useHarnessStore();
   const state = useHarnessState();
 
+  // Persist first-screen text & choices in the store across chat switches; fall back to
+  // local React state only in unit tests that pass a minimal mock store without draft helpers.
+  const [localDraft, setLocalDraft] = useState<FirstScreenDraft>(() => emptyFirstScreenDraft());
+  const hasStoreDraft = typeof store.updateFirstScreenDraft === "function";
+  const savedDraft: FirstScreenDraft = hasStoreDraft
+    ? (state.firstScreenDraft ?? emptyFirstScreenDraft())
+    : localDraft;
+
+  const patchDraft = (patch: Partial<FirstScreenDraft>) => {
+    if (hasStoreDraft) {
+      store.updateFirstScreenDraft(patch);
+    } else {
+      setLocalDraft((prev) => ({ ...prev, ...patch }));
+    }
+  };
+
+  const resetDraft = () => {
+    if (typeof store.clearFirstScreenDraft === "function") {
+      store.clearFirstScreenDraft();
+    } else {
+      setLocalDraft(emptyFirstScreenDraft());
+    }
+  };
+
   const knownFolders = useMemo(() => {
     const out: WorkspaceEntry[] = [];
     const seen = new Set<string>();
@@ -58,7 +86,8 @@ export function FirstScreen({
     return out;
   }, [initialFolder, state.currentWorkspace, state.recentWorkspaces]);
 
-  const [folderChoice, setFolderChoice] = useState<FolderChoice>(() => {
+  // Derive defaults from the loaded store values unless the user has explicitly changed them.
+  const defaultFolderChoice: FirstScreenFolderChoice = useMemo(() => {
     const first = initialFolder ?? state.currentWorkspace;
     if (first && first.path) {
       return {
@@ -69,28 +98,45 @@ export function FirstScreen({
       };
     }
     return { kind: "none" };
-  });
-  const [useWorktree, setUseWorktree] = useState<boolean>(() =>
-    state.sandbox === "docker" ? false : Boolean(state.useWorktree),
-  );
-  const [agentName, setAgentName] = useState<AgentName>("build");
-  const [modelSpec, setModelSpec] = useState<string>(() => state.defaultModel || "");
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>(() =>
+  }, [initialFolder, state.currentWorkspace]);
+
+  const folderChoice: FirstScreenFolderChoice = savedDraft.folderTouched
+    ? (savedDraft.folderChoice ?? { kind: "none" })
+    : defaultFolderChoice;
+
+  const useWorktree: boolean =
+    state.sandbox === "docker"
+      ? false
+      : savedDraft.worktreeTouched
+        ? savedDraft.useWorktree
+        : Boolean(state.useWorktree);
+
+  const agentName: AgentName = savedDraft.agentName || "build";
+  const effectiveModel =
+    (savedDraft.modelTouched && savedDraft.modelSpec ? savedDraft.modelSpec : state.defaultModel) ||
+    state.models[0] ||
+    "";
+  const defaultPermissionMode: PermissionMode =
     state.permissionMode === "full_access" && !state.allowApiAutoApprove
       ? "supervised"
-      : state.permissionMode,
-  );
-  const [planMode, setPlanMode] = useState(false);
-  const [draft, setDraft] = useState("");
+      : state.permissionMode;
+  const permissionMode: PermissionMode =
+    savedDraft.permissionTouched && savedDraft.permissionMode
+      ? savedDraft.permissionMode === "full_access" && !state.allowApiAutoApprove
+        ? "supervised"
+        : savedDraft.permissionMode
+      : defaultPermissionMode;
+  const planMode = Boolean(savedDraft.planMode);
+  const draft = savedDraft.draft;
+
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [inspectingPath, setInspectingPath] = useState(false);
   const [manualPath, setManualPath] = useState("");
   const [folderError, setFolderError] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
-
-  const effectiveModel = modelSpec || state.defaultModel || state.models[0] || "";
 
   const agentOptions = useMemo<MonoOption[]>(() => {
     return AGENTS.map((a) => ({ value: a.name, description: a.description }));
@@ -125,8 +171,11 @@ export function FirstScreen({
       if (res.cancelled || !res.path) return;
       const name = res.workspace?.name || res.path.split("/").filter(Boolean).pop() || res.path;
       const isGit = res.workspace?.is_git_repo ?? false;
-      setFolderChoice({ kind: "folder", path: res.path, name, isGitRepo: isGit });
-      if (!isGit) setUseWorktree(false);
+      patchDraft({
+        folderChoice: { kind: "folder", path: res.path, name, isGitRepo: isGit },
+        folderTouched: true,
+        ...(isGit ? {} : { useWorktree: false, worktreeTouched: true }),
+      });
       setFolderMenuOpen(false);
       setSendError(null);
     } catch (err) {
@@ -136,22 +185,36 @@ export function FirstScreen({
     }
   };
 
-  const handleManualPathSubmit = (e: FormEvent) => {
+  const handleManualPathSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = manualPath.trim();
-    if (!trimmed) return;
-    const name = trimmed.split("/").filter(Boolean).pop() || trimmed;
-    const known = knownFolders.find((w) => w.path === trimmed);
-    setFolderChoice({
-      kind: "folder",
-      path: trimmed,
-      name: known?.name ?? name,
-      isGitRepo: known?.is_git_repo ?? false,
-    });
-    if (!known?.is_git_repo) setUseWorktree(false);
-    setManualPath("");
-    setFolderMenuOpen(false);
-    setSendError(null);
+    if (!trimmed || inspectingPath) return;
+    setFolderError(null);
+    setInspectingPath(true);
+    try {
+      // F264: ask the server to validate the typed path and report whether it is a Git repo
+      // so Own copy is offered when appropriate.
+      const res = await inspectWorkspaceFolder(trimmed);
+      const ws = res.workspace;
+      const isGit = Boolean(ws.is_git_repo);
+      patchDraft({
+        folderChoice: {
+          kind: "folder",
+          path: ws.path,
+          name: ws.name || ws.path.split("/").filter(Boolean).pop() || ws.path,
+          isGitRepo: isGit,
+        },
+        folderTouched: true,
+        ...(isGit ? {} : { useWorktree: false, worktreeTouched: true }),
+      });
+      setManualPath("");
+      setFolderMenuOpen(false);
+      setSendError(null);
+    } catch (err) {
+      setFolderError(extractApiErrorMessage(err, "Could not use that folder."));
+    } finally {
+      setInspectingPath(false);
+    }
   };
 
   const handleSend = () => {
@@ -164,10 +227,13 @@ export function FirstScreen({
     void (async () => {
       try {
         const isNoWorkspace = folderChoice.kind === "none";
+        // Set plan_mode atomically in the create request so if plan mode fails,
+        // no chat is created, nothing is sent, and the typed text stays.
         const created = await store.createSession({
           agent_name: agentName,
           ...(effectiveModel ? { model_spec: effectiveModel } : {}),
           permission_mode: permissionMode,
+          ...(planMode ? { plan_mode: true } : {}),
           ...(isNoWorkspace
             ? { no_workspace: true, use_worktree: false }
             : {
@@ -180,14 +246,11 @@ export function FirstScreen({
           setSendError("Could not start a new chat.");
           return;
         }
-        if (planMode) {
-          await store.setPlanMode(created.session_id, true);
-        }
-        setDraft("");
+        resetDraft();
         onCreatedAndSent(created.session_id);
         store.sendPrompt(created.session_id, cleaned);
       } catch (err) {
-        // Failure keeps the typed text in the composer so nothing is lost.
+        // Failure keeps the typed text and choices so nothing is lost.
         setSendError(extractApiErrorMessage(err, "Could not start chat."));
       } finally {
         submittingRef.current = false;
@@ -223,7 +286,7 @@ export function FirstScreen({
 
         <Composer
           value={draft}
-          onChange={setDraft}
+          onChange={(next) => patchDraft({ draft: next })}
           onSend={handleSend}
           onStop={() => {}}
           busy={false}
@@ -232,15 +295,17 @@ export function FirstScreen({
           model={effectiveModel}
           agentName={agentName}
           agentOptions={agentOptions}
-          onChangeAgent={(next) => setAgentName(next)}
+          onChangeAgent={(next) => patchDraft({ agentName: next })}
           modelOptions={modelOptions}
-          onChangeModel={(next) => setModelSpec(next)}
+          onChangeModel={(next) => patchDraft({ modelSpec: next, modelTouched: true })}
           permissionMode={permissionMode}
           allowApiAutoApprove={state.allowApiAutoApprove}
-          onChangePermissionMode={(next) => setPermissionMode(next)}
+          onChangePermissionMode={(next) =>
+            patchDraft({ permissionMode: next, permissionTouched: true })
+          }
           planMode={planMode}
           planModeSupported={state.serverCapabilities?.plan_mode !== false}
-          onTogglePlanMode={(next) => setPlanMode(next)}
+          onTogglePlanMode={(next) => patchDraft({ planMode: next })}
           hasEvents={false}
         />
 
@@ -293,13 +358,18 @@ export function FirstScreen({
                             key={entry.path}
                             type="button"
                             onClick={() => {
-                              setFolderChoice({
-                                kind: "folder",
-                                path: entry.path,
-                                name: entry.name,
-                                isGitRepo: entry.is_git_repo,
+                              patchDraft({
+                                folderChoice: {
+                                  kind: "folder",
+                                  path: entry.path,
+                                  name: entry.name,
+                                  isGitRepo: entry.is_git_repo,
+                                },
+                                folderTouched: true,
+                                ...(entry.is_git_repo
+                                  ? {}
+                                  : { useWorktree: false, worktreeTouched: true }),
                               });
-                              if (!entry.is_git_repo) setUseWorktree(false);
                               setFolderMenuOpen(false);
                               setSendError(null);
                             }}
@@ -351,23 +421,27 @@ export function FirstScreen({
                       <span>Choose folder…</span>
                     </Button>
                   ) : (
-                    <form onSubmit={handleManualPathSubmit} className="flex gap-1.5">
+                    <form
+                      onSubmit={(e) => void handleManualPathSubmit(e)}
+                      className="flex gap-1.5"
+                    >
                       <input
                         type="text"
                         aria-label="Folder path"
                         value={manualPath}
                         onChange={(e) => setManualPath(e.target.value)}
                         placeholder="/path/to/project"
+                        disabled={inspectingPath}
                         className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
                       />
                       <Button
                         variant="outline"
                         size="sm"
                         type="submit"
-                        disabled={!manualPath.trim()}
+                        disabled={inspectingPath || !manualPath.trim()}
                         className="h-7 px-2.5 text-xs"
                       >
-                        Use
+                        {inspectingPath ? <Loader2 className="size-3 animate-spin" /> : "Use"}
                       </Button>
                     </form>
                   )}
@@ -375,8 +449,12 @@ export function FirstScreen({
                   <button
                     type="button"
                     onClick={() => {
-                      setFolderChoice({ kind: "none" });
-                      setUseWorktree(false);
+                      patchDraft({
+                        folderChoice: { kind: "none" },
+                        folderTouched: true,
+                        useWorktree: false,
+                        worktreeTouched: true,
+                      });
                       setFolderMenuOpen(false);
                       setSendError(null);
                     }}
@@ -413,7 +491,7 @@ export function FirstScreen({
                 type="button"
                 disabled={submitting}
                 aria-pressed={!useWorktree}
-                onClick={() => setUseWorktree(false)}
+                onClick={() => patchDraft({ useWorktree: false, worktreeTouched: true })}
                 className={cn(
                   "rounded px-2.5 py-1 text-xs font-medium transition-colors",
                   !useWorktree
@@ -427,7 +505,7 @@ export function FirstScreen({
                 type="button"
                 disabled={submitting}
                 aria-pressed={useWorktree}
-                onClick={() => setUseWorktree(true)}
+                onClick={() => patchDraft({ useWorktree: true, worktreeTouched: true })}
                 className={cn(
                   "rounded px-2.5 py-1 text-xs font-medium transition-colors",
                   useWorktree

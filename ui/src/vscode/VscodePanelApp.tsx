@@ -212,6 +212,8 @@ export function VscodePanelApp({
   const pendingFileRequestsRef = useRef<
     Map<number, (res: { files: string[]; truncated: boolean }) => void>
   >(new Map());
+  const queueEditReqIdRef = useRef(0);
+  const pendingQueueEditRequestsRef = useRef<Map<number, (ok: boolean) => void>>(new Map());
   const activeSessionIdRef = useRef<string | null>(
     (initialSnapshot ?? INITIAL_SNAPSHOT).activeSessionId,
   );
@@ -433,6 +435,17 @@ export function VscodePanelApp({
               ? msg.files.filter((f): f is string => typeof f === "string")
               : [];
             resolver({ files: safeFiles, truncated: Boolean(msg.truncated) });
+          }
+        }
+      } else if (msg.type === "queueEditResult") {
+        if (
+          typeof msg.requestId === "number" &&
+          pendingQueueEditRequestsRef.current.has(msg.requestId)
+        ) {
+          const resolver = pendingQueueEditRequestsRef.current.get(msg.requestId);
+          pendingQueueEditRequestsRef.current.delete(msg.requestId);
+          if (typeof resolver === "function") {
+            resolver(Boolean(msg.ok));
           }
         }
       } else if (msg.type === "error") {
@@ -1235,7 +1248,18 @@ export function VscodePanelApp({
             queuedPrompts={session.queued_prompts}
             onRemoveQueued={(queueId) => api.postMessage({ type: "removeQueuedPrompt", queueId })}
             onEditQueued={(queueId, patch) =>
-              api.postMessage({ type: "editQueuedPrompt", queueId, ...patch })
+              new Promise<boolean>((resolve) => {
+                const requestId = ++queueEditReqIdRef.current;
+                pendingQueueEditRequestsRef.current.set(requestId, resolve);
+                api.postMessage({ type: "editQueuedPrompt", requestId, queueId, ...patch });
+                window.setTimeout(() => {
+                  const stale = pendingQueueEditRequestsRef.current.get(requestId);
+                  if (stale) {
+                    pendingQueueEditRequestsRef.current.delete(requestId);
+                    stale(false);
+                  }
+                }, 10_000);
+              })
             }
             onReorderQueued={(queueIds) =>
               api.postMessage({ type: "reorderQueuedPrompts", queueIds })

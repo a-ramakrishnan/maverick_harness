@@ -1275,10 +1275,14 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
         return;
 
       case "editQueuedPrompt":
-        await this.editQueuedPrompt(msg.queueId, {
-          ...(msg.prompt !== undefined ? { prompt: msg.prompt } : {}),
-          ...(msg.held !== undefined ? { held: msg.held } : {}),
-        });
+        await this.editQueuedPrompt(
+          msg.queueId,
+          {
+            ...(msg.prompt !== undefined ? { prompt: msg.prompt } : {}),
+            ...(msg.held !== undefined ? { held: msg.held } : {}),
+          },
+          typeof msg.requestId === "number" ? msg.requestId : undefined,
+        );
         return;
 
       case "reorderQueuedPrompts":
@@ -2154,18 +2158,29 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
   private async editQueuedPrompt(
     queueId: string,
     patch: { prompt?: string; held?: boolean },
+    requestId?: number,
   ): Promise<void> {
+    const postResult = (ok: boolean) => {
+      if (requestId !== undefined) {
+        this.view?.webview.postMessage({ type: "queueEditResult", requestId, ok });
+      }
+    };
     const client = this.serverManager.getClient();
     const sid = this.activeSessionId;
-    if (!client || !sid || this.readOnly) return;
+    if (!client || !sid || this.readOnly) {
+      postResult(false);
+      return;
+    }
     try {
       const res = await client.updateQueuedPrompt(sid, queueId, patch);
       if (this.activeSession) {
         this.activeSession = { ...this.activeSession, queued_prompts: res.queued };
       }
       this.pushState();
+      postResult(true);
     } catch (err) {
       this.pushError(err instanceof Error ? err.message : String(err));
+      postResult(false);
     }
   }
 

@@ -2436,4 +2436,112 @@ describe("F237: live text, thinking, stage, and command output in MelPanelProvid
 
     await panel.dispose();
   });
+
+  it("Check 2: editQueuedPrompt posts queueEditResult ok=false on failure and ok=true on success", async () => {
+    const updateQueuedPrompt = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Save failed"))
+      .mockResolvedValueOnce({
+        queued: [{ queue_id: "q1", prompt: "saved ok", created_at: "2027-01-01T00:00:00Z" }],
+      });
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        version: "0.14.0",
+        api_version: 1,
+        workspace_root: "/tmp/ws",
+        capabilities: { queue_edit: true },
+        models: ["openai:gpt-4o"],
+        unavailable_providers: {},
+        roles: [],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-4o",
+        models: ["openai:gpt-4o"],
+        unavailable_providers: {},
+        roles: [],
+      }),
+      listSessions: vi.fn().mockResolvedValue([
+        {
+          session_id: "s-qedit",
+          title: "Queue edit",
+          agent_name: "build",
+          model_spec: "openai:gpt-4o",
+          sandbox: "local",
+          auto_approve: false,
+          status: "running",
+          turns: 1,
+          input_tokens: 10,
+          output_tokens: 5,
+          cache_read_tokens: 0,
+          requests: 1,
+          queued_prompts: [{ queue_id: "q1", prompt: "orig", created_at: "2027-01-01T00:00:00Z" }],
+        },
+      ]),
+      getSessionEvents: vi.fn().mockResolvedValue([]),
+      getSessionThinking: vi.fn().mockResolvedValue([]),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      getDiff: vi.fn().mockResolvedValue({ is_git_repo: false, files: [] }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      updateQueuedPrompt,
+      releaseSession: vi.fn().mockResolvedValue({ released: "s-qedit" }),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.14.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 1234,
+      }),
+      getClient: () => client,
+      start: vi.fn().mockResolvedValue(client),
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+    });
+    const mockView = makeMockWebviewView();
+    panel.resolveWebviewView(mockView.view as never);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+
+    await dispatch({
+      type: "editQueuedPrompt",
+      requestId: 7,
+      queueId: "q1",
+      prompt: "broken",
+    });
+    expect(mockView.view.webview.postMessage).toHaveBeenCalledWith({
+      type: "queueEditResult",
+      requestId: 7,
+      ok: false,
+    });
+
+    await dispatch({
+      type: "editQueuedPrompt",
+      requestId: 8,
+      queueId: "q1",
+      prompt: "saved ok",
+    });
+    expect(mockView.view.webview.postMessage).toHaveBeenCalledWith({
+      type: "queueEditResult",
+      requestId: 8,
+      ok: true,
+    });
+
+    await panel.dispose();
+  });
 });

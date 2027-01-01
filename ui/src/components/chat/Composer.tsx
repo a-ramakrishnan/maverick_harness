@@ -267,12 +267,29 @@ export function Composer({
     if (focusTick && focusTick > 0) textareaRef.current?.focus();
   }, [focusTick]);
 
-  // Grow textarea with content up to a cap
+  // Grow textarea with content up to a cap, and re-measure when width changes (F263)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+    const measure = () => {
+      el.style.height = "auto";
+      if (!el.value) {
+        el.style.height = "";
+        return;
+      }
+      el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    let lastWidth = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth !== lastWidth) {
+        lastWidth = el.clientWidth;
+        measure();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [value]);
 
   // If the queued message being edited disappears (e.g. removed elsewhere), close inline editor
@@ -976,9 +993,15 @@ export function Composer({
             ? disabledReason
             : busy
               ? supportsSteer
-                ? "Type a correction or message… (@ for a file)"
-                : "Type a message to queue next… (@ for a file)"
-              : "Ask Mel… (@ for a file)"
+                ? onListFiles
+                  ? "Type a correction or message… (@ for a file)"
+                  : "Type a correction or message…"
+                : onListFiles
+                  ? "Type a message to queue next… (@ for a file)"
+                  : "Type a message to queue next…"
+              : onListFiles
+                ? "Ask Mel… (@ for a file)"
+                : "Ask Mel…"
         }
         className="block min-h-16 w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-sm leading-relaxed outline-hidden placeholder:text-muted-foreground/80 disabled:cursor-not-allowed disabled:opacity-60"
       />

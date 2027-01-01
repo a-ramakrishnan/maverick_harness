@@ -27,12 +27,49 @@ export interface LiveTurnState {
   toolOutputs?: Record<string, string>;
 }
 
+export type FirstScreenFolderChoice =
+  | { kind: "none" }
+  | { kind: "folder"; path: string; name: string; isGitRepo: boolean };
+
+export interface FirstScreenDraft {
+  draft: string;
+  folderChoice: FirstScreenFolderChoice | null;
+  folderTouched: boolean;
+  useWorktree: boolean;
+  worktreeTouched: boolean;
+  agentName: AgentName;
+  modelSpec: string;
+  modelTouched: boolean;
+  permissionMode: PermissionMode | null;
+  permissionTouched: boolean;
+  planMode: boolean;
+}
+
+export function emptyFirstScreenDraft(): FirstScreenDraft {
+  return {
+    draft: "",
+    folderChoice: null,
+    folderTouched: false,
+    useWorktree: false,
+    worktreeTouched: false,
+    agentName: "build",
+    modelSpec: "",
+    modelTouched: false,
+    permissionMode: null,
+    permissionTouched: false,
+    planMode: false,
+  };
+}
+
 export interface HarnessState {
+  loaded?: boolean;
   sessions: SessionInfo[];
   terminalSessions?: TerminalSessionInfo[];
   events: Record<string, TimelineEntry[]>;
   thinking?: Record<string, SavedThinkingEntry[]>;
   liveTurnState?: Record<string, LiveTurnState>;
+  drafts?: Record<string, string>;
+  firstScreenDraft?: FirstScreenDraft;
   sandbox: Sandbox;
   useWorktree: boolean;
   permissionMode: PermissionMode;
@@ -95,11 +132,14 @@ function initialState(): HarnessState {
     ? Array.from(new Set(mock.SEED_SESSION_INFOS.map((s) => s.model_spec)))
     : [];
   return {
+    loaded: api.USE_MOCK_DATA,
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
     terminalSessions: api.USE_MOCK_DATA ? [...mock.SEED_TERMINAL_SESSIONS] : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
     thinking: {},
     liveTurnState: {},
+    drafts: {},
+    firstScreenDraft: emptyFirstScreenDraft(),
     sandbox: "local",
     useWorktree: false,
     permissionMode: "supervised",
@@ -831,6 +871,7 @@ export class HarnessStore {
         : null;
       this.set((s) => ({
         ...s,
+        loaded: true,
         sessions,
         terminalSessions,
         events: { ...s.events, ...eventsMap },
@@ -881,7 +922,7 @@ export class HarnessStore {
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Unable to reach engine";
-      this.set((s) => ({ ...s, connectionError: msg }));
+      this.set((s) => ({ ...s, loaded: true, connectionError: msg }));
     }
   }
 
@@ -1089,16 +1130,27 @@ export class HarnessStore {
           reconnectHasActiveTask = !(pending && !pending.acknowledged);
           this.setReconnecting(id, true, reconnectHasActiveTask);
         } else {
+          const pending = this.pendingSends.get(id);
           this.pendingSends.delete(id);
-          this.append(id, {
-            event_type: "RunError",
-            ts: now(),
-            message: `runtime_error: ${error instanceof Error ? error.message : "stream failed"}`,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            requests: 0,
-          });
+          if (
+            pending &&
+            !pending.acknowledged &&
+            error instanceof api.HttpError &&
+            error.status === 409
+          ) {
+            toast.error(api.extractApiErrorMessage(error, "Please wait a moment and try again."));
+            this.emitRestore(id, [pending.prompt]);
+          } else {
+            this.append(id, {
+              event_type: "RunError",
+              ts: now(),
+              message: `runtime_error: ${error instanceof Error ? error.message : "stream failed"}`,
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              requests: 0,
+            });
+          }
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
@@ -1188,6 +1240,27 @@ export class HarnessStore {
     }
   }
 
+  setSessionDraft(id: string, value: string): void {
+    this.set((s) => ({
+      ...s,
+      drafts: { ...(s.drafts ?? {}), [id]: value },
+    }));
+  }
+
+  updateFirstScreenDraft(patch: Partial<FirstScreenDraft>): void {
+    this.set((s) => ({
+      ...s,
+      firstScreenDraft: { ...(s.firstScreenDraft ?? emptyFirstScreenDraft()), ...patch },
+    }));
+  }
+
+  clearFirstScreenDraft(): void {
+    this.set((s) => ({
+      ...s,
+      firstScreenDraft: emptyFirstScreenDraft(),
+    }));
+  }
+
   async createSession(opts?: {
     agent_name?: AgentName;
     model_spec?: string;
@@ -1195,6 +1268,7 @@ export class HarnessStore {
     workspace_root?: string;
     no_workspace?: boolean;
     use_worktree?: boolean;
+    plan_mode?: boolean;
     throwOnError?: boolean;
   }): Promise<SessionInfo | null> {
     this.beginSessionMutation();
@@ -1223,6 +1297,7 @@ export class HarnessStore {
         use_worktree: this.state.sandbox === "docker" ? false : requestedWorktree,
         permission_mode: effectiveMode,
         auto_approve: effectiveMode === "full_access",
+        ...(opts?.plan_mode ? { plan_mode: true } : {}),
         trace_summaries: this.state.traceSummaries,
       });
       this.set((s) => ({

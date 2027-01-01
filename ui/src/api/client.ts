@@ -1039,6 +1039,7 @@ export interface CreateSessionRequest {
   use_worktree?: boolean;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
+  plan_mode?: boolean;
   trace_summaries?: boolean;
 }
 
@@ -1909,6 +1910,13 @@ export const pickWorkspaceFolder = (initialDir?: string): Promise<PickWorkspaceR
   USE_MOCK_DATA
     ? mock.pickWorkspaceFolder(initialDir)
     : post("/api/workspaces/pick", initialDir ? { initial_dir: initialDir } : {});
+
+export const inspectWorkspaceFolder = (
+  folderPath: string,
+): Promise<{ workspace: WorkspaceEntry }> =>
+  USE_MOCK_DATA
+    ? mock.inspectWorkspaceFolder(folderPath)
+    : post("/api/workspaces/inspect", { path: folderPath });
 
 /** Extract the human-readable FastAPI detail from an error thrown by `http()`. */
 export function extractApiErrorMessage(error: unknown, fallback: string): string {

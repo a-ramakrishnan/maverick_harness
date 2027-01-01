@@ -423,6 +423,7 @@ export async function createSession(req: CreateSessionRequest): Promise<SessionI
     model_spec,
     permission_mode,
     auto_approve,
+    plan_mode: Boolean(req.plan_mode),
     status: "idle",
     turns: 0,
     input_tokens: 0,
@@ -489,6 +490,19 @@ export async function getRecentWorkspaces() {
 
 export async function pickWorkspaceFolder(_initialDir?: string) {
   return { cancelled: true, path: null, workspace: null };
+}
+
+export async function inspectWorkspaceFolder(folderPath: string) {
+  const name = folderPath.split("/").filter(Boolean).pop() ?? folderPath;
+  return {
+    workspace: {
+      path: folderPath,
+      name,
+      is_git_repo: true,
+      is_current: folderPath === WORKSPACE_CONTEXT.workspace,
+      session_count: 0,
+    },
+  };
 }
 
 export async function patchSession(id: string, req: PatchSessionRequest): Promise<void> {

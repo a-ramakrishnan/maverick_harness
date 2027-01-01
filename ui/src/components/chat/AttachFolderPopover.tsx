@@ -27,6 +27,7 @@ export function AttachFolderPopover({
   buttonSize = "sm",
   buttonClassName,
   align = "start",
+  compactLabelOnMobile = false,
 }: {
   sessionId: string;
   sandbox: Sandbox;
@@ -36,6 +37,7 @@ export function AttachFolderPopover({
   buttonSize?: "sm" | "default" | undefined;
   buttonClassName?: string | undefined;
   align?: "start" | "center" | "end" | undefined;
+  compactLabelOnMobile?: boolean | undefined;
 }) {
   const store = useHarnessStore();
   const { currentWorkspace, recentWorkspaces = [], workspacePickerSupported } = useHarnessState();
@@ -125,6 +127,7 @@ export function AttachFolderPopover({
           size={buttonSize}
           type="button"
           disabled={disabled}
+          aria-label={buttonLabel}
           aria-haspopup="dialog"
           aria-expanded={open}
           title={
@@ -132,10 +135,15 @@ export function AttachFolderPopover({
               ? "Wait for Mel to finish before choosing a folder"
               : "Attach a project folder to this chat"
           }
-          className={cn("h-7 gap-1.5 px-2.5 text-xs", buttonClassName)}
+          className={cn(
+            compactLabelOnMobile ? "h-7 shrink-0 gap-1.5 px-2 text-xs sm:px-2.5" : "h-7 gap-1.5 px-2.5 text-xs",
+            buttonClassName,
+          )}
         >
           <FolderOpen className="size-3.5 shrink-0" />
-          <span>{buttonLabel}</span>
+          <span className={compactLabelOnMobile ? "hidden sm:inline" : undefined}>
+            {buttonLabel}
+          </span>
         </Button>
       </PopoverTrigger>
       <PopoverContent

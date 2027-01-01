@@ -38,9 +38,6 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => mockNavigate,
 }));
 
-vi.mock("@/components/shell/NewSessionMenu", () => ({
-  NewSessionMenu: () => <div data-testid="mock-new-session-menu" />,
-}));
 
 vi.mock("@/components/shell/SettingsModal", () => ({
   SettingsModal: () => null,

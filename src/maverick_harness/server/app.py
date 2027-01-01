@@ -365,6 +365,7 @@ class CreateSessionRequest(BaseModel):
     use_worktree: bool = False
     permission_mode: PermissionMode | None = None
     auto_approve: bool = False
+    plan_mode: bool = False
     max_steps: int | None = None
     context_window: int | None = None
     max_context_tokens: int | None = None
@@ -375,6 +376,10 @@ class CreateSessionRequest(BaseModel):
 class AttachWorkspaceRequest(BaseModel):
     workspace_root: str
     use_worktree: bool = False
+
+
+class InspectWorkspaceRequest(BaseModel):
+    path: str
 
 
 class UpdateSessionRequest(BaseModel):
@@ -638,6 +643,7 @@ class _ManagedSession:
         "idle", "running", "awaiting_approval", "awaiting_input", "error"
     ] = "idle"
     active_turn: bool = False
+    attaching_workspace: bool = False
     turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -2329,6 +2335,23 @@ def create_app(
             ),
         }
 
+    @app.post("/api/workspaces/inspect")
+    async def inspect_workspace_folder(req: InspectWorkspaceRequest) -> dict[str, Any]:
+        """Validate a typed folder path and report whether it is a Git project (F264)."""
+        raw = (req.path or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="A folder path is required.")
+        try:
+            validated = validate_workspace_root(raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {
+            "workspace": workspace_entry_dict(
+                validated,
+                is_current=validated == server_workspace_root,
+            )
+        }
+
     @app.post("/api/workspaces/pick")
     async def pick_workspace_folder(
         req: PickWorkspaceRequest | None = None,
@@ -2631,6 +2654,12 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail=f"Unknown agent '{req.agent_name}'."
             )
+        selected_worker = loaded_workers.workers[req.agent_name]
+        if req.plan_mode and selected_worker.read_only:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Plan mode cannot be enabled for read-only agent '{req.agent_name}'.",
+            )
         resolved_model = (req.model_spec or "").strip()
         if not resolved_model and session_root is not None:
             session_cfg = load_models_config(session_root)
@@ -2728,6 +2757,9 @@ def create_app(
                 project_command_store=cmd_store,
             )
             sandbox = _make_sandbox(req.sandbox, session_root)
+        if req.plan_mode:
+            policy.plan_mode = True
+            policy.pre_plan_mode = None
         approver_cb = _make_async_approver(session_ref)
         mcp_session: McpSession | None = None
         if not is_folderless and session_root is not None:
@@ -2874,207 +2906,223 @@ def create_app(
                 status_code=409,
                 detail="Cannot choose a folder while Mel is working.",
             )
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="A folder is already being attached to this chat.",
+            )
         if sess.workspace_root is not None:
             raise HTTPException(
                 status_code=409,
                 detail="This chat already has a folder. Start a new chat to work in a different folder.",
             )
-        raw_ws = (req.workspace_root or "").strip()
-        if not raw_ws:
-            raise HTTPException(
-                status_code=400, detail="A project folder path is required."
-            )
+        # Lock the session synchronously before the first await and always release on exit.
+        sess.attaching_workspace = True
         try:
-            target_root = validate_workspace_root(raw_ws)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-
-        wt_info: WorktreeInfo | None = None
-        session_root = target_root
-        if req.use_worktree:
-            if sess.sandbox_type == "docker":
+            raw_ws = (req.workspace_root or "").strip()
+            if not raw_ws:
                 raise HTTPException(
-                    status_code=400,
-                    detail="Worktrees aren't supported with the Docker sandbox yet; use sandbox=local.",
-                )
-            if not is_git_project(target_root):
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Own copy requires a Git project, but '{target_root.name or target_root}' "
-                        "is not a Git repository. Turn off Own copy or choose a Git folder."
-                    ),
+                    status_code=400, detail="A project folder path is required."
                 )
             try:
-                wt_info = create_session_worktree(target_root, session_id)
-            except (WorktreeError, ValueError) as e:
+                target_root = validate_workspace_root(raw_ws)
+            except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            rel = target_root.resolve().relative_to(wt_info.repo_root.resolve())
-            session_root = (wt_info.worktree_path / rel).resolve()
-            if not session_root.is_dir():
-                with suppress(WorktreeError, DirtyWorktreeError):
-                    remove_session_worktree(
-                        wt_info.repo_root,
-                        wt_info.worktree_path,
-                        branch_name=wt_info.branch_name,
-                    )
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"'{rel.as_posix()}' isn't committed yet, so it isn't in the "
-                        "new worktree. Commit it first, or turn off Own copy."
-                    ),
-                )
 
-        old_agent = sess.runner.agent
-        old_mcp = sess.mcp_session
-        session_ref = [sess]
-        # Choosing a folder gives no permission by itself: rebuild fresh project policy
-        # keeping the current mode and plan_mode, with project MCP/LSP/verify requiring approval.
-        new_policy = build_policy(
-            mode=old_agent.policy.mode,
-            sandbox_type="docker" if sess.sandbox_type == "docker" else "local",
-            workspace_root=session_root,
-            provenance_check=provenance_check,
-            provenance_tracker=_make_provenance_tracker(session_id, session_root),
-            project_command_store=cmd_store,
-        )
-        if old_agent.policy.plan_mode:
-            new_policy.plan_mode = True
-            new_policy.pre_plan_mode = old_agent.policy.pre_plan_mode
-        # Preserve only web-access session approvals from before the folder was attached;
-        # never carry over any project/file/command permissions.
-        web_allowed = old_agent.policy.allowed_tools & WEB_ACCESS_TOOLS
-        if web_allowed:
-            new_policy.allowed_tools.update(web_allowed)
-        new_sandbox = _make_sandbox(sess.sandbox_type, session_root)
-        new_approver = _make_async_approver(session_ref)
-        mcp_cfg = resolve_mcp_config(
-            workspace_root=session_root,
-            mcp_config_path=mcp_config_path,
-            mcp_enabled=mcp_enabled,
-        )
-        _emit_mcp_warnings(mcp_cfg)
-        proj_approval: ApprovalState | None = approval_state_for_config(
-            mcp_cfg, session_root
-        )
-        new_mcp_session = McpSession.from_config(
-            mcp_cfg,
-            policy=new_policy,
-            approver=new_approver,
-            project_approval=proj_approval,
-            interactive_project_approval=True,
-            client_overrides=mcp_client_overrides,
-        )
-        await new_mcp_session.connect()
-        effective_cache_ttl = resolve_cache_ttl(
-            "web", cli_override=cache_ttl, workspace_root=session_root
-        )
-        loaded_workers = load_worker_catalog(session_root)
-        target_agent_name = (
-            old_agent.agent_name
-            if old_agent.agent_name in loaded_workers.workers
-            else "build"
-        )
-        try:
-            new_agent = _build_session_agent(
-                target_agent_name,
-                model_spec=old_agent.model_spec,
-                max_steps_override=sess.max_steps_override,
+            wt_info: WorktreeInfo | None = None
+            session_root = target_root
+            if req.use_worktree:
+                if sess.sandbox_type == "docker":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Worktrees aren't supported with the Docker sandbox yet; use sandbox=local.",
+                    )
+                if not is_git_project(target_root):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Own copy requires a Git project, but '{target_root.name or target_root}' "
+                            "is not a Git repository. Turn off Own copy or choose a Git folder."
+                        ),
+                    )
+                try:
+                    wt_info = create_session_worktree(target_root, session_id)
+                except (WorktreeError, ValueError) as e:
+                    raise HTTPException(status_code=400, detail=str(e)) from e
+                rel = target_root.resolve().relative_to(wt_info.repo_root.resolve())
+                session_root = (wt_info.worktree_path / rel).resolve()
+                if not session_root.is_dir():
+                    with suppress(WorktreeError, DirtyWorktreeError):
+                        remove_session_worktree(
+                            wt_info.repo_root,
+                            wt_info.worktree_path,
+                            branch_name=wt_info.branch_name,
+                        )
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"'{rel.as_posix()}' isn't committed yet, so it isn't in the "
+                            "new worktree. Commit it first, or turn off Own copy."
+                        ),
+                    )
+
+            old_agent = sess.runner.agent
+            old_mcp = sess.mcp_session
+            session_ref = [sess]
+            # Choosing a folder gives no permission by itself: rebuild fresh project policy
+            # keeping the current mode and plan_mode, with project MCP/LSP/verify requiring approval.
+            new_policy = build_policy(
+                mode=old_agent.policy.mode,
+                sandbox_type="docker" if sess.sandbox_type == "docker" else "local",
+                workspace_root=session_root,
+                provenance_check=provenance_check,
+                provenance_tracker=_make_provenance_tracker(session_id, session_root),
+                project_command_store=cmd_store,
+            )
+            if old_agent.policy.plan_mode:
+                new_policy.plan_mode = True
+                new_policy.pre_plan_mode = old_agent.policy.pre_plan_mode
+            # Preserve only web-access session approvals from before the folder was attached;
+            # never carry over any project/file/command permissions.
+            web_allowed = old_agent.policy.allowed_tools & WEB_ACCESS_TOOLS
+            if web_allowed:
+                new_policy.allowed_tools.update(web_allowed)
+            new_sandbox = _make_sandbox(sess.sandbox_type, session_root)
+            new_approver = _make_async_approver(session_ref)
+            mcp_cfg = resolve_mcp_config(
+                workspace_root=session_root,
+                mcp_config_path=mcp_config_path,
+                mcp_enabled=mcp_enabled,
+            )
+            _emit_mcp_warnings(mcp_cfg)
+            proj_approval: ApprovalState | None = approval_state_for_config(
+                mcp_cfg, session_root
+            )
+            new_mcp_session = McpSession.from_config(
+                mcp_cfg,
                 policy=new_policy,
                 approver=new_approver,
-                sandbox=new_sandbox,
-                workspace_root=session_root,
-                no_workspace=False,
-                catalog=loaded_workers.workers,
-                autonomous=False,
-                mcp_session=new_mcp_session,
-                cache_ttl=effective_cache_ttl,
-                model_override_explicit=True,
+                project_approval=proj_approval,
+                interactive_project_approval=True,
+                client_overrides=mcp_client_overrides,
             )
-        except (ValueError, RuntimeError) as e:
-            await new_mcp_session.aclose()
-            new_sandbox.close()
-            if wt_info is not None:
-                with suppress(WorktreeError, DirtyWorktreeError):
-                    remove_session_worktree(
-                        wt_info.repo_root,
-                        wt_info.worktree_path,
-                        branch_name=wt_info.branch_name,
-                    )
-            raise HTTPException(status_code=400, detail=str(e)) from e
-
-        new_agent.message_history = list(old_agent.message_history)
-        new_agent.approved_plan = old_agent.approved_plan
-        new_agent.context_window = sess.context_window
-        new_agent.max_context_tokens = sess.max_context_tokens
-        new_agent.compaction_target_tokens = sess.compaction_target_tokens
-        new_agent.trace_summaries = bool(sess.trace_summaries)
-        new_agent.summarizer = _resolve_session_summarizer(
-            session_root, new_agent.model_spec
-        )
-        if old_agent.output_store.is_disk_backed:
-            new_agent.output_store.rebind_session_dir(
-                old_agent.output_store.session_dir,
-                base_dir=old_agent.output_store.base_dir,
+            await new_mcp_session.connect()
+            effective_cache_ttl = resolve_cache_ttl(
+                "web", cli_override=cache_ttl, workspace_root=session_root
             )
+            loaded_workers = load_worker_catalog(session_root)
+            target_agent_name = (
+                old_agent.agent_name
+                if old_agent.agent_name in loaded_workers.workers
+                else "build"
+            )
+            try:
+                new_agent = _build_session_agent(
+                    target_agent_name,
+                    model_spec=old_agent.model_spec,
+                    max_steps_override=sess.max_steps_override,
+                    policy=new_policy,
+                    approver=new_approver,
+                    sandbox=new_sandbox,
+                    workspace_root=session_root,
+                    no_workspace=False,
+                    catalog=loaded_workers.workers,
+                    autonomous=False,
+                    mcp_session=new_mcp_session,
+                    cache_ttl=effective_cache_ttl,
+                    model_override_explicit=True,
+                )
+            except (ValueError, RuntimeError) as e:
+                await new_mcp_session.aclose()
+                new_sandbox.close()
+                if wt_info is not None:
+                    with suppress(WorktreeError, DirtyWorktreeError):
+                        remove_session_worktree(
+                            wt_info.repo_root,
+                            wt_info.worktree_path,
+                            branch_name=wt_info.branch_name,
+                        )
+                raise HTTPException(status_code=400, detail=str(e)) from e
 
-        sess.workspace_root = session_root
-        sess.worktree_path = wt_info.worktree_path if wt_info is not None else None
-        sess.worktree_repo_root = wt_info.repo_root if wt_info is not None else None
-        sess.worktree_branch = wt_info.branch_name if wt_info is not None else ""
-        sess.mcp_session = new_mcp_session
-        sess.runner.agent = new_agent
-        sess.runner.verify_command = verify_command
-        sess.runner.verify_enabled = True
-        # Re-resolve project budget limits while preserving accumulated session totals.
-        prev_budget = sess.runner.budget_tracker
-        new_budget = _make_budget_tracker(session_root, cache_ttl=new_agent.cache_ttl)
-        new_budget.seed_session_totals(
-            cost_usd=prev_budget.session_cost_usd,
-            tokens=prev_budget.session_tokens,
-            has_priced_calls=prev_budget.session_cost_usd_or_none is not None,
-            warning=prev_budget.telemetry_warning,
-        )
-        sess.runner.budget_tracker = new_budget
-        new_agent.budget_tracker = new_budget
+            new_agent.message_history = list(old_agent.message_history)
+            new_agent.approved_plan = old_agent.approved_plan
+            new_agent.context_window = sess.context_window
+            new_agent.max_context_tokens = sess.max_context_tokens
+            new_agent.compaction_target_tokens = sess.compaction_target_tokens
+            new_agent.trace_summaries = bool(sess.trace_summaries)
+            new_agent.summarizer = _resolve_session_summarizer(
+                session_root, new_agent.model_spec
+            )
+            if old_agent.output_store.is_disk_backed:
+                new_agent.output_store.rebind_session_dir(
+                    old_agent.output_store.session_dir,
+                    base_dir=old_agent.output_store.base_dir,
+                )
 
-        if old_mcp is not None:
-            await old_mcp.aclose()
-        old_agent.close()
+            sess.workspace_root = session_root
+            sess.worktree_path = wt_info.worktree_path if wt_info is not None else None
+            sess.worktree_repo_root = wt_info.repo_root if wt_info is not None else None
+            sess.worktree_branch = wt_info.branch_name if wt_info is not None else ""
+            sess.mcp_session = new_mcp_session
+            sess.runner.agent = new_agent
+            sess.runner.verify_command = verify_command
+            sess.runner.verify_enabled = True
+            # Re-resolve project budget limits while preserving accumulated session totals.
+            prev_budget = sess.runner.budget_tracker
+            new_budget = _make_budget_tracker(
+                session_root, cache_ttl=new_agent.cache_ttl
+            )
+            new_budget.seed_session_totals(
+                cost_usd=prev_budget.session_cost_usd,
+                tokens=prev_budget.session_tokens,
+                has_priced_calls=prev_budget.session_cost_usd_or_none is not None,
+                warning=prev_budget.telemetry_warning,
+            )
+            sess.runner.budget_tracker = new_budget
+            new_agent.budget_tracker = new_budget
 
-        display_name = (
-            (wt_info.repo_root.name or str(wt_info.repo_root))
-            if wt_info is not None
-            else (session_root.name or str(session_root))
-        )
-        note_prefix = (
-            f"Folder attached: {display_name} (own copy on {wt_info.branch_name})."
-            if wt_info is not None
-            else f"Folder attached: {display_name}."
-        )
-        note_text = (
-            f"{note_prefix} Project tools are now available. "
-            "Local models may reread the chat once, and undo points start from here."
-        )
-        attached_ev = _record_and_persist_event(
-            sess,
-            {
-                "ts": _utc_now(),
-                "event_type": "WorkspaceAttached",
-                "workspace_root": str(session_root),
-                "project_root": (
-                    str(wt_info.repo_root) if wt_info is not None else str(session_root)
-                ),
-                "use_worktree": wt_info is not None,
-                "worktree_branch": wt_info.branch_name if wt_info is not None else "",
-                "note": note_text,
-            },
-        )
-        sess.publish_event(attached_ev)
-        _persist_session(sess)
-        await _record_checkpoint(sess, sess.turns)
-        return sess.to_info()
+            if old_mcp is not None:
+                await old_mcp.aclose()
+            old_agent.close()
+
+            display_name = (
+                (wt_info.repo_root.name or str(wt_info.repo_root))
+                if wt_info is not None
+                else (session_root.name or str(session_root))
+            )
+            note_prefix = (
+                f"Folder attached: {display_name} (own copy on {wt_info.branch_name})."
+                if wt_info is not None
+                else f"Folder attached: {display_name}."
+            )
+            note_text = (
+                f"{note_prefix} Project tools are now available. "
+                "Local models may reread the chat once, and undo points start from here."
+            )
+            attached_ev = _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "WorkspaceAttached",
+                    "workspace_root": str(session_root),
+                    "project_root": (
+                        str(wt_info.repo_root)
+                        if wt_info is not None
+                        else str(session_root)
+                    ),
+                    "use_worktree": wt_info is not None,
+                    "worktree_branch": wt_info.branch_name
+                    if wt_info is not None
+                    else "",
+                    "note": note_text,
+                },
+            )
+            sess.publish_event(attached_ev)
+            _persist_session(sess)
+            await _record_checkpoint(sess, sess.turns)
+            return sess.to_info()
+        finally:
+            sess.attaching_workspace = False
 
     def _tui_db_path() -> Path:
         return (
@@ -3498,6 +3546,18 @@ def create_app(
     @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
     async def update_session(session_id: str, req: UpdateSessionRequest) -> SessionInfo:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace and (
+            req.agent_name is not None
+            or req.model_spec is not None
+            or req.permission_mode is not None
+            or req.auto_approve is not None
+            or req.plan_mode is not None
+            or req.verify_enabled is not None
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot change chat settings while a folder is being attached.",
+            )
         stripped = 0
         if req.permission_mode is not None:
             if req.permission_mode == "full_access" and not allow_api_auto_approve:
@@ -3685,13 +3745,14 @@ def create_app(
             return {"released": session_id}
         if (
             sess.active_turn
+            or sess.attaching_workspace
             or sess.pending_approvals
             or sess.pending_inputs
             or sess.queued_prompts
         ):
             raise HTTPException(
                 status_code=409,
-                detail="Cannot release a session while a turn, approval, question, or queued prompt is active.",
+                detail="Cannot release a session while a turn, folder attach, approval, question, or queued prompt is active.",
             )
         sessions.pop(session_id, None)
         for fut in sess.pending_approvals.values():
@@ -4043,6 +4104,11 @@ def create_app(
         req: RevertRequest | None = None,
     ) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot revert while a folder is being attached.",
+            )
         if sess.active_turn:
             raise HTTPException(
                 status_code=409, detail="Cannot revert while a turn is running."
@@ -4117,6 +4183,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot compact while a folder is being attached.",
+            )
         if sess.active_turn:
             raise HTTPException(
                 status_code=409, detail="Cannot compact while a turn is running."
@@ -4148,6 +4219,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/reset")
     async def reset_session(session_id: str) -> SessionInfo:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot reset while a folder is being attached.",
+            )
         if sess.active_turn or (
             sess.producer_task is not None and not sess.producer_task.done()
         ):
@@ -4857,6 +4933,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/queue")
     async def queue_prompt(session_id: str, req: TurnRequest) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="A folder is being attached to this chat. Please wait a moment and try again.",
+            )
         prompt = req.prompt.strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="Prompt must not be empty.")
@@ -4937,6 +5018,11 @@ def create_app(
     async def send_queued_prompt_now(session_id: str, queue_id: str) -> dict[str, Any]:
         """Atomically send a waiting message now (steer if busy, or start a turn if paused/idle)."""
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="A folder is being attached to this chat. Please wait a moment and try again.",
+            )
         idx = next(
             (i for i, q in enumerate(sess.queued_prompts) if q.queue_id == queue_id),
             None,
@@ -5195,6 +5281,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/verify")
     async def verify_session_now(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot run checks while a folder is being attached.",
+            )
         if sess.active_turn:
             raise HTTPException(
                 status_code=409,
@@ -6314,6 +6405,11 @@ def create_app(
         live: bool = Query(default=False),
     ) -> StreamingResponse:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="A folder is being attached to this chat. Please wait a moment and try again.",
+            )
         if sess.workspace_root is not None and not sess.workspace_root.is_dir():
             raise HTTPException(
                 status_code=400,

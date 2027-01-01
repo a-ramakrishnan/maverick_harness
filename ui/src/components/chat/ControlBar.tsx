@@ -118,13 +118,13 @@ export function ControlBar({
 
   return (
     <header className="shrink-0 border-b border-border/80 bg-card">
-      <div className="flex min-h-12 items-center gap-2 px-4 py-2 sm:px-6">
+      <div className="flex min-h-12 items-center gap-2 px-3 py-2 sm:px-6">
         {/* Project / Chat title */}
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2">
           <StatusDot status={session.status} />
           {!hasWorkspace ? (
             <>
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/80 bg-muted/50 px-2 py-0.5 font-mono text-xs text-muted-foreground">
+              <span className="hidden shrink-0 items-center gap-1 rounded-md border border-border/80 bg-muted/50 px-2 py-0.5 font-mono text-xs text-muted-foreground sm:inline-flex">
                 No folder
               </span>
               <AttachFolderPopover
@@ -132,8 +132,9 @@ export function ControlBar({
                 sandbox={session.sandbox}
                 disabled={busy}
                 buttonLabel="Choose folder"
+                compactLabelOnMobile
               />
-              <span aria-hidden className="shrink-0 text-xs text-muted-foreground/60">
+              <span aria-hidden className="hidden shrink-0 text-xs text-muted-foreground/60 sm:inline">
                 /
               </span>
             </>

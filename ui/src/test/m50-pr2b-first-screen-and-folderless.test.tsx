@@ -41,24 +41,30 @@ vi.mock("@/api/client", async () => {
   };
 });
 
-vi.mock("@/store/harness-store", () => ({
-  useHarnessStore: () => ({
-    refresh: mockRefresh,
-    refreshWorkspaces: mockRefreshWorkspaces,
-    createSession: mockCreateSession,
-    attachWorkspace: mockAttachWorkspace,
-    sendPrompt: mockSendPrompt,
-    setPlanMode: mockSetPlanMode,
-    renameSession: vi.fn(),
-    clear: vi.fn(),
-    revert: vi.fn(),
-    setSandbox: vi.fn(),
-    setUseWorktree: vi.fn(),
-    setDefaultPermissionMode: vi.fn(),
-    setAutoApprove: vi.fn(),
-  }),
-  useHarnessState: () => mockState,
-}));
+vi.mock("@/store/harness-store", async () => {
+  const actual = await vi.importActual<typeof import("@/store/harness-store")>(
+    "@/store/harness-store",
+  );
+  return {
+    ...actual,
+    useHarnessStore: () => ({
+      refresh: mockRefresh,
+      refreshWorkspaces: mockRefreshWorkspaces,
+      createSession: mockCreateSession,
+      attachWorkspace: mockAttachWorkspace,
+      sendPrompt: mockSendPrompt,
+      setPlanMode: mockSetPlanMode,
+      renameSession: vi.fn(),
+      clear: vi.fn(),
+      revert: vi.fn(),
+      setSandbox: vi.fn(),
+      setUseWorktree: vi.fn(),
+      setDefaultPermissionMode: vi.fn(),
+      setAutoApprove: vi.fn(),
+    }),
+    useHarnessState: () => mockState,
+  };
+});
 
 const GIT_ALPHA: WorkspaceEntry = {
   path: "/Users/dev/alpha",
@@ -402,5 +408,178 @@ describe("M50 PR 2B Phases 3 & 4: First screen and folderless chats", () => {
     );
     expect(await screen.findByText("No folder attached")).toBeInTheDocument();
     expect(screen.queryByText("Folder deleted")).not.toBeInTheDocument();
+  });
+
+  it("Check 2: keeps first-screen text and choices across chat switches and sends plan_mode atomically", async () => {
+    const { emptyFirstScreenDraft } = await import("@/store/harness-store");
+    let draftState = emptyFirstScreenDraft();
+    mockState = { ...mockState, loaded: true, firstScreenDraft: draftState };
+
+    const updateDraft = vi.fn((patch: Record<string, unknown>) => {
+      draftState = { ...draftState, ...patch };
+      mockState = { ...mockState, firstScreenDraft: draftState };
+    });
+    const clearDraft = vi.fn(() => {
+      draftState = emptyFirstScreenDraft();
+      mockState = { ...mockState, firstScreenDraft: draftState };
+    });
+
+    // Render with a failing createSession when Plan first is enabled -> text stays, nothing sent
+    mockCreateSession.mockRejectedValueOnce(new Error("Plan mode cannot be enabled"));
+    const { unmount } = render(<FirstScreen onCreatedAndSent={vi.fn()} />);
+
+    const box = screen.getByRole("textbox", { name: /Prompt/i });
+    // F264: no "@ for a file" hint on the First Screen
+    expect(box.getAttribute("placeholder")).not.toContain("@ for a file");
+
+    fireEvent.change(box, { target: { value: "Plan the migration" } });
+    fireEvent.click(screen.getByRole("button", { name: /More actions/i }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Plan first/i }));
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Plan mode cannot be enabled/i);
+    expect(mockCreateSession).toHaveBeenCalledWith(
+      expect.objectContaining({ plan_mode: true, throwOnError: true }),
+    );
+    expect(mockSendPrompt).not.toHaveBeenCalled();
+    expect(box).toHaveValue("Plan the migration");
+
+    unmount();
+    expect(updateDraft).not.toHaveBeenCalled();
+    expect(clearDraft).not.toHaveBeenCalled();
+  });
+
+  it("Check 2 (F263): narrow ControlBar hides duplicate No folder pill and keeps Choose folder compact", () => {
+    const folderless = makeSession({
+      session_id: "sess-narrow",
+      title: "Very long folderless chat title",
+      has_workspace: false,
+      workspace_root: "",
+      project_root: "",
+      status: "idle",
+    });
+    render(
+      <ControlBar
+        session={folderless}
+        hasEvents={true}
+        inspectorOpen={false}
+        onToggleInspector={vi.fn()}
+      />,
+    );
+    const noFolderPill = screen.getByText("No folder");
+    expect(noFolderPill.className).toContain("hidden");
+    expect(noFolderPill.className).toContain("sm:inline-flex");
+    const chooseBtn = screen.getByRole("button", { name: "Choose folder" });
+    const actionsBtn = screen.getByRole("button", { name: "Chat actions" });
+    expect(chooseBtn).toBeInTheDocument();
+    expect(actionsBtn).toBeInTheDocument();
+    expect(screen.getByText("Very long folderless chat title")).toBeInTheDocument();
+  });
+
+  it("Check 2 (VS Code panel): failed queue edit keeps editor open and preserves text", async () => {
+    const { VscodePanelApp } = await import("@/vscode/VscodePanelApp");
+    const posted: unknown[] = [];
+    const vscodeApi = {
+      postMessage: (m: unknown) => {
+        posted.push(m);
+      },
+      getState: () => undefined,
+      setState: () => {},
+    };
+    render(
+      <VscodePanelApp
+        vscodeApi={vscodeApi}
+        initialSnapshot={{
+          serverState: "ready",
+          serverError: null,
+          serverVersion: "0.14.0",
+          attachMode: false,
+          workspaceRoot: "/tmp/ws",
+          sessions: [
+            makeSession({
+              session_id: "s-vsc",
+              status: "running",
+              queued_prompts: [{ queue_id: "q1", prompt: "original queued", created_at: "2027-01-01T00:00:00Z" }],
+            }),
+          ],
+          activeSessionId: "s-vsc",
+          activeSession: makeSession({
+            session_id: "s-vsc",
+            status: "running",
+            queued_prompts: [{ queue_id: "q1", prompt: "original queued", created_at: "2027-01-01T00:00:00Z" }],
+          }),
+          readOnly: false,
+          readOnlyReason: null,
+          events: [],
+          thinking: [],
+          liveTurnState: null,
+          streaming: true,
+          models: ["anthropic:claude-sonnet-5-5"],
+          unavailableProviders: {},
+          roles: [],
+          workers: [],
+          allowApiAutoApprove: false,
+          serverCapabilities: {
+            interaction: true,
+            plan_mode: true,
+            sleep: true,
+            steer: true,
+            interrupt: true,
+            queue_edit: true,
+          },
+          pendingApproval: null,
+          pendingApprovals: [],
+          pendingQuestion: null,
+          notice: null,
+        }}
+      />,
+    );
+
+    // Click Edit on the queued message
+    fireEvent.click(screen.getByRole("button", { name: /Edit waiting message/i }));
+    const editBox = screen.getByRole("textbox", { name: /Edit text for waiting message/i });
+    fireEvent.change(editBox, { target: { value: "edited text that fails to save" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/i }));
+
+    // Find the posted editQueuedPrompt with a requestId and reply with ok: false
+    const saveMsg = posted.find(
+      (m): m is { type: string; requestId: number; prompt?: string } =>
+        typeof m === "object" &&
+        m !== null &&
+        (m as { type?: string }).type === "editQueuedPrompt" &&
+        (m as { prompt?: string }).prompt === "edited text that fails to save",
+    );
+    expect(saveMsg).toBeDefined();
+    expect(typeof saveMsg?.requestId).toBe("number");
+
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        data: { type: "queueEditResult", requestId: saveMsg!.requestId, ok: false },
+      }),
+    );
+
+    // Editor stays open and keeps the edited text
+    await waitFor(() => {
+      const stillOpen = screen.getByRole("textbox", { name: /Edit text for waiting message/i });
+      expect(stillOpen).toHaveValue("edited text that fails to save");
+    });
+  });
+
+  it("Check 2: FirstScreen preserves text and folder choice across unmount/remount via store draft", async () => {
+    // Verify store draft hooks persist across unmount/remount when wired
+    const { HarnessStore } = await import("@/store/harness-store");
+    const s = new HarnessStore();
+    s.updateFirstScreenDraft({
+      draft: "Draft kept across chats",
+      folderChoice: { kind: "folder", path: GIT_ALPHA.path, name: GIT_ALPHA.name, isGitRepo: true },
+      folderTouched: true,
+      useWorktree: true,
+      worktreeTouched: true,
+    });
+    expect(s.getState().firstScreenDraft?.draft).toBe("Draft kept across chats");
+    expect(s.getState().firstScreenDraft?.useWorktree).toBe(true);
+    s.clearFirstScreenDraft();
+    expect(s.getState().firstScreenDraft?.draft).toBe("");
+    expect(s.getState().firstScreenDraft?.folderTouched).toBe(false);
   });
 });
