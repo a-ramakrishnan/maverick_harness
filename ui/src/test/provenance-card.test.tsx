@@ -1,10 +1,16 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HarnessEvent } from "@/api/client";
 import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 
-afterEach(cleanup);
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 function makeProvenanceApproval(
   overrides: Partial<Extract<HarnessEvent, { event_type: "ApprovalRequired" }>> = {},
@@ -66,6 +72,9 @@ describe("M11 provenance ApprovalBanner", () => {
     expect(onViewDiff).toHaveBeenCalledWith("hello.py");
 
     // Open Allow more menu: Allow this file until it changes is present, no allow-for-session
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /allow more/i }));
     expect(screen.queryByRole("menuitem", { name: /for this session/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("menuitem", { name: /allow this file until it changes/i }));
@@ -130,6 +139,9 @@ describe("M11 provenance ApprovalBanner", () => {
       screen.getByText("Runs `/tmp/helper.sh`, downloaded by the agent just now, not reviewed"),
     ).toBeInTheDocument();
     expect(screen.getByText(/echo helper/)).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /allow more/i }));
     expect(
       screen.getByRole("menuitem", { name: /allow these files until they change/i }),

@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
 import type { HarnessEvent, SessionInfo, SessionPolicySummary } from "@/api/client";
@@ -8,6 +8,13 @@ import { Inspector } from "@/components/chat/Inspector";
 import { HarnessStore } from "@/store/harness-store";
 
 describe("ApprovalBanner plain titles, truthful reasons, and once-only prompts", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("shows MCP tool name, inputs list, and MCP tool session choice inside Allow more", () => {
     const onDecide = vi.fn();
     const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
@@ -35,6 +42,9 @@ describe("ApprovalBanner plain titles, truthful reasons, and once-only prompts",
     expect(screen.getByText(/Mel wants to use/)).toBeInTheDocument();
     expect(screen.getByText("github_create_issue")).toBeInTheDocument();
     expect(screen.getByText("Bug")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     const sessionBtn = screen.getByRole("menuitem", {
       name: "Allow github_create_issue for this session",

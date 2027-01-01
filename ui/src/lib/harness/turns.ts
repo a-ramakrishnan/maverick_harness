@@ -235,8 +235,9 @@ export function formatToolStepLabel(
     }
     case "web_fetch": {
       const url = argString(args, "url");
+      const target = url ? truncateText(shortHostOrUrl(url), 48) : "web page";
       return {
-        label: url ? `Fetched ${truncateText(shortHostOrUrl(url), 48)}` : "Fetched web page",
+        label: status === "ok" ? `Fetched ${target}` : `Open ${target}`,
       };
     }
     case "todo_write":

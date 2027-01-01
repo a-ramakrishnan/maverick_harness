@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
@@ -10,6 +10,7 @@ import { buildTimeline } from "@/lib/harness/timeline";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -29,6 +30,7 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       command_cwd: ".",
     };
 
+    vi.useFakeTimers();
     render(
       <ApprovalBanner
         approval={approval}
@@ -39,6 +41,9 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
     );
 
     // Phase 2: wider choices live inside the "Allow more" menu.
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     const projBtn = screen.getByRole("menuitem", { name: /Always allow in this project/i });
     expect((projBtn as HTMLButtonElement).disabled).toBe(false);
@@ -65,6 +70,7 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       always_allow_eligible: false,
     };
 
+    vi.useFakeTimers();
     render(
       <ApprovalBanner
         approval={approval}
@@ -74,6 +80,9 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       />,
     );
 
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     expect(screen.queryByRole("menuitem", { name: /Always allow in this project/i })).toBeNull();
   });
@@ -90,6 +99,7 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       risk_class: "write_local",
     };
 
+    vi.useFakeTimers();
     const { rerender } = render(
       <ApprovalBanner
         approval={editApproval}
@@ -99,6 +109,9 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       />,
     );
 
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     const editBtn = screen.getByRole("menuitem", { name: "Allow edits for this session" });
     expect((editBtn as HTMLButtonElement).disabled).toBe(false);
@@ -125,6 +138,9 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       />,
     );
 
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     const webBtn = screen.getByRole("menuitem", { name: /Allow web access for this session/i });
     expect((webBtn as HTMLButtonElement).disabled).toBe(false);
@@ -238,6 +254,7 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       always_allow_eligible: true,
     };
 
+    vi.useFakeTimers();
     // 1. Browser
     const { rerender } = render(
       <ApprovalBanner
@@ -248,6 +265,9 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
         onDecide={vi.fn()}
       />,
     );
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     expect(screen.getByText(/mel --serve --allow-api-auto-approve/)).toBeTruthy();
 

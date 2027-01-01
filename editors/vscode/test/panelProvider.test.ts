@@ -2221,4 +2221,123 @@ describe("F237: live text, thinking, stage, and command output in MelPanelProvid
     await turnPromise;
     await panel.dispose();
   });
+
+  it("F253: marks session idle and clears live state on AssistantReply when no queued prompts remain, while keeping running during VerifyStarted", async () => {
+    const s1 = makeSession("s1", "F253 chat");
+    let emitEvent!: (e: HarnessEvent) => void;
+    let finishTurn!: () => void;
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-4o",
+        models: ["openai:gpt-4o"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-4o",
+        models: ["openai:gpt-4o"],
+      }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1]),
+      getSession: vi.fn().mockResolvedValue(s1),
+      getSessionEvents: vi.fn().mockResolvedValue([]),
+      getSessionThinking: vi.fn().mockResolvedValue([]),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      releaseSession: vi.fn().mockResolvedValue({ released: "s1" }),
+      streamTurn: vi
+        .fn()
+        .mockImplementation(
+          async (
+            _sid: string,
+            _prompt: string,
+            onEv: (e: HarnessEvent) => void,
+          ) => {
+            emitEvent = onEv;
+            await new Promise<void>((resolve) => {
+              finishTurn = resolve;
+            });
+          },
+        ),
+      streamSessionEvents: vi.fn().mockResolvedValue(undefined),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      getClient: () => client,
+      getState: () => ({ state: "ready", version: "0.14.0", attachMode: false }),
+      isAllowApiAutoApprove: () => false,
+      onStateChange: () => () => {},
+      start: vi.fn().mockResolvedValue(client),
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+    });
+    const mockView = makeMockWebviewView();
+    panel.resolveWebviewView(mockView.view as never);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+    const turnPromise = dispatch({ type: "sendPrompt", prompt: "verify me" });
+    await new Promise((r) => setTimeout(r, 10));
+
+    emitEvent({
+      event_type: "TurnStarted",
+      ts: "2027-01-01T10:00:00Z",
+      prompt: "verify me",
+      agent_name: "build",
+    });
+    emitEvent({
+      event_type: "VerifyStarted",
+      ts: "2027-01-01T10:00:01Z",
+      command: "pytest -q",
+      attempt: 1,
+    });
+    const snapDuringVerify = (
+      panel as unknown as { getSnapshot: () => { activeSession?: { status: string } | null } }
+    ).getSnapshot();
+    expect(snapDuringVerify.activeSession?.status).toBe("running");
+
+    emitEvent({
+      event_type: "AssistantReply",
+      ts: "2027-01-01T10:00:02Z",
+      text: "Done.",
+      model_spec: "openai:gpt-4o",
+      input_tokens: 10,
+      output_tokens: 5,
+      cache_read_tokens: 0,
+      requests: 1,
+      duration_ms: 2000,
+    });
+    const snapAfterReply = (
+      panel as unknown as {
+        getSnapshot: () => {
+          activeSession?: { status: string } | null;
+          liveTurnState?: unknown;
+        };
+      }
+    ).getSnapshot();
+    expect(snapAfterReply.activeSession?.status).toBe("idle");
+    expect(snapAfterReply.liveTurnState ?? null).toBeNull();
+
+    finishTurn();
+    await turnPromise;
+    await panel.dispose();
+  });
 });

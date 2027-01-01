@@ -392,34 +392,45 @@ describe("ChatView stale approval banner guard", () => {
 
     const ChatView = Route.options.component!;
 
-    mockState = { ...baseState, events: { "sess-1": staleApprovalEvents } };
-    const { unmount } = render(<ChatView />);
-    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
-    expect(
-      screen.getByRole("menuitem", { name: "Allow everything for this session" }),
-    ).toBeInTheDocument();
-    unmount();
+    vi.useFakeTimers();
+    try {
+      mockState = { ...baseState, events: { "sess-1": staleApprovalEvents } };
+      const { unmount } = render(<ChatView />);
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+      expect(
+        screen.getByRole("menuitem", { name: "Allow everything for this session" }),
+      ).toBeInTheDocument();
+      unmount();
 
-    mockState = {
-      ...baseState,
-      events: {
-        "sess-1": [
-          {
-            event_type: "ApprovalRequired" as const,
-            ts: "2026-12-13T10:00:01.000Z",
-            call_id: "appr_edit",
-            tool_name: "write_file",
-            args: { path: "a.py" },
-            reason: "Tool 'write_file' requires user approval.",
-          },
-        ],
-      },
-    };
-    render(<ChatView />);
-    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
-    expect(
-      screen.getByRole("menuitem", { name: "Allow edits for this session" }),
-    ).toBeInTheDocument();
+      mockState = {
+        ...baseState,
+        events: {
+          "sess-1": [
+            {
+              event_type: "ApprovalRequired" as const,
+              ts: "2026-12-13T10:00:01.000Z",
+              call_id: "appr_edit",
+              tool_name: "write_file",
+              args: { path: "a.py" },
+              reason: "Tool 'write_file' requires user approval.",
+            },
+          ],
+        },
+      };
+      render(<ChatView />);
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+      expect(
+        screen.getByRole("menuitem", { name: "Allow edits for this session" }),
+      ).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("hides secret file contents in ChangesPanel", async () => {

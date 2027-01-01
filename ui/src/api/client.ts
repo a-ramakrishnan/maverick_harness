@@ -112,6 +112,8 @@ export interface FileEditPreview {
   additions?: number;
   deletions?: number;
   diff_truncated?: boolean;
+  diff_omitted_lines?: number;
+  change_summary?: string;
   reason?: string;
   error?: string;
 }

@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowDown, FileDiff, Loader2, Terminal } from "lucide-re
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getSessionDiff, type DiffScope } from "@/api/client";
-import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
+import { ApprovalQueue } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
 import { Inspector } from "@/components/chat/Inspector";
@@ -136,6 +136,7 @@ function ChatView() {
 
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [focusTick, setFocusTick] = useState(0);
+  const approvalFocusRef = useRef<(() => boolean) | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<"details" | "changes">("details");
   const [focusDiffFile, setFocusDiffFile] = useState<string | null>(null);
@@ -599,19 +600,19 @@ function ChatView() {
                   }
                 />
               )}
-              {approval && (
-                <ApprovalBanner
-                  key={approval.call_id}
-                  approval={approval}
-                  pendingCount={approvals.length}
+              {approvals.length > 0 && (
+                <ApprovalQueue
+                  approvals={approvals}
                   allowSession={state.allowApiAutoApprove}
                   permissionMode={session.permission_mode}
+                  focusRequestRef={approvalFocusRef}
+                  onReturnFocusToComposer={() => setFocusTick((n) => n + 1)}
                   onViewDiff={(filePath) => {
                     setInspectorOpen(true);
                     setInspectorTab("changes");
                     setFocusDiffFile(filePath);
                   }}
-                  onDecide={(d) => void store.decide(id, d, approval.call_id)}
+                  onDecide={(callId, d) => void store.decide(id, d, callId)}
                 />
               )}
               {session.workspace_missing && (
@@ -652,6 +653,7 @@ function ChatView() {
                 disabledReason="This chat's folder was deleted. Start a new session in an existing folder."
                 model={session.model_spec}
                 focusTick={focusTick}
+                onArrowUpFromEmpty={() => approvalFocusRef.current?.() ?? false}
               />
             </div>
           </div>

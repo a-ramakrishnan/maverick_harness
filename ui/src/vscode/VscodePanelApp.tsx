@@ -14,7 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { PermissionMode } from "@/api/client";
-import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
+import { ApprovalQueue } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
 import { InteractionCard } from "@/components/chat/InteractionCard";
 import {
@@ -195,6 +195,8 @@ export function VscodePanelApp({
   const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
   const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [awaitingStreamCloseAfterReply, setAwaitingStreamCloseAfterReply] = useState(false);
+  const approvalFocusRef = useRef<(() => boolean) | null>(null);
   const [keepStepsOpen, setKeepStepsOpen] = useState<boolean>(() => readKeepStepsOpen());
   const toggleKeepStepsOpen = () => {
     setKeepStepsOpen((prev) => {
@@ -229,15 +231,23 @@ export function VscodePanelApp({
       const msg = event.data;
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "state") {
+        const sessionChanged = msg.snapshot.activeSessionId !== activeSessionIdRef.current;
         setSnapshot(msg.snapshot);
         setLiveState(msg.snapshot.liveTurnState ?? null);
+        if (!msg.snapshot.streaming || sessionChanged || msg.snapshot.liveTurnState) {
+          setAwaitingStreamCloseAfterReply(false);
+        }
         setBannerError(null);
       } else if (msg.type === "liveState") {
         if (msg.sessionId !== activeSessionIdRef.current) return;
         setLiveState(msg.live);
+        if (msg.live) {
+          setAwaitingStreamCloseAfterReply(false);
+        }
       } else if (msg.type === "liveUpdate") {
         if (msg.sessionId !== activeSessionIdRef.current) return;
         setLiveState((prev) => applyLiveTurnUpdate(prev, msg.update));
+        setAwaitingStreamCloseAfterReply(false);
       } else if (msg.type === "thinking") {
         if (msg.sessionId !== activeSessionIdRef.current) return;
         setLiveState((prev) => (prev ? { ...prev, thinking: "" } : null));
@@ -272,6 +282,20 @@ export function VscodePanelApp({
           msg.event.event_type === "TurnStopped"
         ) {
           setLiveState(null);
+          const continueTurn =
+            msg.event.event_type === "TurnStopped" &&
+            (msg.event.reason === "steered" || msg.event.reason === "interrupted");
+          if (!continueTurn) {
+            setAwaitingStreamCloseAfterReply(true);
+          }
+        } else if (
+          msg.event.event_type === "TurnStarted" ||
+          msg.event.event_type === "VerifyStarted" ||
+          msg.event.event_type === "ToolCallStarted" ||
+          msg.event.event_type === "ApprovalRequired" ||
+          msg.event.event_type === "QuestionAsked"
+        ) {
+          setAwaitingStreamCloseAfterReply(false);
         } else if (msg.event.event_type === "AssistantNote") {
           setLiveState((prev) => (prev && prev.text ? { ...prev, text: "" } : prev));
         } else if (msg.event.event_type === "ToolCallFinished" && msg.event.tool_call_id) {
@@ -358,12 +382,21 @@ export function VscodePanelApp({
                     : "idle",
                 pending_steers: [],
               };
+            } else if (msg.event.event_type === "VerifyStarted") {
+              nextSession = { ...nextSession, status: "running" };
             } else if (
               msg.event.event_type === "AssistantReply" ||
               msg.event.event_type === "RunError"
             ) {
+              const hasQueued = (nextSession.queued_prompts?.length ?? 0) > 0;
               nextSession = {
                 ...nextSession,
+                status:
+                  msg.event.event_type === "RunError"
+                    ? "error"
+                    : hasQueued
+                      ? nextSession.status
+                      : "idle",
                 pending_steers: [],
               };
             }
@@ -411,6 +444,42 @@ export function VscodePanelApp({
   );
   const usage = useMemo(() => sumUsage(events), [events]);
   const liveTurn = useMemo(() => activeTurnMetrics(events), [events]);
+  const hasPendingVerify = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (!ev) continue;
+      if (ev.event_type === "VerifyStarted") return true;
+      if (
+        ev.event_type === "VerifyFinished" ||
+        ev.event_type === "AssistantReply" ||
+        ev.event_type === "TurnStopped" ||
+        ev.event_type === "RunError"
+      ) {
+        return false;
+      }
+    }
+    return false;
+  }, [events]);
+  const hasQueuedFollowup = (session?.queued_prompts?.length ?? 0) > 0;
+  const lastTurnEndedWithReply = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (!ev) continue;
+      if (ev.event_type === "AssistantReply" || ev.event_type === "RunError") return true;
+      if (ev.event_type === "TurnStopped") {
+        return ev.reason !== "steered" && ev.reason !== "interrupted";
+      }
+      if (ev.event_type === "TurnStarted" || ev.event_type === "VerifyStarted") return false;
+    }
+    return false;
+  }, [events]);
+  // F253: hide the status line once the final answer of the turn has arrived,
+  // unless the turn continues (verify running, live update active, or queued message).
+  const suppressStatusAfterReply =
+    awaitingStreamCloseAfterReply || (lastTurnEndedWithReply && session?.status === "idle");
+  const showRunningTimer =
+    busy &&
+    (!suppressStatusAfterReply || Boolean(liveState) || hasQueuedFollowup || hasPendingVerify);
   const approvals = useMemo(() => {
     const fromEvents = session
       ? findPendingApprovals(
@@ -549,6 +618,7 @@ export function VscodePanelApp({
   const send = () => {
     const trimmed = draft.trim();
     if (!trimmed || snapshot.readOnly || snapshot.serverState !== "ready") return;
+    setAwaitingStreamCloseAfterReply(false);
     jumpToBottom();
     api.postMessage({ type: "sendPrompt", prompt: trimmed });
     setDraft("");
@@ -565,6 +635,7 @@ export function VscodePanelApp({
   const steer = () => {
     const trimmed = draft.trim();
     if (!trimmed || snapshot.readOnly) return;
+    setAwaitingStreamCloseAfterReply(false);
     jumpToBottom();
     api.postMessage({ type: "steerPrompt", prompt: trimmed });
     setDraft("");
@@ -573,6 +644,7 @@ export function VscodePanelApp({
   const interrupt = () => {
     const trimmed = draft.trim();
     if (!trimmed || snapshot.readOnly) return;
+    setAwaitingStreamCloseAfterReply(false);
     jumpToBottom();
     api.postMessage({ type: "interruptPrompt", prompt: trimmed });
     setDraft("");
@@ -1005,7 +1077,7 @@ export function VscodePanelApp({
             {busy && !hasActiveTurnInList && liveState?.text ? (
               <LiveAnswerCard text={liveState.text} />
             ) : null}
-            {busy && (liveTurn || liveState) && (
+            {showRunningTimer && (
               <RunningTurnTimer
                 status={
                   session.status === "awaiting_approval"
@@ -1095,24 +1167,20 @@ export function VscodePanelApp({
         </div>
       )}
 
-      {/* Pending approval banner (complements native VS Code diff / modal dialog) */}
-      {approval && !snapshot.readOnly && (
+      {/* Pending approval banner(s) (complements native VS Code diff / modal dialog) */}
+      {approvals.length > 0 && !snapshot.readOnly && (
         <div className="shrink-0 border-t border-border bg-card px-3 py-2">
-          <ApprovalBanner
-            key={approval.call_id}
-            approval={approval}
-            pendingCount={approvals.length}
+          <ApprovalQueue
+            approvals={approvals}
             allowSession={snapshot.allowApiAutoApprove}
             permissionMode={currentPermMode}
             surface="vscode"
-            onDecide={(decision) =>
-              api.postMessage({ type: "resolveApproval", callId: approval.call_id, decision })
+            focusRequestRef={approvalFocusRef}
+            onReturnFocusToComposer={() => setFocusTick((n) => n + 1)}
+            onDecide={(callId, decision) =>
+              api.postMessage({ type: "resolveApproval", callId, decision })
             }
-            onOpenPreviewDiff={
-              approval.tool_name === "write_file" || approval.tool_name === "edit_file"
-                ? () => api.postMessage({ type: "openApprovalDiff", callId: approval.call_id })
-                : undefined
-            }
+            onOpenPreviewDiff={(callId) => api.postMessage({ type: "openApprovalDiff", callId })}
           />
         </div>
       )}
@@ -1136,6 +1204,7 @@ export function VscodePanelApp({
             busy={busy}
             model={session.model_spec}
             focusTick={focusTick}
+            onArrowUpFromEmpty={() => approvalFocusRef.current?.() ?? false}
           />
         </footer>
       )}

@@ -24,6 +24,7 @@ export function Composer({
   disabledReason,
   model,
   focusTick,
+  onArrowUpFromEmpty,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -42,6 +43,7 @@ export function Composer({
   disabledReason?: string | undefined;
   model: string;
   focusTick?: number | undefined;
+  onArrowUpFromEmpty?: (() => boolean) | undefined;
 }) {
   const ref = useRef<HTMLTextAreaElement>(null);
 
@@ -128,6 +130,12 @@ export function Composer({
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
           if (disabled) return;
+          if (e.key === "ArrowUp" && value === "" && onArrowUpFromEmpty) {
+            if (onArrowUpFromEmpty()) {
+              e.preventDefault();
+            }
+            return;
+          }
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
             if (!busy) {

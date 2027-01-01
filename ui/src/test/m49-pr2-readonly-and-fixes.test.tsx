@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
@@ -183,37 +183,48 @@ describe("M49 PR 2 UI: read-only command label, failed web_search badge (F163), 
       git_viewing_session_eligible: true,
     };
 
-    for (const surface of ["browser", "desktop", "vscode"] as const) {
-      const onDecide = vi.fn();
+    vi.useFakeTimers();
+    try {
+      for (const surface of ["browser", "desktop", "vscode"] as const) {
+        const onDecide = vi.fn();
+        render(
+          <ApprovalBanner
+            approval={approval}
+            surface={surface}
+            permissionMode="supervised"
+            onDecide={onDecide}
+          />,
+        );
+        act(() => {
+          vi.advanceTimersByTime(500);
+        });
+        fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+        const btn = screen.getByRole("menuitem", {
+          name: /Allow Git viewing commands in this session/i,
+        });
+        fireEvent.click(btn);
+        expect(onDecide).toHaveBeenCalledWith("allow_git_viewing_session");
+        cleanup();
+      }
+
+      // Hidden when once_only or not eligible
       render(
         <ApprovalBanner
-          approval={approval}
-          surface={surface}
-          permissionMode="supervised"
-          onDecide={onDecide}
+          approval={{ ...approval, git_viewing_session_eligible: false }}
+          onDecide={vi.fn()}
         />,
       );
-      fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
-      const btn = screen.getByRole("menuitem", {
-        name: /Allow Git viewing commands in this session/i,
+      act(() => {
+        vi.advanceTimersByTime(500);
       });
-      fireEvent.click(btn);
-      expect(onDecide).toHaveBeenCalledWith("allow_git_viewing_session");
-      cleanup();
+      fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+      expect(
+        screen.queryByRole("menuitem", {
+          name: /Allow Git viewing commands in this session/i,
+        }),
+      ).toBeNull();
+    } finally {
+      vi.useRealTimers();
     }
-
-    // Hidden when once_only or not eligible
-    render(
-      <ApprovalBanner
-        approval={{ ...approval, git_viewing_session_eligible: false }}
-        onDecide={vi.fn()}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
-    expect(
-      screen.queryByRole("menuitem", {
-        name: /Allow Git viewing commands in this session/i,
-      }),
-    ).toBeNull();
   });
 });

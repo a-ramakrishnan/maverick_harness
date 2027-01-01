@@ -134,33 +134,41 @@ describe("VscodePanelApp", () => {
       setState: () => {},
     };
 
-    render(<VscodePanelApp vscodeApi={api} initialSnapshot={makeSnapshot()} />);
+    vi.useFakeTimers();
+    try {
+      render(<VscodePanelApp vscodeApi={api} initialSnapshot={makeSnapshot()} />);
 
-    const approvalMsg: ExtensionToWebviewMessage = {
-      type: "event",
-      sessionId: "sess-vscode-1",
-      event: {
-        event_type: "ApprovalRequired",
-        ts: "2026-12-22T00:00:01Z",
-        call_id: "call_diff_1",
-        tool_name: "edit_file",
-        args: { path: "app.py" },
-        reason: "Approve edit",
-        risk_class: "write_local",
-      },
-    };
-    act(() => {
-      window.dispatchEvent(new MessageEvent("message", { data: approvalMsg }));
-    });
+      const approvalMsg: ExtensionToWebviewMessage = {
+        type: "event",
+        sessionId: "sess-vscode-1",
+        event: {
+          event_type: "ApprovalRequired",
+          ts: "2026-12-22T00:00:01Z",
+          call_id: "call_diff_1",
+          tool_name: "edit_file",
+          args: { path: "app.py" },
+          reason: "Approve edit",
+          risk_class: "write_local",
+        },
+      };
+      act(() => {
+        window.dispatchEvent(new MessageEvent("message", { data: approvalMsg }));
+      });
 
-    fireEvent.click(screen.getByRole("button", { name: /Open full diff/i }));
-    expect(sent).toContainEqual({ type: "openApprovalDiff", callId: "call_diff_1" });
+      fireEvent.click(screen.getByRole("button", { name: /Open full diff/i }));
+      expect(sent).toContainEqual({ type: "openApprovalDiff", callId: "call_diff_1" });
 
-    fireEvent.click(screen.getByRole("button", { name: /Allow once/i }));
-    expect(sent).toContainEqual({
-      type: "resolveApproval",
-      callId: "call_diff_1",
-      decision: "allow",
-    });
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Allow once/i }));
+      expect(sent).toContainEqual({
+        type: "resolveApproval",
+        callId: "call_diff_1",
+        decision: "allow",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

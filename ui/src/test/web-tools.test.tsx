@@ -1,10 +1,17 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HarnessEvent } from "@/api/client";
 import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 
 describe("ApprovalBanner web_fetch and web_search prompts", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("displays URL, plain title, and web access session choice in Allow more for web_fetch", () => {
     const onDecide = vi.fn();
     const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
@@ -32,6 +39,9 @@ describe("ApprovalBanner web_fetch and web_search prompts", () => {
     expect(screen.getByText("Mel wants to open a web page")).toBeInTheDocument();
     expect(screen.getByText("https://docs.python.org/3/library/asyncio.html")).toBeInTheDocument();
 
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     const sessionBtn = screen.getByRole("menuitem", {
       name: /Allow web access for this session/i,
@@ -67,6 +77,9 @@ describe("ApprovalBanner web_fetch and web_search prompts", () => {
 
     expect(screen.getByText("Mel wants to search the web")).toBeInTheDocument();
     expect(screen.getByText("pydantic ai ssrf")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     expect(
       screen.getByRole("menuitem", { name: /Allow web access for this session/i }),

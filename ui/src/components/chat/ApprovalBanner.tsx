@@ -1,5 +1,5 @@
-import { ChevronDown, FileDiff, ShieldAlert, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, FileDiff, ShieldAlert, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type {
   ApprovalDecision,
@@ -11,6 +11,11 @@ import type {
 import { Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+
+export const APPROVAL_GUARD_MS = 500;
+export const CARD_DIFF_MAX_LINES = 200;
+
+type ApprovalRequiredEvent = Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
 
 function formatFileSize(bytes: number): string {
   const safe = Math.max(0, bytes);
@@ -83,6 +88,31 @@ function formatPlainTitle(
     default:
       return { prefix: "Mel wants to use", subject: toolName };
   }
+}
+
+function summarizeApprovalOneLine(approval: ApprovalRequiredEvent): string {
+  const title = formatPlainTitle(approval.tool_name, approval.args, approval.preview);
+  const base = title.subject ? `${title.prefix} ${title.subject}` : title.prefix;
+  if (approval.tool_name === "run_bash" && typeof approval.args["command"] === "string") {
+    const cmd = approval.args["command"].replace(/\s+/g, " ").trim();
+    return cmd ? `${base} — ${cmd}` : base;
+  }
+  if (approval.tool_name === "web_fetch" && typeof approval.args["url"] === "string") {
+    return `${base} — ${approval.args["url"]}`;
+  }
+  if (approval.tool_name === "web_search" && typeof approval.args["query"] === "string") {
+    return `${base} — ${approval.args["query"]}`;
+  }
+  return base;
+}
+
+function isApprovalRisky(approval: ApprovalRequiredEvent): boolean {
+  const provenanceFiles = approval.provenance ?? [];
+  const isProvenance = approval.policy_source === "provenance" || provenanceFiles.length > 0;
+  const isOnceOnly = Boolean(approval.once_only || approval.hard_floor || isProvenance);
+  const isDeleteCommand =
+    approval.tool_name === "run_bash" && Boolean(approval.command_deletes_files);
+  return isOnceOnly || isDeleteCommand;
 }
 
 function formatInputValue(value: unknown): string {
@@ -176,6 +206,9 @@ function renderUnavailableDiffMessage(filePath: string, preview?: FileEditPrevie
   if (preview.error) {
     return `${named}: ${preview.error}`;
   }
+  if (preview.change_summary) {
+    return `${preview.change_summary} in ${named}.`;
+  }
   if (preview.is_new && preview.proposed === "") {
     return `New empty file (${named}).`;
   }
@@ -190,11 +223,11 @@ function renderUnavailableDiffMessage(filePath: string, preview?: FileEditPrevie
 
 function DiffLinesView({
   lines,
-  truncated,
+  footerNote,
   maxHeightClass = "max-h-52",
 }: {
   lines: readonly FileEditPreviewDiffLine[];
-  truncated?: boolean | undefined;
+  footerNote?: string | undefined;
   maxHeightClass?: string;
 }) {
   return (
@@ -244,9 +277,9 @@ function DiffLinesView({
           })}
         </tbody>
       </table>
-      {truncated && (
+      {footerNote && (
         <div className="border-t border-border/60 bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground">
-          Diff preview truncated to fit size limit.
+          {footerNote}
         </div>
       )}
     </div>
@@ -274,65 +307,58 @@ interface WiderChoice {
 export function ApprovalBanner({
   approval,
   pendingCount,
+  pendingPosition = 1,
   onDecide,
   onViewDiff,
   onOpenPreviewDiff,
+  onReturnFocusToComposer,
+  focusRequestRef,
   allowSession = true,
   permissionMode: _permissionMode,
   surface,
 }: {
-  approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }>;
+  approval: ApprovalRequiredEvent;
   pendingCount?: number | undefined;
+  pendingPosition?: number | undefined;
   onDecide: (decision: ApprovalDecision) => void;
   onViewDiff?: ((filePath: string) => void) | undefined;
   onOpenPreviewDiff?: (() => void) | undefined;
+  onReturnFocusToComposer?: (() => void) | undefined;
+  focusRequestRef?: React.MutableRefObject<(() => boolean) | null> | undefined;
   allowSession?: boolean;
   permissionMode?: PermissionMode | undefined;
   surface?: ApprovalBannerSurface | undefined;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [fullDiffOpen, setFullDiffOpen] = useState(false);
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const [isGuarded, setIsGuarded] = useState(true);
+  const [cmdHasMoreBelow, setCmdHasMoreBelow] = useState(false);
 
+  const armedAtRef = useRef<number>(Date.now() + APPROVAL_GUARD_MS);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const cmdPreRef = useRef<HTMLPreElement | null>(null);
+  const allowOnceRef = useRef<HTMLButtonElement | null>(null);
+  const allowMoreRef = useRef<HTMLButtonElement | null>(null);
+  const denyRef = useRef<HTMLButtonElement | null>(null);
+  const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // Reset guard, menu, and modal whenever a new approval call_id becomes active.
   useEffect(() => {
     setMenuOpen(false);
     setFullDiffOpen(false);
+    armedAtRef.current = Date.now() + APPROVAL_GUARD_MS;
+    setIsGuarded(true);
+    const timer = window.setTimeout(() => {
+      setIsGuarded(false);
+    }, APPROVAL_GUARD_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
   }, [approval.call_id]);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [menuOpen]);
-
-  useEffect(() => {
-    if (!fullDiffOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setFullDiffOpen(false);
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [fullDiffOpen]);
+  const isInteractionBlocked = useCallback(() => {
+    return Date.now() < armedAtRef.current;
+  }, []);
 
   const effectiveSurface = surface ?? detectApprovalSurface();
   const provenanceFiles = approval.provenance ?? [];
@@ -354,10 +380,80 @@ export function ApprovalBanner({
     approval.tool_name === "run_bash" &&
     Boolean(approval.git_viewing_session_eligible);
 
+  // Register Up-arrow focus entry point (never steals focus automatically).
+  useEffect(() => {
+    if (!focusRequestRef) return;
+    focusRequestRef.current = () => {
+      const target = isRisky ? denyRef.current : allowOnceRef.current;
+      if (!target) return false;
+      target.focus();
+      return true;
+    };
+    return () => {
+      if (focusRequestRef.current) {
+        focusRequestRef.current = null;
+      }
+    };
+  }, [focusRequestRef, isRisky, approval.call_id]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMenuOpen(false);
+        allowMoreRef.current?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!fullDiffOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setFullDiffOpen(false);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [fullDiffOpen]);
+
   const commandText =
     approval.tool_name === "run_bash" && typeof approval.args["command"] === "string"
       ? approval.args["command"]
       : "";
+
+  const updateCmdOverflow = useCallback(() => {
+    const el = cmdPreRef.current;
+    if (!el) {
+      setCmdHasMoreBelow(false);
+      return;
+    }
+    const more =
+      el.scrollHeight > el.clientHeight + 2 && el.scrollTop + el.clientHeight < el.scrollHeight - 2;
+    setCmdHasMoreBelow(more);
+  }, []);
+
+  useLayoutEffect(() => {
+    updateCmdOverflow();
+  }, [commandText, updateCmdOverflow]);
+
   const filePath = getFileTargetPath(approval.args, approval.preview);
   const title = formatPlainTitle(approval.tool_name, approval.args, approval.preview);
   const reasonSummary = buildReasonSummary({
@@ -452,8 +548,110 @@ export function ApprovalBanner({
     });
   }
 
+  // Focus first enabled item when menu opens.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const firstEnabledIdx = widerChoices.findIndex((c) => !c.disabled);
+    const targetIdx = firstEnabledIdx >= 0 ? firstEnabledIdx : 0;
+    menuItemRefs.current[targetIdx]?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [menuOpen]);
+
+  const handleDecide = (decision: ApprovalDecision) => {
+    if (isInteractionBlocked()) return;
+    setMenuOpen(false);
+    onDecide(decision);
+    onReturnFocusToComposer?.();
+  };
+
+  const handleToggleMenu = () => {
+    if (isInteractionBlocked()) return;
+    setMenuOpen((prev) => !prev);
+  };
+
+  const getActionButtons = (): HTMLButtonElement[] => {
+    return [allowOnceRef.current, allowMoreRef.current, denyRef.current].filter(
+      (btn): btn is HTMLButtonElement => btn !== null,
+    );
+  };
+
+  const handleActionBarKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (menuOpen) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onReturnFocusToComposer?.();
+      return;
+    }
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      const buttons = getActionButtons();
+      if (buttons.length === 0) return;
+      const activeIdx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      const delta = e.key === "ArrowRight" ? 1 : -1;
+      const nextIdx = activeIdx === -1 ? 0 : (activeIdx + delta + buttons.length) % buttons.length;
+      e.preventDefault();
+      buttons[nextIdx]?.focus();
+      return;
+    }
+    if (
+      (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+      document.activeElement === allowMoreRef.current &&
+      widerChoices.length > 0
+    ) {
+      e.preventDefault();
+      if (!isInteractionBlocked()) {
+        setMenuOpen(true);
+      }
+      return;
+    }
+    if ((e.key === "Enter" || e.key === " ") && isInteractionBlocked()) {
+      e.preventDefault();
+    }
+  };
+
+  const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setMenuOpen(false);
+      allowMoreRef.current?.focus();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const items = menuItemRefs.current.filter((el): el is HTMLButtonElement => el !== null);
+      if (items.length === 0) return;
+      const enabled = items.filter((el) => !el.disabled);
+      const pool = enabled.length > 0 ? enabled : items;
+      const curIdx = pool.indexOf(document.activeElement as HTMLButtonElement);
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const nextIdx = curIdx === -1 ? 0 : (curIdx + delta + pool.length) % pool.length;
+      pool[nextIdx]?.focus();
+      return;
+    }
+    if ((e.key === "Enter" || e.key === " ") && isInteractionBlocked()) {
+      e.preventDefault();
+    }
+  };
+
   const preview = approval.preview ?? null;
-  const hasDiffLines = Boolean(preview?.diff_lines && preview.diff_lines.length > 0);
+  const allDiffLines = preview?.diff_lines ?? [];
+  const hasDiffLines = allDiffLines.length > 0;
+  const cardDiffLines = allDiffLines.slice(0, CARD_DIFF_MAX_LINES);
+  const serverOmitted = preview?.diff_omitted_lines ?? 0;
+  const cardHiddenCount = Math.max(0, allDiffLines.length - cardDiffLines.length) + serverOmitted;
+  const cardFooterNote =
+    cardHiddenCount > 0
+      ? `${cardHiddenCount} more ${cardHiddenCount === 1 ? "line" : "lines"} not shown here.`
+      : preview?.diff_truncated
+        ? "Diff preview truncated to fit size limit."
+        : undefined;
+  const modalFooterNote =
+    preview?.diff_truncated || serverOmitted > 0
+      ? serverOmitted > 0
+        ? `Diff truncated at size limit (${serverOmitted} more ${serverOmitted === 1 ? "line" : "lines"} not shown).`
+        : "Diff truncated at size limit."
+      : undefined;
   const canOpenFullDiff = isEditTool && Boolean(onOpenPreviewDiff || hasDiffLines);
 
   const handleOpenFullDiff = () => {
@@ -481,6 +679,7 @@ export function ApprovalBanner({
     <section
       aria-label="Approval required"
       data-risky={isRisky ? "true" : "false"}
+      data-guarded={isGuarded ? "true" : "false"}
       className={cn(
         "min-w-0 rounded-xl border p-3.5 shadow-panel",
         isRisky ? "border-destructive/45 bg-destructive/5" : "border-warning/35 bg-warning/5",
@@ -508,7 +707,9 @@ export function ApprovalBanner({
           ) : null}
         </h2>
         {pendingCount !== undefined && pendingCount > 1 && (
-          <Tag tone="warning">1 of {pendingCount}</Tag>
+          <Tag tone="warning">
+            {pendingPosition} of {pendingCount}
+          </Tag>
         )}
       </div>
 
@@ -575,12 +776,24 @@ export function ApprovalBanner({
       {/* Body: shown ONCE per tool type, no raw JSON for known tools */}
       {approval.tool_name === "run_bash" && commandText && (
         <div className="mt-2.5 space-y-1">
-          <pre className="max-h-36 overflow-auto rounded-md border border-border bg-background px-3 py-2 font-mono text-xs leading-relaxed text-foreground">
-            {commandText}
-          </pre>
+          <div className="overflow-hidden rounded-md border border-border bg-background">
+            <pre
+              ref={cmdPreRef}
+              onScroll={updateCmdOverflow}
+              className="max-h-36 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere] px-3 py-2 font-mono text-xs leading-relaxed text-foreground"
+            >
+              {commandText}
+            </pre>
+            {cmdHasMoreBelow && (
+              <div className="border-t border-border/60 bg-muted/40 px-3 py-1 text-xs text-muted-foreground">
+                More below — scroll to see the rest
+              </div>
+            )}
+          </div>
           {approval.command_cwd && approval.command_cwd !== "." && (
             <p className="text-xs text-muted-foreground">
-              Folder: <span className="font-mono text-foreground">{approval.command_cwd}</span>
+              Folder:{" "}
+              <span className="break-all font-mono text-foreground">{approval.command_cwd}</span>
             </p>
           )}
         </div>
@@ -629,8 +842,8 @@ export function ApprovalBanner({
           )}
           {hasDiffLines ? (
             <DiffLinesView
-              lines={preview!.diff_lines!}
-              truncated={preview!.diff_truncated}
+              lines={cardDiffLines}
+              footerNote={cardFooterNote}
               maxHeightClass="max-h-52"
             />
           ) : (
@@ -655,21 +868,30 @@ export function ApprovalBanner({
       )}
 
       {/* Three action buttons: Allow once, Allow more (when wider choices exist), Deny */}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button size="sm" className="h-8 text-xs" onClick={() => onDecide("allow")}>
+      <div className="mt-3 flex flex-wrap items-center gap-2" onKeyDown={handleActionBarKeyDown}>
+        <Button
+          ref={allowOnceRef}
+          type="button"
+          size="sm"
+          aria-disabled={isGuarded || undefined}
+          className={cn("h-8 text-xs", isGuarded && "opacity-75")}
+          onClick={() => handleDecide("allow")}
+        >
           Allow once
         </Button>
 
         {widerChoices.length > 0 && (
           <div ref={menuContainerRef} className="relative">
             <Button
+              ref={allowMoreRef}
               type="button"
               size="sm"
               variant="outline"
               aria-haspopup="menu"
               aria-expanded={menuOpen}
-              className="h-8 gap-1 text-xs"
-              onClick={() => setMenuOpen((prev) => !prev)}
+              aria-disabled={isGuarded || undefined}
+              className={cn("h-8 gap-1 text-xs", isGuarded && "opacity-75")}
+              onClick={handleToggleMenu}
             >
               Allow more
               <ChevronDown
@@ -680,24 +902,27 @@ export function ApprovalBanner({
               <div
                 role="menu"
                 aria-label="More approval choices"
+                onKeyDown={handleMenuKeyDown}
                 className="absolute bottom-full left-0 z-30 mb-1.5 w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-card p-1 shadow-lg"
               >
-                {widerChoices.map((choice) => (
+                {widerChoices.map((choice, idx) => (
                   <div key={choice.id} className="rounded-md">
                     <button
+                      ref={(el) => {
+                        menuItemRefs.current[idx] = el;
+                      }}
                       type="button"
                       role="menuitem"
                       disabled={choice.disabled}
                       className={cn(
-                        "flex w-full flex-col items-start rounded-md px-2.5 py-2 text-left text-xs transition-colors",
+                        "flex w-full flex-col items-start rounded-md px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
                         choice.disabled
                           ? "cursor-not-allowed opacity-60"
                           : "hover:bg-accent hover:text-accent-foreground",
                       )}
                       onClick={() => {
                         if (choice.disabled) return;
-                        setMenuOpen(false);
-                        onDecide(choice.decision);
+                        handleDecide(choice.decision);
                       }}
                     >
                       <span className="font-medium text-foreground">{choice.label}</span>
@@ -720,10 +945,16 @@ export function ApprovalBanner({
         )}
 
         <Button
+          ref={denyRef}
+          type="button"
           size="sm"
           variant="outline"
-          className="h-8 border-destructive/40 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-          onClick={() => onDecide("deny")}
+          aria-disabled={isGuarded || undefined}
+          className={cn(
+            "h-8 border-destructive/40 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive",
+            isGuarded && "opacity-75",
+          )}
+          onClick={() => handleDecide("deny")}
         >
           Deny
         </Button>
@@ -761,13 +992,113 @@ export function ApprovalBanner({
               </Button>
             </div>
             <DiffLinesView
-              lines={preview!.diff_lines!}
-              truncated={preview!.diff_truncated}
+              lines={allDiffLines}
+              footerNote={modalFooterNote}
               maxHeightClass="max-h-[70vh]"
             />
           </div>
         </div>
       )}
     </section>
+  );
+}
+
+/**
+ * Phase 4: Renders one or more waiting approval requests.
+ * The first request is open by default; any others are compact one-line rows
+ * that can be clicked to open and answer individually. Never offers "Allow all".
+ */
+export function ApprovalQueue({
+  approvals,
+  onDecide,
+  onViewDiff,
+  onOpenPreviewDiff,
+  onReturnFocusToComposer,
+  focusRequestRef,
+  allowSession = true,
+  permissionMode,
+  surface,
+}: {
+  approvals: readonly ApprovalRequiredEvent[];
+  onDecide: (callId: string, decision: ApprovalDecision) => void;
+  onViewDiff?: ((filePath: string) => void) | undefined;
+  onOpenPreviewDiff?: ((callId: string) => void) | undefined;
+  onReturnFocusToComposer?: (() => void) | undefined;
+  focusRequestRef?: React.MutableRefObject<(() => boolean) | null> | undefined;
+  allowSession?: boolean;
+  permissionMode?: PermissionMode | undefined;
+  surface?: ApprovalBannerSurface | undefined;
+}) {
+  const [expandedCallId, setExpandedCallId] = useState<string | null>(
+    () => approvals[0]?.call_id ?? null,
+  );
+
+  // If the currently expanded approval is no longer pending, fall back to the first waiting one.
+  const activeCallId =
+    expandedCallId && approvals.some((a) => a.call_id === expandedCallId)
+      ? expandedCallId
+      : (approvals[0]?.call_id ?? null);
+
+  useEffect(() => {
+    if (activeCallId !== expandedCallId) {
+      setExpandedCallId(activeCallId);
+    }
+  }, [activeCallId, expandedCallId]);
+
+  if (approvals.length === 0) return null;
+
+  return (
+    <div className="min-w-0 space-y-1.5" aria-label="Pending approvals">
+      {approvals.map((item, idx) => {
+        const isOpen = item.call_id === activeCallId;
+        if (isOpen) {
+          const isEdit = item.tool_name === "write_file" || item.tool_name === "edit_file";
+          return (
+            <ApprovalBanner
+              key={item.call_id}
+              approval={item}
+              pendingCount={approvals.length}
+              pendingPosition={idx + 1}
+              allowSession={allowSession}
+              permissionMode={permissionMode}
+              surface={surface}
+              onViewDiff={onViewDiff}
+              onReturnFocusToComposer={onReturnFocusToComposer}
+              focusRequestRef={focusRequestRef}
+              onOpenPreviewDiff={
+                isEdit && onOpenPreviewDiff ? () => onOpenPreviewDiff(item.call_id) : undefined
+              }
+              onDecide={(decision) => onDecide(item.call_id, decision)}
+            />
+          );
+        }
+        const risky = isApprovalRisky(item);
+        const summary = summarizeApprovalOneLine(item);
+        return (
+          <button
+            key={item.call_id}
+            type="button"
+            aria-expanded="false"
+            data-risky={risky ? "true" : "false"}
+            onClick={() => setExpandedCallId(item.call_id)}
+            className={cn(
+              "flex w-full min-w-0 items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors hover:bg-accent/50 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring",
+              risky
+                ? "border-destructive/35 bg-destructive/5 text-foreground"
+                : "border-warning/30 bg-warning/5 text-foreground",
+            )}
+          >
+            <ShieldAlert
+              className={cn("size-3.5 shrink-0", risky ? "text-destructive" : "text-warning")}
+            />
+            <span className="min-w-0 flex-1 truncate font-medium">{summary}</span>
+            <span className="shrink-0 font-mono text-xs text-muted-foreground">
+              {idx + 1} of {approvals.length}
+            </span>
+            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+          </button>
+        );
+      })}
+    </div>
   );
 }
