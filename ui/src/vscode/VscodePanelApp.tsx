@@ -17,12 +17,18 @@ import type { PermissionMode } from "@/api/client";
 import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 import { Composer } from "@/components/chat/Composer";
 import { InteractionCard } from "@/components/chat/InteractionCard";
-import { RunningTurnTimer, TurnGroupView } from "@/components/chat/Timeline";
+import {
+  LiveAnswerCard,
+  LiveThinkingBox,
+  RunningTurnTimer,
+  TurnGroupView,
+} from "@/components/chat/Timeline";
 import { MonoSelect, type MonoOption } from "@/components/common/MonoSelect";
 import { StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
 import { PERMISSION_MODE_META, resolvePermissionMode } from "@/lib/harness/approval";
 import { formatTokens } from "@/lib/harness/format";
+import { appendLiveOutputRaw } from "@/lib/harness/liveOutput";
 import { AGENTS } from "@/lib/harness/models";
 import {
   activeTurnMetrics,
@@ -37,9 +43,100 @@ import { useTimelineAutoScroll } from "@/lib/harness/useTimelineAutoScroll";
 import {
   getVsCodeApi,
   type ExtensionToWebviewMessage,
+  type LiveTurnState,
+  type LiveTurnUpdate,
   type PanelSnapshot,
   type VsCodeApi,
 } from "@/vscode/protocol";
+
+function applyLiveTurnUpdate(
+  prev: LiveTurnState | null,
+  update: LiveTurnUpdate,
+): LiveTurnState | null {
+  if (
+    !prev &&
+    update.textReset &&
+    !update.stage &&
+    !update.textDelta &&
+    update.textSnapshot === undefined &&
+    !update.thinkingDelta &&
+    update.thinkingSnapshot === undefined &&
+    !update.toolOutputs
+  ) {
+    return null;
+  }
+  if (
+    !prev &&
+    update.thinkingReset &&
+    !update.stage &&
+    !update.textDelta &&
+    update.textSnapshot === undefined &&
+    !update.thinkingDelta &&
+    update.thinkingSnapshot === undefined &&
+    !update.toolOutputs
+  ) {
+    return null;
+  }
+  const defaultStage =
+    update.stage ??
+    prev?.stage ??
+    (update.toolOutputs
+      ? "running_step"
+      : update.thinkingDelta || update.thinkingSnapshot !== undefined
+        ? "thinking"
+        : "writing");
+
+  let nextToolName = prev?.toolName;
+  if (update.clearToolName) {
+    nextToolName = undefined;
+  } else if (update.toolName !== undefined) {
+    nextToolName = update.toolName;
+  } else if (!nextToolName && update.toolOutputs) {
+    nextToolName = "run_bash";
+  }
+
+  let nextText = update.textReset ? "" : (prev?.text ?? "");
+  if (update.textSnapshot !== undefined) {
+    nextText = update.textSnapshot;
+  } else if (update.textDelta) {
+    nextText = `${nextText}${update.textDelta}`;
+  }
+
+  let nextThinking = update.thinkingReset ? "" : (prev?.thinking ?? "");
+  if (update.thinkingSnapshot !== undefined) {
+    nextThinking = update.thinkingSnapshot;
+  } else if (update.thinkingDelta) {
+    nextThinking = `${nextThinking}${update.thinkingDelta}`;
+  }
+
+  let nextToolOutputs = prev?.toolOutputs ?? {};
+  if (update.toolOutputs) {
+    const outputMap = new Map<string, string>(Object.entries(nextToolOutputs));
+    for (const [callId, entry] of Object.entries(update.toolOutputs)) {
+      if (callId === "__proto__" || callId === "constructor" || callId === "prototype") {
+        continue;
+      }
+      outputMap.set(
+        callId,
+        appendLiveOutputRaw(outputMap.get(callId), entry.text, Boolean(entry.snapshot)),
+      );
+    }
+    nextToolOutputs = Object.fromEntries(outputMap);
+  }
+
+  const nextRequestIndex =
+    update.requestIndex !== undefined ? update.requestIndex : prev?.requestIndex;
+
+  return {
+    stage: defaultStage,
+    ...(nextToolName ? { toolName: nextToolName } : {}),
+    stageSinceMs: update.stageSinceMs ?? prev?.stageSinceMs ?? Date.now(),
+    ...(nextRequestIndex !== undefined ? { requestIndex: nextRequestIndex } : {}),
+    text: nextText,
+    thinking: nextThinking,
+    toolOutputs: nextToolOutputs,
+  };
+}
 
 const INITIAL_SNAPSHOT: PanelSnapshot = {
   serverState: "starting",
@@ -53,6 +150,8 @@ const INITIAL_SNAPSHOT: PanelSnapshot = {
   readOnly: false,
   readOnlyReason: null,
   events: [],
+  thinking: [],
+  liveTurnState: null,
   streaming: false,
   reconnecting: false,
   reconnectingHasActiveTask: false,
@@ -90,6 +189,9 @@ export function VscodePanelApp({
 } = {}) {
   const api = useMemo(() => vscodeApi ?? getVsCodeApi(), [vscodeApi]);
   const [snapshot, setSnapshot] = useState<PanelSnapshot>(initialSnapshot ?? INITIAL_SNAPSHOT);
+  const [liveState, setLiveState] = useState<LiveTurnState | null>(
+    (initialSnapshot ?? INITIAL_SNAPSHOT).liveTurnState ?? null,
+  );
   const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
   const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -128,7 +230,23 @@ export function VscodePanelApp({
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "state") {
         setSnapshot(msg.snapshot);
+        setLiveState(msg.snapshot.liveTurnState ?? null);
         setBannerError(null);
+      } else if (msg.type === "liveState") {
+        if (msg.sessionId !== activeSessionIdRef.current) return;
+        setLiveState(msg.live);
+      } else if (msg.type === "liveUpdate") {
+        if (msg.sessionId !== activeSessionIdRef.current) return;
+        setLiveState((prev) => applyLiveTurnUpdate(prev, msg.update));
+      } else if (msg.type === "thinking") {
+        if (msg.sessionId !== activeSessionIdRef.current) return;
+        setLiveState((prev) => (prev ? { ...prev, thinking: "" } : null));
+        setSnapshot((prev) => {
+          if (prev.activeSessionId !== msg.sessionId) return prev;
+          const existing = prev.thinking ?? [];
+          if (existing.some((item) => item.id === msg.entry.id)) return prev;
+          return { ...prev, thinking: [...existing, msg.entry] };
+        });
       } else if (msg.type === "restoreInput") {
         if (consumedRestoreTokensRef.current.has(msg.token)) return;
         consumedRestoreTokensRef.current.add(msg.token);
@@ -147,6 +265,24 @@ export function VscodePanelApp({
         });
         setFocusTick((t) => t + 1);
       } else if (msg.type === "event") {
+        if (msg.sessionId !== activeSessionIdRef.current) return;
+        if (
+          msg.event.event_type === "AssistantReply" ||
+          msg.event.event_type === "RunError" ||
+          msg.event.event_type === "TurnStopped"
+        ) {
+          setLiveState(null);
+        } else if (msg.event.event_type === "AssistantNote") {
+          setLiveState((prev) => (prev && prev.text ? { ...prev, text: "" } : prev));
+        } else if (msg.event.event_type === "ToolCallFinished" && msg.event.tool_call_id) {
+          const cid = msg.event.tool_call_id;
+          setLiveState((prev) => {
+            if (!prev?.toolOutputs) return prev;
+            const outputMap = new Map<string, string>(Object.entries(prev.toolOutputs));
+            if (!outputMap.delete(cid)) return prev;
+            return { ...prev, toolOutputs: Object.fromEntries(outputMap) };
+          });
+        }
         setSnapshot((prev) => {
           if (prev.activeSessionId !== msg.sessionId) return prev;
           const nextEvents = [...prev.events, msg.event];
@@ -258,6 +394,7 @@ export function VscodePanelApp({
 
   const session = snapshot.activeSession;
   const events = snapshot.events;
+  const thinking = useMemo(() => snapshot.thinking ?? [], [snapshot.thinking]);
   const busy =
     snapshot.streaming ||
     Boolean(snapshot.reconnecting) ||
@@ -265,7 +402,8 @@ export function VscodePanelApp({
     session?.status === "awaiting_approval" ||
     session?.status === "awaiting_input";
 
-  const turns = useMemo(() => buildChatTurns(events, { busy }), [events, busy]);
+  const turns = useMemo(() => buildChatTurns(events, { busy, thinking }), [events, busy, thinking]);
+  const hasActiveTurnInList = useMemo(() => turns.some((t) => t.inProgress), [turns]);
   const hasAnySteps = useMemo(() => turns.some((t) => t.stepRows.length > 0), [turns]);
   const handleRevert = useCallback(
     (turn: number) => api.postMessage({ type: "revertTurn", turn }),
@@ -323,6 +461,10 @@ export function VscodePanelApp({
   const lastEventKey = lastEvent
     ? `${lastEvent.event_type}:${"seq" in lastEvent ? String(lastEvent.seq ?? "") : ""}:${lastEvent.ts ?? ""}`
     : "";
+  const liveToolOutputLen = useMemo(
+    () => Object.values(liveState?.toolOutputs ?? {}).reduce((sum, text) => sum + text.length, 0),
+    [liveState?.toolOutputs],
+  );
   const {
     containerRef: timelineRef,
     handleScroll: handleTimelineScroll,
@@ -330,8 +472,8 @@ export function VscodePanelApp({
   } = useTimelineAutoScroll<HTMLElement>({
     sessionId: session?.session_id,
     eventsLoaded,
-    contentKey: `${events.length}:${turns.length}:${lastEventKey}`,
-    extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${snapshot.streaming ? "1" : "0"}:${session?.status ?? ""}`,
+    contentKey: `${events.length}:${thinking.length}:${turns.length}:${lastEventKey}`,
+    extraFollowKey: `${approval?.call_id ?? ""}:${openQuestion?.request_id ?? ""}:${snapshot.streaming ? "1" : "0"}:${session?.status ?? ""}:${liveState?.stage ?? ""}:${liveState?.text?.length ?? 0}:${liveState?.thinking?.length ?? 0}:${liveToolOutputLen}`,
   });
 
   const sessionOptions: MonoOption[] = useMemo(() => {
@@ -806,7 +948,8 @@ export function VscodePanelApp({
               </Button>
             )}
           </div>
-        ) : turns.length === 0 ? (
+        ) : turns.length === 0 &&
+          !(busy && (liveState?.text || liveState?.thinking || liveState?.stage)) ? (
           <div className="flex h-full flex-col items-center justify-center gap-1.5 text-center text-xs text-muted-foreground">
             <p className="font-medium text-foreground">{session.title}</p>
             <p>Ask Mel to inspect, edit, or test files in this workspace.</p>
@@ -850,10 +993,19 @@ export function VscodePanelApp({
                   onRevert={
                     !snapshot.readOnly && checkpointTurn !== undefined ? handleRevert : undefined
                   }
+                  liveText={turn.inProgress ? liveState?.text : undefined}
+                  liveThinking={turn.inProgress ? liveState?.thinking : undefined}
+                  liveToolOutputs={turn.inProgress ? liveState?.toolOutputs : undefined}
                 />
               );
             })}
-            {busy && liveTurn && (
+            {busy && !hasActiveTurnInList && liveState?.thinking ? (
+              <LiveThinkingBox text={liveState.thinking} />
+            ) : null}
+            {busy && !hasActiveTurnInList && liveState?.text ? (
+              <LiveAnswerCard text={liveState.text} />
+            ) : null}
+            {busy && (liveTurn || liveState) && (
               <RunningTurnTimer
                 status={
                   session.status === "awaiting_approval"
@@ -862,11 +1014,14 @@ export function VscodePanelApp({
                       ? "awaiting_input"
                       : "running"
                 }
-                startedAtMs={liveTurn.startedAtMs}
-                inputTokens={liveTurn.inputTokens}
-                outputTokens={liveTurn.outputTokens}
-                sleepSeconds={liveTurn.activeSleepSeconds}
-                sleepReason={liveTurn.activeSleepReason}
+                startedAtMs={liveTurn?.startedAtMs}
+                inputTokens={liveTurn?.inputTokens ?? 0}
+                outputTokens={liveTurn?.outputTokens ?? 0}
+                sleepSeconds={liveTurn?.activeSleepSeconds}
+                sleepReason={liveTurn?.activeSleepReason}
+                liveStage={liveState?.stage}
+                liveToolName={liveState?.toolName}
+                stageSinceMs={liveState?.stageSinceMs}
               />
             )}
           </div>

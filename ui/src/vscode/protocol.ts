@@ -4,10 +4,30 @@ import type {
   HumanInputSubmitRequest,
   PermissionMode,
   RoleResolutionInfo,
+  SavedThinkingEntry,
   ServerCapabilities,
   SessionInfo,
+  TurnStageKind,
 } from "@/api/client";
 import type { TimelineEntry } from "@/lib/harness/timeline";
+import type { LiveTurnState } from "@/store/harness-store";
+
+export type { LiveTurnState, SavedThinkingEntry, TurnStageKind };
+
+export interface LiveTurnUpdate {
+  stage?: TurnStageKind;
+  toolName?: string;
+  clearToolName?: boolean;
+  stageSinceMs?: number;
+  requestIndex?: number;
+  textDelta?: string;
+  textSnapshot?: string;
+  textReset?: boolean;
+  thinkingDelta?: string;
+  thinkingSnapshot?: string;
+  thinkingReset?: boolean;
+  toolOutputs?: Record<string, { text: string; snapshot?: boolean }>;
+}
 
 export type ServerStateKind = "starting" | "ready" | "restarting" | "error" | "stopped";
 
@@ -38,6 +58,8 @@ export interface PanelSnapshot {
   readOnly: boolean;
   readOnlyReason: string | null;
   events: TimelineEntry[];
+  thinking?: SavedThinkingEntry[];
+  liveTurnState?: LiveTurnState | null;
   streaming: boolean;
   reconnecting?: boolean;
   reconnectingHasActiveTask?: boolean;
@@ -83,6 +105,9 @@ export type WebviewToExtensionMessage =
 export type ExtensionToWebviewMessage =
   | { type: "state"; snapshot: PanelSnapshot }
   | { type: "event"; sessionId: string; event: TimelineEntry }
+  | { type: "liveUpdate"; sessionId: string; update: LiveTurnUpdate }
+  | { type: "liveState"; sessionId: string | null; live: LiveTurnState | null }
+  | { type: "thinking"; sessionId: string; entry: SavedThinkingEntry }
   | { type: "restoreInput"; sessionId: string; messages: string[]; token: string }
   | { type: "error"; message: string };
 

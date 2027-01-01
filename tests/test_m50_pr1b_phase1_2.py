@@ -1758,9 +1758,7 @@ def test_f248_progress_marks_nested_assigns_and_live_filter_splits() -> None:
     # 3. Normal code and F30 samples remain untouched
     normal_samples = [
         "config.password = value",
-        'config.password = "value"',
         "self.password = value",
-        "foo.API_KEY = bar",
         (
             "def login(password: str, token: Optional[str] = None) -> bool:\n"
             "    token = get_token()\n"
@@ -2071,3 +2069,155 @@ def test_f248_check1_quoted_text_and_pytest_filename_prefix_full_and_live(
         assert secret not in saved_redacted
     assert "[REDACTED]" in live_joined
     assert "[REDACTED]" in saved_redacted
+
+
+def test_f251_api_keys_after_test_marks_full_and_live(tmp_path: Path) -> None:
+    """F251: API keys right after test marks at line start or `<path>.py ` are hidden live & saved."""
+    sk_key = "sk-ant-api03-1234567890abcdef1234"
+    gh_key = "ghp_1234567890abcdefghijklmnop"
+    aws_key = "AKIAIOSFODNN7EXAMPLE"
+    jwt_key = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc1234567890"
+
+    secret_cases = (
+        (f"F{sk_key}", "F[REDACTED]", "1234567890abcdef"),
+        (f"..F{gh_key}", "..F[REDACTED]", "7890abcdefgh"),
+        (f"test_a.py .s{aws_key}", "test_a.py .s[REDACTED]", aws_key),
+        (
+            f"tests/test_a.py .F{sk_key}",
+            "tests/test_a.py .F[REDACTED]",
+            "1234567890abcdef",
+        ),
+        (f"..F{jwt_key}", "..F[REDACTED]", "eyJhbGciOiJIUzI1NiJ9"),
+        (f"ss{sk_key}", "ss[REDACTED]", "1234567890abcdef"),
+        (f"test_a.py s{gh_key}", "test_a.py s[REDACTED]", "7890abcdefgh"),
+    )
+    for raw, expected, needle in secret_cases:
+        assert redact_secrets(raw) == expected
+        for pos in range(1, len(raw)):
+            r_split = StreamingSecretRedactor(command_output=True)
+            p1 = r_split.feed(raw[:pos])
+            p2 = r_split.feed(raw[pos:])
+            p3 = r_split.flush()
+            assert needle not in p1 and needle not in p2 and needle not in p3
+            assert p1 + p2 + p3 == expected, (
+                f"F251 live mismatch for {raw!r} at pos={pos}: {p1 + p2 + p3!r} != {expected!r}"
+            )
+        r_char = StreamingSecretRedactor(command_output=True)
+        live_c = "".join(r_char.feed(ch) for ch in raw) + r_char.flush()
+        assert needle not in live_c
+        assert live_c == expected
+
+    # Ordinary words containing `sk-` or mid-word marks remain untouched
+    ordinary_cases = (
+        "flask-1234567890abcdef1234",
+        "task-1234567890abcdef1234",
+        "disk-1234567890abcdef1234",
+        "myFsk-ant-1234567890abcdef1234",
+        "test_a.py ask-ant-1234567890abcdef1234",
+        "hello Fsk-ant-1234567890abcdef1234",
+    )
+    for raw in ordinary_cases:
+        assert redact_secrets(raw) == raw
+
+    # Real `pytest -s` where a failing test (`F`) runs immediately before a key print
+    repo = tmp_path / "f251_pytest"
+    repo.mkdir()
+    test_file = repo / "test_fail_then_key.py"
+    test_file.write_text(
+        "def test_1_fail():\n"
+        "    assert False\n\n"
+        "def test_2_print_key():\n"
+        f"    print('{sk_key}', flush=True)\n\n"
+        "def test_3_fail():\n"
+        "    assert False\n\n"
+        "def test_4_print_gh():\n"
+        f"    print('{gh_key}', flush=True)\n",
+        encoding="utf-8",
+    )
+    sb = LocalSandbox(workspace_root=repo)
+    live_redactor = StreamingSecretRedactor(command_output=True)
+    raw_chunks: list[str] = []
+    live_chunks: list[str] = []
+    try:
+        res = sb.run(
+            f"{sys.executable} -m pytest -q -s {test_file.name}",
+            timeout_seconds=30,
+            on_output=lambda stream, chunk: (
+                (
+                    raw_chunks.append(chunk),
+                    live_chunks.append(live_redactor.feed(chunk)),
+                )
+                if stream == "stdout"
+                else None
+            ),
+        )
+    finally:
+        sb.close()
+
+    live_chunks.append(live_redactor.flush())
+    raw_stdout = "".join(raw_chunks)
+    assert f"F{sk_key}" in raw_stdout
+    live_joined = "".join(live_chunks)
+    saved_redacted = redact_secrets(res.stdout)
+    for needle in ("1234567890abcdef", "7890abcdefgh"):
+        for chunk in live_chunks:
+            assert needle not in chunk
+        assert needle not in live_joined
+        assert needle not in saved_redacted
+
+
+def test_f252_dotted_assignments_full_and_live() -> None:
+    """F252: dotted assignments redact quoted values and non-code ALL_CAPS values, preserving code."""
+    secret_cases = (
+        ('config.password = "abc"', 'config.password = "[REDACTED]"', "abc"),
+        ("self.password = 'abc'", "self.password = '[REDACTED]'", "abc"),
+        (
+            'config.password = "my secret value"',
+            'config.password = "[REDACTED]"',
+            "my secret value",
+        ),
+        ("settings.API_KEY=abc", "settings.API_KEY=[REDACTED]", "abc"),
+        ("settings.API_KEY = abc", "settings.API_KEY = [REDACTED]", "abc"),
+        ('obj.secret: "abc"', 'obj.secret: "[REDACTED]"', "abc"),
+        ("obj.API_KEY: abc", "obj.API_KEY: [REDACTED]", "abc"),
+        ("foo config.password = 'xyz'", "foo config.password = '[REDACTED]'", "xyz"),
+    )
+    for raw, expected, secret in secret_cases:
+        assert redact_secrets(raw) == expected
+        for pos in range(1, len(raw)):
+            r_split = StreamingSecretRedactor(command_output=True)
+            p1 = r_split.feed(raw[:pos])
+            p2 = r_split.feed(raw[pos:])
+            p3 = r_split.flush()
+            assert secret not in p1 and secret not in p2 and secret not in p3
+            assert p1 + p2 + p3 == expected, (
+                f"F252 live mismatch for {raw!r} at pos={pos}: {p1 + p2 + p3!r} != {expected!r}"
+            )
+        r_char = StreamingSecretRedactor(command_output=True)
+        live_c = "".join(r_char.feed(ch) for ch in raw) + r_char.flush()
+        assert secret not in live_c
+        assert live_c == expected
+
+    # Unquoted lowercase dotted assignments, code-like ALL_CAPS values, and F30 samples stay unchanged
+    unchanged_cases = (
+        "config.password = value",
+        "self.password = pw",
+        "config.secret = config.client_secret",
+        "settings.API_KEY = None",
+        "settings.API_KEY = str",
+        "settings.API_KEY = get_key()",
+        'settings.API_KEY = os.environ["API_KEY"]',
+        (
+            "def login(password: str, token: Optional[str] = None) -> bool:\n"
+            "    token = get_token()\n"
+            '    api_key = os.environ["API_KEY"]\n'
+            "    secret = config.client_secret\n"
+            "    return bool(password and token and api_key and secret)\n"
+        ),
+    )
+    for raw in unchanged_cases:
+        assert redact_secrets(raw) == raw
+        for pos in range(1, len(raw)):
+            r_split = StreamingSecretRedactor(command_output=True)
+            live = r_split.feed(raw[:pos]) + r_split.feed(raw[pos:]) + r_split.flush()
+            assert live == raw

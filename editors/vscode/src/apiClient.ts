@@ -12,6 +12,7 @@ import {
   PermissionMode,
   QueuedPrompt,
   RevertResponse,
+  SavedThinkingEntry,
   SessionDiff,
   SessionInfo,
   WorkersResponse,
@@ -144,6 +145,21 @@ export class MelApiClient {
     return this.requestJson<HarnessEvent[]>(
       `/api/sessions/${encodeURIComponent(sessionId)}/events`,
     );
+  }
+
+  async getSessionThinking(sessionId: string): Promise<SavedThinkingEntry[]> {
+    try {
+      const data = await this.requestJson<SavedThinkingEntry[]>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/thinking`,
+      );
+      return Array.isArray(data) ? data : [];
+    } catch (err) {
+      // Older Mel servers do not have `/thinking`; fall back cleanly to [].
+      if (err instanceof MelApiError && (err.status === 404 || err.status === 405)) {
+        return [];
+      }
+      throw err;
+    }
   }
 
   createSession(body: {
@@ -370,6 +386,7 @@ export class MelApiClient {
 
   /**
    * Stream a turn over Server-Sent Events (`POST /api/sessions/{id}/turns`).
+   * Requests live events (`include_live: true`, F237); older Mel servers ignore the field.
    */
   async streamTurn(
     sessionId: string,
@@ -385,7 +402,7 @@ export class MelApiClient {
           "Content-Type": "application/json",
           Accept: "text/event-stream",
         }),
-        body: JSON.stringify({ prompt }),
+        body: JSON.stringify({ prompt, include_live: true }),
         signal,
       },
     );
@@ -394,7 +411,8 @@ export class MelApiClient {
 
   /**
    * Follow live events for an active server-owned turn starting after ``afterSeq``
-   * (`GET /api/sessions/{id}/stream?after_seq=...`) (F146).
+   * (`GET /api/sessions/{id}/stream?after_seq=...&live=true`) (F146, F237).
+   * Older Mel servers ignore the `live` query parameter.
    */
   async streamSessionEvents(
     sessionId: string,
@@ -404,7 +422,7 @@ export class MelApiClient {
   ): Promise<void> {
     const safeSeq = Math.max(0, Math.floor(afterSeq));
     const resp = await this.fetchImpl(
-      `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/stream?after_seq=${safeSeq}`,
+      `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/stream?after_seq=${safeSeq}&live=true`,
       {
         method: "GET",
         headers: this.headers({
