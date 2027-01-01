@@ -40,9 +40,8 @@ vi.mock("@/api/client", async () => {
 });
 
 vi.mock("@/store/harness-store", async () => {
-  const actual = await vi.importActual<typeof import("@/store/harness-store")>(
-    "@/store/harness-store",
-  );
+  const actual =
+    await vi.importActual<typeof import("@/store/harness-store")>("@/store/harness-store");
   return {
     ...actual,
     useHarnessStore: () => ({

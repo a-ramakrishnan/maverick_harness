@@ -8,7 +8,7 @@ import {
   RunningTurnTimer,
   TurnGroupView,
 } from "@/components/chat/Timeline";
-import { AppSidebar, SIDEBAR_SETTINGS_OPEN_STORAGE_KEY } from "@/components/shell/AppSidebar";
+import { AppSidebar } from "@/components/shell/AppSidebar";
 import { appendLiveOutputRaw, renderLiveCommandOutput } from "@/lib/harness/liveOutput";
 import type { TimelineEntry } from "@/lib/harness/timeline";
 import { buildChatTurns, formatTurnStageLabel } from "@/lib/harness/turns";
@@ -437,12 +437,10 @@ describe("F244: AppSidebar folds settings behind one Settings button and remembe
     window.localStorage.clear();
   });
 
-  it("folds Sandbox, Default Permissions, Worktree, Trace Summaries, Provider Keys, and Appearance behind Settings and persists state", () => {
-    const { unmount } = render(<AppSidebar />);
+  it("keeps the sidebar plain with all chats visible and Settings pinned at the bottom", () => {
+    render(<AppSidebar />);
 
-    // By default Settings is closed so chats have maximum vertical room (at least 5 chats visible)
-    const toggle = screen.getByTestId("sidebar-settings-toggle");
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    // Plain sidebar: no old inline settings block, no Sandbox/Provider Keys clutter in sidebar
     expect(screen.queryByTestId("sidebar-settings-panel")).not.toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Sandbox" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Provider Keys/i })).not.toBeInTheDocument();
@@ -459,34 +457,10 @@ describe("F244: AppSidebar folds settings behind one Settings button and remembe
       expect(screen.getByText(name)).toBeInTheDocument();
     }
 
-    // Click Settings -> all 6 controls are reachable and persisted
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(window.localStorage.getItem(SIDEBAR_SETTINGS_OPEN_STORAGE_KEY)).toBe("1");
-    expect(screen.getByRole("group", { name: "Sandbox" })).toBeInTheDocument();
-    expect(screen.getByRole("group", { name: "Default permission mode" })).toBeInTheDocument();
-    expect(
-      screen.getByRole("switch", { name: "Isolated Worktree (new sessions)" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("switch", { name: "Trace Summaries (new sessions)" }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Provider Keys/i })).toBeInTheDocument();
-    expect(screen.getByText("Appearance")).toBeInTheDocument();
-
-    // Remount remembers open state
-    unmount();
-    const { unmount: unmount2 } = render(<AppSidebar />);
-    expect(screen.getByTestId("sidebar-settings-toggle")).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByTestId("sidebar-settings-panel")).toBeInTheDocument();
-
-    // Closing remembers closed state
-    fireEvent.click(screen.getByTestId("sidebar-settings-toggle"));
-    expect(window.localStorage.getItem(SIDEBAR_SETTINGS_OPEN_STORAGE_KEY)).toBe("0");
-    unmount2();
-
-    render(<AppSidebar />);
-    expect(screen.getByTestId("sidebar-settings-toggle")).toHaveAttribute("aria-expanded", "false");
+    // Settings link is pinned at the bottom footer
+    const settingsLink = screen.getByTestId("sidebar-settings-link");
+    expect(settingsLink).toBeInTheDocument();
+    expect(settingsLink.closest('[data-testid="sidebar-settings-footer"]')).not.toBeNull();
   });
 });
 

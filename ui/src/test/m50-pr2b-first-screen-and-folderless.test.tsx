@@ -42,9 +42,8 @@ vi.mock("@/api/client", async () => {
 });
 
 vi.mock("@/store/harness-store", async () => {
-  const actual = await vi.importActual<typeof import("@/store/harness-store")>(
-    "@/store/harness-store",
-  );
+  const actual =
+    await vi.importActual<typeof import("@/store/harness-store")>("@/store/harness-store");
   return {
     ...actual,
     useHarnessStore: () => ({
@@ -499,14 +498,18 @@ describe("M50 PR 2B Phases 3 & 4: First screen and folderless chats", () => {
             makeSession({
               session_id: "s-vsc",
               status: "running",
-              queued_prompts: [{ queue_id: "q1", prompt: "original queued", created_at: "2027-01-01T00:00:00Z" }],
+              queued_prompts: [
+                { queue_id: "q1", prompt: "original queued", created_at: "2027-01-01T00:00:00Z" },
+              ],
             }),
           ],
           activeSessionId: "s-vsc",
           activeSession: makeSession({
             session_id: "s-vsc",
             status: "running",
-            queued_prompts: [{ queue_id: "q1", prompt: "original queued", created_at: "2027-01-01T00:00:00Z" }],
+            queued_prompts: [
+              { queue_id: "q1", prompt: "original queued", created_at: "2027-01-01T00:00:00Z" },
+            ],
           }),
           readOnly: false,
           readOnlyReason: null,

@@ -337,10 +337,47 @@ function createElectronWindow(initialBounds?: ResolvedWindowBounds): ManagedWind
       if (bw.isDestroyed()) return false;
       const serialized = JSON.stringify(sessionId);
       const handled = await bw.webContents.executeJavaScript(
+        `(async () => {
+          try {
+            const detail = { sessionId: ${serialized}, promise: null };
+            const ev = new CustomEvent("mel:open-session", {
+              detail,
+              cancelable: true,
+            });
+            const ok = !window.dispatchEvent(ev);
+            if (ok && detail.promise && typeof detail.promise.then === "function") {
+              await detail.promise;
+            }
+            return ok;
+          } catch {
+            return false;
+          }
+        })()`,
+      );
+      return Boolean(handled);
+    },
+    syncNotificationsState: async (enabled: boolean): Promise<void> => {
+      if (bw.isDestroyed()) return;
+      const val = enabled ? "true" : "false";
+      await bw.webContents
+        .executeJavaScript(
+          `(() => {
+            try {
+              window.__melDesktopNotificationsEnabled = ${val};
+              window.dispatchEvent(new CustomEvent("mel:desktop-notifications", {
+                detail: { enabled: ${val} },
+              }));
+            } catch {}
+          })()`,
+        )
+        .catch(() => {});
+    },
+    openSettingsInPage: async (): Promise<boolean> => {
+      if (bw.isDestroyed()) return false;
+      const handled = await bw.webContents.executeJavaScript(
         `(() => {
           try {
-            const ev = new CustomEvent("mel:open-session", {
-              detail: { sessionId: ${serialized} },
+            const ev = new CustomEvent("mel:open-settings", {
               cancelable: true,
             });
             return !window.dispatchEvent(ev);
@@ -405,6 +442,14 @@ function installMacMenu(): void {
       label: app.name || "Mel",
       submenu: [
         { role: "about" },
+        { type: "separator" },
+        {
+          label: "Settings…",
+          accelerator: "CommandOrControl+,",
+          click: () => {
+            void controller.openSettingsInWindow();
+          },
+        },
         {
           label: "Check for Updates…",
           click: () => {
@@ -478,6 +523,9 @@ const controller = new DesktopAppController({
   homeDir: process.env["HOME"],
   configuredWorkspace: initialSettings.workspaceRoot,
   notificationsEnabled: initialSettings.notifications,
+  onNotificationsChanged: () => {
+    installMacMenu();
+  },
   inspectMel: async () => {
     const settings = loadDesktopSettings({
       userDataDir: app.getPath("userData"),

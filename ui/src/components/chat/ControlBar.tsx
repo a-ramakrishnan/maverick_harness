@@ -134,7 +134,10 @@ export function ControlBar({
                 buttonLabel="Choose folder"
                 compactLabelOnMobile
               />
-              <span aria-hidden className="hidden shrink-0 text-xs text-muted-foreground/60 sm:inline">
+              <span
+                aria-hidden
+                className="hidden shrink-0 text-xs text-muted-foreground/60 sm:inline"
+              >
                 /
               </span>
             </>

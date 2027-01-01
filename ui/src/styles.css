@@ -343,3 +343,14 @@
     animation: none;
   }
 }
+
+/* Text size scale controlled by Settings -> General (M50 PR 2B). */
+html[data-text-size="small"] {
+  font-size: 14px;
+}
+html[data-text-size="default"] {
+  font-size: 16px;
+}
+html[data-text-size="large"] {
+  font-size: 18px;
+}

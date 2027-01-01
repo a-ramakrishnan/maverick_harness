@@ -669,7 +669,9 @@ describe("M50 PR 2B Phase 2 — Waiting messages UI, toolbar controls, F219 & F2
     expect(sent).toContainEqual({ type: "sendQueuedPrompt", queueId: "vq1" });
 
     fireEvent.click(screen.getByLabelText("Edit waiting message 2"));
-    expect(sent).toContainEqual({ type: "editQueuedPrompt", queueId: "vq2", held: true });
+    expect(sent).toContainEqual(
+      expect.objectContaining({ type: "editQueuedPrompt", queueId: "vq2", held: true }),
+    );
   });
 });
 

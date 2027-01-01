@@ -111,6 +111,10 @@ export interface ManagedWindow {
   restoreLocalStorage(entries: Record<string, string>): Promise<boolean>;
   /** Switch chat inside an already-loaded Web UI without reloading the page (F189). */
   switchSessionInPage?(sessionId: string): Promise<boolean>;
+  /** Push the desktop notifications toggle state into Mel's own loaded page (M50 PR 2B). */
+  syncNotificationsState?(enabled: boolean): Promise<void> | void;
+  /** Navigate to /settings inside an already-loaded Web UI without reloading (M50 PR 2B). */
+  openSettingsInPage?(): Promise<boolean>;
   reload(): void;
 }
 
@@ -138,6 +142,8 @@ export interface DesktopAppControllerOptions {
   configuredWorkspace?: string | null;
   /** Whether macOS notifications are enabled (default true). */
   notificationsEnabled?: boolean;
+  /** Optional callback invoked whenever notificationsEnabled changes (e.g., to refresh Mac menu). */
+  onNotificationsChanged?: (enabled: boolean) => void;
   /** Poll interval in ms for the main-process notification watcher (default 2000; 0 disables timer). */
   notificationPollIntervalMs?: number;
   /** Deliver a notification; clicking it invokes `onClick`. */
@@ -260,6 +266,7 @@ export class DesktopAppController {
 
   private readonly notificationWatcher: DesktopNotificationWatcher;
   private notificationsEnabled: boolean;
+  private readonly onNotificationsChanged?: (enabled: boolean) => void;
   private state: DesktopPersistedState;
   private window: ManagedWindow | null = null;
   private updateWindow: ManagedUpdateWindow | null = null;
@@ -298,6 +305,7 @@ export class DesktopAppController {
     this.homeDir = options.homeDir;
     this.configuredWorkspace = options.configuredWorkspace ?? null;
     this.notificationsEnabled = options.notificationsEnabled ?? true;
+    this.onNotificationsChanged = options.onNotificationsChanged;
     this.showNotificationImpl = options.showNotification;
     this.signalDockAttention = options.signalDockAttention;
     this.clearDockBadge = options.clearDockBadge;
@@ -409,6 +417,51 @@ export class DesktopAppController {
       );
     }
     this.logger.info(`Desktop notifications ${enabled ? "enabled" : "disabled"}.`);
+    this.onNotificationsChanged?.(enabled);
+    const win = this.getWindow();
+    if (
+      win &&
+      !win.isDestroyed() &&
+      this.allowedOrigin &&
+      win.getURL().startsWith(this.allowedOrigin)
+    ) {
+      void Promise.resolve(win.syncNotificationsState?.(enabled)).catch(() => {});
+    }
+  }
+
+  /** Open the Settings page inside the already-loaded Web UI window (Cmd+, menu shortcut). */
+  async openSettingsInWindow(): Promise<void> {
+    const snap = this.launcher.getState();
+    const readyOrigin =
+      snap.state === "ready" && snap.baseUrl ? new URL(snap.baseUrl).origin : null;
+    const win = this.showOrCreateWindow({ skipInitialLoad: true });
+    if (
+      readyOrigin &&
+      this.currentScreenError === null &&
+      win.getURL().startsWith(readyOrigin) &&
+      typeof win.openSettingsInPage === "function"
+    ) {
+      try {
+        const handled = await win.openSettingsInPage();
+        if (handled) {
+          win.show();
+          win.focus();
+          return;
+        }
+      } catch {
+        // Fall through to full load if in-page navigation failed.
+      }
+    }
+    if (snap.state === "ready" && snap.baseUrl && readyOrigin) {
+      const token = this.launcher.getToken() ?? "";
+      this.currentScreenError = null;
+      this.setAllowedOrigin(readyOrigin);
+      this.loadedUiOrigin = readyOrigin;
+      const base = new URL(snap.baseUrl);
+      base.pathname = "/settings";
+      if (token) base.hash = `token=${encodeURIComponent(token)}`;
+      await win.loadURL(base.toString());
+    }
   }
 
   async showLogs(): Promise<void> {
@@ -1840,6 +1893,11 @@ export class DesktopAppController {
         // ignore
       }
     }
+    if (!win.isDestroyed()) {
+      void Promise.resolve(win.syncNotificationsState?.(this.notificationsEnabled)).catch(
+        () => {},
+      );
+    }
   }
 
   private handleInternalActionUrl(win: ManagedWindow, url: string): boolean {
@@ -1849,11 +1907,24 @@ export class DesktopAppController {
     const isTrustedChatPage =
       this.allowedOrigin !== null && isAllowedLocalOrigin(currentUrl, this.allowedOrigin);
 
-    // M51 PR 1: The chat page may ONLY ask the app to open its update window;
-    // every other mel-action:// link from it stays strictly blocked.
+    // M51 PR 1 + M50 PR 2B: The chat page may ONLY ask the app for two fixed actions:
+    // 1) open its update window, 2) toggle desktop notifications.
+    // Every other mel-action:// link from it stays strictly blocked.
     if (url === "mel-action://check-for-updates") {
       if (isTrustedChatPage || isStartingScreen) {
         void this.checkForUpdates();
+        return true;
+      }
+      this.logger.error(`Blocked internal action link from untrusted page: ${url}`);
+      return true;
+    }
+
+    if (
+      url === "mel-action://set-notifications?enabled=1" ||
+      url === "mel-action://set-notifications?enabled=0"
+    ) {
+      if (isTrustedChatPage) {
+        this.setNotificationsEnabled(url.endsWith("=1"));
         return true;
       }
       this.logger.error(`Blocked internal action link from untrusted page: ${url}`);

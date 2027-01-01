@@ -38,15 +38,6 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => mockNavigate,
 }));
 
-
-vi.mock("@/components/shell/SettingsModal", () => ({
-  SettingsModal: () => null,
-}));
-
-vi.mock("@/components/shell/ThemeToggle", () => ({
-  ThemeToggle: () => <button type="button">Theme</button>,
-}));
-
 function makeSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
   return {
     session_id: "sess-1",

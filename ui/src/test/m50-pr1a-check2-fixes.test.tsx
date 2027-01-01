@@ -773,14 +773,8 @@ describe("PR #149 check 2 fixes", () => {
       expect(list.className).toContain("overflow-y-auto");
       expect(within(list).getByText("First chat")).toBeInTheDocument();
       expect(within(list).getByText("Second chat")).toBeInTheDocument();
-
-      const statusBox = screen.getByLabelText("Session status");
-      const modelEl = within(statusBox).getByText("qwen3.5:9b");
-      // Model name sits on its own dedicated block line (not sharing a flex row with sandbox/mode)
-      expect(modelEl.tagName).toBe("DIV");
-      expect(modelEl.textContent).toBe("qwen3.5:9b");
-      expect(within(statusBox).getByText(/local · ask first/)).toBeInTheDocument();
-      expect(screen.getByTestId("sidebar-bottom-panel").className).toContain("shrink-0");
+      expect(within(list).getAllByText("qwen3.5:9b").length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByTestId("sidebar-settings-footer").className).toContain("shrink-0");
       unmount();
     }
   });

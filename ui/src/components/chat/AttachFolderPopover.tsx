@@ -136,7 +136,9 @@ export function AttachFolderPopover({
               : "Attach a project folder to this chat"
           }
           className={cn(
-            compactLabelOnMobile ? "h-7 shrink-0 gap-1.5 px-2 text-xs sm:px-2.5" : "h-7 gap-1.5 px-2.5 text-xs",
+            compactLabelOnMobile
+              ? "h-7 shrink-0 gap-1.5 px-2 text-xs sm:px-2.5"
+              : "h-7 gap-1.5 px-2.5 text-xs",
             buttonClassName,
           )}
         >

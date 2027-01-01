@@ -9,9 +9,8 @@ const mockNavigate = vi.fn();
 let mockSearch: { session?: string; new?: boolean } = {};
 
 vi.mock("@tanstack/react-router", async () => {
-  const actual = await vi.importActual<typeof import("@tanstack/react-router")>(
-    "@tanstack/react-router",
-  );
+  const actual =
+    await vi.importActual<typeof import("@tanstack/react-router")>("@tanstack/react-router");
   return {
     ...actual,
     createFileRoute: () => (opts: { component: unknown; validateSearch?: unknown }) => ({
@@ -52,7 +51,13 @@ vi.mock("@/api/client", async () => {
     }),
     getSessionPolicy: vi.fn().mockResolvedValue({
       mode: "supervised",
-      class_actions: { read: "allow", write_local: "ask", exec: "ask", egress: "ask", external: "ask" },
+      class_actions: {
+        read: "allow",
+        write_local: "ask",
+        exec: "ask",
+        egress: "ask",
+        external: "ask",
+      },
       allowed_tools: [],
       always_ask: [],
       tools: [],
@@ -170,7 +175,9 @@ describe("M50 PR 2B Check 2: loading guard, /?new=true reload, and preserved fir
       models: ["anthropic:claude-sonnet-5-5", "openai:gpt-4o"],
       allow_api_auto_approve: false,
     });
-    mockListSessions.mockResolvedValue([makeSession({ session_id: "sess-other", title: "Other chat" })]);
+    mockListSessions.mockResolvedValue([
+      makeSession({ session_id: "sess-other", title: "Other chat" }),
+    ]);
     mockGetRecentWorkspaces.mockResolvedValue({
       current: PROJECT_WS,
       recent: [],

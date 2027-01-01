@@ -13,6 +13,8 @@ import type {
   TerminalSessionInfo,
 } from "@/api/client";
 import * as mock from "@/api/mock/engine";
+import { applyAppearance, applyTextSize } from "@/components/shell/ThemeToggle";
+import { writeSendKeyMode } from "@/lib/harness/composerPrefs";
 import { appendLiveOutputRaw } from "@/lib/harness/liveOutput";
 import { applyEvent } from "@/lib/harness/session";
 import { pendingApproval, pendingApprovals, type TimelineEntry } from "@/lib/harness/timeline";
@@ -28,8 +30,7 @@ export interface LiveTurnState {
 }
 
 export type FirstScreenFolderChoice =
-  | { kind: "none" }
-  | { kind: "folder"; path: string; name: string; isGitRepo: boolean };
+  { kind: "none" } | { kind: "folder"; path: string; name: string; isGitRepo: boolean };
 
 export interface FirstScreenDraft {
   draft: string;
@@ -70,6 +71,10 @@ export interface HarnessState {
   liveTurnState?: Record<string, LiveTurnState>;
   drafts?: Record<string, string>;
   firstScreenDraft?: FirstScreenDraft;
+  lastChatSearch?: { session?: string; new?: boolean };
+  serverVersion?: string;
+  userSettings?: api.UserSettings;
+  settingsSnapshot?: api.SettingsSnapshot | null;
   sandbox: Sandbox;
   useWorktree: boolean;
   permissionMode: PermissionMode;
@@ -140,6 +145,17 @@ function initialState(): HarnessState {
     liveTurnState: {},
     drafts: {},
     firstScreenDraft: emptyFirstScreenDraft(),
+    userSettings: {
+      appearance: "system",
+      text_size: "default",
+      send_key: "enter",
+      default_model: "",
+      default_permission_mode: "supervised",
+      default_use_worktree: false,
+      default_sandbox: "local",
+      trace_summaries: false,
+    },
+    settingsSnapshot: null,
     sandbox: "local",
     useWorktree: false,
     permissionMode: "supervised",
@@ -202,6 +218,7 @@ export class HarnessStore {
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private onWindowFocus: (() => void) | null = null;
   private onVisibilityChange: (() => void) | null = null;
+  private onStorageChange: ((e: StorageEvent) => void) | null = null;
 
   constructor(options?: { reconnectDelaysMs?: readonly number[]; syncPollIntervalMs?: number }) {
     this.reconnectDelaysMs =
@@ -590,6 +607,10 @@ export class HarnessStore {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
       this.onVisibilityChange = null;
     }
+    if (typeof window !== "undefined" && this.onStorageChange) {
+      window.removeEventListener("storage", this.onStorageChange);
+      this.onStorageChange = null;
+    }
   }
 
   private isTabVisible(): boolean {
@@ -599,13 +620,23 @@ export class HarnessStore {
   private setupBackgroundSync() {
     if (typeof window === "undefined") return;
     this.onWindowFocus = () => {
-      if (!this.disposed) void this.syncRunningSessions();
+      if (!this.disposed) {
+        void this.syncRunningSessions();
+        void this.refreshSettings();
+      }
     };
     window.addEventListener("focus", this.onWindowFocus);
+    this.onStorageChange = (event: StorageEvent) => {
+      if (!this.disposed && event.key === "mel.settingsUpdatedAt") {
+        void this.refreshSettings();
+      }
+    };
+    window.addEventListener("storage", this.onStorageChange);
     if (typeof document !== "undefined") {
       this.onVisibilityChange = () => {
         if (!this.disposed && this.isTabVisible()) {
           void this.syncRunningSessions();
+          void this.refreshSettings();
         }
       };
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -835,14 +866,109 @@ export class HarnessStore {
     }
   }
 
+  private applySettingsSnapshot(
+    snap: api.SettingsSnapshot,
+    options?: { fromExplicitUpdate?: boolean },
+  ) {
+    const us = snap.settings;
+    if (typeof document !== "undefined") {
+      applyTextSize(us.text_size, true);
+      if (options?.fromExplicitUpdate || snap.existed) {
+        applyAppearance(us.appearance, true);
+      }
+    }
+    writeSendKeyMode(us.send_key);
+    this.set((s) => ({
+      ...s,
+      userSettings: us,
+      settingsSnapshot: snap,
+      sandbox: us.default_sandbox,
+      useWorktree: us.default_sandbox === "docker" ? false : us.default_use_worktree,
+      permissionMode: us.default_permission_mode,
+      autoApprove: false,
+      traceSummaries: us.trace_summaries,
+      ...(us.default_model ? { defaultModel: us.default_model } : {}),
+      ...(Array.isArray(snap.models) && snap.models.length > 0 ? { models: snap.models } : {}),
+      unavailableProviders: snap.unavailable_providers ?? s.unavailableProviders,
+      allowApiAutoApprove: snap.allow_api_auto_approve,
+    }));
+  }
+
+  setLastChatSearch(search: { session?: string; new?: boolean }) {
+    const prev = this.state.lastChatSearch;
+    if (prev?.session === search.session && Boolean(prev?.new) === Boolean(search.new)) {
+      return;
+    }
+    this.set((s) => ({ ...s, lastChatSearch: search }));
+  }
+
+  async refreshSettings(): Promise<api.SettingsSnapshot | null> {
+    if (api.USE_MOCK_DATA) return this.state.settingsSnapshot ?? null;
+    try {
+      const snap = await api.getUserSettings();
+      this.applySettingsSnapshot(snap);
+      return snap;
+    } catch {
+      return null;
+    }
+  }
+
+  async updateUserSettings(patch: Partial<api.UserSettings>): Promise<api.SettingsSnapshot | null> {
+    if ((patch.default_permission_mode as string | undefined) === "full_access") {
+      toast.error("Full access cannot be saved as a default permission level.");
+      return null;
+    }
+    try {
+      const snap = await api.patchUserSettings(patch);
+      this.applySettingsSnapshot(snap, { fromExplicitUpdate: true });
+      try {
+        window.localStorage?.setItem("mel.settingsUpdatedAt", String(Date.now()));
+      } catch {
+        // ignore storage errors
+      }
+      return snap;
+    } catch (error) {
+      const msg = api.extractApiErrorMessage(error, "Could not save settings");
+      toast.error(msg);
+      return null;
+    }
+  }
+
+  async updateRoleModels(
+    roles: Record<string, string | string[] | null>,
+  ): Promise<api.SettingsSnapshot | null> {
+    try {
+      const snap = await api.patchUserRoleModels(roles);
+      this.applySettingsSnapshot(snap);
+      return snap;
+    } catch (error) {
+      const msg = api.extractApiErrorMessage(error, "Could not update role models");
+      toast.error(msg);
+      return null;
+    }
+  }
+
+  async saveSettingsKeys(req: api.ProviderSettingsUpdate): Promise<api.SettingsSnapshot | null> {
+    try {
+      const snap = await api.saveSettingsKeys(req);
+      this.applySettingsSnapshot(snap);
+      return snap;
+    } catch (error) {
+      const msg = api.extractApiErrorMessage(error, "Could not save keys");
+      toast.error(msg);
+      return null;
+    }
+  }
+
   async refresh() {
     if (api.USE_MOCK_DATA) return;
     try {
-      const [health, sessions, terminalSessions, recentWs] = await Promise.all([
+      const [health, sessions, terminalSessions, recentWs, settingsSnap] = await Promise.all([
         api.getHealth(),
         api.listSessions(),
         api.listTerminalSessions().catch(() => [] as TerminalSessionInfo[]),
         api.getRecentWorkspaces().catch(() => null),
+        api.getUserSettings().catch(() => null),
       ]);
       const historyEntries = await Promise.all(
         sessions.map(
@@ -872,6 +998,7 @@ export class HarnessStore {
       this.set((s) => ({
         ...s,
         loaded: true,
+        ...(health.version ? { serverVersion: health.version } : {}),
         sessions,
         terminalSessions,
         events: { ...s.events, ...eventsMap },
@@ -908,6 +1035,9 @@ export class HarnessStore {
         autoApprove: health.allow_api_auto_approve ? s.autoApprove : false,
         connectionError: null,
       }));
+      if (settingsSnap) {
+        this.applySettingsSnapshot(settingsSnap);
+      }
       // Re-attach live SSE streams for any server-owned turns still active after reload (F146).
       if (health.capabilities?.detached_turns) {
         for (const sess of sessions) {

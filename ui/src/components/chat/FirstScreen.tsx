@@ -421,10 +421,7 @@ export function FirstScreen({
                       <span>Choose folder…</span>
                     </Button>
                   ) : (
-                    <form
-                      onSubmit={(e) => void handleManualPathSubmit(e)}
-                      className="flex gap-1.5"
-                    >
+                    <form onSubmit={(e) => void handleManualPathSubmit(e)} className="flex gap-1.5">
                       <input
                         type="text"
                         aria-label="Folder path"

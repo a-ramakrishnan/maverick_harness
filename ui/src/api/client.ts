@@ -197,6 +197,7 @@ export interface ServerCapabilities {
   pending_model?: boolean;
   file_mentions?: boolean;
   no_workspace?: boolean;
+  settings?: boolean;
 }
 
 export interface HealthInfo {
@@ -1879,6 +1880,28 @@ export const submitHumanInput = (
 export const getSessionPolicy = (id: string): Promise<SessionPolicySummary> =>
   USE_MOCK_DATA ? mock.getSessionPolicy(id) : http(`/api/sessions/${id}/policy`);
 
+export interface AllowedCommandsListResponse {
+  project_root: string | null;
+  entries: AllowedCommandEntry[];
+  warning?: string | null;
+}
+
+export const listAllowedCommands = (options?: {
+  allProjects?: boolean;
+  sessionId?: string;
+  workspaceRoot?: string;
+}): Promise<AllowedCommandsListResponse> => {
+  if (USE_MOCK_DATA) {
+    return Promise.resolve({ project_root: null, entries: [], warning: null });
+  }
+  const params = new URLSearchParams();
+  if (options?.allProjects) params.set("all_projects", "true");
+  if (options?.sessionId) params.set("session_id", options.sessionId);
+  if (options?.workspaceRoot) params.set("workspace_root", options.workspaceRoot);
+  const qs = params.toString();
+  return http(`/api/permissions/allowed-commands${qs ? `?${qs}` : ""}`);
+};
+
 export const removeAllowedCommand = (entryId: string): Promise<{ removed: boolean; id: string }> =>
   USE_MOCK_DATA
     ? Promise.resolve({ removed: true, id: entryId })
@@ -2263,6 +2286,213 @@ export const getProviderSettings = (): Promise<ProviderSettings> =>
 
 export const updateProviderSettings = (req: ProviderSettingsUpdate): Promise<ProviderSettings> =>
   USE_MOCK_DATA ? getProviderSettings() : post("/api/settings/providers", req);
+
+export type AppearanceMode = "system" | "light" | "dark";
+export type TextSizeMode = "small" | "default" | "large";
+export type SendKeySetting = "enter" | "cmd_enter";
+export type SafeDefaultPermissionMode = "supervised" | "auto_edits";
+
+export interface UserSettings {
+  appearance: AppearanceMode;
+  text_size: TextSizeMode;
+  send_key: SendKeySetting;
+  default_model: string;
+  default_permission_mode: SafeDefaultPermissionMode;
+  default_use_worktree: boolean;
+  default_sandbox: Sandbox;
+  trace_summaries: boolean;
+}
+
+export interface SettingsProviderKeyInfo {
+  configured: boolean;
+  status: "saved" | "not_set";
+  source: "none" | "session" | "dotenv" | "env";
+  env_override: boolean;
+  unavailable_reason?: string | null;
+}
+
+export interface SettingsLocalProviderInfo {
+  configured: boolean;
+  base_url: string;
+  source: "default" | "session" | "dotenv" | "env";
+  env_override: boolean;
+  detected_models: string[];
+  unavailable_reason?: string | null;
+}
+
+export interface SettingsRoleModelInfo {
+  role: string;
+  user_value: string[];
+  project_value: string[];
+  effective_model?: string | null;
+  source?: string | null;
+  project_override: boolean;
+  skipped?: Array<{ model_spec: string; reason: string; source?: string }>;
+}
+
+export interface SettingsSnapshot {
+  settings: UserSettings;
+  existed: boolean;
+  warnings: string[];
+  settings_path: string;
+  config_path: string;
+  env_path: string;
+  workspace_root: string;
+  allow_api_auto_approve: boolean;
+  providers: {
+    openai: SettingsProviderKeyInfo;
+    anthropic: SettingsProviderKeyInfo;
+    openrouter: SettingsProviderKeyInfo;
+    ollama: SettingsLocalProviderInfo;
+    lmstudio: SettingsLocalProviderInfo;
+  };
+  models: string[];
+  models_by_provider: Record<string, string[]>;
+  unavailable_providers: Record<string, string>;
+  role_models: SettingsRoleModelInfo[];
+  fallback: {
+    user_value: string[];
+    project_value: string[];
+    effective_models: string[];
+    project_override: boolean;
+  };
+  config_error: string | null;
+  routing_warnings: string[];
+  budget_limits: {
+    max_turn_cost_usd: number | null;
+    max_session_cost_usd: number | null;
+    max_turn_tokens: number | null;
+    max_session_tokens: number | null;
+    summary: string;
+    warnings: string[];
+  };
+  mcp_servers: Array<{
+    name: string;
+    status: string;
+    transport?: string | null;
+    source: string;
+    reason?: string;
+  }>;
+  mcp_errors: string[];
+}
+
+function mockSettingsSnapshot(overrides?: Partial<UserSettings>): SettingsSnapshot {
+  return {
+    settings: {
+      appearance: "system",
+      text_size: "default",
+      send_key: "enter",
+      default_model: "",
+      default_permission_mode: "supervised",
+      default_use_worktree: false,
+      default_sandbox: "local",
+      trace_summaries: false,
+      ...overrides,
+    },
+    existed: false,
+    warnings: [],
+    settings_path: "~/.maverick/settings.json",
+    config_path: "~/.maverick/config.toml",
+    env_path: "~/.maverick/.env",
+    workspace_root: mock.WORKSPACE_CONTEXT.workspace,
+    allow_api_auto_approve: false,
+    providers: {
+      openai: { configured: true, status: "saved", source: "dotenv", env_override: false },
+      anthropic: { configured: false, status: "not_set", source: "none", env_override: false },
+      openrouter: { configured: false, status: "not_set", source: "none", env_override: false },
+      ollama: {
+        configured: false,
+        base_url: "http://localhost:11434/v1",
+        source: "default",
+        env_override: false,
+        detected_models: [],
+      },
+      lmstudio: {
+        configured: false,
+        base_url: "http://localhost:1234/v1",
+        source: "default",
+        env_override: false,
+        detected_models: [],
+      },
+    },
+    models: Array.from(new Set(mock.SEED_SESSION_INFOS.map((s) => s.model_spec))),
+    models_by_provider: {},
+    unavailable_providers: {},
+    role_models: [
+      {
+        role: "main",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+      {
+        role: "plan",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+      {
+        role: "reviewer",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+      {
+        role: "explore",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+      {
+        role: "summarizer",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+    ],
+    fallback: { user_value: [], project_value: [], effective_models: [], project_override: false },
+    config_error: null,
+    routing_warnings: [],
+    budget_limits: {
+      max_turn_cost_usd: null,
+      max_session_cost_usd: null,
+      max_turn_tokens: null,
+      max_session_tokens: null,
+      summary: "off",
+      warnings: [],
+    },
+    mcp_servers: [],
+    mcp_errors: [],
+  };
+}
+
+export const getUserSettings = (): Promise<SettingsSnapshot> =>
+  USE_MOCK_DATA ? Promise.resolve(mockSettingsSnapshot()) : http("/api/settings");
+
+export const patchUserSettings = (patch: Partial<UserSettings>): Promise<SettingsSnapshot> =>
+  USE_MOCK_DATA
+    ? Promise.resolve(mockSettingsSnapshot(patch))
+    : http("/api/settings", { method: "PATCH", body: JSON.stringify(patch) });
+
+export const patchUserRoleModels = (
+  roles: Record<string, string | string[] | null>,
+): Promise<SettingsSnapshot> =>
+  USE_MOCK_DATA
+    ? Promise.resolve(mockSettingsSnapshot())
+    : http("/api/settings/roles", { method: "PATCH", body: JSON.stringify({ roles }) });
+
+export const saveSettingsKeys = (req: ProviderSettingsUpdate): Promise<SettingsSnapshot> =>
+  USE_MOCK_DATA ? Promise.resolve(mockSettingsSnapshot()) : post("/api/settings/keys", req);
 
 // ---- Swarm ----
 interface RawSwarmTaskResult {

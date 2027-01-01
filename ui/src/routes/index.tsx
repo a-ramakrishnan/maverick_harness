@@ -140,9 +140,33 @@ function ChatView() {
   const state = useHarnessState();
   const navigate = useNavigate();
   const { session: sessionId, new: isNewChat } = Route.useSearch();
+  const [missingSessionChecked, setMissingSessionChecked] = useState<string | null>(null);
+  const requestedMissing = Boolean(
+    !isNewChat &&
+    sessionId &&
+    !state.sessions.some((s) => s.session_id === sessionId) &&
+    missingSessionChecked !== sessionId,
+  );
+  useEffect(() => {
+    if (!requestedMissing || !sessionId) return;
+    let cancelled = false;
+    const sync =
+      typeof store.syncRunningSessions === "function"
+        ? store.syncRunningSessions()
+        : Promise.resolve();
+    void sync.finally(() => {
+      if (!cancelled) setMissingSessionChecked(sessionId);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [requestedMissing, sessionId, store]);
+
   const session = isNewChat
     ? undefined
-    : (state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0]);
+    : requestedMissing
+      ? undefined
+      : (state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0]);
   const events = (session && state.events[session.session_id]) ?? NO_EVENTS;
   const savedThinking = (session && state.thinking?.[session.session_id]) ?? NO_THINKING;
   const activeId = session?.session_id;
@@ -425,9 +449,10 @@ function ChatView() {
     [activeId],
   );
 
-  // Wait for the initial store refresh before showing the First Screen so typed text
-  // isn't wiped when chats arrive and folder/model/permission defaults are loaded first.
-  const waitingForInitialLoad = state.loaded === false && !state.connectionError;
+  // Wait for the initial store refresh (or a newly requested session ID arriving from sync)
+  // before showing the First Screen so typed text isn't wiped when chats arrive.
+  const waitingForInitialLoad =
+    (state.loaded === false || requestedMissing) && !state.connectionError;
 
   if (!session) {
     if (waitingForInitialLoad) {

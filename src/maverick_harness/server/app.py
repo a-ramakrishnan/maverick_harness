@@ -18,6 +18,7 @@ from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import Any, Literal
 
+from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -32,6 +33,7 @@ from maverick_harness.agent.factory import (
     SUPPORTED_PROVIDERS,
     build_model_pool,
     default_traces_dir,
+    default_user_env_path,
     detect_local_lmstudio_models,
     detect_local_ollama_models,
     mask_secret,
@@ -40,6 +42,7 @@ from maverick_harness.agent.factory import (
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agent.routing import (
+    MODEL_ROLES,
     CapabilityRequirement,
     load_models_config,
     resolve_all_roles,
@@ -92,6 +95,7 @@ from maverick_harness.harness.budget import (
     load_budget_config,
 )
 from maverick_harness.harness.cache import (
+    default_user_config_path,
     format_cache_hit_pct,
     resolve_cache_ttl,
     resolve_resumed_system_prompt,
@@ -201,6 +205,15 @@ from maverick_harness.store.sessions import (
     normalize_session_title,
     serialize_messages,
     session_locks_dir_for_db,
+)
+from maverick_harness.store.settings import (
+    ConfigFileError,
+    SettingsValidationError,
+    default_user_settings_path,
+    load_user_settings,
+    read_user_role_models,
+    save_user_settings_patch,
+    update_user_role_models,
 )
 from maverick_harness.store.tui_sessions import (
     DamagedSessionError,
@@ -967,6 +980,9 @@ def create_app(
     max_session_tokens: int | None = None,
     cache_ttl: str | None = None,
     workspace_picker_fn: Callable[[Path | None], Any] | None = None,
+    settings_path: Path | None = None,
+    user_config_path: Path | None = None,
+    user_env_path: Path | None = None,
     sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS,
     live_text_flush_seconds: float = DEFAULT_LIVE_TEXT_FLUSH_SECONDS,
     live_output_flush_seconds: float = DEFAULT_LIVE_OUTPUT_FLUSH_SECONDS,
@@ -983,6 +999,14 @@ def create_app(
     hydrating_locks: dict[str, asyncio.Lock] = {}
     workspace_pick_lock = asyncio.Lock()
     mcp_warnings_shown: set[str] = set()
+    resolved_settings_path = (
+        settings_path or default_user_settings_path()
+    ).expanduser()
+    resolved_user_config_path = (
+        user_config_path or default_user_config_path()
+    ).expanduser()
+    resolved_user_env_path = (user_env_path or default_user_env_path()).expanduser()
+    session_only_env_keys: set[str] = set()
     cmd_store: ProjectCommandStore = (
         project_command_store
         if project_command_store is not None
@@ -2065,7 +2089,9 @@ def create_app(
         return make_llm_summarizer(res.model_spec) if res.model_spec else None
 
     def _roles_snapshot(pool: Any) -> dict[str, Any]:
-        cfg = load_models_config(server_workspace_root)
+        cfg = load_models_config(
+            server_workspace_root, user_path=resolved_user_config_path
+        )
         loaded_workers = load_worker_catalog(server_workspace_root)
         worker_models_by_role: dict[str, tuple[str, ...]] = {}
         for role_name in ("explore", "plan", "reviewer"):
@@ -2127,6 +2153,7 @@ def create_app(
                 "pending_model": True,
                 "file_mentions": True,
                 "no_workspace": True,
+                "settings": True,
             },
             "session_locks": session_locks,
             "active_turns": active_total,
@@ -2261,6 +2288,300 @@ def create_app(
         if saved_path is not None:
             snapshot["saved_path"] = str(saved_path)
         return snapshot
+
+    def _read_dotenv_map() -> dict[str, str]:
+        if not resolved_user_env_path.is_file():
+            return {}
+        try:
+            raw = dotenv_values(resolved_user_env_path)
+        except OSError:
+            return {}
+        return {
+            str(k): str(v)
+            for k, v in raw.items()
+            if isinstance(k, str) and v is not None
+        }
+
+    def _env_key_source(
+        key_name: str, dotenv_map: Mapping[str, str]
+    ) -> tuple[Literal["none", "session", "dotenv", "env"], bool]:
+        val = os.getenv(key_name)
+        if not val:
+            return "none", False
+        if key_name in session_only_env_keys:
+            return "session", False
+        if dotenv_map.get(key_name) == val:
+            return "dotenv", False
+        return "env", True
+
+    def _settings_snapshot() -> dict[str, Any]:
+        loaded = load_user_settings(resolved_settings_path)
+        dotenv_map = _read_dotenv_map()
+
+        openai_src, openai_env_override = _env_key_source("OPENAI_API_KEY", dotenv_map)
+        anthropic_src, anthropic_env_override = _env_key_source(
+            "ANTHROPIC_API_KEY", dotenv_map
+        )
+        openrouter_src, openrouter_env_override = _env_key_source(
+            "OPENROUTER_API_KEY", dotenv_map
+        )
+        ollama_src, ollama_env_override = _env_key_source("OLLAMA_BASE_URL", dotenv_map)
+        lmstudio_src, lmstudio_env_override = _env_key_source(
+            "LMSTUDIO_BASE_URL", dotenv_map
+        )
+
+        ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
+        ollama_models = detect_local_ollama_models(ollama_url)
+        lmstudio_models = detect_local_lmstudio_models(lmstudio_url)
+
+        pool = build_model_pool(
+            default_model or None,
+            ollama_models=ollama_models,
+            lmstudio_models=lmstudio_models,
+            load_env=False,
+        )
+
+        cfg = load_models_config(
+            server_workspace_root, user_path=resolved_user_config_path
+        )
+        user_roles, config_error = read_user_role_models(resolved_user_config_path)
+        roles_snap = _roles_snapshot(pool)
+        resolved_by_role = {
+            r["role"]: r for r in roles_snap.get("roles", []) if isinstance(r, dict)
+        }
+
+        role_entries: list[dict[str, Any]] = []
+        for role_name in MODEL_ROLES:
+            res = resolved_by_role.get(role_name, {})
+            proj_override = cfg.sources.get(role_name) == "repo"
+            role_entries.append(
+                {
+                    "role": role_name,
+                    "user_value": list(user_roles.get(role_name, ())),
+                    "project_value": list(cfg.roles.get(role_name, ()))
+                    if proj_override
+                    else [],
+                    "effective_model": res.get("model_spec"),
+                    "source": res.get("source"),
+                    "project_override": proj_override,
+                    "skipped": res.get("skipped", []),
+                }
+            )
+
+        fallback_proj_override = cfg.sources.get("fallback") == "repo"
+        fallback_info = {
+            "user_value": list(user_roles.get("fallback", ())),
+            "project_value": list(cfg.fallback) if fallback_proj_override else [],
+            "effective_models": list(cfg.fallback),
+            "project_override": fallback_proj_override,
+        }
+
+        budget_resolved = load_budget_config(
+            workspace_root=server_workspace_root,
+            cli_max_turn_cost=max_turn_cost,
+            cli_max_session_cost=max_session_cost,
+            cli_max_turn_tokens=max_turn_tokens,
+            cli_max_session_tokens=max_session_tokens,
+        )
+
+        mcp_servers: list[dict[str, Any]] = []
+        mcp_errors: list[str] = []
+        if mcp_enabled:
+            try:
+                mcp_cfg = resolve_mcp_config(
+                    workspace_root=server_workspace_root,
+                    mcp_config_path=mcp_config_path,
+                    mcp_enabled=mcp_enabled,
+                    check_command_exists=False,
+                )
+                for srv in mcp_cfg.servers:
+                    mcp_servers.append(
+                        {
+                            "name": srv.name,
+                            "status": srv.status,
+                            "transport": srv.transport,
+                            "source": srv.source,
+                            "reason": srv.reason,
+                        }
+                    )
+                mcp_errors = [f"{err.source}: {err.message}" for err in mcp_cfg.errors]
+            except Exception:  # noqa: BLE001
+                mcp_errors = ["Could not read MCP server configuration."]
+
+        return {
+            "settings": loaded.settings.to_dict(),
+            "existed": loaded.existed,
+            "warnings": list(loaded.warnings),
+            "settings_path": str(loaded.path),
+            "config_path": str(resolved_user_config_path),
+            "env_path": str(resolved_user_env_path),
+            "workspace_root": str(server_workspace_root),
+            "allow_api_auto_approve": allow_api_auto_approve,
+            "providers": {
+                "openai": {
+                    "configured": openai_src != "none",
+                    "status": "saved" if openai_src != "none" else "not_set",
+                    "source": openai_src,
+                    "env_override": openai_env_override,
+                    "unavailable_reason": pool.unavailable_providers.get("openai"),
+                },
+                "anthropic": {
+                    "configured": anthropic_src != "none",
+                    "status": "saved" if anthropic_src != "none" else "not_set",
+                    "source": anthropic_src,
+                    "env_override": anthropic_env_override,
+                    "unavailable_reason": pool.unavailable_providers.get("anthropic"),
+                },
+                "openrouter": {
+                    "configured": openrouter_src != "none",
+                    "status": "saved" if openrouter_src != "none" else "not_set",
+                    "source": openrouter_src,
+                    "env_override": openrouter_env_override,
+                    "unavailable_reason": pool.unavailable_providers.get("openrouter"),
+                },
+                "ollama": {
+                    "configured": bool(ollama_models),
+                    "base_url": ollama_url,
+                    "source": "default" if ollama_src == "none" else ollama_src,
+                    "env_override": ollama_env_override,
+                    "detected_models": ollama_models,
+                    "unavailable_reason": pool.unavailable_providers.get("ollama"),
+                },
+                "lmstudio": {
+                    "configured": bool(lmstudio_models),
+                    "base_url": lmstudio_url,
+                    "source": "default" if lmstudio_src == "none" else lmstudio_src,
+                    "env_override": lmstudio_env_override,
+                    "detected_models": lmstudio_models,
+                    "unavailable_reason": pool.unavailable_providers.get("lmstudio"),
+                },
+            },
+            "models": pool.all_models,
+            "models_by_provider": {
+                k: list(v) for k, v in pool.models_by_provider.items()
+            },
+            "unavailable_providers": dict(pool.unavailable_providers),
+            "role_models": role_entries,
+            "fallback": fallback_info,
+            "config_error": config_error,
+            "routing_warnings": list(cfg.warnings),
+            "budget_limits": {
+                **budget_resolved.limits.to_dict(),
+                "summary": budget_resolved.limits.summary(),
+                "warnings": list(budget_resolved.warnings),
+            },
+            "mcp_servers": mcp_servers,
+            "mcp_errors": mcp_errors,
+        }
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        return _settings_snapshot()
+
+    @app.patch("/api/settings")
+    async def patch_settings(req: Request) -> dict[str, Any]:
+        try:
+            body = await req.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Settings update must be a JSON object."
+            )
+        try:
+            save_user_settings_patch(body, path=resolved_settings_path)
+        except SettingsValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500, detail="Could not save settings file."
+            ) from exc
+        return _settings_snapshot()
+
+    @app.patch("/api/settings/roles")
+    async def patch_role_models(req: Request) -> dict[str, Any]:
+        try:
+            body = await req.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Role updates must be a JSON object."
+            )
+        raw_roles = body.get("roles", body)
+        if not isinstance(raw_roles, dict):
+            raise HTTPException(
+                status_code=400, detail="'roles' must be a JSON object."
+            )
+        cfg = load_models_config(
+            server_workspace_root, user_path=resolved_user_config_path
+        )
+        for key in raw_roles:
+            if isinstance(key, str) and cfg.sources.get(key) == "repo":
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Role '{key}' is set by the project's .maverick/config.toml "
+                        "and cannot be overwritten here."
+                    ),
+                )
+        try:
+            update_user_role_models(raw_roles, config_path=resolved_user_config_path)
+        except SettingsValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ConfigFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500, detail="Could not update config.toml."
+            ) from exc
+        return _settings_snapshot()
+
+    @app.post("/api/settings/keys")
+    async def save_settings_keys(req: ProviderSettingsUpdate) -> dict[str, Any]:
+        dotenv_map = _read_dotenv_map()
+        requested: list[tuple[str, str, str]] = []
+        if req.openai_api_key and req.openai_api_key.strip():
+            requested.append(("OPENAI_API_KEY", req.openai_api_key.strip(), "openai"))
+        if req.anthropic_api_key and req.anthropic_api_key.strip():
+            requested.append(
+                ("ANTHROPIC_API_KEY", req.anthropic_api_key.strip(), "anthropic")
+            )
+        if req.openrouter_api_key and req.openrouter_api_key.strip():
+            requested.append(
+                ("OPENROUTER_API_KEY", req.openrouter_api_key.strip(), "openrouter")
+            )
+        if req.ollama_base_url and req.ollama_base_url.strip():
+            requested.append(("OLLAMA_BASE_URL", req.ollama_base_url.strip(), "ollama"))
+        if req.lmstudio_base_url and req.lmstudio_base_url.strip():
+            requested.append(
+                ("LMSTUDIO_BASE_URL", req.lmstudio_base_url.strip(), "lmstudio")
+            )
+
+        for key_name, _val, _prov in requested:
+            _src, env_override = _env_key_source(key_name, dotenv_map)
+            if env_override:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"'{key_name}' is set by your environment and was not overwritten. "
+                        "Unset it in your shell to manage it from Settings."
+                    ),
+                )
+
+        for key_name, val, prov in requested:
+            os.environ[key_name] = val
+            GLOBAL_PROVIDER_HEALTH.clear_provider(prov)
+            for live_sess in sessions.values():
+                live_sess.runner.provider_health.clear_provider(prov)
+            if req.save_to_env:
+                save_env_key(key_name, val, env_path=resolved_user_env_path)
+                session_only_env_keys.discard(key_name)
+            else:
+                session_only_env_keys.add(key_name)
+
+        return _settings_snapshot()
 
     @app.get("/api/workspace")
     async def workspace_context(session_id: str | None = None) -> dict[str, Any]:
