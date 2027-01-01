@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const showWarningMock = vi.fn();
@@ -39,7 +41,7 @@ import { MelChangesTreeProvider } from "../src/changesView";
 import { ApprovalCoordinator, MelDiffContentProvider } from "../src/diffApproval";
 import { MelPanelProvider } from "../src/panelProvider";
 import { MelServerManager } from "../src/serverManager";
-import { HarnessEvent, SessionInfo } from "../src/types";
+import { HarnessEvent, SessionInfo, TURN_STAGE_KINDS } from "../src/types";
 
 function makeSession(id: string, title: string): SessionInfo {
   return {
@@ -1968,6 +1970,255 @@ describe("F237: live text, thinking, stage, and command output in MelPanelProvid
       ),
     ).toBe(true);
 
+    await panel.dispose();
+  });
+
+  it("PR #152 check 1: matches TurnStageKind with ui/src/api/client.ts and delivers all 7 stage names to the page", async () => {
+    const repoRoot = path.resolve(__dirname, "..", "..", "..");
+    const uiClientSrc = fs.readFileSync(path.join(repoRoot, "ui", "src", "api", "client.ts"), "utf-8");
+    const uiMatch = uiClientSrc.match(/export type TurnStageKind\s*=([\s\S]*?);/);
+    expect(uiMatch).not.toBeNull();
+    const uiStages = [...(uiMatch![1] ?? "").matchAll(/"([a-z_]+)"/g)].map((m) => m[1]!);
+    expect([...TURN_STAGE_KINDS].sort()).toEqual([...uiStages].sort());
+
+    const pyEventsSrc = fs.readFileSync(
+      path.join(repoRoot, "src", "maverick_harness", "harness", "events.py"),
+      "utf-8",
+    );
+    const pyMatch = pyEventsSrc.match(/TurnStageKind\s*=\s*Literal\[([\s\S]*?)\]/);
+    expect(pyMatch).not.toBeNull();
+    const pyStages = [...(pyMatch![1] ?? "").matchAll(/"([a-z_]+)"/g)].map((m) => m[1]!);
+    expect([...TURN_STAGE_KINDS].sort()).toEqual([...pyStages].sort());
+
+    const s1 = makeSession("s1", "Stages");
+    let emitEvent!: (ev: HarnessEvent) => void;
+    let finishTurn!: () => void;
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+      }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1]),
+      getSession: vi.fn().mockResolvedValue(s1),
+      getSessionEvents: vi.fn().mockResolvedValue([]),
+      getSessionThinking: vi.fn().mockResolvedValue([]),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      releaseSession: vi.fn().mockResolvedValue({ released: "s1" }),
+      streamTurn: vi.fn().mockImplementation(
+        async (_sid: string, _prompt: string, onEv: (ev: HarnessEvent) => void) => {
+          emitEvent = onEv;
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+          });
+        },
+      ),
+      streamSessionEvents: vi.fn().mockResolvedValue(undefined),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.14.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 103,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+      liveFlushMs: 0,
+    });
+
+    const mockView = makeMockWebviewView();
+    panel.resolveWebviewView(mockView.view as never);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+    const turnPromise = dispatch({ type: "sendPrompt", prompt: "All stages" });
+    await new Promise((r) => setTimeout(r, 10));
+    mockView.posted.length = 0;
+
+    for (const stage of TURN_STAGE_KINDS) {
+      emitEvent({
+        event_type: "TurnStage",
+        ts: "2026-12-31T10:04:00Z",
+        stage,
+        since: "2026-12-31T10:04:00Z",
+      });
+    }
+
+    const receivedStages = mockView.posted
+      .filter((m) => m.type === "liveUpdate")
+      .map((m) => (m["update"] as Record<string, unknown>)["stage"]);
+    expect(receivedStages).toEqual([...TURN_STAGE_KINDS]);
+
+    finishTurn();
+    await turnPromise;
+    await panel.dispose();
+  });
+
+  it("PR #152 check 1: keeps new text and thinking after a reset within the same 100 ms batch", async () => {
+    const s1 = makeSession("s1", "Reset + Delta");
+    let emitEvent!: (ev: HarnessEvent) => void;
+    let finishTurn!: () => void;
+
+    const client = {
+      getHealth: vi.fn().mockResolvedValue({
+        status: "ok",
+        agents: ["build"],
+        providers: ["openai"],
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+        allow_api_auto_approve: false,
+      }),
+      getModels: vi.fn().mockResolvedValue({
+        default_model: "openai:gpt-5.4",
+        models: ["openai:gpt-5.4"],
+      }),
+      getWorkers: vi.fn().mockResolvedValue({ workers: [] }),
+      listSessions: vi.fn().mockResolvedValue([s1]),
+      getSession: vi.fn().mockResolvedValue(s1),
+      getSessionEvents: vi.fn().mockResolvedValue([]),
+      getSessionThinking: vi.fn().mockResolvedValue([]),
+      getDiff: vi.fn().mockResolvedValue({
+        scope: "turn",
+        is_git_repo: false,
+        base_ref: "",
+        truncated: false,
+        files: [],
+        raw_diff: "",
+      }),
+      getCheckpoints: vi.fn().mockResolvedValue([]),
+      releaseSession: vi.fn().mockResolvedValue({ released: "s1" }),
+      streamTurn: vi.fn().mockImplementation(
+        async (_sid: string, _prompt: string, onEv: (ev: HarnessEvent) => void) => {
+          emitEvent = onEv;
+          await new Promise<void>((resolve) => {
+            finishTurn = resolve;
+          });
+        },
+      ),
+      streamSessionEvents: vi.fn().mockResolvedValue(undefined),
+    } as unknown as MelApiClient;
+
+    const mgr = {
+      onStateChange: () => () => {},
+      getState: () => ({
+        state: "ready" as const,
+        error: null,
+        version: "0.14.0",
+        apiVersion: 1,
+        attachMode: false,
+        baseUrl: "http://127.0.0.1:8420",
+        pid: 104,
+      }),
+      getClient: () => client,
+      start: async () => client,
+    } as unknown as MelServerManager;
+
+    const diffProvider = new MelDiffContentProvider();
+    const panel = new MelPanelProvider({
+      extensionUri: { toString: () => "ext" } as never,
+      serverManager: mgr,
+      changesProvider: new MelChangesTreeProvider(diffProvider),
+      approvalCoordinator: new ApprovalCoordinator(diffProvider),
+      showLogs: () => {},
+      liveFlushMs: 100,
+    });
+
+    const mockView = makeMockWebviewView();
+    panel.resolveWebviewView(mockView.view as never);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const dispatch = (m: unknown) =>
+      (panel as unknown as { handleMessage: (msg: unknown) => Promise<void> }).handleMessage(m);
+    const turnPromise = dispatch({ type: "sendPrompt", prompt: "Retry" });
+    await new Promise((r) => setTimeout(r, 10));
+
+    emitEvent({
+      event_type: "AssistantThinkingDelta",
+      ts: "2026-12-31T10:05:00Z",
+      text: "Old thought",
+    });
+    emitEvent({
+      event_type: "AssistantTextDelta",
+      ts: "2026-12-31T10:05:00Z",
+      text: "Old answer",
+    });
+    await new Promise((r) => setTimeout(r, 130));
+    mockView.posted.length = 0;
+
+    emitEvent({ event_type: "LiveThinkingReset", ts: "2026-12-31T10:05:01Z" });
+    emitEvent({
+      event_type: "AssistantThinkingDelta",
+      ts: "2026-12-31T10:05:01Z",
+      text: "Fresh ",
+    });
+    emitEvent({
+      event_type: "AssistantThinkingDelta",
+      ts: "2026-12-31T10:05:01Z",
+      text: "thought.",
+    });
+    emitEvent({ event_type: "LiveTextReset", ts: "2026-12-31T10:05:01Z" });
+    emitEvent({
+      event_type: "AssistantTextDelta",
+      ts: "2026-12-31T10:05:01Z",
+      text: "Fresh ",
+    });
+    emitEvent({
+      event_type: "AssistantTextDelta",
+      ts: "2026-12-31T10:05:01Z",
+      text: "answer.",
+    });
+    await new Promise((r) => setTimeout(r, 130));
+
+    const updates = mockView.posted.filter((m) => m.type === "liveUpdate");
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!["update"]).toMatchObject({
+      thinkingReset: true,
+      thinkingDelta: "Fresh thought.",
+      textReset: true,
+      textDelta: "Fresh answer.",
+    });
+
+    const liveState = (
+      panel as unknown as { liveTurnState: { text: string; thinking?: string } | null }
+    ).liveTurnState;
+    expect(liveState?.text).toBe("Fresh answer.");
+    expect(liveState?.thinking).toBe("Fresh thought.");
+
+    finishTurn();
+    await turnPromise;
     await panel.dispose();
   });
 });

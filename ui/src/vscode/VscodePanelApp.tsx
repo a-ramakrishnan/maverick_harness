@@ -95,19 +95,15 @@ function applyLiveTurnUpdate(
     nextToolName = "run_bash";
   }
 
-  let nextText = prev?.text ?? "";
-  if (update.textReset) {
-    nextText = "";
-  } else if (update.textSnapshot !== undefined) {
+  let nextText = update.textReset ? "" : (prev?.text ?? "");
+  if (update.textSnapshot !== undefined) {
     nextText = update.textSnapshot;
   } else if (update.textDelta) {
     nextText = `${nextText}${update.textDelta}`;
   }
 
-  let nextThinking = prev?.thinking ?? "";
-  if (update.thinkingReset) {
-    nextThinking = "";
-  } else if (update.thinkingSnapshot !== undefined) {
+  let nextThinking = update.thinkingReset ? "" : (prev?.thinking ?? "");
+  if (update.thinkingSnapshot !== undefined) {
     nextThinking = update.thinkingSnapshot;
   } else if (update.thinkingDelta) {
     nextThinking = `${nextThinking}${update.thinkingDelta}`;
@@ -115,14 +111,17 @@ function applyLiveTurnUpdate(
 
   let nextToolOutputs = prev?.toolOutputs ?? {};
   if (update.toolOutputs) {
-    nextToolOutputs = { ...nextToolOutputs };
+    const outputMap = new Map<string, string>(Object.entries(nextToolOutputs));
     for (const [callId, entry] of Object.entries(update.toolOutputs)) {
-      nextToolOutputs[callId] = appendLiveOutputRaw(
-        nextToolOutputs[callId],
-        entry.text,
-        Boolean(entry.snapshot),
+      if (callId === "__proto__" || callId === "constructor" || callId === "prototype") {
+        continue;
+      }
+      outputMap.set(
+        callId,
+        appendLiveOutputRaw(outputMap.get(callId), entry.text, Boolean(entry.snapshot)),
       );
     }
+    nextToolOutputs = Object.fromEntries(outputMap);
   }
 
   const nextRequestIndex =
@@ -278,10 +277,10 @@ export function VscodePanelApp({
         } else if (msg.event.event_type === "ToolCallFinished" && msg.event.tool_call_id) {
           const cid = msg.event.tool_call_id;
           setLiveState((prev) => {
-            if (!prev?.toolOutputs || !(cid in prev.toolOutputs)) return prev;
-            const nextOutputs = { ...prev.toolOutputs };
-            delete nextOutputs[cid];
-            return { ...prev, toolOutputs: nextOutputs };
+            if (!prev?.toolOutputs) return prev;
+            const outputMap = new Map<string, string>(Object.entries(prev.toolOutputs));
+            if (!outputMap.delete(cid)) return prev;
+            return { ...prev, toolOutputs: Object.fromEntries(outputMap) };
           });
         }
         setSnapshot((prev) => {

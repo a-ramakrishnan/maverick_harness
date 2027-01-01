@@ -12,13 +12,17 @@ export type PlanApprovalDecision = "approve" | "approve_auto_edits" | "reject";
 export type RiskClass = "read" | "write_local" | "exec" | "egress" | "external";
 export type DiffScope = "turn" | "uncommitted" | "branch";
 
-export type TurnStageKind =
-  | "thinking"
-  | "preparing_next_step"
-  | "writing"
-  | "running_step"
-  | "waiting_approval"
-  | "waiting_input";
+export const TURN_STAGE_KINDS = [
+  "reading",
+  "thinking",
+  "preparing_next_step",
+  "writing",
+  "preparing_step",
+  "running_step",
+  "waiting",
+] as const;
+
+export type TurnStageKind = (typeof TURN_STAGE_KINDS)[number];
 
 export interface SavedThinkingEntry {
   id: number;

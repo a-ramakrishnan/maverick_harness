@@ -20,6 +20,7 @@ import {
   SavedThinkingEntry,
   ServerCapabilities,
   SessionInfo,
+  TURN_STAGE_KINDS,
   TurnStageKind,
   WebviewToExtensionMessage,
   WorkerInfo,
@@ -43,15 +44,10 @@ function appendLiveOutputBounded(
   return trimmed;
 }
 
+const TURN_STAGE_KIND_SET: ReadonlySet<string> = new Set(TURN_STAGE_KINDS);
+
 function isTurnStageKind(val: unknown): val is TurnStageKind {
-  return (
-    val === "thinking" ||
-    val === "preparing_next_step" ||
-    val === "writing" ||
-    val === "running_step" ||
-    val === "waiting_approval" ||
-    val === "waiting_input"
-  );
+  return typeof val === "string" && TURN_STAGE_KIND_SET.has(val);
 }
 
 function isApprovalRequired(ev: HarnessEvent): ev is ApprovalRequiredEvent {
@@ -558,26 +554,31 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
     }
 
     if (delta.toolOutputs) {
-      const nextOut = { ...(cur.toolOutputs ?? {}) };
+      const nextOutMap = new Map<string, { text: string; snapshot?: boolean }>(
+        Object.entries(cur.toolOutputs ?? {}),
+      );
       for (const [callId, entry] of Object.entries(delta.toolOutputs)) {
-        const prevEntry = nextOut[callId];
+        if (callId === "__proto__" || callId === "constructor" || callId === "prototype") {
+          continue;
+        }
+        const prevEntry = nextOutMap.get(callId);
         if (entry.snapshot) {
-          nextOut[callId] = {
+          nextOutMap.set(callId, {
             text: appendLiveOutputBounded(undefined, entry.text, true),
             snapshot: true,
-          };
+          });
         } else if (prevEntry) {
-          nextOut[callId] = {
+          nextOutMap.set(callId, {
             text: appendLiveOutputBounded(prevEntry.text, entry.text, false),
             ...(prevEntry.snapshot ? { snapshot: true } : {}),
-          };
+          });
         } else {
-          nextOut[callId] = {
+          nextOutMap.set(callId, {
             text: appendLiveOutputBounded(undefined, entry.text, false),
-          };
+          });
         }
       }
-      cur.toolOutputs = nextOut;
+      cur.toolOutputs = Object.fromEntries(nextOutMap);
     }
 
     this.pendingLiveUpdate = cur;
@@ -1522,9 +1523,19 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       const callId = typeof ev["tool_call_id"] === "string" ? ev["tool_call_id"] : "";
       const piece = typeof ev["text"] === "string" ? ev["text"] : "";
       const isSnap = Boolean(ev["snapshot"]);
-      if (callId && piece) {
+      if (
+        callId &&
+        piece &&
+        callId !== "__proto__" &&
+        callId !== "constructor" &&
+        callId !== "prototype"
+      ) {
         const prev = this.liveTurnState;
-        const prevOutputs = prev?.toolOutputs ?? {};
+        const outputMap = new Map<string, string>(Object.entries(prev?.toolOutputs ?? {}));
+        outputMap.set(
+          callId,
+          appendLiveOutputBounded(outputMap.get(callId), piece, isSnap),
+        );
         this.liveTurnState = {
           stage: prev?.stage ?? "running_step",
           ...(prev?.toolName ? { toolName: prev.toolName } : { toolName: "run_bash" }),
@@ -1534,15 +1545,12 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
             : {}),
           text: prev?.text ?? "",
           thinking: prev?.thinking ?? "",
-          toolOutputs: {
-            ...prevOutputs,
-            [callId]: appendLiveOutputBounded(prevOutputs[callId], piece, isSnap),
-          },
+          toolOutputs: Object.fromEntries(outputMap),
         };
         this.queueLiveUpdate(sid, {
-          toolOutputs: {
-            [callId]: { text: piece, ...(isSnap ? { snapshot: true } : {}) },
-          },
+          toolOutputs: Object.fromEntries([
+            [callId, { text: piece, ...(isSnap ? { snapshot: true } : {}) }],
+          ]),
         });
       }
       return;
@@ -1584,13 +1592,24 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       typeof ev["tool_call_id"] === "string"
     ) {
       const cid = ev["tool_call_id"];
-      if (this.liveTurnState?.toolOutputs && cid in this.liveTurnState.toolOutputs) {
-        const nextOutputs = { ...this.liveTurnState.toolOutputs };
-        delete nextOutputs[cid];
-        this.liveTurnState = { ...this.liveTurnState, toolOutputs: nextOutputs };
+      if (this.liveTurnState?.toolOutputs) {
+        const outMap = new Map<string, string>(
+          Object.entries(this.liveTurnState.toolOutputs),
+        );
+        if (outMap.delete(cid)) {
+          this.liveTurnState = {
+            ...this.liveTurnState,
+            toolOutputs: Object.fromEntries(outMap),
+          };
+        }
       }
-      if (this.pendingLiveUpdate?.toolOutputs && cid in this.pendingLiveUpdate.toolOutputs) {
-        delete this.pendingLiveUpdate.toolOutputs[cid];
+      if (this.pendingLiveUpdate?.toolOutputs) {
+        const pendingMap = new Map<string, { text: string; snapshot?: boolean }>(
+          Object.entries(this.pendingLiveUpdate.toolOutputs),
+        );
+        if (pendingMap.delete(cid)) {
+          this.pendingLiveUpdate.toolOutputs = Object.fromEntries(pendingMap);
+        }
       }
     }
 

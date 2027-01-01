@@ -380,4 +380,56 @@ describe("F237: VscodePanelApp live answer, thinking, stage, and concurrent comm
     expect(screen.queryByText(/Stale text from A/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Stale state from A/)).not.toBeInTheDocument();
   });
+
+  it("PR #152 check 1: applies reset before new delta when coalesced in one message, for both text and thinking", () => {
+    const api = makeVsCodeApi();
+    const s1 = makeSession("s1", "Chat A", "running");
+    const snap = makeSnapshot({
+      sessions: [s1],
+      activeSessionId: "s1",
+      activeSession: s1,
+      streaming: true,
+      events: [
+        {
+          seq: 1,
+          event_type: "TurnStarted",
+          ts: "2026-12-31T10:00:00Z",
+          prompt: "Retry on fallback",
+          agent_name: "build",
+        } as PanelSnapshot["events"][number],
+      ],
+    });
+
+    render(<VscodePanelApp vscodeApi={api} initialSnapshot={snap} />);
+
+    // Initial stale thinking and answer arrive
+    dispatchHostMessage({
+      type: "liveUpdate",
+      sessionId: "s1",
+      update: {
+        stage: "thinking",
+        thinkingDelta: "Old wrong thinking.",
+        textDelta: "Old wrong answer.",
+      },
+    });
+    expect(screen.getByText(/Old wrong thinking\./)).toBeInTheDocument();
+    expect(screen.getByText(/Old wrong answer\./)).toBeInTheDocument();
+
+    // Reset + new text/thinking arrive joined in one coalesced liveUpdate message
+    dispatchHostMessage({
+      type: "liveUpdate",
+      sessionId: "s1",
+      update: {
+        stage: "writing",
+        thinkingReset: true,
+        thinkingDelta: "Fresh thinking.",
+        textReset: true,
+        textDelta: "Fresh answer.",
+      },
+    });
+    expect(screen.queryByText(/Old wrong thinking/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Old wrong answer/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Fresh thinking\./)).toBeInTheDocument();
+    expect(screen.getByText(/Fresh answer\./)).toBeInTheDocument();
+  });
 });
