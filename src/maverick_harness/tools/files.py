@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import fnmatch
+import os
 import re
+import subprocess
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from difflib import SequenceMatcher
@@ -59,6 +62,218 @@ def validate_workspace_root(raw: str | Path) -> Path:
             "Choose a project folder inside it."
         )
     return candidate
+
+
+MAX_WORKSPACE_FILE_LIST_LIMIT = 200
+MAX_WORKSPACE_FILE_SCAN = 5_000
+
+
+def _load_simple_gitignore_patterns(root: Path) -> list[tuple[str, bool, bool]]:
+    """Parse simple ``.gitignore`` patterns for non-git folder walks.
+
+    Returns tuples of ``(pattern, dir_only, anchored)``. Negation rules (``!``)
+    are ignored conservatively so ignored files are never exposed.
+    """
+    gitignore = root / ".gitignore"
+    if not gitignore.is_file():
+        return []
+    patterns: list[tuple[str, bool, bool]] = []
+    try:
+        raw_lines = gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+    for raw in raw_lines:
+        line = raw.strip()
+        if not line or line.startswith(("#", "!")):
+            continue
+        dir_only = line.endswith("/")
+        if dir_only:
+            line = line.rstrip("/")
+        if not line:
+            continue
+        anchored = line.startswith("/") or "/" in line
+        line = line.lstrip("/")
+        if line:
+            patterns.append((line, dir_only, anchored))
+    return patterns
+
+
+def _matches_gitignore(
+    rel_posix: str,
+    name: str,
+    *,
+    is_dir: bool,
+    patterns: Sequence[tuple[str, bool, bool]],
+) -> bool:
+    for pat, dir_only, anchored in patterns:
+        if dir_only and not is_dir:
+            continue
+        if anchored:
+            if fnmatch.fnmatch(rel_posix, pat) or rel_posix.startswith(f"{pat}/"):
+                return True
+        else:
+            if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_posix, pat):
+                return True
+    return False
+
+
+def _rank_workspace_file_match(
+    rel_posix: str, query_lower: str
+) -> tuple[int, int, str] | None:
+    """Return a sort key if ``rel_posix`` matches ``query_lower``, else None."""
+    if not query_lower:
+        return (0, len(rel_posix), rel_posix)
+    lower = rel_posix.lower()
+    slash = lower.rfind("/")
+    basename = lower[slash + 1 :] if slash >= 0 else lower
+    if basename.startswith(query_lower):
+        return (0, len(rel_posix), rel_posix)
+    if lower.startswith(query_lower):
+        return (1, len(rel_posix), rel_posix)
+    if query_lower in basename:
+        return (2, len(rel_posix), rel_posix)
+    if query_lower in lower:
+        return (3, len(rel_posix), rel_posix)
+    # Ordered subsequence match (e.g. "cpr" -> "components/Composer.tsx")
+    qi = 0
+    qlen = len(query_lower)
+    for ch in lower:
+        if ch == query_lower[qi]:
+            qi += 1
+            if qi == qlen:
+                return (4, len(rel_posix), rel_posix)
+    return None
+
+
+def _is_safe_workspace_file(root: Path, rel_posix: str) -> bool:
+    """Verify ``rel_posix`` resolves to a regular non-secret file strictly inside ``root``."""
+    if not rel_posix or rel_posix.startswith("/"):
+        return False
+    rel_path = Path(rel_posix)
+    parts = rel_path.parts
+    if not parts or ".." in parts:
+        return False
+    if any(part in IGNORED_DIRS for part in parts):
+        return False
+    candidate = root / rel_path
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return False
+    if not resolved.is_relative_to(root):
+        return False
+    if not resolved.is_file():
+        return False
+    return not (_is_secret_path(candidate) or _is_secret_path(resolved))
+
+
+def list_workspace_files(
+    workspace_root: Path,
+    *,
+    query: str = "",
+    limit: int = 50,
+    max_scan: int = MAX_WORKSPACE_FILE_SCAN,
+) -> tuple[list[str], bool]:
+    """List non-ignored, non-secret files strictly inside ``workspace_root`` for ``@`` mentions.
+
+    Uses ``git ls-files`` when inside a Git repository so ``.gitignore`` and
+    exclude rules are honoured accurately; falls back to a safe non-following
+    directory walk otherwise. Symlinks resolving outside ``workspace_root`` are
+    always excluded.
+    """
+    try:
+        root = workspace_root.expanduser().resolve()
+    except OSError:
+        return [], False
+    if not root.is_dir():
+        return [], False
+
+    clamped_limit = max(1, min(int(limit), MAX_WORKSPACE_FILE_LIST_LIMIT))
+    query_lower = query.strip().lower()
+    candidates: list[str] = []
+    scan_truncated = False
+
+    used_git = False
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if probe.returncode == 0 and probe.stdout.strip() == "true":
+            proc = subprocess.run(
+                ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                cwd=str(root),
+                capture_output=True,
+                timeout=2.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                used_git = True
+                raw_entries = proc.stdout.split(b"\x00")
+                for raw_entry in raw_entries:
+                    if not raw_entry:
+                        continue
+                    rel_posix = raw_entry.decode("utf-8", errors="surrogateescape")
+                    if any(0xD800 <= ord(c) <= 0xDFFF for c in rel_posix):
+                        continue
+                    if not _is_safe_workspace_file(root, rel_posix):
+                        continue
+                    candidates.append(rel_posix)
+                    if len(candidates) >= max_scan:
+                        scan_truncated = True
+                        break
+    except (OSError, subprocess.SubprocessError):
+        used_git = False
+
+    if not used_git:
+        patterns = _load_simple_gitignore_patterns(root)
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            cur_dir = Path(dirpath)
+            rel_dir = cur_dir.relative_to(root)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if dname in IGNORED_DIRS:
+                    continue
+                d_path = cur_dir / dname
+                if d_path.is_symlink():
+                    continue
+                d_rel = (rel_dir / dname).as_posix() if rel_dir != Path(".") else dname
+                if patterns and _matches_gitignore(
+                    d_rel, dname, is_dir=True, patterns=patterns
+                ):
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in sorted(filenames):
+                rel_posix = (
+                    (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+                )
+                if patterns and _matches_gitignore(
+                    rel_posix, fname, is_dir=False, patterns=patterns
+                ):
+                    continue
+                if not _is_safe_workspace_file(root, rel_posix):
+                    continue
+                candidates.append(rel_posix)
+                if len(candidates) >= max_scan:
+                    scan_truncated = True
+                    break
+            if scan_truncated:
+                break
+
+    ranked: list[tuple[int, int, str]] = []
+    for rel_posix in candidates:
+        key = _rank_workspace_file_match(rel_posix, query_lower)
+        if key is not None:
+            ranked.append(key)
+    ranked.sort()
+    truncated = scan_truncated or len(ranked) > clamped_limit
+    return [item[2] for item in ranked[:clamped_limit]], truncated
 
 
 def _resolve_path(

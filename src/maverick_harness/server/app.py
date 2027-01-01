@@ -232,6 +232,7 @@ from maverick_harness.telemetry.store import (
 )
 from maverick_harness.tools.files import (
     build_file_edit_preview,
+    list_workspace_files,
     validate_workspace_root,
 )
 from maverick_harness.tools.todo import format_todo_list
@@ -530,12 +531,22 @@ class BudgetUpdateRequest(BaseModel):
     max_session_tokens: int | None = None
 
 
+class UpdateQueuedPromptRequest(BaseModel):
+    prompt: str | None = None
+    held: bool | None = None
+
+
+class ReorderQueuedPromptsRequest(BaseModel):
+    queue_ids: list[str]
+
+
 class SessionInfo(BaseModel):
     session_id: str
     title: str
     title_user_set: bool = False
     agent_name: str
     model_spec: str
+    pending_model_spec: str | None = None
     sandbox: Literal["local", "docker"]
     workspace_root: str = ""
     project_root: str = ""
@@ -560,7 +571,7 @@ class SessionInfo(BaseModel):
     compactions: int = 0
     stripped_parts: int = 0
     checkpoints: list[int] = []
-    queued_prompts: list[dict[str, str]] = []
+    queued_prompts: list[dict[str, Any]] = []
     pending_steers: list[dict[str, str]] = []
     mcp_servers: list[dict[str, Any]] = []
     project_mcp_approval: dict[str, Any] | None = None
@@ -579,12 +590,16 @@ class _QueuedPrompt:
     queue_id: str
     prompt: str
     created_at: str = field(default_factory=_utc_now)
+    held: bool = False
+    paused: bool = False
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "queue_id": self.queue_id,
             "prompt": self.prompt,
             "created_at": self.created_at,
+            "held": self.held,
+            "paused": self.paused,
         }
 
 
@@ -652,6 +667,7 @@ class _ManagedSession:
     live_thinking_started_at: float = 0.0
     live_tool_outputs: dict[str, dict[str, str]] = field(default_factory=dict)
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
+    pending_model_spec: str | None = None
     active_turn_task: asyncio.Task[Any] | None = None
     producer_task: asyncio.Task[None] | None = None
     cancel_reason: Literal["", "cancelled", "interrupted"] = ""
@@ -721,7 +737,7 @@ class _ManagedSession:
             sub.queue.put_nowait(None)
         self.subscribers.clear()
 
-    def queued_list(self) -> list[dict[str, str]]:
+    def queued_list(self) -> list[dict[str, Any]]:
         return [q.to_dict() for q in self.queued_prompts]
 
     def pending_steers_list(self) -> list[dict[str, str]]:
@@ -775,6 +791,7 @@ class _ManagedSession:
             title_user_set=self.title_user_set,
             agent_name=self.runner.agent.agent_name,
             model_spec=self.runner.agent.model_spec,
+            pending_model_spec=self.pending_model_spec,
             sandbox=self.sandbox_type,
             workspace_root=str(self.workspace_root),
             project_root=project_root,
@@ -2010,7 +2027,9 @@ def create_app(
         loaded_workers = load_worker_catalog(server_workspace_root)
         pool = build_model_pool(default_model or None)
         picker_supported = workspace_picker_fn is not None or sys.platform == "darwin"
-        active_chat_turns = sum(1 for s in sessions.values() if s.active_turn)
+        active_chat_turns = sum(
+            1 for s in sessions.values() if s.active_turn or bool(s.queued_prompts)
+        )
         active_total = active_chat_turns + active_swarm_runs + active_eval_runs
         return {
             "status": "ok",
@@ -2028,6 +2047,9 @@ def create_app(
                 "workspaces": True,
                 "workspace_picker": picker_supported,
                 "detached_turns": True,
+                "queue_edit": True,
+                "pending_model": True,
+                "file_mentions": True,
             },
             "session_locks": session_locks,
             "active_turns": active_total,
@@ -3186,49 +3208,72 @@ def create_app(
                         **pm_ev.model_dump(),
                     },
                 )
-        if (
-            req.model_spec is not None
-            and req.model_spec != sess.runner.agent.model_spec
-        ):
-            if sess.active_turn:
+        if req.model_spec is not None:
+            requested_model = req.model_spec.strip()
+            if not requested_model:
                 raise HTTPException(
-                    status_code=409,
-                    detail="Cannot switch model while a turn is running.",
+                    status_code=400, detail="Model spec must not be empty."
                 )
-            try:
-                stripped = sess.runner.agent.switch_model(req.model_spec)
-            except (ValueError, RuntimeError) as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
-            _record_and_persist_event(
-                sess,
-                {
-                    "ts": _utc_now(),
-                    "event_type": "ModelSwitched",
-                    "model_spec": sess.runner.agent.model_spec,
-                },
-            )
-            if sess.runner.agent.last_compaction is not None:
-                sess.compactions += 1
-                before_m, after_m, before_t, after_t = sess.runner.agent.last_compaction
-                rep = sess.runner.agent.last_compaction_report
-                _record_and_persist_event(
-                    sess,
+            if sess.active_turn:
+                # M50 PR 2B: hold model selection on the server and apply before
+                # the next turn (including queued turns) without disrupting the
+                # running turn.
+                if requested_model == sess.runner.agent.model_spec:
+                    sess.pending_model_spec = None
+                else:
+                    sess.pending_model_spec = requested_model
+                sess.publish_live_event(
                     {
                         "ts": _utc_now(),
-                        "event_type": "ContextCompacted",
-                        "before_messages": before_m,
-                        "after_messages": after_m,
-                        "tokens_before": before_t,
-                        "tokens_after": after_t,
-                        "stages": rep.stages if rep else [],
-                        "decision_tokens": rep.decision_tokens if rep else before_t,
-                        "decision_source": rep.decision_source if rep else "estimate",
-                        "estimated_tokens": rep.estimated_tokens if rep else before_t,
-                        "summary_sha256": rep.summary_sha256 if rep else "",
-                        "summary_chars": rep.summary_chars if rep else 0,
-                        "summary_text": rep.summary_text if rep else "",
-                    },
+                        "event_type": "PendingModelChanged",
+                        "pending_model_spec": sess.pending_model_spec,
+                    }
                 )
+            else:
+                sess.pending_model_spec = None
+                if requested_model != sess.runner.agent.model_spec:
+                    try:
+                        stripped = sess.runner.agent.switch_model(requested_model)
+                    except (ValueError, RuntimeError) as e:
+                        raise HTTPException(status_code=400, detail=str(e)) from e
+                    _record_and_persist_event(
+                        sess,
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "ModelSwitched",
+                            "model_spec": sess.runner.agent.model_spec,
+                        },
+                    )
+                    if sess.runner.agent.last_compaction is not None:
+                        sess.compactions += 1
+                        before_m, after_m, before_t, after_t = (
+                            sess.runner.agent.last_compaction
+                        )
+                        rep = sess.runner.agent.last_compaction_report
+                        _record_and_persist_event(
+                            sess,
+                            {
+                                "ts": _utc_now(),
+                                "event_type": "ContextCompacted",
+                                "before_messages": before_m,
+                                "after_messages": after_m,
+                                "tokens_before": before_t,
+                                "tokens_after": after_t,
+                                "stages": rep.stages if rep else [],
+                                "decision_tokens": (
+                                    rep.decision_tokens if rep else before_t
+                                ),
+                                "decision_source": (
+                                    rep.decision_source if rep else "estimate"
+                                ),
+                                "estimated_tokens": (
+                                    rep.estimated_tokens if rep else before_t
+                                ),
+                                "summary_sha256": rep.summary_sha256 if rep else "",
+                                "summary_chars": rep.summary_chars if rep else 0,
+                                "summary_text": rep.summary_text if rep else "",
+                            },
+                        )
         if (
             req.agent_name is not None
             and req.agent_name != sess.runner.agent.agent_name
@@ -3748,6 +3793,8 @@ def create_app(
             pass
         store.clear_checkpoints(session_id)
         sess.checkpoints.clear()
+        sess.queued_prompts.clear()
+        sess.pending_model_spec = None
         sess.turns = 0
         sess.input_tokens = 0
         sess.output_tokens = 0
@@ -4408,6 +4455,21 @@ def create_app(
         redacted = _record_and_persist_event(sess, record)
         sess.publish_event(redacted)
 
+    @app.get("/api/sessions/{session_id}/files")
+    async def list_session_files(
+        session_id: str,
+        q: str = Query(default=""),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        """List non-ignored workspace files inside the session's folder for ``@`` mentions."""
+        sess = await _get_session(session_id)
+        if not sess.workspace_root.is_dir():
+            return {"files": [], "truncated": False}
+        files, truncated = await asyncio.to_thread(
+            list_workspace_files, sess.workspace_root, query=q, limit=limit
+        )
+        return {"files": files, "truncated": truncated}
+
     @app.get("/api/sessions/{session_id}/queue")
     async def list_queued_prompts(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
@@ -4436,6 +4498,122 @@ def create_app(
             "status": "queued",
             "queue_id": item.queue_id,
             "queued": sess.queued_list(),
+        }
+
+    @app.patch("/api/sessions/{session_id}/queue/{queue_id}")
+    async def update_queued_prompt(
+        session_id: str, queue_id: str, req: UpdateQueuedPromptRequest
+    ) -> dict[str, Any]:
+        """Edit a waiting message's text and/or toggle its hold state while editing (M50 PR 2B)."""
+        sess = await _get_session(session_id)
+        target = next((q for q in sess.queued_prompts if q.queue_id == queue_id), None)
+        if target is None:
+            raise HTTPException(
+                status_code=404, detail=f"Queued message '{queue_id}' not found."
+            )
+        if req.prompt is not None:
+            cleaned = req.prompt.strip()
+            if not cleaned:
+                raise HTTPException(status_code=400, detail="Prompt must not be empty.")
+            if len(cleaned.encode("utf-8")) > MAX_QUEUED_PROMPT_BYTES:
+                raise HTTPException(
+                    status_code=413, detail="Queued message is too long (max 32 KB)."
+                )
+            target.prompt = cleaned
+        if req.held is not None:
+            target.held = req.held
+            if not req.held and sess.active_turn:
+                target.paused = False
+            elif not sess.active_turn:
+                target.paused = True
+        await _emit_queue_updated(sess)
+        return {"item": target.to_dict(), "queued": sess.queued_list()}
+
+    @app.post("/api/sessions/{session_id}/queue/reorder")
+    async def reorder_queued_prompts(
+        session_id: str, req: ReorderQueuedPromptsRequest
+    ) -> dict[str, Any]:
+        """Reorder waiting messages without losing or duplicating concurrently drained items."""
+        sess = await _get_session(session_id)
+        if len(set(req.queue_ids)) != len(req.queue_ids):
+            raise HTTPException(
+                status_code=400, detail="queue_ids must not contain duplicates."
+            )
+        by_id = {q.queue_id: q for q in sess.queued_prompts}
+        reordered: list[_QueuedPrompt] = []
+        seen: set[str] = set()
+        for qid in req.queue_ids:
+            item = by_id.get(qid)
+            if item is not None:
+                reordered.append(item)
+                seen.add(qid)
+        for item in sess.queued_prompts:
+            if item.queue_id not in seen:
+                reordered.append(item)
+        sess.queued_prompts = reordered
+        await _emit_queue_updated(sess)
+        return {"queued": sess.queued_list()}
+
+    @app.post("/api/sessions/{session_id}/queue/{queue_id}/send")
+    async def send_queued_prompt_now(session_id: str, queue_id: str) -> dict[str, Any]:
+        """Atomically send a waiting message now (steer if busy, or start a turn if paused/idle)."""
+        sess = await _get_session(session_id)
+        idx = next(
+            (i for i, q in enumerate(sess.queued_prompts) if q.queue_id == queue_id),
+            None,
+        )
+        if idx is None:
+            raise HTTPException(
+                status_code=404, detail=f"Queued message '{queue_id}' not found."
+            )
+        if sess.active_turn:
+            if len(sess.runner.pending_steers()) >= MAX_QUEUED_PROMPTS:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many waiting steer messages (max 20).",
+                )
+            item = sess.queued_prompts.pop(idx)
+            steer_item = sess.runner.steer(item.prompt)
+            if steer_item is None:
+                # Turn is finalizing right now; place at front so it runs next without loss.
+                item.held = False
+                item.paused = False
+                sess.queued_prompts.insert(0, item)
+                await _emit_queue_updated(sess)
+                return {
+                    "status": "queued",
+                    "queue_id": item.queue_id,
+                    "queued": sess.queued_list(),
+                    "pending_steers": sess.pending_steers_list(),
+                }
+            await _emit_queue_updated(sess)
+            return {
+                "status": "steering",
+                "steer_id": steer_item.steer_id,
+                "queue_id": queue_id,
+                "queued": sess.queued_list(),
+                "pending_steers": sess.pending_steers_list(),
+            }
+        # Idle (paused queue): validate workspace before popping so nothing is lost on error.
+        if not sess.workspace_root.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"This chat's folder no longer exists: '{sess.workspace_root}'. "
+                    "Start a new session in an existing folder."
+                ),
+            )
+        item = sess.queued_prompts.pop(idx)
+        for remaining in sess.queued_prompts:
+            if not remaining.held:
+                remaining.paused = False
+        await _emit_queue_updated(sess)
+        _start_session_producer(sess, item.prompt)
+        return {
+            "status": "started",
+            "queue_id": queue_id,
+            "queued": sess.queued_list(),
+            "session": sess.to_info().model_dump(),
         }
 
     @app.delete("/api/sessions/{session_id}/queue/{queue_id}")
@@ -4709,27 +4887,71 @@ def create_app(
             "session": sess.to_info().model_dump(),
         }
 
-    @app.post("/api/sessions/{session_id}/turns")
-    async def stream_turn(
-        session_id: str,
-        req: TurnRequest,
-        live: bool = Query(default=False),
-    ) -> StreamingResponse:
-        sess = await _get_session(session_id)
-        if not sess.workspace_root.is_dir():
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"This chat's folder no longer exists: '{sess.workspace_root}'. "
-                    "Start a new session in an existing folder."
-                ),
+    def _apply_pending_model_if_needed(sess: _ManagedSession) -> None:
+        """Apply a mid-turn selected model before the next turn or on turn end (M50 PR 2B)."""
+        target = sess.pending_model_spec
+        if not target:
+            return
+        sess.pending_model_spec = None
+        if target == sess.runner.agent.model_spec:
+            return
+        old_model = sess.runner.agent.model_spec
+        try:
+            sess.runner.agent.switch_model(target)
+        except Exception as exc:  # noqa: BLE001 - keep previous model on any switch failure
+            fail_rec = _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "ModelSwitchFailed",
+                    "requested_model_spec": target,
+                    "model_spec": old_model,
+                    "error": f"Could not switch to {target} ({exc}). Keeping {old_model}.",
+                },
             )
-        if sess.active_turn:
-            raise HTTPException(
-                status_code=409,
-                detail=f"A turn is already running for session '{session_id}'.",
+            sess.publish_event(fail_rec)
+            return
+        switched_rec = _record_and_persist_event(
+            sess,
+            {
+                "ts": _utc_now(),
+                "event_type": "ModelSwitched",
+                "model_spec": sess.runner.agent.model_spec,
+            },
+        )
+        sess.publish_event(switched_rec)
+        if sess.runner.agent.last_compaction is not None:
+            sess.compactions += 1
+            before_m, after_m, before_t, after_t = sess.runner.agent.last_compaction
+            rep = sess.runner.agent.last_compaction_report
+            comp_rec = _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "ContextCompacted",
+                    "before_messages": before_m,
+                    "after_messages": after_m,
+                    "tokens_before": before_t,
+                    "tokens_after": after_t,
+                    "stages": rep.stages if rep else [],
+                    "decision_tokens": rep.decision_tokens if rep else before_t,
+                    "decision_source": rep.decision_source if rep else "estimate",
+                    "estimated_tokens": rep.estimated_tokens if rep else before_t,
+                    "summary_sha256": rep.summary_sha256 if rep else "",
+                    "summary_chars": rep.summary_chars if rep else 0,
+                    "summary_text": rep.summary_text if rep else "",
+                },
             )
-        stripped_prompt = req.prompt.strip()
+            sess.publish_event(comp_rec)
+
+    def _start_session_producer(
+        sess: _ManagedSession,
+        initial_prompt: str,
+        *,
+        initial_subscriber: _EventSubscriber | None = None,
+    ) -> None:
+        """Start the server-owned turn producer for ``sess`` (shared by /turns and /queue/.../send)."""
+        stripped_prompt = initial_prompt.strip()
         if (
             sess.turns == 0
             and not sess.title_user_set
@@ -4743,10 +4965,9 @@ def create_app(
             if auto_title:
                 sess.title = auto_title
 
-        sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        sub = _EventSubscriber(queue=sub_q, include_live=bool(req.include_live or live))
         sess.active_turn = True
-        sess.subscribers.add(sub)
+        if initial_subscriber is not None:
+            sess.subscribers.add(initial_subscriber)
         sess.status = "running"
         _persist_session(sess, touch_updated_at=True)
 
@@ -5560,13 +5781,15 @@ def create_app(
         async def _producer() -> None:
             had_error = False
             outer_cancelled = False
-            next_prompt: str | None = req.prompt
+            user_cancelled = False
+            next_prompt: str | None = initial_prompt
             try:
                 while next_prompt is not None:
                     sess.cancel_reason = ""
                     sess.turn_cancel_requested = False
                     sess.finalizing_turn = False
                     sess.status = "running"
+                    _apply_pending_model_if_needed(sess)
                     turn_task = asyncio.create_task(_run_single_turn(next_prompt))
                     sess.active_turn_task = turn_task
                     try:
@@ -5594,6 +5817,7 @@ def create_app(
                             "reason": reason,
                         }
                         if reason == "cancelled":
+                            user_cancelled = True
                             extra_steers = sess.runner.drain_undelivered_steers()
                             if extra_steers and sess.tracer is not None:
                                 for s_txt in extra_steers:
@@ -5618,11 +5842,23 @@ def create_app(
                     finally:
                         sess.active_turn_task = None
 
-                    if sess.queued_prompts:
+                    if (
+                        sess.queued_prompts
+                        and not sess.queued_prompts[0].held
+                        and not sess.queued_prompts[0].paused
+                    ):
                         queued_item = sess.queued_prompts.pop(0)
                         await _emit_queue_updated(sess)
                         next_prompt = queued_item.prompt
                     else:
+                        if sess.queued_prompts:
+                            changed_pause = False
+                            for q_item in sess.queued_prompts:
+                                if not q_item.paused:
+                                    q_item.paused = True
+                                    changed_pause = True
+                            if changed_pause:
+                                await _emit_queue_updated(sess)
                         next_prompt = None
             except asyncio.CancelledError:
                 outer_cancelled = True
@@ -5633,11 +5869,20 @@ def create_app(
                         sess, {"ts": _utc_now(), "event_type": "TurnStopped"}
                     )
                     sess.publish_event(redacted_outer)
+                    sess.queued_prompts.clear()
+                elif user_cancelled:
+                    sess.queued_prompts.clear()
+                else:
+                    _apply_pending_model_if_needed(sess)
+                    if sess.queued_prompts:
+                        for q_item in sess.queued_prompts:
+                            q_item.paused = True
+                if user_cancelled:
+                    _apply_pending_model_if_needed(sess)
                 sess.active_turn_task = None
                 sess.cancel_reason = ""
                 sess.turn_cancel_requested = False
                 sess.finalizing_turn = False
-                sess.queued_prompts.clear()
                 sess.active_turn = False
                 sess.status = "error" if had_error else "idle"
                 if sess.producer_task is asyncio.current_task():
@@ -5647,6 +5892,30 @@ def create_app(
 
         # Server owns the producer task: closing/reloading the page only detaches sub_q (F146).
         sess.producer_task = asyncio.create_task(_producer())
+
+    @app.post("/api/sessions/{session_id}/turns")
+    async def stream_turn(
+        session_id: str,
+        req: TurnRequest,
+        live: bool = Query(default=False),
+    ) -> StreamingResponse:
+        sess = await _get_session(session_id)
+        if not sess.workspace_root.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"This chat's folder no longer exists: '{sess.workspace_root}'. "
+                    "Start a new session in an existing folder."
+                ),
+            )
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A turn is already running for session '{session_id}'.",
+            )
+        sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        sub = _EventSubscriber(queue=sub_q, include_live=bool(req.include_live or live))
+        _start_session_producer(sess, req.prompt, initial_subscriber=sub)
 
         async def _event_stream() -> AsyncIterator[str]:
             try:
