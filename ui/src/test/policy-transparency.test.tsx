@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
 import type { HarnessEvent, SessionInfo, SessionPolicySummary } from "@/api/client";
@@ -7,8 +7,15 @@ import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 import { Inspector } from "@/components/chat/Inspector";
 import { HarnessStore } from "@/store/harness-store";
 
-describe("ApprovalBanner risk class, why label, and once-only prompts", () => {
-  it("shows risk class badge, why label, and MCP tool session button label", () => {
+describe("ApprovalBanner plain titles, truthful reasons, and once-only prompts", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows MCP tool name, inputs list, and MCP tool session choice inside Allow more", () => {
     const onDecide = vi.fn();
     const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
       event_type: "ApprovalRequired",
@@ -32,9 +39,14 @@ describe("ApprovalBanner risk class, why label, and once-only prompts", () => {
       />,
     );
 
-    expect(screen.getByText("external")).toBeInTheDocument();
-    expect(screen.getByText(/why: mode \(supervised\)/i)).toBeInTheDocument();
-    const sessionBtn = screen.getByRole("button", {
+    expect(screen.getByText(/Mel wants to use/)).toBeInTheDocument();
+    expect(screen.getByText("github_create_issue")).toBeInTheDocument();
+    expect(screen.getByText("Bug")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+    const sessionBtn = screen.getByRole("menuitem", {
       name: "Allow github_create_issue for this session",
     });
     expect(sessionBtn).toBeInTheDocument();
@@ -42,7 +54,7 @@ describe("ApprovalBanner risk class, why label, and once-only prompts", () => {
     expect(onDecide).toHaveBeenCalledWith("allow_session");
   });
 
-  it("hides the session button and says 'Allow once only' on once-only hard-floor prompts", () => {
+  it("hides Allow more and marks card risky on once-only hard-floor prompts", () => {
     const onDecide = vi.fn();
     const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
       event_type: "ApprovalRequired",
@@ -66,13 +78,14 @@ describe("ApprovalBanner risk class, why label, and once-only prompts", () => {
       />,
     );
 
-    expect(screen.getByText("write_local")).toBeInTheDocument();
-    expect(screen.getByText(/why: hard floor/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Allow once only" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /for this session/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Approval required")).toHaveAttribute("data-risky", "true");
+    expect(screen.getByText("Mel asks every time for this.")).toBeInTheDocument();
+    expect(screen.getByText("Hard floor: edits Mel's config.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Allow more/i })).not.toBeInTheDocument();
   });
 
-  it("formats rule evaluator why label and hides session button for rule prompts", () => {
+  it("shows rule reason and hides Allow more for once-only rule prompts", () => {
     const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
       event_type: "ApprovalRequired",
       ts: "2026-12-15T10:00:00Z",
@@ -94,10 +107,10 @@ describe("ApprovalBanner risk class, why label, and once-only prompts", () => {
       />,
     );
 
-    expect(screen.getByText("exec")).toBeInTheDocument();
-    expect(screen.getByText(/why: rule no-prod-db/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Allow once only" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /for this session/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Approval required")).toHaveAttribute("data-risky", "true");
+    expect(screen.getByText("[no-prod-db] Check prod queries")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Allow more/i })).not.toBeInTheDocument();
   });
 });
 

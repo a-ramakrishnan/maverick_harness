@@ -1756,12 +1756,21 @@ export class MelPanelProvider implements vscode.WebviewViewProvider {
       if (returned.length > 0) {
         this.pushRestoreInput(sid, returned);
       }
-    } else if (ev.event_type === "AssistantReply") {
-      this.clearLiveTurnState(false);
-      this.pendingApprovals = [];
+    } else if (ev.event_type === "VerifyStarted") {
       if (this.activeSession) {
         this.activeSession = {
           ...this.activeSession,
+          status: "running",
+        };
+      }
+    } else if (ev.event_type === "AssistantReply") {
+      this.clearLiveTurnState(true);
+      this.pendingApprovals = [];
+      if (this.activeSession) {
+        const hasQueued = (this.activeSession.queued_prompts?.length ?? 0) > 0;
+        this.activeSession = {
+          ...this.activeSession,
+          status: hasQueued ? this.activeSession.status : "idle",
           pending_steers: [],
         };
       }

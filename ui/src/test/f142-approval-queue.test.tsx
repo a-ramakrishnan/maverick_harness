@@ -96,6 +96,7 @@ function makeVscodeSnapshot(overrides: Partial<PanelSnapshot> = {}): PanelSnapsh
 
 describe("F142: queued approvals in timeline, Web UI, and VS Code panel", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -174,6 +175,7 @@ describe("F142: queued approvals in timeline, Web UI, and VS Code panel", () => 
         store.getState().sessions[0]?.status,
       );
 
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const { rerender } = render(
       <ApprovalBanner
         approval={getQueue()[0]!}
@@ -183,10 +185,13 @@ describe("F142: queued approvals in timeline, Web UI, and VS Code panel", () => 
     );
 
     expect(screen.getByText("1 of 3")).toBeInTheDocument();
-    expect(screen.getByText(/a\.py/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /a\.py/ })).toBeInTheDocument();
 
     // Allow A -> moves to B (1 of 2) and keeps status awaiting_approval
-    fireEvent.click(screen.getByRole("button", { name: "Allow Once" }));
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     await waitFor(() => {
       expect(submitSpy).toHaveBeenCalledWith("sess-f142", "call_A", "allow");
     });
@@ -201,9 +206,12 @@ describe("F142: queued approvals in timeline, Web UI, and VS Code panel", () => 
       />,
     );
     expect(screen.getByText("1 of 2")).toBeInTheDocument();
-    expect(screen.getByText(/b\.py/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /b\.py/ })).toBeInTheDocument();
 
     // Deny B -> moves to C (single remaining)
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
     fireEvent.click(screen.getByRole("button", { name: "Deny" }));
     await waitFor(() => {
       expect(submitSpy).toHaveBeenCalledWith("sess-f142", "call_B", "deny");
@@ -258,31 +266,35 @@ describe("F142: queued approvals in timeline, Web UI, and VS Code panel", () => 
       });
     };
 
+    vi.useFakeTimers();
     const { unmount } = render(
       <VscodePanelApp vscodeApi={vscodeApi} initialSnapshot={makeVscodeSnapshot()} />,
     );
 
     send(askA);
-    expect(screen.getByText(/a\.py/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /a\.py/ })).toBeInTheDocument();
 
     send(askB);
     expect(screen.getByText("1 of 2")).toBeInTheDocument();
-    expect(screen.getByText(/a\.py/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /a\.py/ })).toBeInTheDocument();
 
     send(ansB);
     expect(screen.queryByText("1 of 2")).not.toBeInTheDocument();
-    expect(screen.getByText(/a\.py/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /a\.py/ })).toBeInTheDocument();
 
     send(askC);
     expect(screen.getByText("1 of 2")).toBeInTheDocument();
-    expect(screen.getByText(/a\.py/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /a\.py/ })).toBeInTheDocument();
 
     send(ansC);
     expect(screen.queryByText("1 of 2")).not.toBeInTheDocument();
-    expect(screen.getByText(/a\.py/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /a\.py/ })).toBeInTheDocument();
 
     // Clicking Allow sends call_A (the request currently on screen)
-    fireEvent.click(screen.getByRole("button", { name: "Allow Once" }));
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
     expect(posted).toContainEqual({
       type: "resolveApproval",
       callId: "call_A",
@@ -302,6 +314,6 @@ describe("F142: queued approvals in timeline, Web UI, and VS Code panel", () => 
         })}
       />,
     );
-    expect(screen.getByText(/a\.py/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /a\.py/ })).toBeInTheDocument();
   });
 });

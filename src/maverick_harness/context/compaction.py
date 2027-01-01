@@ -262,6 +262,28 @@ def _redact_private_key_blocks(text: str) -> str:
     return "".join(parts)
 
 
+def mask_private_key_blocks_for_compare(text: str) -> str:
+    """Collapse multiline private key blocks onto single lines for internal diff alignment.
+
+    Keeps exact line-for-line alignment with ``redact_secrets(text)`` without
+    emitting the key data. Only for internal equality comparisons (F257).
+    """
+    if "-----BEGIN" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    m = _PEM_BEGIN_PRIVATE_RE.search(text)
+    while m is not None:
+        parts.append(text[pos : m.start()])
+        end, _ = _find_private_key_block_end(text, m.end(), eof=True)
+        collapsed = text[m.start() : end].replace("\r", "\\r").replace("\n", "\\n")
+        parts.append(collapsed)
+        pos = end
+        m = _PEM_BEGIN_PRIVATE_RE.search(text, pos)
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 _TOKEN_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"(?<![A-DG-WYZa-rt-wyz0-9_])sk-(?:ant-|or-|proj-)?[A-Za-z0-9_-]{16,}\b"

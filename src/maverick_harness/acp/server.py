@@ -631,6 +631,10 @@ class MelAcpAgent:
                 not is_once_only
                 and key is not None
                 and key in sess.always_allowed_tools
+                and not (
+                    tool_name in {"web_fetch", "web_search"}
+                    and eval_res.source.startswith("evaluator:")
+                )
             ):
                 cached_reply = ApprovalReply(
                     decision="session_allow",
@@ -733,7 +737,11 @@ class MelAcpAgent:
                         )
                     )
                 elif key is not None:
-                    always_name = "Allow always (this session)"
+                    always_name = (
+                        "Allow web access for this session"
+                        if tool_name in {"web_fetch", "web_search"}
+                        else "Allow always (this session)"
+                    )
                     options.append(
                         s.PermissionOption(
                             option_id="allow_always",
@@ -807,7 +815,11 @@ class MelAcpAgent:
                             reason_override="Allowed for this project",
                         )
                         return reply if return_decision else True
-                    if key is not None:
+                    if tool_name in {"web_fetch", "web_search"} and not is_once_only:
+                        # F232: one web-access choice covers both web_search and web_fetch for this session.
+                        sess.always_allowed_tools.update({"web_fetch", "web_search"})
+                        policy.allowed_tools.update({"web_fetch", "web_search"})
+                    elif key is not None:
                         sess.always_allowed_tools.add(key)
                     reply = ApprovalReply(
                         decision="allow_session", decided_by="user_zed"

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
@@ -922,30 +922,38 @@ describe("M50 PR 1A Phase 6: VS Code panel uses grouped steps with approvals, qu
       notice: null,
     };
 
-    render(
-      <VscodePanelApp
-        vscodeApi={{ postMessage, getState: () => undefined, setState: vi.fn() }}
-        initialSnapshot={snapshot}
-      />,
-    );
+    vi.useFakeTimers();
+    try {
+      render(
+        <VscodePanelApp
+          vscodeApi={{ postMessage, getState: () => undefined, setState: vi.fn() }}
+          initialSnapshot={snapshot}
+        />,
+      );
 
-    // Grouped steps folded with refusal named explicitly + "Keep steps open" switch
-    expect(screen.getByRole("switch", { name: "Keep steps open" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /1 step · 1 refused/i })).toHaveAttribute(
-      "aria-expanded",
-      "false",
-    );
+      // Grouped steps folded with refusal named explicitly + "Keep steps open" switch
+      expect(screen.getByRole("switch", { name: "Keep steps open" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /1 step · 1 refused/i })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
 
-    // Revert, Approval, and Question all still work
-    fireEvent.click(screen.getByRole("button", { name: "Revert to turn 1" }));
-    expect(postMessage).toHaveBeenCalledWith({ type: "revertTurn", turn: 1 });
+      // Revert, Approval, and Question all still work
+      fireEvent.click(screen.getByRole("button", { name: "Revert to turn 1" }));
+      expect(postMessage).toHaveBeenCalledWith({ type: "revertTurn", turn: 1 });
 
-    expect(screen.getByText("Proceed with tests?")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Allow once/i }));
-    expect(postMessage).toHaveBeenCalledWith({
-      type: "resolveApproval",
-      callId: "appr_vs_1",
-      decision: "allow",
-    });
+      expect(screen.getByText("Proceed with tests?")).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      fireEvent.click(screen.getByRole("button", { name: /Allow once/i }));
+      expect(postMessage).toHaveBeenCalledWith({
+        type: "resolveApproval",
+        callId: "appr_vs_1",
+        decision: "allow",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

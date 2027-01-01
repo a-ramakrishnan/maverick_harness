@@ -1,11 +1,18 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HarnessEvent } from "@/api/client";
 import { ApprovalBanner } from "@/components/chat/ApprovalBanner";
 
 describe("ApprovalBanner web_fetch and web_search prompts", () => {
-  it("displays URL, egress tag, and per-tool session button for web_fetch", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("displays URL, plain title, and web access session choice in Allow more for web_fetch", () => {
     const onDecide = vi.fn();
     const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
       event_type: "ApprovalRequired",
@@ -29,19 +36,22 @@ describe("ApprovalBanner web_fetch and web_search prompts", () => {
       />,
     );
 
-    expect(screen.getByText("egress")).toBeInTheDocument();
-    expect(screen.getByText("URL:")).toBeInTheDocument();
+    expect(screen.getByText("Mel wants to open a web page")).toBeInTheDocument();
     expect(screen.getByText("https://docs.python.org/3/library/asyncio.html")).toBeInTheDocument();
 
-    const sessionBtn = screen.getByRole("button", {
-      name: "Allow web_fetch for this session",
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+    const sessionBtn = screen.getByRole("menuitem", {
+      name: /Allow web access for this session/i,
     });
     expect(sessionBtn).toBeInTheDocument();
     fireEvent.click(sessionBtn);
     expect(onDecide).toHaveBeenCalledWith("allow_session");
   });
 
-  it("displays Query and per-tool session button for web_search", () => {
+  it("displays Query, plain title, and web access session choice for web_search", () => {
     const onDecide = vi.fn();
     const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
       event_type: "ApprovalRequired",
@@ -65,15 +75,18 @@ describe("ApprovalBanner web_fetch and web_search prompts", () => {
       />,
     );
 
-    expect(screen.getByText("egress")).toBeInTheDocument();
-    expect(screen.getByText("Query:")).toBeInTheDocument();
+    expect(screen.getByText("Mel wants to search the web")).toBeInTheDocument();
     expect(screen.getByText("pydantic ai ssrf")).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     expect(
-      screen.getByRole("button", { name: "Allow web_search for this session" }),
+      screen.getByRole("menuitem", { name: /Allow web access for this session/i }),
     ).toBeInTheDocument();
   });
 
-  it("hides session button when a url_hosts rule marks web_fetch once-only", () => {
+  it("hides Allow more and marks card risky when a url_hosts rule marks web_fetch once-only", () => {
     const approval: Extract<HarnessEvent, { event_type: "ApprovalRequired" }> = {
       event_type: "ApprovalRequired",
       ts: "2026-12-16T10:00:00Z",
@@ -96,8 +109,10 @@ describe("ApprovalBanner web_fetch and web_search prompts", () => {
     );
 
     expect(screen.getByText("https://staging.example.com/status")).toBeInTheDocument();
-    expect(screen.getByText(/why: rule ask-staging-host/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Allow once only" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /for this session/i })).not.toBeInTheDocument();
+    expect(screen.getByText("Confirm before fetching staging.")).toBeInTheDocument();
+    expect(screen.getByText(/Mel asks every time/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Allow more/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /for this session/i })).not.toBeInTheDocument();
   });
 });

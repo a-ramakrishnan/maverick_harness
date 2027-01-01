@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -10,10 +11,16 @@ if TYPE_CHECKING:
     from maverick_harness.context.output_store import OutputStore
     from maverick_harness.lsp.manager import LspManager
 
+from maverick_harness.context.compaction import (
+    mask_private_key_blocks_for_compare,
+    redact_secrets,
+)
 from maverick_harness.context.diagnostics import check_file_diagnostics
 
 MAX_OUTPUT_CHARS = 12_000
 PREVIEW_MAX_BYTES = 256 * 1024  # 256 KiB cap for write/edit approval previews (M38)
+PREVIEW_DIFF_CONTEXT_LINES = 3
+PREVIEW_DIFF_EQUAL_PAIR_LIMIT = 200_000
 IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"}
 SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
 SECRET_NAMES = {"id_rsa", "id_ed25519", "credentials.json"}
@@ -543,6 +550,311 @@ def preflight_edit_file(
     return err
 
 
+def _group_opcodes(
+    opcodes: list[tuple[str, int, int, int, int]],
+    n: int = PREVIEW_DIFF_CONTEXT_LINES,
+) -> list[list[tuple[str, int, int, int, int]]]:
+    """Group raw difflib opcodes into context hunks in O(len(opcodes)) time."""
+    if not opcodes:
+        return []
+    codes = list(opcodes)
+    if codes[0][0] == "equal":
+        tag, i1, i2, j1, j2 = codes[0]
+        codes[0] = (tag, max(i1, i2 - n), i2, max(j1, j2 - n), j2)
+    if codes[-1][0] == "equal":
+        tag, i1, i2, j1, j2 = codes[-1]
+        codes[-1] = (tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n))
+
+    nn = n + n
+    groups: list[list[tuple[str, int, int, int, int]]] = []
+    group: list[tuple[str, int, int, int, int]] = []
+    for tag, i1, i2, j1, j2 in codes:
+        if tag == "equal" and i2 - i1 > nn:
+            group.append((tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n)))
+            if any(c[0] != "equal" for c in group):
+                groups.append(group)
+            group = []
+            i1, j1 = max(i1, i2 - n), max(j1, j2 - n)
+        group.append((tag, i1, i2, j1, j2))
+    if group and any(c[0] != "equal" for c in group):
+        groups.append(group)
+    return groups
+
+
+def _classify_invisible_change(
+    raw_original: str,
+    raw_proposed: str,
+) -> str | None:
+    """Explain why a file changed when visible post-redaction lines are identical."""
+    if raw_original == raw_proposed:
+        return None
+    raw_orig_norm = raw_original.replace("\r\n", "\n").replace("\r", "\n")
+    raw_prop_norm = raw_proposed.replace("\r\n", "\n").replace("\r", "\n")
+    if raw_orig_norm.rstrip("\n") != raw_prop_norm.rstrip("\n"):
+        # Visible lines matched only because redact_secrets masked the difference.
+        return "Only hidden secrets change"
+    if raw_orig_norm == raw_prop_norm:
+        return "Only line endings change"
+    if ("\r" in raw_original) != ("\r" in raw_proposed):
+        return "Only line endings change"
+    return "Only the last newline changes"
+
+
+def _extract_line_secret_values(raw_line: str, safe_line: str) -> list[str]:
+    """Extract the raw substrings masked by '[REDACTED]' on a single line (internal only)."""
+    if raw_line == safe_line or "[REDACTED]" not in safe_line:
+        return []
+    parts = safe_line.split("[REDACTED]")
+    if not raw_line.startswith(parts[0]):
+        return [raw_line]
+    pos = len(parts[0])
+    secrets: list[str] = []
+    for idx in range(len(parts) - 1):
+        nxt = parts[idx + 1]
+        if idx == len(parts) - 2 and nxt == "":
+            secrets.append(raw_line[pos:])
+            break
+        if nxt:
+            end = raw_line.find(nxt, pos)
+            if end == -1:
+                secrets.append(raw_line[pos:])
+                break
+            secrets.append(raw_line[pos:end])
+            pos = end + len(nxt)
+        else:
+            secrets.append("")
+    return secrets
+
+
+def _hidden_secrets_changed_alongside_diff(
+    original_text: str,
+    proposed_text: str,
+    safe_original: str,
+    safe_proposed: str,
+    old_lines: list[str],
+    new_lines: list[str],
+    full_opcodes: list[tuple[str, int, int, int, int]],
+) -> bool:
+    """Return True if redacted secret values changed alongside visible diff lines (F257)."""
+    if safe_original == original_text and safe_proposed == proposed_text:
+        return False
+    orig_aligned = mask_private_key_blocks_for_compare(original_text).splitlines()
+    prop_aligned = mask_private_key_blocks_for_compare(proposed_text).splitlines()
+    if len(orig_aligned) != len(old_lines) or len(prop_aligned) != len(new_lines):
+        # Fallback if alignment ever diverges: compare raw vs safe secret presence
+        return orig_aligned != prop_aligned
+
+    for tag, i1, i2, j1, j2 in full_opcodes:
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                if "[REDACTED]" not in old_lines[i1 + offset]:
+                    continue
+                if orig_aligned[i1 + offset] != prop_aligned[j1 + offset]:
+                    return True
+        elif tag == "replace" and (i2 - i1) == (j2 - j1):
+            for offset in range(i2 - i1):
+                ol = old_lines[i1 + offset]
+                nl = new_lines[j1 + offset]
+                if (
+                    "[REDACTED]" in ol
+                    and "[REDACTED]" in nl
+                    and _extract_line_secret_values(orig_aligned[i1 + offset], ol)
+                    != _extract_line_secret_values(prop_aligned[j1 + offset], nl)
+                ):
+                    return True
+    return False
+
+
+def _build_preview_diff_lines(
+    original_text: str,
+    proposed_text: str,
+    *,
+    is_new: bool,
+    max_lines: int | None = None,
+    max_bytes: int = PREVIEW_MAX_BYTES,
+) -> tuple[list[dict[str, Any]], int, int, bool, int, str | None, bool]:
+    """Compute fast, size-capped, secret-redacted diff lines with line numbers (M50 PR 2A).
+
+    Returns ``(diff_lines, additions, deletions, truncated, omitted_lines, change_summary, hidden_secrets_changed)``.
+    """
+    safe_original = redact_secrets(original_text)
+    safe_proposed = redact_secrets(proposed_text)
+    old_lines = safe_original.splitlines()
+    new_lines = safe_proposed.splitlines()
+
+    diff_lines: list[dict[str, Any]] = []
+    additions = 0
+    deletions = 0
+    truncated = False
+    used_bytes = 0
+    total_emitted = 0
+
+    def _try_append(entry: dict[str, Any]) -> None:
+        nonlocal truncated, used_bytes, total_emitted
+        total_emitted += 1
+        if truncated:
+            return
+        if max_lines is not None and len(diff_lines) >= max_lines:
+            truncated = True
+            return
+        line_bytes = len(str(entry.get("text", "")).encode("utf-8")) + 1
+        if used_bytes + line_bytes > max_bytes and diff_lines:
+            truncated = True
+            return
+        diff_lines.append(entry)
+        used_bytes += line_bytes
+
+    if is_new:
+        additions = len(new_lines)
+        for idx, line in enumerate(new_lines, start=1):
+            _try_append(
+                {"kind": "add", "old_line": None, "new_line": idx, "text": line}
+            )
+        omitted = max(0, total_emitted - len(diff_lines))
+        return diff_lines, additions, deletions, omitted > 0, omitted, None, False
+
+    # Trim common prefix and suffix in O(N) before invoking SequenceMatcher.
+    prefix = 0
+    min_len = min(len(old_lines), len(new_lines))
+    while prefix < min_len and old_lines[prefix] == new_lines[prefix]:
+        prefix += 1
+    suffix = 0
+    while (
+        suffix < min_len - prefix and old_lines[-1 - suffix] == new_lines[-1 - suffix]
+    ):
+        suffix += 1
+
+    mid_old = old_lines[prefix : len(old_lines) - suffix]
+    mid_new = new_lines[prefix : len(new_lines) - suffix]
+
+    if not mid_old and not mid_new:
+        change_summary = _classify_invisible_change(original_text, proposed_text)
+        return [], 0, 0, False, 0, change_summary, False
+
+    # Guard against quadratic blowup when many repeated lines match across A and B.
+    ca = Counter(mid_old)
+    cb = Counter(mid_new)
+    junk_limit = len(mid_new) // 100 + 1 if len(mid_new) >= 200 else 10**9
+    equal_pairs = sum(ca[x] * n for x, n in cb.items() if n <= junk_limit)
+    if equal_pairs > PREVIEW_DIFF_EQUAL_PAIR_LIMIT:
+        mid_opcodes: Sequence[tuple[str, int, int, int, int]] = [
+            ("replace", 0, len(mid_old), 0, len(mid_new))
+        ]
+    else:
+        sm = SequenceMatcher(None, mid_old, mid_new, autojunk=True)
+        mid_opcodes = sm.get_opcodes()
+
+    full_opcodes: list[tuple[str, int, int, int, int]] = []
+    if prefix > 0:
+        full_opcodes.append(("equal", 0, prefix, 0, prefix))
+    for tag, i1, i2, j1, j2 in mid_opcodes:
+        full_opcodes.append((tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix))
+    if suffix > 0:
+        full_opcodes.append(
+            (
+                "equal",
+                len(old_lines) - suffix,
+                len(old_lines),
+                len(new_lines) - suffix,
+                len(new_lines),
+            )
+        )
+
+    groups = _group_opcodes(full_opcodes, n=PREVIEW_DIFF_CONTEXT_LINES)
+    # Count exact total additions and deletions across all hunks.
+    for group in groups:
+        for tag, i1, i2, j1, j2 in group:
+            if tag in {"delete", "replace"}:
+                deletions += i2 - i1
+            if tag in {"insert", "replace"}:
+                additions += j2 - j1
+
+    for group_idx, group in enumerate(groups):
+        first = group[0]
+        last = group[-1]
+        if group_idx > 0 or first[1] > 0 or first[3] > 0:
+            header = (
+                f"@@ -{first[1] + 1},{last[2] - first[1]} "
+                f"+{first[3] + 1},{last[4] - first[3]} @@"
+            )
+            _try_append(
+                {"kind": "hunk", "old_line": None, "new_line": None, "text": header}
+            )
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                if truncated:
+                    total_emitted += i2 - i1
+                else:
+                    for offset in range(i2 - i1):
+                        _try_append(
+                            {
+                                "kind": "context",
+                                "old_line": i1 + offset + 1,
+                                "new_line": j1 + offset + 1,
+                                "text": old_lines[i1 + offset],
+                            }
+                        )
+            elif tag in {"delete", "replace"}:
+                if truncated:
+                    total_emitted += i2 - i1
+                else:
+                    for old_idx in range(i1, i2):
+                        _try_append(
+                            {
+                                "kind": "del",
+                                "old_line": old_idx + 1,
+                                "new_line": None,
+                                "text": old_lines[old_idx],
+                            }
+                        )
+                if tag == "replace":
+                    if truncated:
+                        total_emitted += j2 - j1
+                    else:
+                        for new_idx in range(j1, j2):
+                            _try_append(
+                                {
+                                    "kind": "add",
+                                    "old_line": None,
+                                    "new_line": new_idx + 1,
+                                    "text": new_lines[new_idx],
+                                }
+                            )
+            elif tag == "insert":
+                if truncated:
+                    total_emitted += j2 - j1
+                else:
+                    for new_idx in range(j1, j2):
+                        _try_append(
+                            {
+                                "kind": "add",
+                                "old_line": None,
+                                "new_line": new_idx + 1,
+                                "text": new_lines[new_idx],
+                            }
+                        )
+
+    hidden_secrets_changed = _hidden_secrets_changed_alongside_diff(
+        original_text,
+        proposed_text,
+        safe_original,
+        safe_proposed,
+        old_lines,
+        new_lines,
+        full_opcodes,
+    )
+    omitted = max(0, total_emitted - len(diff_lines))
+    return (
+        diff_lines,
+        additions,
+        deletions,
+        omitted > 0,
+        omitted,
+        None,
+        hidden_secrets_changed,
+    )
+
+
 def build_file_edit_preview(
     tool_name: str,
     args: Mapping[str, Any],
@@ -704,13 +1016,37 @@ def build_file_edit_preview(
                     f"Proposed content exceeds preview limit ({proposed_bytes} > {max_bytes} bytes)."
                 ),
             }
-        return {
+        (
+            diff_lines,
+            additions,
+            deletions,
+            diff_truncated,
+            diff_omitted_lines,
+            change_summary,
+            hidden_secrets_changed,
+        ) = _build_preview_diff_lines(
+            original_text,
+            content,
+            is_new=is_new,
+            max_bytes=max_bytes,
+        )
+        res: dict[str, Any] = {
             **base_info,
             "original_bytes": original_bytes,
             "proposed_bytes": proposed_bytes,
             "original": original_text,
             "proposed": content,
+            "diff_lines": diff_lines,
+            "additions": additions,
+            "deletions": deletions,
+            "diff_truncated": diff_truncated,
+            "diff_omitted_lines": diff_omitted_lines,
         }
+        if change_summary is not None:
+            res["change_summary"] = change_summary
+        if hidden_secrets_changed:
+            res["hidden_secrets_changed"] = True
+        return res
 
     # tool_name == "edit_file"
     if is_new:
@@ -768,13 +1104,37 @@ def build_file_edit_preview(
                 f"Proposed file exceeds preview limit ({proposed_bytes} > {max_bytes} bytes)."
             ),
         }
-    return {
+    (
+        diff_lines,
+        additions,
+        deletions,
+        diff_truncated,
+        diff_omitted_lines,
+        change_summary,
+        hidden_secrets_changed,
+    ) = _build_preview_diff_lines(
+        original_text,
+        updated,
+        is_new=False,
+        max_bytes=max_bytes,
+    )
+    res_edit: dict[str, Any] = {
         **base_info,
         "original_bytes": original_bytes,
         "proposed_bytes": proposed_bytes,
         "original": original_text,
         "proposed": updated,
+        "diff_lines": diff_lines,
+        "additions": additions,
+        "deletions": deletions,
+        "diff_truncated": diff_truncated,
+        "diff_omitted_lines": diff_omitted_lines,
     }
+    if change_summary is not None:
+        res_edit["change_summary"] = change_summary
+    if hidden_secrets_changed:
+        res_edit["hidden_secrets_changed"] = True
+    return res_edit
 
 
 def make_file_tools(

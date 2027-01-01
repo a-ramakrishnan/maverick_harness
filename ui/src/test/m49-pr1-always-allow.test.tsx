@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
@@ -10,6 +10,7 @@ import { buildTimeline } from "@/lib/harness/timeline";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -29,6 +30,7 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       command_cwd: ".",
     };
 
+    vi.useFakeTimers();
     render(
       <ApprovalBanner
         approval={approval}
@@ -38,17 +40,22 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       />,
     );
 
-    // Phase 2: Always allow button is visible & enabled and states exact command + project.
-    const projBtn = screen.getByRole("button", { name: "Always allow in this project" });
+    // Phase 2: wider choices live inside the "Allow more" menu.
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+    const projBtn = screen.getByRole("menuitem", { name: /Always allow in this project/i });
     expect((projBtn as HTMLButtonElement).disabled).toBe(false);
     expect(screen.getByText(/coding-harness/)).toBeTruthy();
-    fireEvent.click(projBtn);
-    expect(onDecide).toHaveBeenCalledWith("allow_project");
 
-    // F130: "Allow everything for this session" is disabled with a visible explanation underneath.
-    const sessBtn = screen.getByRole("button", { name: "Allow everything for this session" });
+    // F130: "Allow everything for this session" is disabled with a visible explanation next to it.
+    const sessBtn = screen.getByRole("menuitem", { name: "Allow everything for this session" });
     expect((sessBtn as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText(/mel --serve --allow-api-auto-approve/)).toBeTruthy();
+
+    fireEvent.click(projBtn);
+    expect(onDecide).toHaveBeenCalledWith("allow_project");
   });
 
   it("hides 'Always allow in this project' for ineligible commands like rm or git push", () => {
@@ -63,6 +70,7 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       always_allow_eligible: false,
     };
 
+    vi.useFakeTimers();
     render(
       <ApprovalBanner
         approval={approval}
@@ -72,7 +80,11 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       />,
     );
 
-    expect(screen.queryByRole("button", { name: "Always allow in this project" })).toBeNull();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+    expect(screen.queryByRole("menuitem", { name: /Always allow in this project/i })).toBeNull();
   });
 
   it("F130: allows 'Allow edits for this session' and web_fetch allow_session without --allow-api-auto-approve", () => {
@@ -87,6 +99,7 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       risk_class: "write_local",
     };
 
+    vi.useFakeTimers();
     const { rerender } = render(
       <ApprovalBanner
         approval={editApproval}
@@ -96,7 +109,11 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       />,
     );
 
-    const editBtn = screen.getByRole("button", { name: "Allow edits for this session" });
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+    const editBtn = screen.getByRole("menuitem", { name: "Allow edits for this session" });
     expect((editBtn as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByText(/--allow-api-auto-approve/)).toBeNull();
     fireEvent.click(editBtn);
@@ -121,7 +138,11 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       />,
     );
 
-    const webBtn = screen.getByRole("button", { name: "Allow web_fetch for this session" });
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
+    const webBtn = screen.getByRole("menuitem", { name: /Allow web access for this session/i });
     expect((webBtn as HTMLButtonElement).disabled).toBe(false);
   });
 
@@ -233,6 +254,7 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
       always_allow_eligible: true,
     };
 
+    vi.useFakeTimers();
     // 1. Browser
     const { rerender } = render(
       <ApprovalBanner
@@ -243,6 +265,10 @@ describe("M49 PR 1 + F130 UI: ApprovalBanner, Inspector allowed commands, and Ti
         onDecide={vi.fn()}
       />,
     );
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Allow more/i }));
     expect(screen.getByText(/mel --serve --allow-api-auto-approve/)).toBeTruthy();
 
     // 2. VS Code panel
