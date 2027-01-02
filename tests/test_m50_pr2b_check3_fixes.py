@@ -357,7 +357,7 @@ def test_f268_readonly_dotenv_does_not_lock_field(
     headers = {"Authorization": "Bearer tok-check3"}
     env_path.parent.mkdir(parents=True, exist_ok=True)
     env_path.write_text("# existing\n", encoding="utf-8")
-    os.chmod(env_path, 0o444)
+    os.chmod(env_path, 0o400)
 
     try:
         with TestClient(app, base_url="http://127.0.0.1:8000") as client:
