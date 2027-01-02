@@ -19,6 +19,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from maverick_harness.vcs.safe_git import run_safe_git
+
 CHECKPOINT_REF_PREFIX = "refs/mel/checkpoints"
 TURN_START_REF_PREFIX = "refs/mel/turn-starts"
 PRE_REVERT_REF_PREFIX = "refs/mel/pre-revert"
@@ -101,16 +103,12 @@ def _run_git(
     env: dict[str, str] | None = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    merged_env = os.environ.copy()
-    if env:
-        merged_env.update(env)
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        env=merged_env,
-        capture_output=True,
-        text=True,
+    proc = run_safe_git(
+        args,
+        cwd=cwd,
+        env=env,
         timeout=_GIT_TIMEOUT_SECONDS,
+        text=True,
         check=False,
     )
     if check and proc.returncode != 0:

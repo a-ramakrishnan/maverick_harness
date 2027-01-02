@@ -64,15 +64,26 @@ from maverick_harness.permissions.policy import build_policy
 
 
 def test_loop_tracker_has_zero_maverick_imports() -> None:
-    tracker_path = (
-        Path(__file__).resolve().parents[1]
-        / "src"
-        / "maverick_harness"
-        / "harness"
-        / "loop_tracker.py"
-    )
+    """loop_tracker stays standalone: only the stdlib-only safe_git helper may be imported."""
+    src_root = Path(__file__).resolve().parents[1] / "src" / "maverick_harness"
+    tracker_path = src_root / "harness" / "loop_tracker.py"
+    allowed_internal = {"maverick_harness.vcs.safe_git"}
     tree = ast.parse(tracker_path.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("maverick_harness") or (
+                    alias.name in allowed_internal
+                )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith("maverick_harness") or mod in allowed_internal
+
+    # And vcs/safe_git.py itself must remain strictly stdlib-only.
+    safe_git_tree = ast.parse(
+        (src_root / "vcs" / "safe_git.py").read_text(encoding="utf-8")
+    )
+    for node in ast.walk(safe_git_tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 assert not alias.name.startswith("maverick_harness")

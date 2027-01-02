@@ -13,7 +13,6 @@ overall hunk budget.
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 from dataclasses import asdict, dataclass, field
@@ -30,6 +29,7 @@ from maverick_harness.vcs.checkpoints import (
     list_checkpoints,
     list_turn_starts,
 )
+from maverick_harness.vcs.safe_git import popen_safe_git
 
 DiffScope = Literal["turn", "uncommitted", "branch"]
 VALID_DIFF_SCOPES: frozenset[str] = frozenset({"turn", "uncommitted", "branch"})
@@ -424,9 +424,8 @@ def _stream_patch_for_paths(
     if not path_args:
         return [], remaining_budget, False
 
-    proc = subprocess.Popen(
+    proc = popen_safe_git(
         [
-            "git",
             "-c",
             "core.quotePath=false",
             "--no-optional-locks",
@@ -434,14 +433,14 @@ def _stream_patch_for_paths(
             "--unified=3",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--find-renames",
             left,
             right,
             "--",
             *path_args,
         ],
-        cwd=str(repo_root),
-        env=os.environ.copy(),
+        cwd=repo_root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )

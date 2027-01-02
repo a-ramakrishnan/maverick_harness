@@ -24,6 +24,10 @@ from maverick_harness.vcs.checkpoints import (
     _validate_session_id,
     git_repo_root,
 )
+from maverick_harness.vcs.safe_git import (
+    OWN_COPY_FILTERS_DISABLED_NOTE,
+    inspect_repo_filter_overrides,
+)
 
 _BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
@@ -52,6 +56,8 @@ class WorktreeInfo:
     repo_root: Path
     worktree_path: Path
     branch_name: str
+    disabled_filters: tuple[str, ...] = ()
+    filter_note: str = ""
 
 
 def default_worktrees_dir() -> Path:
@@ -110,6 +116,7 @@ def create_session_worktree(
         raise WorktreeError(f"Worktree directory already exists: '{target}'.")
 
     branch = validate_branch_name(branch_name or f"mel/{sid}")
+    filter_overrides = inspect_repo_filter_overrides(repo_root)
     try:
         _run_git(
             ["worktree", "add", "-b", branch, str(target), "HEAD"],
@@ -118,11 +125,16 @@ def create_session_worktree(
     except CheckpointError as e:
         raise WorktreeError(f"Failed to create git worktree: {e}") from e
 
+    filter_note = (
+        OWN_COPY_FILTERS_DISABLED_NOTE if filter_overrides.disabled_filters else ""
+    )
     return WorktreeInfo(
         session_id=sid,
         repo_root=repo_root,
         worktree_path=target,
         branch_name=branch,
+        disabled_filters=filter_overrides.disabled_filters,
+        filter_note=filter_note,
     )
 
 

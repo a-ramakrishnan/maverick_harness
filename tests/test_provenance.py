@@ -1268,7 +1268,7 @@ def test_f56_snapshot_cache_reuses_post_snapshot_between_bash_calls(
             isinstance(cmd, list)
             and len(cmd) >= 3
             and cmd[0] == "git"
-            and cmd[2] == "status"
+            and "status" in cmd
         ):
             git_calls["n"] += 1
         return real_run(*args, **kwargs)

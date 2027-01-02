@@ -31,6 +31,7 @@ from typing import Any, Literal, cast
 from urllib.parse import unquote, urlparse
 
 from maverick_harness.context.compaction import redact_secrets
+from maverick_harness.vcs.safe_git import run_safe_git
 
 logger = logging.getLogger(__name__)
 
@@ -865,9 +866,8 @@ def snapshot_git_workspace(
     assert workspace_root is not None
     root = workspace_root.resolve()
     try:
-        proc = subprocess.run(
+        proc = run_safe_git(
             [
-                "git",
                 "--no-optional-locks",
                 "status",
                 "--porcelain=v1",
@@ -875,8 +875,8 @@ def snapshot_git_workspace(
                 "--untracked-files=all",
             ],
             cwd=root,
-            capture_output=True,
             timeout=PROVENANCE_SNAPSHOT_TIMEOUT_SECONDS,
+            text=False,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):

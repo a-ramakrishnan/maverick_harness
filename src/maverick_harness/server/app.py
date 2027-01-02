@@ -688,6 +688,7 @@ class SessionInfo(BaseModel):
     workspace_missing: bool = False
     use_worktree: bool = False
     worktree_branch: str = ""
+    worktree_note: str = ""
     permission_mode: PermissionMode = "supervised"
     auto_approve: bool
     status: Literal["idle", "running", "awaiting_approval", "awaiting_input", "error"]
@@ -758,6 +759,7 @@ class _ManagedSession:
     worktree_path: Path | None = None
     worktree_repo_root: Path | None = None
     worktree_branch: str = ""
+    worktree_note: str = ""
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
@@ -948,6 +950,7 @@ class _ManagedSession:
             ),
             use_worktree=self.worktree_path is not None,
             worktree_branch=self.worktree_branch,
+            worktree_note=self.worktree_note,
             permission_mode=self.runner.agent.policy.mode,
             auto_approve=self.runner.agent.policy.auto_approve,
             status=self.status,
@@ -3551,6 +3554,7 @@ def create_app(
             worktree_path=wt_info.worktree_path if wt_info is not None else None,
             worktree_repo_root=wt_info.repo_root if wt_info is not None else None,
             worktree_branch=wt_info.branch_name if wt_info is not None else "",
+            worktree_note=wt_info.filter_note if wt_info is not None else "",
             context_window=effective_window,
             max_context_tokens=effective_max_context,
             compaction_target_tokens=effective_target,
@@ -3584,6 +3588,15 @@ def create_app(
         session_ref.append(sess)
         sessions[session_id] = sess
         _persist_session(sess)
+        if wt_info is not None and wt_info.filter_note:
+            _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "MelNote",
+                    "message": wt_info.filter_note,
+                },
+            )
         if not is_folderless:
             await _record_checkpoint(sess, 0)
         return sess.to_info()
@@ -3780,6 +3793,9 @@ def create_app(
                 f"{note_prefix} Project tools are now available. "
                 "Local models may reread the chat once, and undo points start from here."
             )
+            if wt_info is not None and wt_info.filter_note:
+                sess.worktree_note = wt_info.filter_note
+                note_text = f"{note_text} {wt_info.filter_note}"
             attached_ev = _record_and_persist_event(
                 sess,
                 {

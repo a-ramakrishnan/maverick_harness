@@ -12,6 +12,8 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
+from maverick_harness.vcs.safe_git import run_safe_git
+
 EvalIsolation = Literal["copy", "none"]
 VALID_EVAL_ISOLATIONS: frozenset[str] = frozenset({"copy", "none"})
 
@@ -41,12 +43,11 @@ def create_eval_base_dir(suite_name: str = "eval") -> Path:
 
 def _is_git_worktree(source_root: Path) -> bool:
     try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
+        proc = run_safe_git(
+            ["rev-parse", "--is-inside-work-tree"],
             cwd=source_root,
-            capture_output=True,
-            text=True,
             timeout=15,
+            text=True,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -56,11 +57,11 @@ def _is_git_worktree(source_root: Path) -> bool:
 
 def _list_git_snapshot_files(source_root: Path) -> list[str]:
     try:
-        proc = subprocess.run(
-            ["git", "ls-files", "-co", "--exclude-standard", "-z"],
+        proc = run_safe_git(
+            ["ls-files", "-co", "--exclude-standard", "-z"],
             cwd=source_root,
-            capture_output=True,
             timeout=30,
+            text=False,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as e:

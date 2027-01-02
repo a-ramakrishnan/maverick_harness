@@ -1466,11 +1466,20 @@ export class HarnessStore {
         ...(opts?.plan_mode ? { plan_mode: true } : {}),
         trace_summaries: this.state.traceSummaries,
       });
+      const initialEvents: TimelineEntry[] = info.worktree_note
+        ? [
+            {
+              event_type: "MelNote",
+              ts: info.created_at ?? new Date().toISOString(),
+              message: info.worktree_note,
+            },
+          ]
+        : [];
       this.set((s) => ({
         ...s,
         connectionError: null,
         sessions: [info, ...s.sessions.filter((i) => i.session_id !== info.session_id)],
-        events: { ...s.events, [info.session_id]: [] },
+        events: { ...s.events, [info.session_id]: initialEvents },
       }));
       void this.refreshWorkspaces();
       return info;
