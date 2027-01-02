@@ -17,6 +17,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -26,6 +27,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent as PydanticAgent
 from pydantic_ai.messages import ModelMessage
 
+from maverick_harness.agent import factory as agent_factory
 from maverick_harness.agent.factory import (
     DEFAULT_MODEL,
     GLOBAL_PROVIDER_HEALTH,
@@ -285,6 +287,23 @@ MAX_QUEUED_PROMPTS = 20
 MAX_QUEUED_PROMPT_BYTES = 32_000
 STATIC_UI_DIR = Path(__file__).resolve().parent / "static"
 
+_ORIG_DETECT_OLLAMA = detect_local_ollama_models
+_ORIG_DETECT_LMSTUDIO = detect_local_lmstudio_models
+
+
+def _detect_ollama_models(base_url: str | None = None) -> list[str]:
+    """Call detect_local_ollama_models respecting patches on either server.app or agent.factory."""
+    if detect_local_ollama_models is not _ORIG_DETECT_OLLAMA:
+        return detect_local_ollama_models(base_url)
+    return agent_factory.detect_local_ollama_models(base_url)
+
+
+def _detect_lmstudio_models(base_url: str | None = None) -> list[str]:
+    """Call detect_local_lmstudio_models respecting patches on either server.app or agent.factory."""
+    if detect_local_lmstudio_models is not _ORIG_DETECT_LMSTUDIO:
+        return detect_local_lmstudio_models(base_url)
+    return agent_factory.detect_local_lmstudio_models(base_url)
+
 
 def get_static_ui_dir(override: Path | None = None) -> Path | None:
     """Return the built static Web UI directory if index.html is present, else None."""
@@ -296,6 +315,26 @@ def get_static_ui_dir(override: Path | None = None) -> Path | None:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _sanitize_provider_base_url(url: str) -> tuple[str, bool]:
+    """Strip any embedded password from a provider URL for safe API/UI display (F272)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url, False
+    if parts.password is None:
+        return url, False
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{parts.username}@{host}" if parts.username else host
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    sanitized = urlunsplit(
+        (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+    )
+    return sanitized, True
 
 
 def _extract_dropped_queue(events: list[dict[str, Any]]) -> list[str]:
@@ -952,6 +991,7 @@ def create_app(
     allowed_origins: list[str] | None = None,
     allow_api_auto_approve: bool = False,
     default_model: str = DEFAULT_MODEL,
+    default_model_explicit: bool | None = None,
     default_context_window: int | None = None,
     default_max_context_tokens: int | None = None,
     default_compaction_target: int | None = None,
@@ -1007,6 +1047,12 @@ def create_app(
     ).expanduser()
     resolved_user_env_path = (user_env_path or default_user_env_path()).expanduser()
     session_only_env_keys: set[str] = set()
+    cli_model_explicit = (
+        default_model_explicit
+        if default_model_explicit is not None
+        else bool(default_model and default_model != DEFAULT_MODEL)
+    )
+    cached_local_models: dict[str, list[str]] = {"ollama": [], "lmstudio": []}
     cmd_store: ProjectCommandStore = (
         project_command_store
         if project_command_store is not None
@@ -2113,7 +2159,11 @@ def create_app(
             )
         roles = resolve_all_roles(
             pool=pool,
-            main_model=default_model or (pool.all_models[0] if pool.all_models else ""),
+            main_model=(
+                default_model
+                if cli_model_explicit
+                else (pool.all_models[0] if pool.all_models else "")
+            ),
             config=cfg,
             worker_models_by_role=worker_models_by_role,
             probe_ollama=False,
@@ -2124,10 +2174,116 @@ def create_app(
             "routing_warnings": list(cfg.warnings),
         }
 
+    def _build_pool_with_cache(*, probe_local: bool = False) -> Any:
+        if probe_local:
+            ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+            lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
+            ollama_models = _detect_ollama_models(ollama_url)
+            lmstudio_models = _detect_lmstudio_models(lmstudio_url)
+            cached_local_models["ollama"] = list(ollama_models)
+            cached_local_models["lmstudio"] = list(lmstudio_models)
+        else:
+            ollama_models = list(cached_local_models["ollama"])
+            lmstudio_models = list(cached_local_models["lmstudio"])
+        return build_model_pool(
+            default_model if cli_model_explicit else None,
+            ollama_models=ollama_models,
+            lmstudio_models=lmstudio_models,
+            health=GLOBAL_PROVIDER_HEALTH,
+            load_env=False,
+        )
+
+    def _resolve_new_chat_model(
+        workspace_root: Path | None,
+        *,
+        explicit_model: str | None = None,
+        pool: Any | None = None,
+        probe_local: bool = False,
+    ) -> tuple[str, str]:
+        """Resolve the model for a new chat in strict precedence order:
+        1. Explicit model picked on the first screen / request
+        2. Project's own `main` model (<project>/.maverick/config.toml)
+        3. Default model in Settings (~/.maverick/settings.json)
+        3b. CLI `--model` given at start (wins over 4 and 5)
+        4. `main` in user's ~/.maverick/config.toml, read fresh each time
+        5. Mel's automatic choice (live pool first entry, or startup fallback)
+        """
+        picked = (explicit_model or "").strip()
+        if picked:
+            return picked, "picked"
+
+        live_pool = (
+            pool
+            if pool is not None
+            else _build_pool_with_cache(probe_local=probe_local)
+        )
+
+        # 2. Project's own `main` model (<project>/.maverick/config.toml)
+        if workspace_root is not None:
+            proj_cfg = load_models_config(
+                workspace_root, user_path=resolved_user_config_path
+            )
+            if proj_cfg.source_for_key(
+                "main"
+            ) == "repo" and proj_cfg.candidates_for_role("main"):
+                if not live_pool.is_empty:
+                    main_res = resolve_role_model(
+                        "main",
+                        pool=live_pool,
+                        main_model="",
+                        config=proj_cfg,
+                        req=CapabilityRequirement(requires_tools=True),
+                        probe_ollama=False,
+                    )
+                    if main_res.source == "repo" and main_res.model_spec:
+                        return main_res.model_spec, "project"
+                else:
+                    return proj_cfg.candidates_for_role("main")[0], "project"
+
+        # 3. Default model in Settings (~/.maverick/settings.json), read fresh each time
+        loaded_settings = load_user_settings(resolved_settings_path)
+        settings_default = loaded_settings.settings.default_model.strip()
+        if settings_default:
+            return settings_default, "settings"
+
+        # 3b. CLI `--model` given at start wins over user config.toml `main` (4) and auto (5)
+        if cli_model_explicit and (default_model or "").strip():
+            return default_model.strip(), "cli"
+
+        # 4. `main` in user's ~/.maverick/config.toml, read fresh each time
+        user_cfg = load_models_config(None, user_path=resolved_user_config_path)
+        if user_cfg.source_for_key("main") == "user" and user_cfg.candidates_for_role(
+            "main"
+        ):
+            if not live_pool.is_empty:
+                main_res = resolve_role_model(
+                    "main",
+                    pool=live_pool,
+                    main_model="",
+                    config=user_cfg,
+                    req=CapabilityRequirement(requires_tools=True),
+                    probe_ollama=False,
+                )
+                if main_res.source == "user" and main_res.model_spec:
+                    return main_res.model_spec, "user_config"
+            else:
+                return user_cfg.candidates_for_role("main")[0], "user_config"
+
+        # 5. Mel's automatic choice
+        if live_pool.all_models:
+            return live_pool.all_models[0], "auto"
+        fallback_default = (default_model or "").strip()
+        if fallback_default:
+            return fallback_default, "auto"
+        return "", "auto"
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         loaded_workers = load_worker_catalog(server_workspace_root)
-        pool = build_model_pool(default_model or None)
+        pool = await asyncio.to_thread(_build_pool_with_cache, probe_local=True)
+        effective_default, _src = _resolve_new_chat_model(
+            server_workspace_root, pool=pool
+        )
         picker_supported = workspace_picker_fn is not None or sys.platform == "darwin"
         active_chat_turns = sum(
             1 for s in sessions.values() if s.active_turn or bool(s.queued_prompts)
@@ -2161,7 +2317,7 @@ def create_app(
             "active_eval_runs": active_eval_runs,
             "agents": sorted(loaded_workers.workers),
             "providers": list(SUPPORTED_PROVIDERS),
-            "default_model": default_model,
+            "default_model": effective_default,
             "models": pool.all_models,
             "models_by_provider": {
                 k: list(v) for k, v in pool.models_by_provider.items()
@@ -2195,9 +2351,12 @@ def create_app(
 
     @app.get("/api/models")
     async def get_models() -> dict[str, Any]:
-        pool = build_model_pool(default_model or None)
+        pool = await asyncio.to_thread(_build_pool_with_cache, probe_local=True)
+        effective_default, _src = _resolve_new_chat_model(
+            server_workspace_root, pool=pool
+        )
         return {
-            "default_model": default_model,
+            "default_model": effective_default,
             "models": pool.all_models,
             "models_by_provider": {
                 k: list(v) for k, v in pool.models_by_provider.items()
@@ -2206,16 +2365,45 @@ def create_app(
             **_roles_snapshot(pool),
         }
 
+    @app.get("/api/sessions/default-model")
+    async def get_new_chat_default_model(
+        workspace_root: str | None = None,
+        no_workspace: bool = False,
+    ) -> dict[str, Any]:
+        """Return the model that will be used for a new chat in the given folder (fast, no local probe)."""
+        target_root: Path | None
+        if no_workspace:
+            target_root = None
+        elif workspace_root and workspace_root.strip():
+            try:
+                target_root = _resolve_workspace_root(workspace_root)
+            except HTTPException:
+                target_root = None
+        else:
+            target_root = server_workspace_root
+        model_spec, source = _resolve_new_chat_model(target_root, probe_local=False)
+        return {
+            "model_spec": model_spec,
+            "source": source,
+            "project_override": source == "project",
+        }
+
     def _provider_settings_snapshot() -> dict[str, Any]:
         openai_key = os.getenv("OPENAI_API_KEY")
         anthropic_key = os.getenv("ANTHROPIC_API_KEY")
         openrouter_key = os.getenv("OPENROUTER_API_KEY")
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
-        ollama_models = detect_local_ollama_models(ollama_url)
-        lmstudio_models = detect_local_lmstudio_models(lmstudio_url)
+        ollama_models = _detect_ollama_models(ollama_url)
+        lmstudio_models = _detect_lmstudio_models(lmstudio_url)
+        cached_local_models["ollama"] = list(ollama_models)
+        cached_local_models["lmstudio"] = list(lmstudio_models)
+        ollama_display_url, ollama_has_pw = _sanitize_provider_base_url(ollama_url)
+        lmstudio_display_url, lmstudio_has_pw = _sanitize_provider_base_url(
+            lmstudio_url
+        )
         pool = build_model_pool(
-            default_model or None,
+            default_model if cli_model_explicit else None,
             ollama_models=ollama_models,
             lmstudio_models=lmstudio_models,
             load_env=False,
@@ -2238,13 +2426,15 @@ def create_app(
             },
             "ollama": {
                 "configured": bool(ollama_models),
-                "base_url": ollama_url,
+                "base_url": ollama_display_url,
+                "has_password": ollama_has_pw,
                 "detected_models": ollama_models,
                 "unavailable_reason": pool.unavailable_providers.get("ollama"),
             },
             "lmstudio": {
                 "configured": bool(lmstudio_models),
-                "base_url": lmstudio_url,
+                "base_url": lmstudio_display_url,
+                "has_password": lmstudio_has_pw,
                 "detected_models": lmstudio_models,
                 "unavailable_reason": pool.unavailable_providers.get("lmstudio"),
             },
@@ -2255,7 +2445,7 @@ def create_app(
 
     @app.get("/api/settings/providers")
     async def get_provider_settings() -> dict[str, Any]:
-        return _provider_settings_snapshot()
+        return await asyncio.to_thread(_provider_settings_snapshot)
 
     @app.post("/api/settings/providers")
     async def update_provider_settings(req: ProviderSettingsUpdate) -> dict[str, Any]:
@@ -2278,13 +2468,13 @@ def create_app(
             )
         saved_path: Path | None = None
         for key_name, val, prov in updates:
+            if req.save_to_env:
+                saved_path = save_env_key(key_name, val)
             os.environ[key_name] = val
             GLOBAL_PROVIDER_HEALTH.clear_provider(prov)
             for live_sess in sessions.values():
                 live_sess.runner.provider_health.clear_provider(prov)
-            if req.save_to_env:
-                saved_path = save_env_key(key_name, val)
-        snapshot = _provider_settings_snapshot()
+        snapshot = await asyncio.to_thread(_provider_settings_snapshot)
         if saved_path is not None:
             snapshot["saved_path"] = str(saved_path)
         return snapshot
@@ -2314,7 +2504,7 @@ def create_app(
             return "dotenv", False
         return "env", True
 
-    def _settings_snapshot() -> dict[str, Any]:
+    def _settings_snapshot(*, probe_local: bool = True) -> dict[str, Any]:
         loaded = load_user_settings(resolved_settings_path)
         dotenv_map = _read_dotenv_map()
 
@@ -2332,14 +2522,28 @@ def create_app(
 
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
-        ollama_models = detect_local_ollama_models(ollama_url)
-        lmstudio_models = detect_local_lmstudio_models(lmstudio_url)
+        ollama_display_url, ollama_has_pw = _sanitize_provider_base_url(ollama_url)
+        lmstudio_display_url, lmstudio_has_pw = _sanitize_provider_base_url(
+            lmstudio_url
+        )
+
+        if probe_local:
+            ollama_models = _detect_ollama_models(ollama_url)
+            lmstudio_models = _detect_lmstudio_models(lmstudio_url)
+            cached_local_models["ollama"] = list(ollama_models)
+            cached_local_models["lmstudio"] = list(lmstudio_models)
+        else:
+            ollama_models = list(cached_local_models["ollama"])
+            lmstudio_models = list(cached_local_models["lmstudio"])
 
         pool = build_model_pool(
-            default_model or None,
+            default_model if cli_model_explicit else None,
             ollama_models=ollama_models,
             lmstudio_models=lmstudio_models,
             load_env=False,
+        )
+        effective_default_model, effective_default_source = _resolve_new_chat_model(
+            server_workspace_root, pool=pool
         )
 
         cfg = load_models_config(
@@ -2418,6 +2622,8 @@ def create_app(
             "env_path": str(resolved_user_env_path),
             "workspace_root": str(server_workspace_root),
             "allow_api_auto_approve": allow_api_auto_approve,
+            "effective_default_model": effective_default_model,
+            "effective_default_model_source": effective_default_source,
             "providers": {
                 "openai": {
                     "configured": openai_src != "none",
@@ -2442,7 +2648,8 @@ def create_app(
                 },
                 "ollama": {
                     "configured": bool(ollama_models),
-                    "base_url": ollama_url,
+                    "base_url": ollama_display_url,
+                    "has_password": ollama_has_pw,
                     "source": "default" if ollama_src == "none" else ollama_src,
                     "env_override": ollama_env_override,
                     "detected_models": ollama_models,
@@ -2450,7 +2657,8 @@ def create_app(
                 },
                 "lmstudio": {
                     "configured": bool(lmstudio_models),
-                    "base_url": lmstudio_url,
+                    "base_url": lmstudio_display_url,
+                    "has_password": lmstudio_has_pw,
                     "source": "default" if lmstudio_src == "none" else lmstudio_src,
                     "env_override": lmstudio_env_override,
                     "detected_models": lmstudio_models,
@@ -2476,8 +2684,8 @@ def create_app(
         }
 
     @app.get("/api/settings")
-    async def get_settings() -> dict[str, Any]:
-        return _settings_snapshot()
+    async def get_settings(probe_local: bool = True) -> dict[str, Any]:
+        return await asyncio.to_thread(_settings_snapshot, probe_local=probe_local)
 
     @app.patch("/api/settings")
     async def patch_settings(req: Request) -> dict[str, Any]:
@@ -2497,7 +2705,7 @@ def create_app(
             raise HTTPException(
                 status_code=500, detail="Could not save settings file."
             ) from exc
-        return _settings_snapshot()
+        return await asyncio.to_thread(_settings_snapshot, probe_local=False)
 
     @app.patch("/api/settings/roles")
     async def patch_role_models(req: Request) -> dict[str, Any]:
@@ -2536,7 +2744,7 @@ def create_app(
             raise HTTPException(
                 status_code=500, detail="Could not update config.toml."
             ) from exc
-        return _settings_snapshot()
+        return await asyncio.to_thread(_settings_snapshot, probe_local=False)
 
     @app.post("/api/settings/keys")
     async def save_settings_keys(req: ProviderSettingsUpdate) -> dict[str, Any]:
@@ -2553,11 +2761,35 @@ def create_app(
                 ("OPENROUTER_API_KEY", req.openrouter_api_key.strip(), "openrouter")
             )
         if req.ollama_base_url and req.ollama_base_url.strip():
-            requested.append(("OLLAMA_BASE_URL", req.ollama_base_url.strip(), "ollama"))
-        if req.lmstudio_base_url and req.lmstudio_base_url.strip():
-            requested.append(
-                ("LMSTUDIO_BASE_URL", req.lmstudio_base_url.strip(), "lmstudio")
+            incoming_ollama = req.ollama_base_url.strip()
+            existing_ollama = os.getenv("OLLAMA_BASE_URL", "")
+            existing_sanitized, existing_has_pw = _sanitize_provider_base_url(
+                existing_ollama
             )
+            incoming_has_pw = False
+            with suppress(ValueError):
+                incoming_has_pw = urlsplit(incoming_ollama).password is not None
+            if not (
+                existing_has_pw
+                and not incoming_has_pw
+                and incoming_ollama == existing_sanitized
+            ):
+                requested.append(("OLLAMA_BASE_URL", incoming_ollama, "ollama"))
+        if req.lmstudio_base_url and req.lmstudio_base_url.strip():
+            incoming_lms = req.lmstudio_base_url.strip()
+            existing_lms = os.getenv("LMSTUDIO_BASE_URL", "")
+            existing_sanitized, existing_has_pw = _sanitize_provider_base_url(
+                existing_lms
+            )
+            incoming_has_pw = False
+            with suppress(ValueError):
+                incoming_has_pw = urlsplit(incoming_lms).password is not None
+            if not (
+                existing_has_pw
+                and not incoming_has_pw
+                and incoming_lms == existing_sanitized
+            ):
+                requested.append(("LMSTUDIO_BASE_URL", incoming_lms, "lmstudio"))
 
         for key_name, _val, _prov in requested:
             _src, env_override = _env_key_source(key_name, dotenv_map)
@@ -2570,18 +2802,35 @@ def create_app(
                     ),
                 )
 
+        # F268: write ~/.maverick/.env FIRST before mutating os.environ or provider health.
+        if req.save_to_env and requested:
+            old_env_bytes: bytes | None = None
+            if resolved_user_env_path.exists():
+                with suppress(OSError):
+                    old_env_bytes = resolved_user_env_path.read_bytes()
+            try:
+                for key_name, val, _prov in requested:
+                    save_env_key(key_name, val, env_path=resolved_user_env_path)
+            except OSError as exc:
+                if old_env_bytes is not None:
+                    with suppress(OSError):
+                        resolved_user_env_path.write_bytes(old_env_bytes)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Could not write ~/.maverick/.env; check file permissions and try again.",
+                ) from exc
+
         for key_name, val, prov in requested:
             os.environ[key_name] = val
             GLOBAL_PROVIDER_HEALTH.clear_provider(prov)
             for live_sess in sessions.values():
                 live_sess.runner.provider_health.clear_provider(prov)
             if req.save_to_env:
-                save_env_key(key_name, val, env_path=resolved_user_env_path)
                 session_only_env_keys.discard(key_name)
             else:
                 session_only_env_keys.add(key_name)
 
-        return _settings_snapshot()
+        return await asyncio.to_thread(_settings_snapshot, probe_local=True)
 
     @app.get("/api/workspace")
     async def workspace_context(session_id: str | None = None) -> dict[str, Any]:
@@ -2981,30 +3230,14 @@ def create_app(
                 status_code=400,
                 detail=f"Plan mode cannot be enabled for read-only agent '{req.agent_name}'.",
             )
-        resolved_model = (req.model_spec or "").strip()
-        if not resolved_model and session_root is not None:
-            session_cfg = load_models_config(session_root)
-            if session_cfg.source_for_key(
-                "main"
-            ) == "repo" and session_cfg.candidates_for_role("main"):
-                live_pool = build_model_pool(health=GLOBAL_PROVIDER_HEALTH)
-                if not live_pool.is_empty:
-                    main_res = resolve_role_model(
-                        "main",
-                        pool=live_pool,
-                        main_model=default_model or "",
-                        config=session_cfg,
-                        req=CapabilityRequirement(requires_tools=True),
-                    )
-                    resolved_model = main_res.model_spec
+        resolved_model, _resolved_src = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            session_root,
+            explicit_model=req.model_spec,
+            probe_local=True,
+        )
         if not resolved_model:
-            resolved_model = (default_model or "").strip()
-        if not resolved_model:
-            live_pool = build_model_pool()
-            if live_pool.all_models:
-                resolved_model = live_pool.all_models[0]
-            else:
-                raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
+            raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
         session_id = f"sess-{uuid.uuid4().hex[:8]}"
         sess_lock: SessionLock | None = None
         if session_lock_mgr is not None:
@@ -3239,6 +3472,10 @@ def create_app(
             )
         # Lock the session synchronously before the first await and always release on exit.
         sess.attaching_workspace = True
+        wt_info: WorktreeInfo | None = None
+        new_mcp_session: McpSession | None = None
+        new_sandbox: SandboxBackend | None = None
+        attach_committed = False
         try:
             raw_ws = (req.workspace_root or "").strip()
             if not raw_ws:
@@ -3250,7 +3487,6 @@ def create_app(
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
 
-            wt_info: WorktreeInfo | None = None
             session_root = target_root
             if req.use_worktree:
                 if sess.sandbox_type == "docker":
@@ -3273,12 +3509,6 @@ def create_app(
                 rel = target_root.resolve().relative_to(wt_info.repo_root.resolve())
                 session_root = (wt_info.worktree_path / rel).resolve()
                 if not session_root.is_dir():
-                    with suppress(WorktreeError, DirtyWorktreeError):
-                        remove_session_worktree(
-                            wt_info.repo_root,
-                            wt_info.worktree_path,
-                            branch_name=wt_info.branch_name,
-                        )
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -3354,15 +3584,6 @@ def create_app(
                     model_override_explicit=True,
                 )
             except (ValueError, RuntimeError) as e:
-                await new_mcp_session.aclose()
-                new_sandbox.close()
-                if wt_info is not None:
-                    with suppress(WorktreeError, DirtyWorktreeError):
-                        remove_session_worktree(
-                            wt_info.repo_root,
-                            wt_info.worktree_path,
-                            branch_name=wt_info.branch_name,
-                        )
                 raise HTTPException(status_code=400, detail=str(e)) from e
 
             new_agent.message_history = list(old_agent.message_history)
@@ -3440,9 +3661,30 @@ def create_app(
             )
             sess.publish_event(attached_ev)
             _persist_session(sess)
+            attach_committed = True
             await _record_checkpoint(sess, sess.turns)
             return sess.to_info()
         finally:
+            if not attach_committed:
+                if (
+                    new_mcp_session is not None
+                    and sess.mcp_session is not new_mcp_session
+                ):
+                    with suppress(Exception):
+                        await new_mcp_session.aclose()
+                if (
+                    new_sandbox is not None
+                    and sess.runner.agent.sandbox is not new_sandbox
+                ):
+                    with suppress(Exception):
+                        new_sandbox.close()
+                if wt_info is not None:
+                    with suppress(WorktreeError, DirtyWorktreeError, OSError):
+                        remove_session_worktree(
+                            wt_info.repo_root,
+                            wt_info.worktree_path,
+                            branch_name=wt_info.branch_name,
+                        )
             sess.attaching_workspace = False
 
     def _tui_db_path() -> Path:
@@ -4100,6 +4342,11 @@ def create_app(
         if sess is None and stored is None:
             raise HTTPException(
                 status_code=404, detail=f"Session '{session_id}' not found."
+            )
+        if sess is not None and sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete a chat while a folder is being attached.",
             )
         if (
             sess is None

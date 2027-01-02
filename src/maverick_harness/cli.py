@@ -2601,7 +2601,8 @@ def main(
         try:
             app = create_app(
                 allow_api_auto_approve=allow_api_auto_approve,
-                default_model=serve_default_model,
+                default_model=serve_default_model if model else "",
+                default_model_explicit=bool(model),
                 default_context_window=context_window,
                 default_max_context_tokens=max_context_tokens,
                 default_compaction_target=compaction_target,

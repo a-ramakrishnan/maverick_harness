@@ -2314,6 +2314,7 @@ export interface SettingsProviderKeyInfo {
 export interface SettingsLocalProviderInfo {
   configured: boolean;
   base_url: string;
+  has_password?: boolean;
   source: "default" | "session" | "dotenv" | "env";
   env_override: boolean;
   detected_models: string[];
@@ -2339,6 +2340,8 @@ export interface SettingsSnapshot {
   env_path: string;
   workspace_root: string;
   allow_api_auto_approve: boolean;
+  effective_default_model?: string;
+  effective_default_model_source?: string;
   providers: {
     openai: SettingsProviderKeyInfo;
     anthropic: SettingsProviderKeyInfo;
@@ -2476,8 +2479,38 @@ function mockSettingsSnapshot(overrides?: Partial<UserSettings>): SettingsSnapsh
   };
 }
 
-export const getUserSettings = (): Promise<SettingsSnapshot> =>
-  USE_MOCK_DATA ? Promise.resolve(mockSettingsSnapshot()) : http("/api/settings");
+export const getUserSettings = (options?: { probeLocal?: boolean }): Promise<SettingsSnapshot> => {
+  if (USE_MOCK_DATA) return Promise.resolve(mockSettingsSnapshot());
+  const qs = options?.probeLocal === false ? "?probe_local=false" : "";
+  return http(`/api/settings${qs}`);
+};
+
+export interface NewChatDefaultModelResponse {
+  model_spec: string;
+  source: string;
+  project_override: boolean;
+}
+
+export const getNewChatDefaultModel = (options?: {
+  workspaceRoot?: string;
+  noWorkspace?: boolean;
+}): Promise<NewChatDefaultModelResponse> => {
+  if (USE_MOCK_DATA) {
+    return Promise.resolve({
+      model_spec: mock.SEED_SESSION_INFOS[0]?.model_spec ?? "",
+      source: "auto",
+      project_override: false,
+    });
+  }
+  const params = new URLSearchParams();
+  if (options?.noWorkspace) {
+    params.set("no_workspace", "true");
+  } else if (options?.workspaceRoot) {
+    params.set("workspace_root", options.workspaceRoot);
+  }
+  const qs = params.toString();
+  return http(`/api/sessions/default-model${qs ? `?${qs}` : ""}`);
+};
 
 export const patchUserSettings = (patch: Partial<UserSettings>): Promise<SettingsSnapshot> =>
   USE_MOCK_DATA

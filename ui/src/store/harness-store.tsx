@@ -13,7 +13,7 @@ import type {
   TerminalSessionInfo,
 } from "@/api/client";
 import * as mock from "@/api/mock/engine";
-import { applyAppearance, applyTextSize } from "@/components/shell/ThemeToggle";
+import { applyAppearance, applyTextSize, THEME_STORAGE_KEY } from "@/components/shell/ThemeToggle";
 import { writeSendKeyMode } from "@/lib/harness/composerPrefs";
 import { appendLiveOutputRaw } from "@/lib/harness/liveOutput";
 import { applyEvent } from "@/lib/harness/session";
@@ -622,13 +622,14 @@ export class HarnessStore {
     this.onWindowFocus = () => {
       if (!this.disposed) {
         void this.syncRunningSessions();
-        void this.refreshSettings();
+        // F266: read only saved settings on focus without probing local Ollama/LM Studio.
+        void this.refreshSettings({ probeLocal: false });
       }
     };
     window.addEventListener("focus", this.onWindowFocus);
     this.onStorageChange = (event: StorageEvent) => {
       if (!this.disposed && event.key === "mel.settingsUpdatedAt") {
-        void this.refreshSettings();
+        void this.refreshSettings({ probeLocal: false });
       }
     };
     window.addEventListener("storage", this.onStorageChange);
@@ -636,7 +637,7 @@ export class HarnessStore {
       this.onVisibilityChange = () => {
         if (!this.disposed && this.isTabVisible()) {
           void this.syncRunningSessions();
-          void this.refreshSettings();
+          void this.refreshSettings({ probeLocal: false });
         }
       };
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -870,7 +871,24 @@ export class HarnessStore {
     snap: api.SettingsSnapshot,
     options?: { fromExplicitUpdate?: boolean },
   ) {
-    const us = snap.settings;
+    // F269: when no settings.json exists yet, take over the browser's existing light/dark
+    // choice once so Dark mode from v0.14.0 isn't lost on the first changed setting.
+    let effectiveAppearance: api.AppearanceMode = snap.settings.appearance;
+    if (!snap.existed && !options?.fromExplicitUpdate) {
+      try {
+        const storedTheme =
+          typeof window !== "undefined" ? window.localStorage?.getItem(THEME_STORAGE_KEY) : null;
+        if (storedTheme === "dark" || storedTheme === "light") {
+          effectiveAppearance = storedTheme;
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    const us: api.UserSettings = {
+      ...snap.settings,
+      appearance: effectiveAppearance,
+    };
     if (typeof document !== "undefined") {
       applyTextSize(us.text_size, true);
       if (options?.fromExplicitUpdate || snap.existed) {
@@ -887,7 +905,11 @@ export class HarnessStore {
       permissionMode: us.default_permission_mode,
       autoApprove: false,
       traceSummaries: us.trace_summaries,
-      ...(us.default_model ? { defaultModel: us.default_model } : {}),
+      ...(snap.effective_default_model !== undefined
+        ? { defaultModel: snap.effective_default_model }
+        : us.default_model
+          ? { defaultModel: us.default_model }
+          : {}),
       ...(Array.isArray(snap.models) && snap.models.length > 0 ? { models: snap.models } : {}),
       unavailableProviders: snap.unavailable_providers ?? s.unavailableProviders,
       allowApiAutoApprove: snap.allow_api_auto_approve,
@@ -902,10 +924,10 @@ export class HarnessStore {
     this.set((s) => ({ ...s, lastChatSearch: search }));
   }
 
-  async refreshSettings(): Promise<api.SettingsSnapshot | null> {
+  async refreshSettings(options?: { probeLocal?: boolean }): Promise<api.SettingsSnapshot | null> {
     if (api.USE_MOCK_DATA) return this.state.settingsSnapshot ?? null;
     try {
-      const snap = await api.getUserSettings();
+      const snap = await api.getUserSettings(options);
       this.applySettingsSnapshot(snap);
       return snap;
     } catch {
@@ -918,8 +940,19 @@ export class HarnessStore {
       toast.error("Full access cannot be saved as a default permission level.");
       return null;
     }
+    // F269: if no settings.json exists yet and the user didn't explicitly change appearance,
+    // carry over the browser's migrated light/dark choice into the first saved settings file.
+    let finalPatch = patch;
+    if (
+      this.state.settingsSnapshot?.existed === false &&
+      patch.appearance === undefined &&
+      (this.state.userSettings?.appearance === "dark" ||
+        this.state.userSettings?.appearance === "light")
+    ) {
+      finalPatch = { appearance: this.state.userSettings.appearance, ...patch };
+    }
     try {
-      const snap = await api.patchUserSettings(patch);
+      const snap = await api.patchUserSettings(finalPatch);
       this.applySettingsSnapshot(snap, { fromExplicitUpdate: true });
       try {
         window.localStorage?.setItem("mel.settingsUpdatedAt", String(Date.now()));
@@ -968,7 +1001,7 @@ export class HarnessStore {
         api.listSessions(),
         api.listTerminalSessions().catch(() => [] as TerminalSessionInfo[]),
         api.getRecentWorkspaces().catch(() => null),
-        api.getUserSettings().catch(() => null),
+        api.getUserSettings({ probeLocal: false }).catch(() => null),
       ]);
       const historyEntries = await Promise.all(
         sessions.map(
@@ -1414,10 +1447,13 @@ export class HarnessStore {
         : opts?.use_worktree !== undefined
           ? opts.use_worktree
           : this.state.useWorktree;
-      const effectiveModel = opts?.model_spec || this.state.defaultModel;
+      // Only send model_spec when explicitly chosen by the caller (e.g. picked on the
+      // FirstScreen). Otherwise let the server resolve it fresh using the precedence order:
+      // project main -> Settings default -> --model -> user config main -> auto.
+      const explicitModel = opts?.model_spec?.trim() || "";
       const info = await api.createSession({
         agent_name: opts?.agent_name ?? "build",
-        ...(effectiveModel ? { model_spec: effectiveModel } : {}),
+        ...(explicitModel ? { model_spec: explicitModel } : {}),
         ...(isNoWorkspace
           ? { no_workspace: true }
           : opts?.workspace_root

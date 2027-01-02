@@ -107,12 +107,12 @@ function SectionCard({
   children: React.ReactNode;
 }) {
   return (
-    <section className="rounded-xl border border-border/80 bg-card p-4 shadow-xs sm:p-5">
+    <section className="min-w-0 overflow-x-hidden rounded-xl border border-border/80 bg-card p-4 shadow-xs sm:p-5">
       <div className="mb-3 space-y-0.5">
         <h2 className="text-sm font-semibold text-foreground">{title}</h2>
-        {description && <p className="text-xs text-muted-foreground">{description}</p>}
+        {description && <p className="text-xs break-words text-muted-foreground">{description}</p>}
       </div>
-      <div className="space-y-4">{children}</div>
+      <div className="min-w-0 space-y-4">{children}</div>
     </section>
   );
 }
@@ -188,8 +188,11 @@ export function SettingsPageContent({ section }: { section: SettingsSection }) {
   const snap = state.settingsSnapshot;
 
   useEffect(() => {
-    void store.refreshSettings();
-  }, [store]);
+    // F266: probe local Ollama/LM Studio models only when opening Models or New chats;
+    // other sections read saved settings immediately without blocking on local servers.
+    const needsLocalProbe = section === "models" || section === "new-chats";
+    void store.refreshSettings({ probeLocal: needsLocalProbe });
+  }, [store, section]);
 
   // Mac app notifications state (read-only from main process, toggled via mel-action://set-notifications).
   const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() =>
@@ -220,6 +223,12 @@ export function SettingsPageContent({ section }: { section: SettingsSection }) {
   const [sessionOnly, setSessionOnly] = useState(false);
   const [savingKeys, setSavingKeys] = useState(false);
   const [savingRole, setSavingRole] = useState<string | null>(null);
+  // F270: ask before replacing a role/fallback list that holds multiple models.
+  const [pendingListChange, setPendingListChange] = useState<{
+    role: string;
+    currentList: string[];
+    nextValue: string;
+  } | null>(null);
 
   useEffect(() => {
     if (snap?.providers.ollama.base_url) {
@@ -324,16 +333,25 @@ export function SettingsPageContent({ section }: { section: SettingsSection }) {
     }
   };
 
-  const handleRoleChange = async (role: string, value: string) => {
+  const commitRoleChange = async (role: string, nextPayload: string | string[] | null) => {
     setSavingRole(role);
     try {
-      const res = await store.updateRoleModels({ [role]: value || null });
+      const res = await store.updateRoleModels({ [role]: nextPayload });
       if (res) {
+        setPendingListChange(null);
         toast.success(`Updated ${role} model.`);
       }
     } finally {
       setSavingRole(null);
     }
+  };
+
+  const handleRoleChange = (role: string, value: string, currentList: string[]) => {
+    if (currentList.length > 1) {
+      setPendingListChange({ role, currentList, nextValue: value });
+      return;
+    }
+    void commitRoleChange(role, value || null);
   };
 
   const handleRemoveCommand = async (entryId: string) => {
@@ -653,15 +671,20 @@ export function SettingsPageContent({ section }: { section: SettingsSection }) {
                   );
                 })}
 
-                <div className="grid gap-3 border-t border-border/60 pt-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
+                <div className="grid min-w-0 gap-3 border-t border-border/60 pt-3 sm:grid-cols-2">
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <label htmlFor="ollama-url" className="text-xs font-medium text-foreground">
                         Ollama address
                       </label>
-                      {snap?.providers.ollama.env_override && (
-                        <Tag tone="info">Set by environment</Tag>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1">
+                        {snap?.providers.ollama.has_password && (
+                          <Tag tone="neutral">Password saved</Tag>
+                        )}
+                        {snap?.providers.ollama.env_override && (
+                          <Tag tone="info">Set by environment</Tag>
+                        )}
+                      </div>
                     </div>
                     <input
                       id="ollama-url"
@@ -669,23 +692,28 @@ export function SettingsPageContent({ section }: { section: SettingsSection }) {
                       disabled={Boolean(snap?.providers.ollama.env_override)}
                       value={ollamaUrl}
                       onChange={(e) => setOllamaUrl(e.target.value)}
-                      className="w-full rounded-md border border-border bg-background px-3 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-60"
+                      className="min-w-0 w-full rounded-md border border-border bg-background px-3 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-60"
                     />
-                    <p className="text-xs text-muted-foreground">
+                    <p className="text-xs break-words text-muted-foreground">
                       {snap?.providers.ollama.detected_models.length
                         ? `${snap.providers.ollama.detected_models.length} local model(s) detected`
                         : "No Ollama models detected"}
                     </p>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <label htmlFor="lmstudio-url" className="text-xs font-medium text-foreground">
                         LM Studio address
                       </label>
-                      {snap?.providers.lmstudio.env_override && (
-                        <Tag tone="info">Set by environment</Tag>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1">
+                        {snap?.providers.lmstudio.has_password && (
+                          <Tag tone="neutral">Password saved</Tag>
+                        )}
+                        {snap?.providers.lmstudio.env_override && (
+                          <Tag tone="info">Set by environment</Tag>
+                        )}
+                      </div>
                     </div>
                     <input
                       id="lmstudio-url"
@@ -693,9 +721,9 @@ export function SettingsPageContent({ section }: { section: SettingsSection }) {
                       disabled={Boolean(snap?.providers.lmstudio.env_override)}
                       value={lmstudioUrl}
                       onChange={(e) => setLmstudioUrl(e.target.value)}
-                      className="w-full rounded-md border border-border bg-background px-3 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-60"
+                      className="min-w-0 w-full rounded-md border border-border bg-background px-3 py-1.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-60"
                     />
-                    <p className="text-xs text-muted-foreground">
+                    <p className="text-xs break-words text-muted-foreground">
                       {snap?.providers.lmstudio.detected_models.length
                         ? `${snap.providers.lmstudio.detected_models.length} local model(s) detected`
                         : "No LM Studio models detected"}
@@ -740,96 +768,227 @@ export function SettingsPageContent({ section }: { section: SettingsSection }) {
               <div className="divide-y divide-border/60">
                 {(snap?.role_models ?? []).map((entry) => {
                   const userVal = entry.user_value[0] ?? "";
+                  const hasList = entry.user_value.length > 1;
                   const projVal = entry.project_value.join(", ");
-                  const options = Array.from(
-                    new Set([...availableModels, ...(userVal ? [userVal] : [])]),
-                  );
+                  const options = Array.from(new Set([...availableModels, ...entry.user_value]));
+                  const pending = pendingListChange?.role === entry.role ? pendingListChange : null;
                   return (
-                    <div
-                      key={entry.role}
-                      className="flex flex-col gap-2 py-2.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono text-xs font-medium text-foreground">
-                            {entry.role}
-                          </span>
-                          {entry.project_override && <Tag tone="info">Set by project</Tag>}
+                    <div key={entry.role} className="space-y-2 py-2.5 first:pt-0 last:pb-0">
+                      <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-xs font-medium text-foreground">
+                              {entry.role}
+                            </span>
+                            {entry.project_override && <Tag tone="info">Set by project</Tag>}
+                            {hasList && !entry.project_override && (
+                              <Tag tone="neutral">{entry.user_value.length} models</Tag>
+                            )}
+                          </div>
+                          <p className="mt-0.5 break-all font-mono text-xs text-muted-foreground">
+                            {entry.project_override
+                              ? `Project override: ${projVal}`
+                              : hasList
+                                ? `List: ${entry.user_value.join(", ")}`
+                                : entry.effective_model
+                                  ? `Active: ${entry.effective_model}`
+                                  : "Auto"}
+                          </p>
                         </div>
-                        <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                          {entry.project_override
-                            ? `Project override: ${projVal}`
-                            : entry.effective_model
-                              ? `Active: ${entry.effective_model}`
-                              : "Auto"}
-                        </p>
-                      </div>
-                      <select
-                        aria-label={`Model for ${entry.role} role`}
-                        disabled={
-                          entry.project_override ||
-                          Boolean(snap?.config_error) ||
-                          savingRole === entry.role
-                        }
-                        value={entry.project_override ? "" : userVal}
-                        onChange={(e) => void handleRoleChange(entry.role, e.target.value)}
-                        className="h-8 max-w-full rounded-md border border-border bg-background px-2.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-60 sm:w-64"
-                      >
-                        <option value="">
-                          {entry.project_override
-                            ? `Set by project (${projVal})`
-                            : "Auto (inherit)"}
-                        </option>
-                        {options.map((m) => (
-                          <option key={m} value={m}>
-                            {m}
+                        <select
+                          aria-label={`Model for ${entry.role} role`}
+                          disabled={
+                            entry.project_override ||
+                            Boolean(snap?.config_error) ||
+                            savingRole === entry.role
+                          }
+                          value={entry.project_override ? "" : userVal}
+                          onChange={(e) =>
+                            handleRoleChange(entry.role, e.target.value, entry.user_value)
+                          }
+                          className="h-8 min-w-0 w-full max-w-full rounded-md border border-border bg-background px-2.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-60 sm:w-64"
+                        >
+                          <option value="">
+                            {entry.project_override
+                              ? `Set by project (${projVal})`
+                              : "Auto (inherit)"}
                           </option>
-                        ))}
-                      </select>
+                          {options.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      {pending && (
+                        <div
+                          role="alertdialog"
+                          aria-label={`Confirm updating ${entry.role} model list`}
+                          className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
+                        >
+                          <p className="break-words">
+                            <span className="font-mono font-medium">{entry.role}</span> has{" "}
+                            {pending.currentList.length} models ({pending.currentList.join(", ")}).
+                            {pending.nextValue
+                              ? ` Update only the first entry to ${pending.nextValue}, or replace the whole list?`
+                              : " Clear all models in this list?"}
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {pending.nextValue && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                className="h-7 px-2.5 text-xs"
+                                onClick={() => {
+                                  const nextList = [
+                                    pending.nextValue,
+                                    ...pending.currentList
+                                      .slice(1)
+                                      .filter((m) => m !== pending.nextValue),
+                                  ];
+                                  void commitRoleChange(entry.role, nextList);
+                                }}
+                              >
+                                Update first only
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2.5 text-xs"
+                              onClick={() =>
+                                void commitRoleChange(entry.role, pending.nextValue || null)
+                              }
+                            >
+                              {pending.nextValue ? "Replace list" : "Clear list"}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2.5 text-xs"
+                              onClick={() => setPendingListChange(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
                 {snap?.fallback && (
-                  <div className="flex flex-col gap-2 pt-2.5 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono text-xs font-medium text-foreground">
-                          fallback
-                        </span>
-                        {snap.fallback.project_override && <Tag tone="info">Set by project</Tag>}
+                  <div className="space-y-2 pt-2.5">
+                    <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-medium text-foreground">
+                            fallback
+                          </span>
+                          {snap.fallback.project_override && <Tag tone="info">Set by project</Tag>}
+                          {snap.fallback.user_value.length > 1 &&
+                            !snap.fallback.project_override && (
+                              <Tag tone="neutral">{snap.fallback.user_value.length} models</Tag>
+                            )}
+                        </div>
+                        <p className="mt-0.5 break-all font-mono text-xs text-muted-foreground">
+                          {snap.fallback.project_override
+                            ? `Project override: ${snap.fallback.project_value.join(", ")}`
+                            : snap.fallback.user_value.length > 1
+                              ? `List: ${snap.fallback.user_value.join(", ")}`
+                              : snap.fallback.effective_models.length
+                                ? `Active: ${snap.fallback.effective_models.join(", ")}`
+                                : "None"}
+                        </p>
                       </div>
-                      <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                        {snap.fallback.project_override
-                          ? `Project override: ${snap.fallback.project_value.join(", ")}`
-                          : snap.fallback.effective_models.length
-                            ? `Active: ${snap.fallback.effective_models.join(", ")}`
+                      <select
+                        aria-label="Model for fallback role"
+                        disabled={
+                          snap.fallback.project_override ||
+                          Boolean(snap.config_error) ||
+                          savingRole === "fallback"
+                        }
+                        value={
+                          snap.fallback.project_override ? "" : (snap.fallback.user_value[0] ?? "")
+                        }
+                        onChange={(e) =>
+                          handleRoleChange("fallback", e.target.value, snap.fallback.user_value)
+                        }
+                        className="h-8 min-w-0 w-full max-w-full rounded-md border border-border bg-background px-2.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-60 sm:w-64"
+                      >
+                        <option value="">
+                          {snap.fallback.project_override
+                            ? `Set by project (${snap.fallback.project_value.join(", ")})`
                             : "None"}
-                      </p>
-                    </div>
-                    <select
-                      aria-label="Model for fallback role"
-                      disabled={
-                        snap.fallback.project_override ||
-                        Boolean(snap.config_error) ||
-                        savingRole === "fallback"
-                      }
-                      value={
-                        snap.fallback.project_override ? "" : (snap.fallback.user_value[0] ?? "")
-                      }
-                      onChange={(e) => void handleRoleChange("fallback", e.target.value)}
-                      className="h-8 max-w-full rounded-md border border-border bg-background px-2.5 font-mono text-xs text-foreground focus:border-primary focus:outline-none disabled:opacity-60 sm:w-64"
-                    >
-                      <option value="">
-                        {snap.fallback.project_override
-                          ? `Set by project (${snap.fallback.project_value.join(", ")})`
-                          : "None"}
-                      </option>
-                      {availableModels.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
                         </option>
-                      ))}
-                    </select>
+                        {Array.from(new Set([...availableModels, ...snap.fallback.user_value])).map(
+                          (m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ),
+                        )}
+                      </select>
+                    </div>
+                    {pendingListChange?.role === "fallback" && (
+                      <div
+                        role="alertdialog"
+                        aria-label="Confirm updating fallback model list"
+                        className="space-y-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
+                      >
+                        <p className="break-words">
+                          <span className="font-mono font-medium">fallback</span> has{" "}
+                          {pendingListChange.currentList.length} models (
+                          {pendingListChange.currentList.join(", ")}).
+                          {pendingListChange.nextValue
+                            ? ` Update only the first entry to ${pendingListChange.nextValue}, or replace the whole list?`
+                            : " Clear all models in this list?"}
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {pendingListChange.nextValue && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              className="h-7 px-2.5 text-xs"
+                              onClick={() => {
+                                const nextList = [
+                                  pendingListChange.nextValue,
+                                  ...pendingListChange.currentList
+                                    .slice(1)
+                                    .filter((m) => m !== pendingListChange.nextValue),
+                                ];
+                                void commitRoleChange("fallback", nextList);
+                              }}
+                            >
+                              Update first only
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() =>
+                              void commitRoleChange("fallback", pendingListChange.nextValue || null)
+                            }
+                          >
+                            {pendingListChange.nextValue ? "Replace list" : "Clear list"}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2.5 text-xs"
+                            onClick={() => setPendingListChange(null)}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

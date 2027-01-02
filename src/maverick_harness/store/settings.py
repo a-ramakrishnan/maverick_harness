@@ -79,11 +79,15 @@ def _looks_like_secret_key_name(name: str) -> bool:
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
-    """Atomically write UTF-8 text to ``target`` with 0700 parent dir and 0600 file mode."""
-    target = target.expanduser()
-    parent = target.parent
+    """Atomically write UTF-8 text to ``target`` (following symlinks) with 0600 file mode."""
+    expanded = target.expanduser()
+    # F267: follow symlinks (including dangling ones) so dotfiles links stay intact
+    # and the real file behind the link is updated in place.
+    real_target = expanded.resolve()
+    parent = real_target.parent
     parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
+    default_dir = default_user_settings_path().expanduser().resolve().parent
+    if os.name == "posix" and parent == default_dir:
         with suppress(OSError):
             os.chmod(parent, 0o700)
     tmp_path: str | None = None
@@ -92,7 +96,7 @@ def _atomic_write_text(target: Path, content: str) -> None:
             mode="w",
             encoding="utf-8",
             dir=str(parent),
-            prefix=f".{target.name}.",
+            prefix=f".{real_target.name}.",
             suffix=".tmp",
             delete=False,
         ) as tf:
@@ -103,11 +107,11 @@ def _atomic_write_text(target: Path, content: str) -> None:
         if os.name == "posix":
             with suppress(OSError):
                 os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, target)
+        os.replace(tmp_path, real_target)
         tmp_path = None
         if os.name == "posix":
             with suppress(OSError):
-                os.chmod(target, 0o600)
+                os.chmod(real_target, 0o600)
     finally:
         if tmp_path is not None:
             with suppress(OSError):
@@ -182,7 +186,7 @@ def load_user_settings(path: Path | None = None) -> LoadedSettings:
     try:
         raw_text = target.read_text(encoding="utf-8")
         data = json.loads(raw_text)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         warnings.append(
             f"Settings file '{target.name}' could not be read; using defaults."
         )
@@ -376,7 +380,7 @@ def read_user_role_models(
         return {}, None
     try:
         doc = tomlkit.parse(target.read_text(encoding="utf-8"))
-    except (OSError, TOMLKitError):
+    except (OSError, UnicodeDecodeError, TOMLKitError):
         return (
             {},
             f"Could not parse '{target.name}'; fix TOML syntax before editing roles.",
@@ -440,7 +444,7 @@ def update_user_role_models(
     if target.exists():
         try:
             doc = tomlkit.parse(target.read_text(encoding="utf-8"))
-        except (OSError, TOMLKitError) as exc:
+        except (OSError, UnicodeDecodeError, TOMLKitError) as exc:
             raise ConfigFileError(
                 f"Refusing to modify '{target.name}' because it is not valid TOML."
             ) from exc
@@ -467,10 +471,20 @@ def update_user_role_models(
                 if key in models_table:
                     del models_table[key]  # type: ignore[operator]
             elif key == "fallback" or len(specs) > 1:
-                arr = tomlkit.array()
-                for s in specs:
-                    arr.append(s)
-                models_table[key] = arr  # type: ignore[index]
+                existing_val = models_table.get(key)
+                if (
+                    isinstance(existing_val, list)
+                    and len(existing_val) == len(specs)
+                    and hasattr(existing_val, "__setitem__")
+                ):
+                    # Preserve inline array formatting & comments when updating entries in place (F270).
+                    for idx, s in enumerate(specs):
+                        existing_val[idx] = s
+                else:
+                    arr = tomlkit.array()
+                    for s in specs:
+                        arr.append(s)
+                    models_table[key] = arr  # type: ignore[index]
             else:
                 models_table[key] = specs[0]  # type: ignore[index]
 

@@ -8,10 +8,11 @@ import {
   Loader2,
   MessageSquare,
 } from "lucide-react";
-import { useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import {
   extractApiErrorMessage,
+  getNewChatDefaultModel,
   inspectWorkspaceFolder,
   pickWorkspaceFolder,
   type AgentName,
@@ -112,8 +113,46 @@ export function FirstScreen({
         : Boolean(state.useWorktree);
 
   const agentName: AgentName = savedDraft.agentName || "build";
+  const [resolvedDefaultModel, setResolvedDefaultModel] = useState<string>("");
+  const selectedFolderPath = folderChoice.kind === "folder" ? folderChoice.path : "";
+  const settingsDefaultModel = state.userSettings?.default_model ?? "";
+  const mainRoleKey = JSON.stringify(
+    state.settingsSnapshot?.role_models?.find((r) => r.role === "main")?.user_value ?? [],
+  );
+
+  // Keep the displayed model in sync with what the server will actually use for the
+  // chosen folder (project main -> Settings default -> --model -> user config main -> auto).
+  useEffect(() => {
+    if (savedDraft.modelTouched && savedDraft.modelSpec) return;
+    let cancelled = false;
+    const reqOpts = selectedFolderPath
+      ? { workspaceRoot: selectedFolderPath }
+      : { noWorkspace: true };
+    void getNewChatDefaultModel(reqOpts)
+      .then((res) => {
+        if (!cancelled && res && typeof res.model_spec === "string") {
+          setResolvedDefaultModel(res.model_spec);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setResolvedDefaultModel("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedFolderPath,
+    savedDraft.modelTouched,
+    savedDraft.modelSpec,
+    state.defaultModel,
+    settingsDefaultModel,
+    mainRoleKey,
+  ]);
+
   const effectiveModel =
-    (savedDraft.modelTouched && savedDraft.modelSpec ? savedDraft.modelSpec : state.defaultModel) ||
+    (savedDraft.modelTouched && savedDraft.modelSpec
+      ? savedDraft.modelSpec
+      : resolvedDefaultModel || state.defaultModel) ||
     state.models[0] ||
     "";
   const defaultPermissionMode: PermissionMode =
@@ -229,9 +268,13 @@ export function FirstScreen({
         const isNoWorkspace = folderChoice.kind === "none";
         // Set plan_mode atomically in the create request so if plan mode fails,
         // no chat is created, nothing is sent, and the typed text stays.
+        // Only send model_spec when the user explicitly picked a model on the first screen;
+        // otherwise let the server resolve it fresh (project main -> Settings default -> --model -> user config main -> auto).
         const created = await store.createSession({
           agent_name: agentName,
-          ...(effectiveModel ? { model_spec: effectiveModel } : {}),
+          ...(savedDraft.modelTouched && savedDraft.modelSpec
+            ? { model_spec: savedDraft.modelSpec }
+            : {}),
           permission_mode: permissionMode,
           ...(planMode ? { plan_mode: true } : {}),
           ...(isNoWorkspace
