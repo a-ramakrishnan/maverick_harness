@@ -799,6 +799,84 @@ describe("M51 PR 1: DesktopAppController update window & chat-link security", ()
     expect(updateWins[0]!.isDestroyed()).toBe(true);
     expect(controller.getUpdateWindow()).toBeNull();
   });
+
+  it("M50 PR 2B: allows set-notifications ONLY from Mel's own page, syncs state, and blocks invalid/untrusted requests", async () => {
+    const tmpDir = makeTempDir("mel-notif-bridge-");
+    const userDataDir = path.join(tmpDir, "userData");
+    const homeDir = path.join(tmpDir, "home");
+    const ws = path.join(tmpDir, "project");
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(ws, { recursive: true });
+
+    const syncedStates: boolean[] = [];
+    const mainWin = new FakeMainWindow();
+    (mainWin as unknown as { syncNotificationsState?: (v: boolean) => void }).syncNotificationsState =
+      (v: boolean) => {
+        syncedStates.push(v);
+      };
+
+    const launcher = {
+      onStateChange: () => () => {},
+      setTurnActiveChecker: () => {},
+      getState: () => ({
+        state: "ready",
+        baseUrl: "http://127.0.0.1:45679",
+        error: null,
+        errorKind: null,
+        pid: 99999,
+      }),
+      getToken: () => "tok-notif",
+      getLastHealth: () => ({ ok: true, active_turns: 0 }),
+      start: async () => "http://127.0.0.1:45679",
+      stop: async () => {},
+      restart: async () => "http://127.0.0.1:45679",
+    } as unknown as MelServerLauncher<SimpleHealthClient>;
+
+    const menuSyncCalls: boolean[] = [];
+    const controller = new DesktopAppController({
+      launcher,
+      logger: new DesktopLogger({ logDir: path.join(tmpDir, "logs") }),
+      userDataDir,
+      homeDir,
+      configuredWorkspace: ws,
+      notificationPollIntervalMs: 0,
+      notificationsEnabled: true,
+      onNotificationsChanged: (v) => menuSyncCalls.push(v),
+      requestSingleInstanceLock: () => true,
+      createWindow: () => mainWin,
+      openExternal: () => {},
+      quitApp: () => {},
+    });
+
+    await controller.onAppReady();
+    (controller as unknown as { setAllowedOrigin(o: string): void }).setAllowedOrigin(
+      "http://127.0.0.1:45679",
+    );
+    mainWin.loadURL("http://127.0.0.1:45679/settings");
+
+    // 1. Trusted Mel page toggles notifications off and back on.
+    expect(mainWin.simulateNavigate("mel-action://set-notifications?enabled=0")).toBe(true);
+    expect(controller.isNotificationsEnabled()).toBe(false);
+    expect(menuSyncCalls).toEqual([false]);
+    expect(syncedStates).toEqual([false]);
+
+    expect(mainWin.simulateNavigate("mel-action://set-notifications?enabled=1")).toBe(true);
+    expect(controller.isNotificationsEnabled()).toBe(true);
+    expect(menuSyncCalls).toEqual([false, true]);
+    expect(syncedStates).toEqual([false, true]);
+
+    // 2. Arbitrary query values are refused.
+    expect(mainWin.simulateNavigate("mel-action://set-notifications?enabled=yes")).toBe(true);
+    expect(controller.isNotificationsEnabled()).toBe(true);
+    expect(menuSyncCalls).toEqual([false, true]);
+
+    // 3. Untrusted origin CANNOT toggle notifications.
+    mainWin.loadURL("https://evil.example/phish");
+    expect(mainWin.simulateNavigate("mel-action://set-notifications?enabled=0")).toBe(true);
+    expect(controller.isNotificationsEnabled()).toBe(true);
+    expect(menuSyncCalls).toEqual([false, true]);
+  });
 });
 
 describe("M51 PR 1 fixes: stalled replies, 64 KB stream cap, hardened key setup, F212 & F213", () => {

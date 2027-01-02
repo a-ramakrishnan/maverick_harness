@@ -50,7 +50,7 @@ from maverick_harness.mcp.toolsets import (
 from maverick_harness.permissions.gate import Approver, wrap_tool_with_permission
 from maverick_harness.permissions.policy import PermissionPolicy, build_policy
 from maverick_harness.permissions.provenance import ProvenanceRecord, ProvenanceTracker
-from maverick_harness.sandbox.base import SandboxBackend
+from maverick_harness.sandbox.base import NoWorkspaceSandbox, SandboxBackend
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.tools.registry import get_tools
 from maverick_harness.tools.web import ACTIVE_WEB_TURN_STATE, WebTurnState
@@ -72,6 +72,7 @@ class CodingAgent:
         approver: Approver | None = None,
         sandbox: SandboxBackend | None = None,
         workspace_root: Path | None = None,
+        no_workspace: bool = False,
         autonomous: bool = False,
         tools: list[Callable[..., Any]] | None = None,
         extra_tools: list[Callable[..., Any]] | None = None,
@@ -107,15 +108,25 @@ class CodingAgent:
         self.compaction_target_tokens = compaction_target_tokens
         self.summarizer = summarizer
         self.trace_summaries = trace_summaries
-        resolved_root = (
-            workspace_root
-            if workspace_root is not None
-            else getattr(sandbox, "workspace_root", None)
-        )
-        self.workspace_root: Path = (resolved_root or Path.cwd()).resolve()
-        self.policy = policy or build_policy(
-            auto_approve=False, workspace_root=self.workspace_root
-        )
+        self.no_workspace = no_workspace
+        if no_workspace:
+            self.workspace_root: Path | None = None
+            self.policy = policy or build_policy(
+                auto_approve=False,
+                workspace_root=None,
+                load_project_file=False,
+                allow_project_commands=False,
+            )
+        else:
+            resolved_root = (
+                workspace_root
+                if workspace_root is not None
+                else getattr(sandbox, "workspace_root", None)
+            )
+            self.workspace_root = (resolved_root or Path.cwd()).resolve()
+            self.policy = policy or build_policy(
+                auto_approve=False, workspace_root=self.workspace_root
+            )
         self.approver: Approver | None = approver
         self.approved_plan: str = ""
         self.message_history: list[ModelMessage] = []
@@ -137,20 +148,24 @@ class CodingAgent:
         self.budget_tracker: Any = None
         self.provider_health: Any = None
         self.late_tool_results: list[tuple[str, dict[str, Any], str]] = []
-        if self.policy.provenance_tracker is None:
-            self.policy.provenance_tracker = ProvenanceTracker(
-                session_id=f"mem-{uuid.uuid4().hex[:10]}",
-                workspace_root=self.workspace_root,
-                store=None,
-                on_record=self.record_provenance,
-            )
-        elif self.policy.provenance_tracker._on_record is None:
-            self.policy.provenance_tracker.set_on_record(self.record_provenance)
+        if not self.no_workspace and self.workspace_root is not None:
+            if self.policy.provenance_tracker is None:
+                self.policy.provenance_tracker = ProvenanceTracker(
+                    session_id=f"mem-{uuid.uuid4().hex[:10]}",
+                    workspace_root=self.workspace_root,
+                    store=None,
+                    on_record=self.record_provenance,
+                )
+            elif self.policy.provenance_tracker._on_record is None:
+                self.policy.provenance_tracker.set_on_record(self.record_provenance)
         self.output_store = output_store if output_store is not None else OutputStore()
-        self.sandbox: SandboxBackend = sandbox or LocalSandbox(
-            workspace_root=self.workspace_root,
-            allow_outside_workspace=self.policy.container_mode,
-        )
+        if self.no_workspace:
+            self.sandbox: SandboxBackend = sandbox or NoWorkspaceSandbox()
+        else:
+            self.sandbox = sandbox or LocalSandbox(
+                workspace_root=self.workspace_root,
+                allow_outside_workspace=self.policy.container_mode,
+            )
         self._history_processor: (
             Callable[[list[ModelMessage]], list[ModelMessage]] | None
         ) = None
@@ -158,7 +173,8 @@ class CodingAgent:
         self._closed: bool = False
         self._lsp_manager: LspManager | None = None
         if (
-            include_lsp
+            not self.no_workspace
+            and include_lsp
             and self.workspace_root is not None
             and getattr(self.sandbox, "name", "") != "docker"
         ):
@@ -186,10 +202,11 @@ class CodingAgent:
                 container_mode=self.policy.container_mode,
                 store=self.output_store,
                 workspace_root=self.workspace_root,
+                no_workspace=self.no_workspace,
                 include_todo=include_todo,
                 include_ask_user=include_ask_user,
                 include_plan_mode=include_plan_mode,
-                include_lsp=include_lsp,
+                include_lsp=include_lsp and not self.no_workspace,
                 lsp_manager=self._lsp_manager,
                 allowed_tools=allowed_tools,
             )
@@ -208,6 +225,7 @@ class CodingAgent:
                 read_only=read_only,
                 autonomous=autonomous,
                 has_lsp=has_lsp_tool,
+                no_workspace=self.no_workspace,
             )
         )
         self._instructions = instructions
@@ -414,7 +432,7 @@ class CodingAgent:
 
     def detect_git_changed_files(self) -> list[str] | None:
         """Query `git --no-optional-locks status --porcelain` via sandbox, or None."""
-        if self.read_only:
+        if self.read_only or self.no_workspace or self.workspace_root is None:
             return None
         try:
             res = self.sandbox.run(

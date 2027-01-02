@@ -1,11 +1,19 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { AlertTriangle, ArrowDown, FileDiff, Loader2, Terminal } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { getSessionDiff, type DiffScope } from "@/api/client";
+import {
+  getSessionDiff,
+  listSessionFiles,
+  type AgentName,
+  type DiffScope,
+  type PermissionMode,
+} from "@/api/client";
 import { ApprovalQueue } from "@/components/chat/ApprovalBanner";
-import { Composer } from "@/components/chat/Composer";
+import { AttachFolderPopover } from "@/components/chat/AttachFolderPopover";
+import { Composer, type QueueEditDraft } from "@/components/chat/Composer";
 import { ControlBar } from "@/components/chat/ControlBar";
+import { FirstScreen } from "@/components/chat/FirstScreen";
 import { Inspector } from "@/components/chat/Inspector";
 import { InteractionCard } from "@/components/chat/InteractionCard";
 import {
@@ -14,8 +22,10 @@ import {
   RunningTurnTimer,
   TurnGroupView,
 } from "@/components/chat/Timeline";
-import { Button } from "@/components/ui/button";
+import type { MonoOption } from "@/components/common/MonoSelect";
+import { resolvePermissionMode } from "@/lib/harness/approval";
 import { formatDuration } from "@/lib/harness/format";
+import { AGENTS } from "@/lib/harness/models";
 import { collectPins } from "@/lib/harness/pins";
 import {
   activeTurnMetrics,
@@ -28,6 +38,7 @@ import {
   buildChatTurns,
   formatTurnStageLabel,
   readKeepStepsOpen,
+  replySuggestsChoosingFolder,
   writeKeepStepsOpen,
 } from "@/lib/harness/turns";
 import { sumUsage } from "@/lib/harness/usage";
@@ -35,9 +46,15 @@ import { isNearBottom, useTimelineAutoScroll } from "@/lib/harness/useTimelineAu
 import { useHarnessState, useHarnessStore } from "@/store/harness-store";
 
 export const Route = createFileRoute("/")({
-  validateSearch: (search: Record<string, unknown>): { session?: string } => {
+  validateSearch: (search: Record<string, unknown>): { session?: string; new?: boolean } => {
+    const out: { session?: string; new?: boolean } = {};
     const session = search["session"];
-    return typeof session === "string" ? { session } : {};
+    if (typeof session === "string" && session) out.session = session;
+    const isNew = search["new"];
+    if (isNew === true || isNew === "1" || isNew === "true" || isNew === 1) {
+      out.new = true;
+    }
+    return out;
   },
   head: () => ({
     meta: [
@@ -57,12 +74,6 @@ export const Route = createFileRoute("/")({
   }),
   component: ChatView,
 });
-
-const SUGGESTIONS = [
-  "Add request metrics to the batch worker and run its tests",
-  "Explain how the pipeline package is structured",
-  "Search for leftover TODOs in a loop until none remain",
-];
 
 const NO_EVENTS: never[] = [];
 const NO_THINKING: never[] = [];
@@ -127,14 +138,60 @@ function SlimProgressBar({
 function ChatView() {
   const store = useHarnessStore();
   const state = useHarnessState();
-  const { session: sessionId } = Route.useSearch();
-  const session = state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0];
+  const navigate = useNavigate();
+  const { session: sessionId, new: isNewChat } = Route.useSearch();
+  const [missingSessionChecked, setMissingSessionChecked] = useState<string | null>(null);
+  const requestedMissing = Boolean(
+    !isNewChat &&
+    sessionId &&
+    !state.sessions.some((s) => s.session_id === sessionId) &&
+    missingSessionChecked !== sessionId,
+  );
+  useEffect(() => {
+    if (!requestedMissing || !sessionId) return;
+    let cancelled = false;
+    const sync =
+      typeof store.syncRunningSessions === "function"
+        ? store.syncRunningSessions()
+        : Promise.resolve();
+    void sync.finally(() => {
+      if (!cancelled) setMissingSessionChecked(sessionId);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [requestedMissing, sessionId, store]);
+
+  const session = isNewChat
+    ? undefined
+    : requestedMissing
+      ? undefined
+      : (state.sessions.find((s) => s.session_id === sessionId) ?? state.sessions[0]);
   const events = (session && state.events[session.session_id]) ?? NO_EVENTS;
   const savedThinking = (session && state.thinking?.[session.session_id]) ?? NO_THINKING;
   const activeId = session?.session_id;
   const liveState = activeId ? state.liveTurnState?.[activeId] : undefined;
 
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [localDrafts, setLocalDrafts] = useState<Record<string, string>>({});
+  const hasStoreDrafts = typeof store.setSessionDraft === "function";
+  const drafts = hasStoreDrafts ? (state.drafts ?? {}) : localDrafts;
+  const updateDraftForSession = useCallback(
+    (sid: string, updater: string | ((prev: string) => string)) => {
+      if (hasStoreDrafts) {
+        const cur = (state.drafts ?? {})[sid] ?? "";
+        const nextVal = typeof updater === "function" ? updater(cur) : updater;
+        store.setSessionDraft(sid, nextVal);
+      } else {
+        setLocalDrafts((prev) => {
+          const cur = prev[sid] ?? "";
+          const nextVal = typeof updater === "function" ? updater(cur) : updater;
+          return { ...prev, [sid]: nextVal };
+        });
+      }
+    },
+    [hasStoreDrafts, state.drafts, store],
+  );
+  const [queueEdits, setQueueEdits] = useState<Record<string, QueueEditDraft | null>>({});
   const [focusTick, setFocusTick] = useState(0);
   const approvalFocusRef = useRef<(() => boolean) | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -206,13 +263,10 @@ function ChatView() {
     if (!activeId || !activeRestore) return;
     if (consumedRestoreTokensRef.current.has(activeRestore.token)) return;
     consumedRestoreTokensRef.current.add(activeRestore.token);
-    setDrafts((prev) => ({
-      ...prev,
-      [activeId]: prependReturnedMessages(activeRestore.messages, prev[activeId] ?? ""),
-    }));
+    updateDraftForSession(activeId, (cur) => prependReturnedMessages(activeRestore.messages, cur));
     setFocusTick((t) => t + 1);
     store.consumeRestore(activeId, activeRestore.token);
-  }, [activeId, activeRestore, store]);
+  }, [activeId, activeRestore, store, updateDraftForSession]);
 
   const pins = useMemo(() => collectPins(events), [events]);
   const todos = useMemo(() => {
@@ -263,7 +317,12 @@ function ChatView() {
   }, [events]);
 
   useEffect(() => {
-    if (!activeId || !hasTurnEditSignal || session?.workspace_missing) {
+    if (
+      !activeId ||
+      !hasTurnEditSignal ||
+      session?.workspace_missing ||
+      session?.has_workspace === false
+    ) {
       setTurnDiffSummary(null);
       return;
     }
@@ -285,7 +344,13 @@ function ChatView() {
     return () => {
       active = false;
     };
-  }, [activeId, changesRefreshKey, hasTurnEditSignal, session?.workspace_missing]);
+  }, [
+    activeId,
+    changesRefreshKey,
+    hasTurnEditSignal,
+    session?.workspace_missing,
+    session?.has_workspace,
+  ]);
 
   useEffect(() => {
     if (window.innerWidth < 1100) setInspectorOpen(false);
@@ -349,26 +414,85 @@ function ChatView() {
     return () => observer.disconnect();
   }, [busy, activeId, timelineRef]);
 
+  const modelOptions: MonoOption[] = useMemo(() => {
+    const base =
+      session?.model_spec && !state.models.includes(session.model_spec)
+        ? [session.model_spec, ...state.models]
+        : state.models;
+    const withPending =
+      session?.pending_model_spec && !base.includes(session.pending_model_spec)
+        ? [session.pending_model_spec, ...base]
+        : base;
+    const opts: MonoOption[] = withPending.map((value) => ({ value }));
+    for (const [provider, reason] of Object.entries(state.unavailableProviders ?? {})) {
+      opts.push({
+        value: `__unavailable__${provider}`,
+        label: `${provider} (unavailable)`,
+        description: reason,
+        title: `${provider}: ${reason}`,
+        disabled: true,
+      });
+    }
+    return opts;
+  }, [session?.model_spec, session?.pending_model_spec, state.models, state.unavailableProviders]);
+
+  const agentOptions: MonoOption[] = useMemo(
+    () => AGENTS.map((a) => ({ value: a.name, description: a.description })),
+    [],
+  );
+
+  const handleListFiles = useCallback(
+    (query: string) => {
+      if (!activeId) return Promise.resolve({ files: [], truncated: false });
+      return listSessionFiles(activeId, query, 50);
+    },
+    [activeId],
+  );
+
+  // Wait for the initial store refresh (or a newly requested session ID arriving from sync)
+  // before showing the First Screen so typed text isn't wiped when chats arrive.
+  const waitingForInitialLoad =
+    (state.loaded === false || requestedMissing) && !state.connectionError;
+
   if (!session) {
-    return (
-      <div className="flex flex-1 items-center justify-center p-8 text-center">
-        <div>
-          <p className="text-sm font-medium">
-            {state.connectionError ? "Unable to connect to Mel engine" : "No sessions yet"}
-          </p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {state.connectionError
-              ? state.connectionError
-              : "Create one with New Session in the sidebar."}
-          </p>
+    if (waitingForInitialLoad) {
+      return (
+        <div
+          data-testid="chat-loading"
+          role="status"
+          aria-live="polite"
+          className="flex flex-1 items-center justify-center p-8 text-center"
+        >
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Loader2 className="size-4 animate-spin text-primary" />
+            <span>Loading chats…</span>
+          </div>
         </div>
-      </div>
+      );
+    }
+    if (state.connectionError) {
+      return (
+        <div className="flex flex-1 items-center justify-center p-8 text-center">
+          <div>
+            <p className="text-sm font-medium">Unable to connect to Mel engine</p>
+            <p className="mt-1 text-xs text-muted-foreground">{state.connectionError}</p>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <FirstScreen
+        onCreatedAndSent={(newSessionId) => {
+          void navigate({ to: "/", search: { session: newSessionId } });
+        }}
+      />
     );
   }
 
   const id = session.session_id;
+  const hasWorkspace = session.has_workspace !== false;
   const draft = drafts[id] ?? "";
-  const setDraft = (value: string) => setDrafts((d) => ({ ...d, [id]: value }));
+  const setDraft = (value: string) => updateDraftForSession(id, value);
   const supportsSteer = Boolean(state.serverCapabilities?.steer);
   const supportsInterrupt = Boolean(state.serverCapabilities?.interrupt);
   const checkpoints = new Set(session.checkpoints ?? []);
@@ -405,10 +529,9 @@ function ChatView() {
   };
 
   const commentOnLine = (filePath: string, lineNumber: number) => {
-    setDrafts((prev) => {
-      const cur = prev[id] ?? "";
+    updateDraftForSession(id, (cur) => {
       const prefix = cur && !cur.endsWith("\n") ? `${cur}\n` : cur;
-      return { ...prev, [id]: `${prefix}${filePath}:${lineNumber} — ` };
+      return `${prefix}${filePath}:${lineNumber} — `;
     });
     setFocusTick((t) => t + 1);
   };
@@ -445,7 +568,6 @@ function ChatView() {
     <div className="flex min-h-0 flex-1 flex-col">
       <ControlBar
         session={session}
-        usage={usage}
         hasEvents={events.length > 0}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((o) => !o)}
@@ -488,31 +610,28 @@ function ChatView() {
                   <Terminal className="mx-auto size-8 text-muted-foreground" />
                   <p className="mt-3 text-sm font-medium">Start a turn</p>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    Ask the <span className="font-mono">{session.agent_name}</span> agent to
-                    inspect, edit or test the workspace.
+                    {hasWorkspace ? (
+                      <>
+                        Ask the <span className="font-mono">{session.agent_name}</span> agent to
+                        inspect, edit or test the workspace.
+                      </>
+                    ) : (
+                      "Ask anything, or choose a folder above when you want Mel to work on files."
+                    )}
                   </p>
-                  <div className="mt-5 flex flex-col items-center gap-2">
-                    {SUGGESTIONS.map((s) => (
-                      <Button
-                        variant="outline"
-                        key={s}
-                        type="button"
-                        onClick={() => setDraft(s)}
-                        className="h-auto rounded-lg border border-border bg-card px-4 py-2.5 whitespace-normal text-xs text-muted-foreground shadow-xs transition-all hover:border-primary/40 hover:text-foreground hover:shadow-panel"
-                      >
-                        {s}
-                      </Button>
-                    ))}
-                  </div>
                 </div>
               ) : (
                 turns.map((turn) => {
                   const checkpointTurn =
+                    hasWorkspace &&
                     !busy &&
                     turn.assistantTurnIndex !== undefined &&
                     checkpoints.has(turn.assistantTurnIndex)
                       ? turn.assistantTurnIndex
                       : undefined;
+                  const showChooseFolderInChat =
+                    !hasWorkspace &&
+                    Boolean(turn.reply && replySuggestsChoosingFolder(turn.reply.text));
                   return (
                     <TurnGroupView
                       key={`${id}-${turn.id}`}
@@ -523,6 +642,19 @@ function ChatView() {
                       liveText={turn.inProgress ? liveState?.text : undefined}
                       liveThinking={turn.inProgress ? liveState?.thinking : undefined}
                       liveToolOutputs={turn.inProgress ? liveState?.toolOutputs : undefined}
+                      chooseFolderAction={
+                        showChooseFolderInChat ? (
+                          <div className="flex items-center gap-2 pl-1">
+                            <AttachFolderPopover
+                              sessionId={id}
+                              sandbox={session.sandbox}
+                              disabled={busy}
+                              buttonLabel="Choose folder"
+                              buttonVariant="default"
+                            />
+                          </div>
+                        ) : undefined
+                      }
                     />
                   );
                 })
@@ -646,14 +778,46 @@ function ChatView() {
                 pendingSteers={waitingSteers}
                 queuedPrompts={session.queued_prompts}
                 onRemoveQueued={(qid) => void store.removeQueued(id, qid)}
+                onEditQueued={(qid, patch) => store.editQueued(id, qid, patch)}
+                onReorderQueued={(qids) => store.reorderQueued(id, qids)}
+                onSendQueued={(qid) => store.sendQueuedNow(id, qid)}
+                editingQueue={queueEdits[id] ?? null}
+                onEditingQueueChange={(next) => setQueueEdits((prev) => ({ ...prev, [id]: next }))}
                 supportsSteer={supportsSteer}
                 supportsInterrupt={supportsInterrupt}
                 busy={busy}
                 disabled={Boolean(session.workspace_missing)}
                 disabledReason="This chat's folder was deleted. Start a new session in an existing folder."
                 model={session.model_spec}
+                pendingModel={session.pending_model_spec ?? null}
                 focusTick={focusTick}
                 onArrowUpFromEmpty={() => approvalFocusRef.current?.() ?? false}
+                hasOpenCard={approvals.length > 0 || Boolean(openQuestion)}
+                onListFiles={
+                  !hasWorkspace || session.workspace_missing ? undefined : handleListFiles
+                }
+                agentName={session.agent_name}
+                agentOptions={agentOptions}
+                onChangeAgent={(agent: AgentName) => void store.setAgent(id, agent)}
+                modelOptions={modelOptions}
+                onChangeModel={(modelSpec: string) => void store.setModel(id, modelSpec)}
+                permissionMode={resolvePermissionMode(session)}
+                allowApiAutoApprove={state.allowApiAutoApprove}
+                onChangePermissionMode={(mode: PermissionMode) =>
+                  void store.setSessionPermissionMode(id, mode)
+                }
+                planMode={Boolean(session.plan_mode)}
+                planModeSupported={state.serverCapabilities?.plan_mode !== false}
+                onTogglePlanMode={(active: boolean) => void store.setPlanMode(id, active)}
+                onVerifyNow={hasWorkspace ? () => void store.verifyNow(id) : undefined}
+                verifyStatus={session.verify_status}
+                onCompact={() => void store.compact(id)}
+                hasEvents={events.length > 0}
+                usage={usage}
+                contextTokens={session.context_tokens}
+                contextWindow={session.context_window}
+                turns={session.turns}
+                budget={session.budget}
               />
             </div>
           </div>
@@ -678,6 +842,7 @@ function ChatView() {
             }
             sandbox={session.sandbox}
             permissionMode={session.permission_mode}
+            hasWorkspace={hasWorkspace}
             workspaceMissing={Boolean(session.workspace_missing)}
             activeTab={inspectorTab}
             onTabChange={setInspectorTab}

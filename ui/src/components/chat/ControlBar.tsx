@@ -1,64 +1,52 @@
 import {
-  CheckCircle2,
-  ClipboardList,
+  AlertTriangle,
   Eraser,
   Folder,
   GitBranch,
-  Package,
+  MoreHorizontal,
   PanelRight,
   Pencil,
   Undo2,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import {
-  MAX_SESSION_TITLE_LEN,
-  type AgentName,
-  type PermissionMode,
-  type SessionInfo,
-} from "@/api/client";
-import { ModelSelect, MonoSelect } from "@/components/common/MonoSelect";
+import { MAX_SESSION_TITLE_LEN, type SessionInfo } from "@/api/client";
+import { AttachFolderPopover } from "@/components/chat/AttachFolderPopover";
 import { StatusDot, Tag } from "@/components/common/Tag";
 import { Button } from "@/components/ui/button";
-import { PERMISSION_MODE_META, resolvePermissionMode } from "@/lib/harness/approval";
-import { formatTokens } from "@/lib/harness/format";
-import { AGENTS } from "@/lib/harness/models";
-import { formatCacheHitPct, type Usage } from "@/lib/harness/usage";
-import { useHarnessState, useHarnessStore } from "@/store/harness-store";
+import { focusFirstMenuItem, handleMenuKeyDown } from "@/lib/harness/menuNav";
+import { useHarnessStore } from "@/store/harness-store";
 
-const AGENT_OPTIONS = AGENTS.map((a) => ({ value: a.name, description: a.description }));
-
-function formatUsd(val: number | null | undefined): string {
-  if (val === null || val === undefined) return "–";
-  if (val === 0) return "$0.00";
-  if (val < 0.01) return `$${val.toFixed(4)}`;
-  return `$${val.toFixed(2)}`;
-}
+type ConfirmKind = "clear" | "revert" | null;
 
 export function ControlBar({
   session,
-  usage,
   hasEvents,
   inspectorOpen,
   onToggleInspector,
 }: {
   session: SessionInfo;
-  usage: Usage;
   hasEvents: boolean;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
 }) {
   const store = useHarnessStore();
-  const { allowApiAutoApprove, serverCapabilities } = useHarnessState();
   const id = session.session_id;
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(session.title);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmKind, setConfirmKind] = useState<ConfirmKind>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const titleHandledRef = useRef(false);
+  const menuContainerRef = useRef<HTMLDivElement>(null);
+  const menuListRef = useRef<HTMLDivElement>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setEditingTitle(false);
     setTitleDraft(session.title);
+    setMenuOpen(false);
+    setConfirmKind(null);
   }, [id, session.title]);
 
   useEffect(() => {
@@ -68,8 +56,27 @@ export function ControlBar({
     }
   }, [editingTitle]);
 
+  useEffect(() => {
+    if (confirmKind) {
+      cancelBtnRef.current?.focus();
+    }
+  }, [confirmKind]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    window.requestAnimationFrame(() => focusFirstMenuItem(menuListRef.current));
+    const onPointerDown = (ev: MouseEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(ev.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [menuOpen]);
+
   const startEditingTitle = () => {
     titleHandledRef.current = false;
+    setMenuOpen(false);
     setTitleDraft(session.title);
     setEditingTitle(true);
   };
@@ -87,34 +94,69 @@ export function ControlBar({
     setEditingTitle(false);
     void store.renameSession(id, raw);
   };
-  const currentPermMode = resolvePermissionMode(session);
+
   const busy =
     session.status === "running" ||
     session.status === "awaiting_approval" ||
     session.status === "awaiting_input";
-  const statusLabel =
-    session.status === "awaiting_input"
-      ? "waiting for your answer"
-      : session.status.replaceAll("_", " ");
-  const planModeSupported = serverCapabilities?.plan_mode !== false;
-  const permissionOptions = (
-    ["supervised", "auto_edits", "full_access"] as const satisfies readonly PermissionMode[]
-  ).map((mode) => ({
-    value: mode,
-    label: PERMISSION_MODE_META[mode].label,
-    description:
-      mode === "full_access" && !allowApiAutoApprove
-        ? "Requires --allow-api-auto-approve"
-        : PERMISSION_MODE_META[mode].description,
-    disabled: mode === "full_access" && !allowApiAutoApprove,
-  }));
+  const hasWorkspace = session.has_workspace !== false;
+  const canRevertToStart = Boolean(
+    hasWorkspace && session.checkpoints?.includes(0) && session.turns > 0,
+  );
+  const projectPath = hasWorkspace ? session.project_root || session.workspace_root || "" : "";
+  const projectName = projectPath.split("/").filter(Boolean).pop() ?? "";
+
+  const handleConfirm = () => {
+    const kind = confirmKind;
+    setConfirmKind(null);
+    if (kind === "clear") {
+      void store.clear(id);
+    } else if (kind === "revert") {
+      void store.revert(id, 0);
+    }
+  };
+
   return (
     <header className="shrink-0 border-b border-border/80 bg-card">
-      <div className="flex items-start gap-3 px-5 pt-5 pb-4 sm:px-7">
-        <div className="min-w-0 flex-1">
-          <p className="mb-2 text-xs font-medium text-muted-foreground">
-            Workspace <span className="text-muted-foreground">/ Chat</span>
-          </p>
+      <div className="flex min-h-12 items-center gap-2 px-3 py-2 sm:px-6">
+        {/* Project / Chat title */}
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden sm:gap-2">
+          <StatusDot status={session.status} />
+          {!hasWorkspace ? (
+            <>
+              <span className="hidden shrink-0 items-center gap-1 rounded-md border border-border/80 bg-muted/50 px-2 py-0.5 font-mono text-xs text-muted-foreground sm:inline-flex">
+                No folder
+              </span>
+              <AttachFolderPopover
+                sessionId={id}
+                sandbox={session.sandbox}
+                disabled={busy}
+                buttonLabel="Choose folder"
+                compactLabelOnMobile
+              />
+              <span
+                aria-hidden
+                className="hidden shrink-0 text-xs text-muted-foreground/60 sm:inline"
+              >
+                /
+              </span>
+            </>
+          ) : (
+            projectName && (
+              <>
+                <span
+                  className="inline-flex max-w-[18ch] shrink-0 items-center gap-1 truncate font-mono text-xs text-muted-foreground"
+                  title={session.workspace_root || session.project_root}
+                >
+                  <Folder className="size-3.5 shrink-0" />
+                  <span className="truncate">{projectName}</span>
+                </span>
+                <span aria-hidden className="shrink-0 text-xs text-muted-foreground/60">
+                  /
+                </span>
+              </>
+            )
+          )}
           {editingTitle ? (
             <input
               ref={titleInputRef}
@@ -133,252 +175,174 @@ export function ControlBar({
                   cancelEditingTitle();
                 }
               }}
-              className="w-full max-w-xl rounded-md border border-primary/60 bg-background px-2 py-0.5 text-lg leading-snug font-semibold text-foreground focus:outline-none sm:text-xl"
+              className="min-w-0 flex-1 rounded-md border border-primary/60 bg-background px-2 py-0.5 text-sm leading-snug font-semibold text-foreground focus:outline-none sm:max-w-lg"
             />
           ) : (
-            <div className="group flex items-center gap-1.5">
-              <h1
-                className="truncate text-lg leading-snug font-semibold sm:text-xl"
-                onDoubleClick={startEditingTitle}
-                title="Double-click to rename chat"
-              >
-                {session.title}
-              </h1>
-              <Button
-                variant="ghost"
-                size="icon"
-                type="button"
-                aria-label="Rename chat"
-                title="Rename chat"
-                onClick={startEditingTitle}
-                className="size-7 shrink-0 text-muted-foreground opacity-70 transition-opacity hover:text-foreground hover:opacity-100 focus-visible:opacity-100"
-              >
-                <Pencil className="size-3.5" />
-              </Button>
-            </div>
-          )}
-          <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
-            <StatusDot status={session.status} />
-            <span className="capitalize">{statusLabel}</span>
-            {session.plan_mode && <Tag tone="pinned">planning</Tag>}
-            <span aria-hidden>·</span>
-            <span>{session.turns} turns</span>
-            {(session.project_root || session.workspace_root) && (
-              <>
-                <span aria-hidden>·</span>
-                <span
-                  className="inline-flex max-w-[28ch] items-center gap-1 truncate font-mono text-xs"
-                  title={session.workspace_root || session.project_root}
-                >
-                  <Folder className="size-3 shrink-0" />
-                  <span className="truncate">
-                    {(session.project_root || session.workspace_root || "")
-                      .split("/")
-                      .filter(Boolean)
-                      .pop()}
-                  </span>
-                </span>
-                {session.workspace_missing && <Tag tone="danger">folder deleted</Tag>}
-              </>
-            )}
-            {session.use_worktree && session.worktree_branch && (
-              <>
-                <span aria-hidden>·</span>
-                <span
-                  className="inline-flex items-center gap-1 font-mono text-xs text-foreground/80"
-                  title={session.workspace_root || session.worktree_branch}
-                >
-                  <GitBranch className="size-3" />
-                  {session.worktree_branch}
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-        <Button
-          variant="outline"
-          size="icon"
-          type="button"
-          onClick={onToggleInspector}
-          aria-label={inspectorOpen ? "Hide inspector" : "Show inspector"}
-          title={inspectorOpen ? "Hide inspector" : "Show inspector"}
-          aria-pressed={inspectorOpen}
-          className="hidden size-9 text-muted-foreground lg:flex"
-        >
-          <PanelRight className="size-4" />
-        </Button>
-      </div>
-      <div className="grid grid-cols-[4.25rem_minmax(0,1fr)_2rem_2rem] items-center gap-2 border-t border-border/60 bg-card px-5 py-2.5 sm:flex sm:flex-wrap sm:px-7">
-        <MonoSelect
-          label="Agent persona"
-          value={session.agent_name}
-          options={AGENT_OPTIONS}
-          onChange={(v) => void store.setAgent(id, v as AgentName)}
-          className="w-full sm:w-32"
-        />
-        <ModelSelect
-          value={session.model_spec}
-          onChange={(v) => void store.setModel(id, v)}
-          className="w-full min-w-0 sm:w-60"
-        />
-        <MonoSelect
-          label="Permission mode"
-          value={currentPermMode}
-          options={permissionOptions}
-          onChange={(v) => void store.setSessionPermissionMode(id, v as PermissionMode)}
-          className="col-span-2 w-full sm:w-36"
-        />
-        {planModeSupported && (
-          <Button
-            variant={session.plan_mode ? "secondary" : "outline"}
-            size="sm"
-            type="button"
-            className={
-              session.plan_mode
-                ? "h-8 gap-1.5 border border-pinned/40 bg-pinned/10 px-2.5 text-xs text-pinned hover:bg-pinned/20"
-                : "h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-            }
-            aria-label="Plan mode"
-            aria-pressed={Boolean(session.plan_mode)}
-            title={
-              session.plan_mode
-                ? "Plan mode is on — click to turn off without approving a plan"
-                : "Turn on plan mode (writes disabled until plan approved)"
-            }
-            disabled={busy}
-            onClick={() => void store.setPlanMode(id, !session.plan_mode)}
-          >
-            <ClipboardList className="size-3.5" />
-            {session.plan_mode ? "Planning" : "Plan"}
-          </Button>
-        )}
-        <Button
-          variant="outline"
-          size="sm"
-          type="button"
-          className="h-8 gap-1.5 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-          aria-label="Verify"
-          title={session.verify_status || "Run project verify command now"}
-          disabled={busy}
-          onClick={() => void store.verifyNow(id)}
-        >
-          <CheckCircle2 className="size-3.5" />
-          Verify
-        </Button>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-8 w-8 px-0 text-muted-foreground"
-          aria-label="Compact"
-          title="Compact context"
-          disabled={!hasEvents}
-          onClick={() => void store.compact(id)}
-        >
-          <Package className="size-3.5" />
-        </Button>
-        {session.checkpoints?.includes(0) && session.turns > 0 && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-8 w-8 px-0 text-muted-foreground"
-            aria-label="Revert to start"
-            title="Revert workspace and conversation to turn 0"
-            disabled={busy}
-            onClick={() => void store.revert(id, 0)}
-          >
-            <Undo2 className="size-3.5" />
-          </Button>
-        )}
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-8 w-8 px-0 text-muted-foreground"
-          aria-label="Clear"
-          title="Clear timeline"
-          disabled={!hasEvents}
-          onClick={() => void store.clear(id)}
-        >
-          <Eraser className="size-3.5" />
-        </Button>
-        <div
-          aria-label="Live usage"
-          className="col-span-4 ml-auto flex flex-wrap items-center gap-1.5 py-1 font-mono text-xs text-muted-foreground"
-        >
-          <span className="font-medium text-foreground">{formatTokens(usage.input_tokens)}</span> in
-          ·{" "}
-          <span className="text-success">
-            {formatCacheHitPct(usage.input_tokens, usage.cache_read_tokens, {
-              cacheWriteTokens: usage.cache_write_tokens,
-              modelSpec: session.model_spec,
-            })}
-          </span>{" "}
-          cached ·{" "}
-          <span className="font-medium text-foreground">{formatTokens(usage.output_tokens)}</span>{" "}
-          out ·{" "}
-          <Tag>
-            {usage.requests} {usage.requests === 1 ? "request" : "requests"}
-          </Tag>
-          {session.budget && (
-            <span
-              aria-label="Session cost and budget"
-              className="inline-flex items-center gap-1.5 pl-1"
+            <h1
+              className="min-w-0 truncate text-sm leading-snug font-semibold text-foreground sm:text-base"
+              onDoubleClick={startEditingTitle}
+              title={`${session.title} — double-click to rename`}
             >
-              <span>·</span>
-              {session.budget.session_cost_usd !== null || session.budget.turn_cost_usd !== null ? (
-                <span>
-                  turn{" "}
-                  <span className="font-medium text-foreground">
-                    {formatUsd(session.budget.turn_cost_usd)}
-                  </span>{" "}
-                  / session{" "}
-                  <span className="font-medium text-foreground">
-                    {formatUsd(session.budget.session_cost_usd)}
-                  </span>
-                </span>
-              ) : (
-                <span>
-                  session{" "}
-                  <span className="font-medium text-foreground">
-                    {formatTokens(session.budget.session_tokens)} tok
-                  </span>
-                </span>
-              )}
-              {session.budget.progress_ratio !== null && (
-                <span
-                  className="inline-flex items-center gap-1.5"
-                  title={session.budget.progress_label ?? "Budget usage"}
-                >
-                  <span
-                    role="progressbar"
-                    aria-label="Budget progress"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={Math.min(100, Math.round(session.budget.progress_ratio * 100))}
-                    className="inline-block h-1.5 w-16 overflow-hidden rounded-full bg-muted"
-                  >
-                    <span
-                      className={`block h-full transition-all ${
-                        session.budget.progress_ratio >= 1
-                          ? "bg-destructive"
-                          : session.budget.progress_ratio >= 0.8
-                            ? "bg-warning"
-                            : "bg-primary"
-                      }`}
-                      style={{
-                        width: `${Math.min(100, Math.max(2, Math.round(session.budget.progress_ratio * 100)))}%`,
-                      }}
-                    />
-                  </span>
-                  <span className="text-xs">
-                    {session.budget.progress_label ??
-                      `${Math.round(session.budget.progress_ratio * 100)}%`}
-                  </span>
-                </span>
-              )}
+              {session.title}
+            </h1>
+          )}
+          {session.plan_mode && <Tag tone="pinned">planning</Tag>}
+          {session.workspace_missing && <Tag tone="danger">folder deleted</Tag>}
+          {session.use_worktree && session.worktree_branch && (
+            <span
+              className="hidden items-center gap-1 font-mono text-xs text-muted-foreground md:inline-flex"
+              title={session.workspace_root || session.worktree_branch}
+            >
+              <GitBranch className="size-3 shrink-0" />
+              <span className="max-w-[16ch] truncate">{session.worktree_branch}</span>
             </span>
           )}
         </div>
+
+        {/* Right: Chat actions menu + Inspector toggle */}
+        <div className="flex shrink-0 items-center gap-1">
+          <div
+            ref={menuContainerRef}
+            className="relative"
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && menuOpen) {
+                e.preventDefault();
+                e.stopPropagation();
+                setMenuOpen(false);
+              }
+            }}
+          >
+            <Button
+              variant="ghost"
+              size="icon"
+              type="button"
+              aria-label="Chat actions"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              title="Rename, clear, or revert chat"
+              onClick={() => setMenuOpen((o) => !o)}
+              className="size-8 text-muted-foreground hover:text-foreground"
+            >
+              <MoreHorizontal className="size-4" />
+            </Button>
+            {menuOpen && (
+              <div
+                ref={menuListRef}
+                role="menu"
+                aria-label="Chat actions menu"
+                onKeyDown={(e) => handleMenuKeyDown(e, () => setMenuOpen(false))}
+                className="absolute top-full right-0 z-30 mt-1 w-52 max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-popover p-1 shadow-lg"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={startEditingTitle}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent"
+                >
+                  <Pencil className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span>Rename chat</span>
+                </button>
+                {canRevertToStart && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setConfirmKind("revert");
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Undo2 className="size-3.5 shrink-0 text-muted-foreground" />
+                    <span>Revert to start</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={!hasEvents || busy}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setConfirmKind("clear");
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-destructive transition-colors hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Eraser className="size-3.5 shrink-0" />
+                  <span>Clear chat</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <Button
+            variant="ghost"
+            size="icon"
+            type="button"
+            onClick={onToggleInspector}
+            aria-label={inspectorOpen ? "Hide inspector" : "Show inspector"}
+            title={inspectorOpen ? "Hide inspector" : "Show inspector"}
+            aria-pressed={inspectorOpen}
+            className="hidden size-8 text-muted-foreground hover:text-foreground lg:flex"
+          >
+            <PanelRight className="size-4" />
+          </Button>
+        </div>
       </div>
+
+      {/* F219: Confirmation dialog before Clear or Revert to start */}
+      {confirmKind && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="mel-confirm-title"
+          aria-describedby="mel-confirm-desc"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              setConfirmKind(null);
+            }
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md rounded-lg border border-border bg-card p-5 shadow-xl">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 size-5 shrink-0 text-destructive" />
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <h2 id="mel-confirm-title" className="text-sm font-semibold text-foreground">
+                  {confirmKind === "clear" ? "Clear this chat?" : "Revert workspace to start?"}
+                </h2>
+                <p id="mel-confirm-desc" className="text-xs leading-relaxed text-muted-foreground">
+                  {confirmKind === "clear"
+                    ? "This removes all messages, steps, saved thinking, and undo checkpoints from this chat. Files already saved on disk are not changed."
+                    : "This restores workspace files to their state before turn 1 and removes all messages and later turns from this chat. A backup copy is saved first."}
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <Button
+                ref={cancelBtnRef}
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={() => setConfirmKind(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="h-8 text-xs"
+                onClick={handleConfirm}
+              >
+                {confirmKind === "clear" ? "Clear chat" : "Revert to start"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </header>
   );
 }

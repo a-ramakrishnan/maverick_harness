@@ -244,7 +244,39 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
     out.clipboardWriteOk = clipRes.writeOk;
     out.clipboardReadDenied = clipRes.readDenied;
 
-    // F215: "Check for updates" must be fully visible at the default window size without scrolling.
+    // F215 + M50 PR 2B: "Settings" at the bottom of the sidebar AND "Check for updates"
+    // inside Settings -> General must both be fully visible at the default window size without scrolling.
+    await waitFor(async () => {
+      return await bw.webContents.executeJavaScript(\`
+        Boolean(document.querySelector('[data-testid="sidebar-settings-link"]'))
+      \`);
+    }, 15000, "Settings button visible in sidebar");
+
+    const settingsBtnVis = await bw.webContents.executeJavaScript(\`
+      (() => {
+        const link = document.querySelector('[data-testid="sidebar-settings-link"]');
+        if (!link) return { found: false };
+        const rect = link.getBoundingClientRect();
+        return {
+          found: true,
+          visibleWithoutScroll: rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight,
+        };
+      })()
+    \`);
+
+    await bw.webContents.executeJavaScript(\`
+      (() => {
+        const el = document.querySelector('[data-testid="sidebar-settings-link"]');
+        if (el) el.click();
+      })()
+    \`, true);
+
+    await waitFor(async () => {
+      return await bw.webContents.executeJavaScript(\`
+        Boolean(document.querySelector('a[href="mel-action://check-for-updates"]'))
+      \`);
+    }, 10000, "Check for updates link rendered in Settings -> General");
+
     const updatesVis = await bw.webContents.executeJavaScript(\`
       (() => {
         const link = document.querySelector('a[href="mel-action://check-for-updates"]');
@@ -260,8 +292,18 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
         };
       })()
     \`);
-    out.updatesButtonVisibleWithoutScroll = Boolean(updatesVis && updatesVis.visibleWithoutScroll);
+    out.updatesButtonVisibleWithoutScroll = Boolean(
+      settingsBtnVis && settingsBtnVis.visibleWithoutScroll &&
+      updatesVis && updatesVis.visibleWithoutScroll
+    );
     out.updatesButtonRect = updatesVis && updatesVis.found ? updatesVis : undefined;
+
+    await bw.webContents.executeJavaScript(\`
+      (() => {
+        const back = document.querySelector('[data-testid="settings-back-button"]');
+        if (back) back.click();
+      })()
+    \`, true);
 
     // Fix 1: choose Dark mode in the real page.
     await bw.webContents.executeJavaScript(\`
@@ -502,55 +544,52 @@ exports.run = async ({ app, BrowserWindow, controller, launcher, logger }) => {
     document.querySelector('a[href="mel-action://open-anyway"]').click();
   \`, true);
 
-  // 3. Wait for the real Web UI to load and show the sidebar Settings toggle (F244) or Provider Keys button.
+  // 3. Wait for the real Web UI to load and show the sidebar Settings link (M50 PR 2B).
   await waitFor(async () => {
     const w = getBw();
     if (!w || w.webContents.isLoading()) return false;
     if (!w.webContents.getURL().startsWith(snap.baseUrl)) return false;
     return await w.webContents.executeJavaScript(\`
-      Boolean(document.querySelector('[data-testid="sidebar-settings-toggle"]')) ||
-      Array.from(document.querySelectorAll("button")).some((b) =>
-        (b.textContent || "").includes("Provider Keys")
-      )
+      Boolean(document.querySelector('[data-testid="sidebar-settings-link"]'))
     \`);
-  }, 20000, "Sidebar Settings or Provider Keys button visible in Web UI");
+  }, 20000, "Sidebar Settings link visible in Web UI");
 
-  // 4. Expand folded Settings if needed, click "Provider Keys", and confirm the modal opens.
+  // 4. Open Settings -> Models and confirm API keys & local servers opens cleanly.
   await bw.webContents.executeJavaScript(\`
-    const findKeys = () => Array.from(document.querySelectorAll("button")).find((b) =>
-      (b.textContent || "").includes("Provider Keys")
-    );
-    if (!findKeys()) {
-      const settingsToggle = document.querySelector('[data-testid="sidebar-settings-toggle"]');
-      if (settingsToggle) settingsToggle.click();
-    }
+    (() => {
+      const link = document.querySelector('[data-testid="sidebar-settings-link"]');
+      if (!link) throw new Error("Settings link not found");
+      link.click();
+    })()
   \`, true);
 
   await waitFor(async () => {
     const w = getBw();
     if (!w) return false;
     return await w.webContents.executeJavaScript(\`
-      Array.from(document.querySelectorAll("button")).some((b) =>
-        (b.textContent || "").includes("Provider Keys")
+      Array.from(document.querySelectorAll("a")).some((a) =>
+        (a.textContent || "").trim() === "Models"
       )
     \`);
-  }, 10000, "Provider Keys button visible after opening Settings");
+  }, 10000, "Models section link visible in Settings navigation");
 
   await bw.webContents.executeJavaScript(\`
-    const btn = Array.from(document.querySelectorAll("button")).find((b) =>
-      (b.textContent || "").includes("Provider Keys")
-    );
-    if (!btn) throw new Error("Provider Keys button not found");
-    btn.click();
+    (() => {
+      const link = Array.from(document.querySelectorAll("a")).find((a) =>
+        (a.textContent || "").trim() === "Models"
+      );
+      if (!link) throw new Error("Models section link not found");
+      link.click();
+    })()
   \`, true);
 
   const providerKeysOpened = await waitFor(async () => {
     const w = getBw();
     if (!w) return false;
     return await w.webContents.executeJavaScript(\`
-      (document.body.innerText || "").includes("Provider Keys & Local Servers")
+      (document.body.innerText || "").includes("API keys & local servers")
     \`);
-  }, 10000, "Provider Keys modal opened");
+  }, 10000, "Models API keys & local servers section opened");
 
   // 5. Close and reopen window: Ollama screen must NOT appear again in this app run.
   bw.close();

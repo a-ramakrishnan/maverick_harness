@@ -38,18 +38,6 @@ vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => mockNavigate,
 }));
 
-vi.mock("@/components/shell/NewSessionMenu", () => ({
-  NewSessionMenu: () => <div data-testid="mock-new-session-menu" />,
-}));
-
-vi.mock("@/components/shell/SettingsModal", () => ({
-  SettingsModal: () => null,
-}));
-
-vi.mock("@/components/shell/ThemeToggle", () => ({
-  ThemeToggle: () => <button type="button">Theme</button>,
-}));
-
 function makeSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
   return {
     session_id: "sess-1",
@@ -162,7 +150,6 @@ describe("M46 PR 2 phase 1: M47 chat rename & F140 MRU ordering", () => {
       <HarnessContext.Provider value={store}>
         <ControlBar
           session={store.getState().sessions[0]!}
-          usage={EMPTY_USAGE}
           hasEvents={false}
           inspectorOpen={true}
           onToggleInspector={() => undefined}
@@ -171,7 +158,8 @@ describe("M46 PR 2 phase 1: M47 chat rename & F140 MRU ordering", () => {
     );
 
     // Escape cancels
-    fireEvent.click(screen.getByRole("button", { name: "Rename chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Chat actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename chat" }));
     const headerInput = screen.getByRole("textbox", { name: "Chat title" });
     expect(headerInput).toHaveAttribute("maxLength", String(api.MAX_SESSION_TITLE_LEN));
     fireEvent.change(headerInput, { target: { value: "Nevermind" } });
@@ -179,7 +167,8 @@ describe("M46 PR 2 phase 1: M47 chat rename & F140 MRU ordering", () => {
     expect(patchSpy).not.toHaveBeenCalled();
 
     // Save during running turn
-    fireEvent.click(screen.getByRole("button", { name: "Rename chat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Chat actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename chat" }));
     const headerInput2 = screen.getByRole("textbox", { name: "Chat title" });
     fireEvent.change(headerInput2, { target: { value: "Live header rename" } });
     fireEvent.keyDown(headerInput2, { key: "Enter" });
@@ -192,7 +181,6 @@ describe("M46 PR 2 phase 1: M47 chat rename & F140 MRU ordering", () => {
       <HarnessContext.Provider value={store}>
         <ControlBar
           session={store.getState().sessions[0]!}
-          usage={EMPTY_USAGE}
           hasEvents={false}
           inspectorOpen={true}
           onToggleInspector={() => undefined}

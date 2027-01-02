@@ -100,7 +100,7 @@ def _read_toml_lsp_table(path: Path) -> tuple[dict[str, object] | None, list[str
         return None, []
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         msg = f"Ignoring invalid LSP config in '{path}': {exc}"
         logger.warning(msg)
         return None, [msg]

@@ -193,6 +193,11 @@ export interface ServerCapabilities {
   workspaces?: boolean;
   workspace_picker?: boolean;
   detached_turns?: boolean;
+  queue_edit?: boolean;
+  pending_model?: boolean;
+  file_mentions?: boolean;
+  no_workspace?: boolean;
+  settings?: boolean;
 }
 
 export interface HealthInfo {
@@ -251,6 +256,8 @@ export interface QueuedPrompt {
   queue_id: string;
   prompt: string;
   created_at: string;
+  held?: boolean;
+  paused?: boolean;
 }
 
 export interface PendingSteer {
@@ -353,7 +360,9 @@ export interface SessionInfo {
   title_user_set?: boolean;
   agent_name: AgentName;
   model_spec: string;
+  pending_model_spec?: string | null;
   sandbox: "local" | "docker";
+  has_workspace?: boolean;
   workspace_root?: string;
   project_root?: string;
   workspace_missing?: boolean;
@@ -829,6 +838,32 @@ export type HarnessEvent =
       message: string;
     }
   | {
+      event_type: "WorkspaceAttached";
+      ts: string;
+      workspace_root: string;
+      project_root?: string;
+      use_worktree?: boolean;
+      worktree_branch?: string;
+      note: string;
+    }
+  | {
+      event_type: "ModelSwitched";
+      ts: string;
+      model_spec: string;
+    }
+  | {
+      event_type: "PendingModelChanged";
+      ts: string;
+      pending_model_spec: string | null;
+    }
+  | {
+      event_type: "ModelSwitchFailed";
+      ts: string;
+      requested_model_spec: string;
+      model_spec: string;
+      error: string;
+    }
+  | {
       event_type: "SteerQueued";
       ts: string;
       steer_id: string;
@@ -1001,10 +1036,17 @@ export interface CreateSessionRequest {
   model_spec?: string;
   sandbox: Sandbox;
   workspace_root?: string;
+  no_workspace?: boolean;
   use_worktree?: boolean;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
+  plan_mode?: boolean;
   trace_summaries?: boolean;
+}
+
+export interface AttachWorkspaceRequest {
+  workspace_root: string;
+  use_worktree?: boolean;
 }
 
 export interface PatchSessionRequest {
@@ -1292,6 +1334,7 @@ export interface PickWorkspaceResponse {
 export interface WorkspaceContext {
   workspace: string;
   project_root?: string;
+  has_workspace?: boolean;
   exists?: boolean;
   is_git_repo?: boolean;
   instruction_files: { name: string; detected: boolean }[];
@@ -1773,12 +1816,18 @@ export async function getSessionThinking(id: string): Promise<SavedThinkingEntry
 export const createSession = (req: CreateSessionRequest): Promise<SessionInfo> =>
   USE_MOCK_DATA ? mock.createSession(req) : post("/api/sessions", req);
 
-export const patchSession = (id: string, req: PatchSessionRequest): Promise<void> =>
+export const attachSessionWorkspace = (
+  id: string,
+  req: AttachWorkspaceRequest,
+): Promise<SessionInfo> =>
+  USE_MOCK_DATA
+    ? mock.attachSessionWorkspace(id, req)
+    : post(`/api/sessions/${encodeURIComponent(id)}/workspace`, req);
+
+export const patchSession = (id: string, req: PatchSessionRequest): Promise<SessionInfo | void> =>
   USE_MOCK_DATA
     ? mock.patchSession(id, req)
-    : http<unknown>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify(req) }).then(
-        () => undefined,
-      );
+    : http<SessionInfo>(`/api/sessions/${id}`, { method: "PATCH", body: JSON.stringify(req) });
 
 export const streamTurn = (
   id: string,
@@ -1831,6 +1880,28 @@ export const submitHumanInput = (
 export const getSessionPolicy = (id: string): Promise<SessionPolicySummary> =>
   USE_MOCK_DATA ? mock.getSessionPolicy(id) : http(`/api/sessions/${id}/policy`);
 
+export interface AllowedCommandsListResponse {
+  project_root: string | null;
+  entries: AllowedCommandEntry[];
+  warning?: string | null;
+}
+
+export const listAllowedCommands = (options?: {
+  allProjects?: boolean;
+  sessionId?: string;
+  workspaceRoot?: string;
+}): Promise<AllowedCommandsListResponse> => {
+  if (USE_MOCK_DATA) {
+    return Promise.resolve({ project_root: null, entries: [], warning: null });
+  }
+  const params = new URLSearchParams();
+  if (options?.allProjects) params.set("all_projects", "true");
+  if (options?.sessionId) params.set("session_id", options.sessionId);
+  if (options?.workspaceRoot) params.set("workspace_root", options.workspaceRoot);
+  const qs = params.toString();
+  return http(`/api/permissions/allowed-commands${qs ? `?${qs}` : ""}`);
+};
+
 export const removeAllowedCommand = (entryId: string): Promise<{ removed: boolean; id: string }> =>
   USE_MOCK_DATA
     ? Promise.resolve({ removed: true, id: entryId })
@@ -1862,6 +1933,13 @@ export const pickWorkspaceFolder = (initialDir?: string): Promise<PickWorkspaceR
   USE_MOCK_DATA
     ? mock.pickWorkspaceFolder(initialDir)
     : post("/api/workspaces/pick", initialDir ? { initial_dir: initialDir } : {});
+
+export const inspectWorkspaceFolder = (
+  folderPath: string,
+): Promise<{ workspace: WorkspaceEntry }> =>
+  USE_MOCK_DATA
+    ? mock.inspectWorkspaceFolder(folderPath)
+    : post("/api/workspaces/inspect", { path: folderPath });
 
 /** Extract the human-readable FastAPI detail from an error thrown by `http()`. */
 export function extractApiErrorMessage(error: unknown, fallback: string): string {
@@ -1909,6 +1987,61 @@ export const removeQueuedPrompt = (
   USE_MOCK_DATA
     ? Promise.resolve({ removed: queueId, queued: [] })
     : http(`/api/sessions/${id}/queue/${encodeURIComponent(queueId)}`, { method: "DELETE" });
+
+export const updateQueuedPrompt = (
+  id: string,
+  queueId: string,
+  patch: { prompt?: string; held?: boolean },
+): Promise<{ item: QueuedPrompt; queued: QueuedPrompt[] }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({
+        item: {
+          queue_id: queueId,
+          prompt: patch.prompt ?? "",
+          created_at: new Date().toISOString(),
+          held: patch.held ?? false,
+          paused: false,
+        },
+        queued: [],
+      })
+    : http(`/api/sessions/${id}/queue/${encodeURIComponent(queueId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+
+export const reorderQueuedPrompts = (
+  id: string,
+  queueIds: string[],
+): Promise<{ queued: QueuedPrompt[] }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ queued: [] })
+    : post(`/api/sessions/${id}/queue/reorder`, { queue_ids: queueIds });
+
+export const sendQueuedPromptNow = (
+  id: string,
+  queueId: string,
+): Promise<{
+  status: "steering" | "queued" | "started";
+  steer_id?: string;
+  queue_id: string;
+  queued: QueuedPrompt[];
+  pending_steers?: PendingSteer[];
+  session?: SessionInfo;
+}> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ status: "started", queue_id: queueId, queued: [] })
+    : post(`/api/sessions/${id}/queue/${encodeURIComponent(queueId)}/send`);
+
+export const listSessionFiles = (
+  id: string,
+  query = "",
+  limit = 50,
+): Promise<{ files: string[]; truncated: boolean }> =>
+  USE_MOCK_DATA
+    ? Promise.resolve({ files: [], truncated: false })
+    : http(
+        `/api/sessions/${id}/files?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`,
+      );
 
 export const steerSession = (
   id: string,
@@ -2153,6 +2286,250 @@ export const getProviderSettings = (): Promise<ProviderSettings> =>
 
 export const updateProviderSettings = (req: ProviderSettingsUpdate): Promise<ProviderSettings> =>
   USE_MOCK_DATA ? getProviderSettings() : post("/api/settings/providers", req);
+
+export type AppearanceMode = "system" | "light" | "dark";
+export type TextSizeMode = "small" | "default" | "large";
+export type SendKeySetting = "enter" | "cmd_enter";
+export type SafeDefaultPermissionMode = "supervised" | "auto_edits";
+
+export interface UserSettings {
+  appearance: AppearanceMode;
+  text_size: TextSizeMode;
+  send_key: SendKeySetting;
+  default_model: string;
+  default_permission_mode: SafeDefaultPermissionMode;
+  default_use_worktree: boolean;
+  default_sandbox: Sandbox;
+  trace_summaries: boolean;
+}
+
+export interface SettingsProviderKeyInfo {
+  configured: boolean;
+  status: "saved" | "not_set";
+  source: "none" | "session" | "dotenv" | "env";
+  env_override: boolean;
+  unavailable_reason?: string | null;
+}
+
+export interface SettingsLocalProviderInfo {
+  configured: boolean;
+  base_url: string;
+  has_password?: boolean;
+  source: "default" | "session" | "dotenv" | "env";
+  env_override: boolean;
+  detected_models: string[];
+  unavailable_reason?: string | null;
+}
+
+export interface SettingsRoleModelInfo {
+  role: string;
+  user_value: string[];
+  project_value: string[];
+  effective_model?: string | null;
+  source?: string | null;
+  project_override: boolean;
+  skipped?: Array<{ model_spec: string; reason: string; source?: string }>;
+}
+
+export interface SettingsSnapshot {
+  settings: UserSettings;
+  existed: boolean;
+  warnings: string[];
+  settings_path: string;
+  config_path: string;
+  env_path: string;
+  workspace_root: string;
+  allow_api_auto_approve: boolean;
+  effective_default_model?: string;
+  effective_default_model_source?: string;
+  providers: {
+    openai: SettingsProviderKeyInfo;
+    anthropic: SettingsProviderKeyInfo;
+    openrouter: SettingsProviderKeyInfo;
+    ollama: SettingsLocalProviderInfo;
+    lmstudio: SettingsLocalProviderInfo;
+  };
+  models: string[];
+  models_by_provider: Record<string, string[]>;
+  unavailable_providers: Record<string, string>;
+  role_models: SettingsRoleModelInfo[];
+  fallback: {
+    user_value: string[];
+    project_value: string[];
+    effective_models: string[];
+    project_override: boolean;
+  };
+  config_error: string | null;
+  routing_warnings: string[];
+  budget_limits: {
+    max_turn_cost_usd: number | null;
+    max_session_cost_usd: number | null;
+    max_turn_tokens: number | null;
+    max_session_tokens: number | null;
+    summary: string;
+    warnings: string[];
+  };
+  mcp_servers: Array<{
+    name: string;
+    status: string;
+    transport?: string | null;
+    source: string;
+    reason?: string;
+  }>;
+  mcp_errors: string[];
+}
+
+function mockSettingsSnapshot(overrides?: Partial<UserSettings>): SettingsSnapshot {
+  return {
+    settings: {
+      appearance: "system",
+      text_size: "default",
+      send_key: "enter",
+      default_model: "",
+      default_permission_mode: "supervised",
+      default_use_worktree: false,
+      default_sandbox: "local",
+      trace_summaries: false,
+      ...overrides,
+    },
+    existed: false,
+    warnings: [],
+    settings_path: "~/.maverick/settings.json",
+    config_path: "~/.maverick/config.toml",
+    env_path: "~/.maverick/.env",
+    workspace_root: mock.WORKSPACE_CONTEXT.workspace,
+    allow_api_auto_approve: false,
+    providers: {
+      openai: { configured: true, status: "saved", source: "dotenv", env_override: false },
+      anthropic: { configured: false, status: "not_set", source: "none", env_override: false },
+      openrouter: { configured: false, status: "not_set", source: "none", env_override: false },
+      ollama: {
+        configured: false,
+        base_url: "http://localhost:11434/v1",
+        source: "default",
+        env_override: false,
+        detected_models: [],
+      },
+      lmstudio: {
+        configured: false,
+        base_url: "http://localhost:1234/v1",
+        source: "default",
+        env_override: false,
+        detected_models: [],
+      },
+    },
+    models: Array.from(new Set(mock.SEED_SESSION_INFOS.map((s) => s.model_spec))),
+    models_by_provider: {},
+    unavailable_providers: {},
+    role_models: [
+      {
+        role: "main",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+      {
+        role: "plan",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+      {
+        role: "reviewer",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+      {
+        role: "explore",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+      {
+        role: "summarizer",
+        user_value: [],
+        project_value: [],
+        effective_model: null,
+        source: "pool",
+        project_override: false,
+      },
+    ],
+    fallback: { user_value: [], project_value: [], effective_models: [], project_override: false },
+    config_error: null,
+    routing_warnings: [],
+    budget_limits: {
+      max_turn_cost_usd: null,
+      max_session_cost_usd: null,
+      max_turn_tokens: null,
+      max_session_tokens: null,
+      summary: "off",
+      warnings: [],
+    },
+    mcp_servers: [],
+    mcp_errors: [],
+  };
+}
+
+export const getUserSettings = (options?: { probeLocal?: boolean }): Promise<SettingsSnapshot> => {
+  if (USE_MOCK_DATA) return Promise.resolve(mockSettingsSnapshot());
+  const qs = options?.probeLocal === false ? "?probe_local=false" : "";
+  return http(`/api/settings${qs}`);
+};
+
+export interface NewChatDefaultModelResponse {
+  model_spec: string;
+  source: string;
+  project_override: boolean;
+}
+
+export const getNewChatDefaultModel = (options?: {
+  workspaceRoot?: string;
+  noWorkspace?: boolean;
+  agentName?: string;
+}): Promise<NewChatDefaultModelResponse> => {
+  if (USE_MOCK_DATA) {
+    return Promise.resolve({
+      model_spec: mock.SEED_SESSION_INFOS[0]?.model_spec ?? "",
+      source: "auto",
+      project_override: false,
+    });
+  }
+  const params = new URLSearchParams();
+  if (options?.noWorkspace) {
+    params.set("no_workspace", "true");
+  } else if (options?.workspaceRoot) {
+    params.set("workspace_root", options.workspaceRoot);
+  }
+  if (options?.agentName) {
+    params.set("agent_name", options.agentName);
+  }
+  const qs = params.toString();
+  return http(`/api/sessions/default-model${qs ? `?${qs}` : ""}`);
+};
+
+export const patchUserSettings = (patch: Partial<UserSettings>): Promise<SettingsSnapshot> =>
+  USE_MOCK_DATA
+    ? Promise.resolve(mockSettingsSnapshot(patch))
+    : http("/api/settings", { method: "PATCH", body: JSON.stringify(patch) });
+
+export const patchUserRoleModels = (
+  roles: Record<string, string | string[] | null>,
+): Promise<SettingsSnapshot> =>
+  USE_MOCK_DATA
+    ? Promise.resolve(mockSettingsSnapshot())
+    : http("/api/settings/roles", { method: "PATCH", body: JSON.stringify({ roles }) });
+
+export const saveSettingsKeys = (req: ProviderSettingsUpdate): Promise<SettingsSnapshot> =>
+  USE_MOCK_DATA ? Promise.resolve(mockSettingsSnapshot()) : post("/api/settings/keys", req);
 
 // ---- Swarm ----
 interface RawSwarmTaskResult {

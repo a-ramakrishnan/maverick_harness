@@ -322,6 +322,67 @@ export class MelApiClient {
     );
   }
 
+  updateQueuedPrompt(
+    sessionId: string,
+    queueId: string,
+    patch: { prompt?: string; held?: boolean },
+  ): Promise<{ item: QueuedPrompt; queued: QueuedPrompt[] }> {
+    return this.requestJson<{ item: QueuedPrompt; queued: QueuedPrompt[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queueId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
+  }
+
+  reorderQueuedPrompts(
+    sessionId: string,
+    queueIds: string[],
+  ): Promise<{ queued: QueuedPrompt[] }> {
+    return this.requestJson<{ queued: QueuedPrompt[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/queue/reorder`,
+      {
+        method: "POST",
+        body: JSON.stringify({ queue_ids: queueIds }),
+      },
+    );
+  }
+
+  sendQueuedPromptNow(
+    sessionId: string,
+    queueId: string,
+  ): Promise<{
+    status: "steering" | "queued" | "started" | string;
+    steer_id?: string;
+    queue_id: string;
+    queued: QueuedPrompt[];
+    pending_steers?: PendingSteer[];
+    session?: SessionInfo;
+  }> {
+    return this.requestJson<{
+      status: "steering" | "queued" | "started" | string;
+      steer_id?: string;
+      queue_id: string;
+      queued: QueuedPrompt[];
+      pending_steers?: PendingSteer[];
+      session?: SessionInfo;
+    }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queueId)}/send`,
+      { method: "POST" },
+    );
+  }
+
+  listSessionFiles(
+    sessionId: string,
+    query = "",
+    limit = 50,
+  ): Promise<{ files: string[]; truncated: boolean }> {
+    return this.requestJson<{ files: string[]; truncated: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/files?q=${encodeURIComponent(query)}&limit=${encodeURIComponent(String(limit))}`,
+    );
+  }
+
   steerSession(
     sessionId: string,
     prompt: string,

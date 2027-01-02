@@ -1765,10 +1765,11 @@ async def run_tui(
         prov_store.prune_older_than()
     except Exception:  # noqa: BLE001
         prov_store = None
+    tui_workspace_root = (runner.agent.workspace_root or Path.cwd()).resolve()
     runner.agent.policy.provenance_tracker = ProvenanceTracker(
         surface="tui",
         session_id=active_session_id,
-        workspace_root=runner.agent.workspace_root,
+        workspace_root=tui_workspace_root,
         store=prov_store,
         on_record=runner.agent.record_provenance,
     )
@@ -2118,7 +2119,7 @@ async def run_tui(
                 )
                 verify_line = (
                     f"\n[dim]Verify:[/dim] "
-                    f"{rich_escape(format_verify_status_line(runner.agent.workspace_root, explicit_command=runner.verify_command, enabled=runner.verify_enabled, store_path=runner.verify_approvals_path))}"
+                    f"{rich_escape(format_verify_status_line(tui_workspace_root, explicit_command=runner.verify_command, enabled=runner.verify_enabled, store_path=runner.verify_approvals_path))}"
                 )
                 status_cache_pct = format_cache_hit_pct(
                     total_in,
@@ -2188,17 +2189,13 @@ async def run_tui(
                 continue
             if user_input == "/sessions":
                 _save_current_session()
-                last_listed_sessions = manager.list_for_workspace(
-                    runner.agent.workspace_root
-                )
+                last_listed_sessions = manager.list_for_workspace(tui_workspace_root)
                 if not last_listed_sessions:
                     console.print(
-                        f"[dim]No saved terminal sessions for {runner.agent.workspace_root}.[/dim]"
+                        f"[dim]No saved terminal sessions for {tui_workspace_root}.[/dim]"
                     )
                     continue
-                tbl = Table(
-                    title=f"Terminal Sessions ({runner.agent.workspace_root.name})"
-                )
+                tbl = Table(title=f"Terminal Sessions ({tui_workspace_root.name})")
                 tbl.add_column("#", justify="right", style="bold cyan")
                 tbl.add_column("Session ID", style="cyan", no_wrap=True)
                 tbl.add_column("Title")
@@ -2241,7 +2238,7 @@ async def run_tui(
                     pool = (
                         last_listed_sessions
                         if last_listed_sessions
-                        else manager.list_for_workspace(runner.agent.workspace_root)
+                        else manager.list_for_workspace(tui_workspace_root)
                     )
                     if 1 <= num <= len(pool):
                         target = manager.get_session(pool[num - 1].session_id)
@@ -2852,7 +2849,7 @@ async def run_tui(
                         session_prompt_state.cancel_active_turn = None
                 elif varg == "status":
                     line = format_verify_status_line(
-                        runner.agent.workspace_root,
+                        tui_workspace_root,
                         explicit_command=runner.verify_command,
                         enabled=runner.verify_enabled,
                     )

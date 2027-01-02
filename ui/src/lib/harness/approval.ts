@@ -9,19 +9,19 @@ export const PERMISSION_MODE_META: Record<
   { label: string; shortLabel: string; description: string }
 > = {
   supervised: {
-    label: "Supervised",
-    shortLabel: "supervised",
-    description: "Ask before edits and bash",
+    label: "Ask first",
+    shortLabel: "ask first",
+    description: "Ask before edits and commands",
   },
   auto_edits: {
-    label: "Auto-edits",
-    shortLabel: "auto-edits",
-    description: "Auto-approve file edits; ask before bash",
+    label: "Auto edits",
+    shortLabel: "auto edits",
+    description: "Auto-approve file edits; ask before commands",
   },
   full_access: {
     label: "Full access",
     shortLabel: "full access",
-    description: "Auto-approve edits and bash (hard denies remain active)",
+    description: "Auto-approve edits and commands (hard denies remain active)",
   },
 };
 

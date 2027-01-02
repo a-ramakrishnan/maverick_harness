@@ -1,8 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import type { EvalCaseResult, HarnessEvent, SessionInfo } from "@/api/client";
-import { ControlBar } from "@/components/chat/ControlBar";
+import { Composer } from "@/components/chat/Composer";
 import { TimelineCard } from "@/components/chat/Timeline";
 import { applyEvent } from "@/lib/harness/session";
 import { buildTimeline } from "@/lib/harness/timeline";
@@ -10,59 +10,47 @@ import { evalKpis } from "@/lib/harness/trace";
 import { HarnessContext, HarnessStore } from "@/store/harness-store";
 
 describe("M10 Budget UI rendering and state", () => {
-  it("renders turn & session cost and a budget progress bar in ControlBar", () => {
-    const store = new HarnessStore();
-    const session: SessionInfo = {
-      session_id: "sess-budget-1",
-      title: "Budget test session",
-      agent_name: "build",
-      model_spec: "anthropic:claude-haiku-5-5",
-      sandbox: "local",
-      permission_mode: "supervised",
-      auto_approve: false,
-      status: "idle",
-      turns: 2,
-      input_tokens: 1500,
-      output_tokens: 400,
-      cache_read_tokens: 200,
-      requests: 3,
-      budget: {
-        turn_cost_usd: 0.0012,
-        session_cost_usd: 0.0042,
-        turn_tokens: 900,
-        session_tokens: 1700,
-        limits: {
-          max_turn_cost_usd: 0.005,
-          max_session_cost_usd: 0.005,
-          max_turn_tokens: null,
-          max_session_tokens: null,
-        },
-        progress_ratio: 0.84,
-        progress_kind: "session_cost",
-        progress_label: "$0.0042 / $0.005",
+  it("renders turn & session cost and a budget progress bar in Composer usage popover", () => {
+    const budget = {
+      turn_cost_usd: 0.0012,
+      session_cost_usd: 0.0042,
+      turn_tokens: 900,
+      session_tokens: 1700,
+      limits: {
+        max_turn_cost_usd: 0.005,
+        max_session_cost_usd: 0.005,
+        max_turn_tokens: null,
+        max_session_tokens: null,
       },
+      progress_ratio: 0.84,
+      progress_kind: "session_cost",
+      progress_label: "$0.0042 / $0.005",
     };
 
     render(
-      <HarnessContext.Provider value={store}>
-        <ControlBar
-          session={session}
-          usage={{
-            input_tokens: 1500,
-            output_tokens: 400,
-            cache_read_tokens: 200,
-            requests: 3,
-            tool_calls: [],
-          }}
-          hasEvents={true}
-          inspectorOpen={false}
-          onToggleInspector={() => {}}
-        />
-      </HarnessContext.Provider>,
+      <Composer
+        value=""
+        onChange={() => {}}
+        onSend={() => {}}
+        onStop={() => {}}
+        busy={false}
+        model="anthropic:claude-haiku-5-5"
+        usage={{
+          input_tokens: 1500,
+          output_tokens: 400,
+          cache_read_tokens: 200,
+          requests: 3,
+          tool_calls: [],
+        }}
+        contextTokens={1500}
+        contextWindow={200000}
+        turns={2}
+        budget={budget}
+      />,
     );
 
-    expect(screen.getByText("$0.0012")).toBeInTheDocument();
-    expect(screen.getByText("$0.0042")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Context and usage" }));
+    expect(screen.getByText("$0.0012 / $0.0042")).toBeInTheDocument();
     const bar = screen.getByRole("progressbar", { name: "Budget progress" });
     expect(bar).toHaveAttribute("aria-valuenow", "84");
     expect(screen.getByText("$0.0042 / $0.005")).toBeInTheDocument();

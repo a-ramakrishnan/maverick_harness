@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,7 +17,9 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
+from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -25,6 +27,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent as PydanticAgent
 from pydantic_ai.messages import ModelMessage
 
+from maverick_harness.agent import factory as agent_factory
 from maverick_harness.agent.factory import (
     DEFAULT_MODEL,
     GLOBAL_PROVIDER_HEALTH,
@@ -32,6 +35,7 @@ from maverick_harness.agent.factory import (
     SUPPORTED_PROVIDERS,
     build_model_pool,
     default_traces_dir,
+    default_user_env_path,
     detect_local_lmstudio_models,
     detect_local_ollama_models,
     mask_secret,
@@ -40,7 +44,9 @@ from maverick_harness.agent.factory import (
 from maverick_harness.agent.loop import CodingAgent
 from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agent.routing import (
+    MODEL_ROLES,
     CapabilityRequirement,
+    check_candidate_fits,
     load_models_config,
     resolve_all_roles,
     resolve_role_model,
@@ -92,6 +98,7 @@ from maverick_harness.harness.budget import (
     load_budget_config,
 )
 from maverick_harness.harness.cache import (
+    default_user_config_path,
     format_cache_hit_pct,
     resolve_cache_ttl,
     resolve_resumed_system_prompt,
@@ -179,7 +186,7 @@ from maverick_harness.permissions.readonly_commands import (
 )
 from maverick_harness.permissions.risk import BUILTIN_TOOL_RISK, RiskClass
 from maverick_harness.permissions.summary import describe_policy
-from maverick_harness.sandbox.base import SandboxBackend
+from maverick_harness.sandbox.base import NoWorkspaceSandbox, SandboxBackend
 from maverick_harness.sandbox.docker import DEFAULT_DOCKER_IMAGE, DockerSandbox
 from maverick_harness.sandbox.local import LocalSandbox
 from maverick_harness.server.workspaces import (
@@ -201,6 +208,15 @@ from maverick_harness.store.sessions import (
     normalize_session_title,
     serialize_messages,
     session_locks_dir_for_db,
+)
+from maverick_harness.store.settings import (
+    ConfigFileError,
+    SettingsValidationError,
+    default_user_settings_path,
+    load_user_settings,
+    read_user_role_models,
+    save_user_settings_patch,
+    update_user_role_models,
 )
 from maverick_harness.store.tui_sessions import (
     DamagedSessionError,
@@ -232,6 +248,7 @@ from maverick_harness.telemetry.store import (
 )
 from maverick_harness.tools.files import (
     build_file_edit_preview,
+    list_workspace_files,
     validate_workspace_root,
 )
 from maverick_harness.tools.todo import format_todo_list
@@ -271,6 +288,23 @@ MAX_QUEUED_PROMPTS = 20
 MAX_QUEUED_PROMPT_BYTES = 32_000
 STATIC_UI_DIR = Path(__file__).resolve().parent / "static"
 
+_ORIG_DETECT_OLLAMA = detect_local_ollama_models
+_ORIG_DETECT_LMSTUDIO = detect_local_lmstudio_models
+
+
+def _detect_ollama_models(base_url: str | None = None) -> list[str]:
+    """Call detect_local_ollama_models respecting patches on either server.app or agent.factory."""
+    if detect_local_ollama_models is not _ORIG_DETECT_OLLAMA:
+        return detect_local_ollama_models(base_url)
+    return agent_factory.detect_local_ollama_models(base_url)
+
+
+def _detect_lmstudio_models(base_url: str | None = None) -> list[str]:
+    """Call detect_local_lmstudio_models respecting patches on either server.app or agent.factory."""
+    if detect_local_lmstudio_models is not _ORIG_DETECT_LMSTUDIO:
+        return detect_local_lmstudio_models(base_url)
+    return agent_factory.detect_local_lmstudio_models(base_url)
+
 
 def get_static_ui_dir(override: Path | None = None) -> Path | None:
     """Return the built static Web UI directory if index.html is present, else None."""
@@ -282,6 +316,96 @@ def get_static_ui_dir(override: Path | None = None) -> Path | None:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _strip_raw_url_password(url: str) -> tuple[str, bool]:
+    """Best-effort password removal for malformed URLs that urlsplit/port rejects (F274)."""
+    scheme_sep = url.find("://")
+    if scheme_sep == -1:
+        return url, False
+    auth_start = scheme_sep + 3
+    path_idx = len(url)
+    for ch in ("/", "?", "#"):
+        idx = url.find(ch, auth_start)
+        if idx != -1 and idx < path_idx:
+            path_idx = idx
+    authority = url[auth_start:path_idx]
+    userinfo, sep, hostport = authority.rpartition("@")
+    if not sep or ":" not in userinfo:
+        return url, False
+    user, _colon, _pw = userinfo.partition(":")
+    clean_authority = f"{user}@{hostport}" if user else hostport
+    return f"{url[:auth_start]}{clean_authority}{url[path_idx:]}", True
+
+
+def _sanitize_provider_base_url(url: str) -> tuple[str, bool]:
+    """Strip any embedded password from a provider URL for safe API/UI display (F272, F274).
+
+    Never raises even when a malformed URL (e.g. an out-of-range port) is already stored in .env.
+    """
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return _strip_raw_url_password(url)
+    if parts.password is None:
+        return url, False
+    try:
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{parts.username}@{host}" if parts.username else host
+        port = parts.port
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+        sanitized = urlunsplit(
+            (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+        )
+        return sanitized, True
+    except ValueError:
+        return _strip_raw_url_password(url)
+
+
+def _validate_provider_base_url(url: str, *, label: str) -> str:
+    """Validate an Ollama/LM Studio base URL before saving it (F274)."""
+    cleaned = url.strip()
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {label} address: must not contain line breaks.",
+        )
+    try:
+        parts = urlsplit(cleaned)
+        _ = parts.port
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {label} address: URL or port is out of range.",
+        ) from exc
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {label} address: expected an http:// or https:// URL with a host.",
+        )
+    return cleaned
+
+
+def _resolve_provider_url_update(
+    incoming_raw: str | None, *, env_key: str, label: str
+) -> str | None:
+    """Validate an incoming provider URL, returning None if it only echoes the sanitized existing URL."""
+    if not incoming_raw or not incoming_raw.strip():
+        return None
+    incoming = incoming_raw.strip()
+    existing = os.getenv(env_key, "")
+    existing_sanitized, existing_has_pw = _sanitize_provider_base_url(existing)
+    incoming_has_pw = False
+    try:
+        incoming_has_pw = urlsplit(incoming).password is not None
+    except ValueError:
+        incoming_has_pw = _strip_raw_url_password(incoming)[1]
+    if existing_has_pw and not incoming_has_pw and incoming == existing_sanitized:
+        return None
+    return _validate_provider_base_url(incoming, label=label)
 
 
 def _extract_dropped_queue(events: list[dict[str, Any]]) -> list[str]:
@@ -360,14 +484,25 @@ class CreateSessionRequest(BaseModel):
     model_spec: str | None = None
     sandbox: Literal["local", "docker"] = "local"
     workspace_root: str | None = None
+    no_workspace: bool = False
     use_worktree: bool = False
     permission_mode: PermissionMode | None = None
     auto_approve: bool = False
+    plan_mode: bool = False
     max_steps: int | None = None
     context_window: int | None = None
     max_context_tokens: int | None = None
     compaction_target_tokens: int | None = None
     trace_summaries: bool | None = None
+
+
+class AttachWorkspaceRequest(BaseModel):
+    workspace_root: str
+    use_worktree: bool = False
+
+
+class InspectWorkspaceRequest(BaseModel):
+    path: str
 
 
 class UpdateSessionRequest(BaseModel):
@@ -530,13 +665,24 @@ class BudgetUpdateRequest(BaseModel):
     max_session_tokens: int | None = None
 
 
+class UpdateQueuedPromptRequest(BaseModel):
+    prompt: str | None = None
+    held: bool | None = None
+
+
+class ReorderQueuedPromptsRequest(BaseModel):
+    queue_ids: list[str]
+
+
 class SessionInfo(BaseModel):
     session_id: str
     title: str
     title_user_set: bool = False
     agent_name: str
     model_spec: str
+    pending_model_spec: str | None = None
     sandbox: Literal["local", "docker"]
+    has_workspace: bool = True
     workspace_root: str = ""
     project_root: str = ""
     workspace_missing: bool = False
@@ -560,7 +706,7 @@ class SessionInfo(BaseModel):
     compactions: int = 0
     stripped_parts: int = 0
     checkpoints: list[int] = []
-    queued_prompts: list[dict[str, str]] = []
+    queued_prompts: list[dict[str, Any]] = []
     pending_steers: list[dict[str, str]] = []
     mcp_servers: list[dict[str, Any]] = []
     project_mcp_approval: dict[str, Any] | None = None
@@ -579,12 +725,16 @@ class _QueuedPrompt:
     queue_id: str
     prompt: str
     created_at: str = field(default_factory=_utc_now)
+    held: bool = False
+    paused: bool = False
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "queue_id": self.queue_id,
             "prompt": self.prompt,
             "created_at": self.created_at,
+            "held": self.held,
+            "paused": self.paused,
         }
 
 
@@ -604,7 +754,7 @@ class _ManagedSession:
     max_steps_override: int | None
     runner: HarnessRunner
     title_user_set: bool = False
-    workspace_root: Path = field(default_factory=lambda: Path.cwd().resolve())
+    workspace_root: Path | None = None
     worktree_path: Path | None = None
     worktree_repo_root: Path | None = None
     worktree_branch: str = ""
@@ -616,6 +766,7 @@ class _ManagedSession:
         "idle", "running", "awaiting_approval", "awaiting_input", "error"
     ] = "idle"
     active_turn: bool = False
+    attaching_workspace: bool = False
     turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -652,6 +803,7 @@ class _ManagedSession:
     live_thinking_started_at: float = 0.0
     live_tool_outputs: dict[str, dict[str, str]] = field(default_factory=dict)
     queued_prompts: list[_QueuedPrompt] = field(default_factory=list)
+    pending_model_spec: str | None = None
     active_turn_task: asyncio.Task[Any] | None = None
     producer_task: asyncio.Task[None] | None = None
     cancel_reason: Literal["", "cancelled", "interrupted"] = ""
@@ -721,7 +873,7 @@ class _ManagedSession:
             sub.queue.put_nowait(None)
         self.subscribers.clear()
 
-    def queued_list(self) -> list[dict[str, str]]:
+    def queued_list(self) -> list[dict[str, Any]]:
         return [q.to_dict() for q in self.queued_prompts]
 
     def pending_steers_list(self) -> list[dict[str, str]]:
@@ -752,10 +904,17 @@ class _ManagedSession:
             context_window_override=self.runner.agent.context_window,
         )
 
+    @property
+    def has_workspace(self) -> bool:
+        return self.workspace_root is not None
+
     def to_info(self, *, stripped_parts: int = 0) -> SessionInfo:
+        has_ws = self.workspace_root is not None
         project_approval_info: dict[str, Any] | None = None
         if (
-            self.mcp_session is not None
+            has_ws
+            and self.workspace_root is not None
+            and self.mcp_session is not None
             and self.mcp_session.has_pending_project_approval
             and self.mcp_session.project_config_path is not None
             and self.mcp_session.project_config_path.is_file()
@@ -767,7 +926,7 @@ class _ManagedSession:
         project_root = (
             str(self.worktree_repo_root)
             if self.worktree_repo_root is not None
-            else str(self.workspace_root)
+            else (str(self.workspace_root) if self.workspace_root is not None else "")
         )
         return SessionInfo(
             session_id=self.session_id,
@@ -775,10 +934,18 @@ class _ManagedSession:
             title_user_set=self.title_user_set,
             agent_name=self.runner.agent.agent_name,
             model_spec=self.runner.agent.model_spec,
+            pending_model_spec=self.pending_model_spec,
             sandbox=self.sandbox_type,
-            workspace_root=str(self.workspace_root),
+            has_workspace=has_ws,
+            workspace_root=str(self.workspace_root)
+            if self.workspace_root is not None
+            else "",
             project_root=project_root,
-            workspace_missing=not self.workspace_root.is_dir(),
+            workspace_missing=(
+                not self.workspace_root.is_dir()
+                if self.workspace_root is not None
+                else False
+            ),
             use_worktree=self.worktree_path is not None,
             worktree_branch=self.worktree_branch,
             permission_mode=self.runner.agent.policy.mode,
@@ -812,16 +979,24 @@ class _ManagedSession:
                 else []
             ),
             project_mcp_approval=project_approval_info,
-            project_lsp_approval=build_project_lsp_approval_info(
-                self.workspace_root,
-                is_docker_sandbox=(self.sandbox_type == "docker"),
+            project_lsp_approval=(
+                build_project_lsp_approval_info(
+                    self.workspace_root,
+                    is_docker_sandbox=(self.sandbox_type == "docker"),
+                )
+                if self.workspace_root is not None
+                else None
             ),
-            verify_enabled=self.runner.verify_enabled,
-            verify_status=format_verify_status_line(
-                self.workspace_root,
-                explicit_command=self.runner.verify_command,
-                enabled=self.runner.verify_enabled,
-                store_path=self.runner.verify_approvals_path,
+            verify_enabled=self.runner.verify_enabled if has_ws else False,
+            verify_status=(
+                format_verify_status_line(
+                    self.workspace_root,
+                    explicit_command=self.runner.verify_command,
+                    enabled=self.runner.verify_enabled,
+                    store_path=self.runner.verify_approvals_path,
+                )
+                if self.workspace_root is not None
+                else "No folder attached"
             ),
             todos=[item.model_dump() for item in self.runner.todos],
             budget=self.runner.budget_tracker.snapshot(),
@@ -887,6 +1062,7 @@ def create_app(
     allowed_origins: list[str] | None = None,
     allow_api_auto_approve: bool = False,
     default_model: str = DEFAULT_MODEL,
+    default_model_explicit: bool | None = None,
     default_context_window: int | None = None,
     default_max_context_tokens: int | None = None,
     default_compaction_target: int | None = None,
@@ -915,6 +1091,9 @@ def create_app(
     max_session_tokens: int | None = None,
     cache_ttl: str | None = None,
     workspace_picker_fn: Callable[[Path | None], Any] | None = None,
+    settings_path: Path | None = None,
+    user_config_path: Path | None = None,
+    user_env_path: Path | None = None,
     sse_keepalive_seconds: float = DEFAULT_SSE_KEEPALIVE_SECONDS,
     live_text_flush_seconds: float = DEFAULT_LIVE_TEXT_FLUSH_SECONDS,
     live_output_flush_seconds: float = DEFAULT_LIVE_OUTPUT_FLUSH_SECONDS,
@@ -931,6 +1110,20 @@ def create_app(
     hydrating_locks: dict[str, asyncio.Lock] = {}
     workspace_pick_lock = asyncio.Lock()
     mcp_warnings_shown: set[str] = set()
+    resolved_settings_path = (
+        settings_path or default_user_settings_path()
+    ).expanduser()
+    resolved_user_config_path = (
+        user_config_path or default_user_config_path()
+    ).expanduser()
+    resolved_user_env_path = (user_env_path or default_user_env_path()).expanduser()
+    session_only_env_keys: set[str] = set()
+    cli_model_explicit = (
+        default_model_explicit
+        if default_model_explicit is not None
+        else bool(default_model and default_model != DEFAULT_MODEL)
+    )
+    cached_local_models: dict[str, list[str]] = {"ollama": [], "lmstudio": []}
     cmd_store: ProjectCommandStore = (
         project_command_store
         if project_command_store is not None
@@ -954,7 +1147,7 @@ def create_app(
         )
 
     def _make_budget_tracker(
-        workspace_root: Path,
+        workspace_root: Path | None,
         *,
         seed_surface: str | None = None,
         seed_session_id: str | None = None,
@@ -1301,6 +1494,7 @@ def create_app(
         system_prompt_override: str | None = None,
         catalog: dict[str, Any] | None = None,
         model_override_explicit: bool | None = None,
+        no_workspace: bool = False,
         **kwargs: Any,
     ) -> CodingAgent:
         extra: dict[str, Any] = {}
@@ -1318,6 +1512,8 @@ def create_app(
             "model_override_explicit"
         ):
             extra["model_override_explicit"] = model_override_explicit
+        if no_workspace and _builder_accepts_kwarg("no_workspace"):
+            extra["no_workspace"] = True
         return builder(agent_name, **extra, **kwargs)
 
     def _make_session_tracer(
@@ -1360,7 +1556,10 @@ def create_app(
                 agent_name=sess.runner.agent.agent_name,
                 model_spec=sess.runner.agent.model_spec,
                 sandbox_type=sess.sandbox_type,
-                workspace_root=str(sess.workspace_root),
+                workspace_root=(
+                    str(sess.workspace_root) if sess.workspace_root is not None else ""
+                ),
+                has_workspace=sess.has_workspace,
                 worktree_path=str(sess.worktree_path) if sess.worktree_path else "",
                 worktree_repo_root=(
                     str(sess.worktree_repo_root) if sess.worktree_repo_root else ""
@@ -1405,6 +1604,8 @@ def create_app(
         return redacted
 
     async def _record_checkpoint(sess: _ManagedSession, turn: int) -> None:
+        if sess.workspace_root is None:
+            return
         try:
             cp = await asyncio.to_thread(
                 create_checkpoint, sess.workspace_root, sess.session_id, turn
@@ -1430,6 +1631,8 @@ def create_app(
         sess.checkpoints = [c.turn for c in store.list_checkpoints(sess.session_id)]
 
     async def _record_turn_start(sess: _ManagedSession, turn: int) -> bool:
+        if sess.workspace_root is None:
+            return False
         try:
             cp = await asyncio.to_thread(
                 create_turn_start, sess.workspace_root, sess.session_id, turn
@@ -1439,6 +1642,8 @@ def create_app(
         return cp is not None
 
     async def _delete_turn_start_safe(sess: _ManagedSession, turn: int) -> None:
+        if sess.workspace_root is None:
+            return
         try:
             await asyncio.to_thread(
                 delete_turn_start, sess.workspace_root, sess.session_id, turn
@@ -1466,10 +1671,11 @@ def create_app(
             )
         )
         effective_mode = _effective_stored_mode(stored)
-        stored_ws = stored.workspace_root
-        stored_project = stored.worktree_repo_root or stored_ws
+        has_ws = bool(stored.has_workspace)
+        stored_ws = stored.workspace_root if has_ws else ""
+        stored_project = (stored.worktree_repo_root or stored_ws) if has_ws else ""
         ws_missing = False
-        if stored_ws:
+        if has_ws and stored_ws:
             try:
                 ws_missing = not Path(stored_ws).expanduser().is_dir()
             except OSError:
@@ -1481,6 +1687,7 @@ def create_app(
             agent_name=stored.agent_name,
             model_spec=stored.model_spec,
             sandbox=stored.sandbox_type,
+            has_workspace=has_ws,
             workspace_root=stored_ws,
             project_root=stored_project,
             workspace_missing=ws_missing,
@@ -1567,7 +1774,7 @@ def create_app(
                 "once_only": eval_res.once_only,
                 "policy_source": eval_res.source,
             }
-            if tool_name == "run_bash":
+            if tool_name == "run_bash" and sess.workspace_root is not None:
                 raw_cmd = str(args.get("command", ""))
                 raw_wd_val = args.get("workdir")
                 raw_wd = (
@@ -1606,7 +1813,10 @@ def create_app(
             # Build the edit preview BEFORE registering the pending approval or changing
             # session status so cancellation during preview generation leaves no stale
             # pending request and emits no ApprovalResolved for an unshown prompt.
-            if tool_name in {"write_file", "edit_file"}:
+            if (
+                tool_name in {"write_file", "edit_file"}
+                and sess.workspace_root is not None
+            ):
                 preview = await asyncio.to_thread(
                     build_file_edit_preview,
                     tool_name,
@@ -1702,64 +1912,85 @@ def create_app(
                 sess_lock = session_lock_mgr.acquire(stored.session_id)
             except SessionLockedError as e:
                 raise HTTPException(status_code=409, detail=str(e)) from e
-        raw_root = Path(stored.workspace_root).expanduser().resolve()
-        if not raw_root.is_dir():
-            if sess_lock is not None:
-                sess_lock.release()
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"This chat's folder no longer exists: '{stored.workspace_root}'. "
-                    "Start a new session in an existing folder."
-                ),
-            )
-        if raw_root == server_workspace_root and server_workspace_root.is_dir():
-            session_root = server_workspace_root
-        else:
-            try:
-                session_root = validate_workspace_root(stored.workspace_root)
-            except ValueError as e:
+        is_folderless = not stored.has_workspace
+        session_root: Path | None = None
+        if not is_folderless:
+            raw_root = Path(stored.workspace_root).expanduser().resolve()
+            if not raw_root.is_dir():
                 if sess_lock is not None:
                     sess_lock.release()
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Saved session workspace_root is unavailable: {e}",
-                ) from e
+                    detail=(
+                        f"This chat's folder no longer exists: '{stored.workspace_root}'. "
+                        "Start a new session in an existing folder."
+                    ),
+                )
+            if raw_root == server_workspace_root and server_workspace_root.is_dir():
+                session_root = server_workspace_root
+            else:
+                try:
+                    session_root = validate_workspace_root(stored.workspace_root)
+                except ValueError as e:
+                    if sess_lock is not None:
+                        sess_lock.release()
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Saved session workspace_root is unavailable: {e}",
+                    ) from e
         session_ref: list[_ManagedSession] = []
         effective_mode = _effective_stored_mode(stored)
-        policy = build_policy(
-            mode=effective_mode,
-            sandbox_type="docker" if stored.sandbox_type == "docker" else "local",
-            workspace_root=session_root,
-            provenance_check=provenance_check,
-            provenance_tracker=_make_provenance_tracker(
-                stored.session_id, session_root
-            ),
-            project_command_store=cmd_store,
-        )
+        if is_folderless or session_root is None:
+            policy = build_policy(
+                mode=effective_mode,
+                sandbox_type="docker" if stored.sandbox_type == "docker" else "local",
+                workspace_root=None,
+                load_project_file=False,
+                provenance_check=provenance_check,
+                provenance_tracker=None,
+                project_command_store=None,
+                allow_project_commands=False,
+            )
+        else:
+            policy = build_policy(
+                mode=effective_mode,
+                sandbox_type="docker" if stored.sandbox_type == "docker" else "local",
+                workspace_root=session_root,
+                provenance_check=provenance_check,
+                provenance_tracker=_make_provenance_tracker(
+                    stored.session_id, session_root
+                ),
+                project_command_store=cmd_store,
+            )
         if stored.plan_mode:
             policy.plan_mode = True
             policy.pre_plan_mode = None
-        sandbox = _make_sandbox(stored.sandbox_type, session_root)
+        sandbox: SandboxBackend = (
+            NoWorkspaceSandbox()
+            if (is_folderless or session_root is None)
+            else _make_sandbox(stored.sandbox_type, session_root)
+        )
         approver_cb = _make_async_approver(session_ref)
-        mcp_cfg = resolve_mcp_config(
-            workspace_root=session_root,
-            mcp_config_path=mcp_config_path,
-            mcp_enabled=mcp_enabled,
-        )
-        _emit_mcp_warnings(mcp_cfg)
-        proj_approval: ApprovalState | None = approval_state_for_config(
-            mcp_cfg, session_root
-        )
-        mcp_session = McpSession.from_config(
-            mcp_cfg,
-            policy=policy,
-            approver=approver_cb,
-            project_approval=proj_approval,
-            interactive_project_approval=True,
-            client_overrides=mcp_client_overrides,
-        )
-        await mcp_session.connect()
+        mcp_session: McpSession | None = None
+        if not is_folderless and session_root is not None:
+            mcp_cfg = resolve_mcp_config(
+                workspace_root=session_root,
+                mcp_config_path=mcp_config_path,
+                mcp_enabled=mcp_enabled,
+            )
+            _emit_mcp_warnings(mcp_cfg)
+            proj_approval: ApprovalState | None = approval_state_for_config(
+                mcp_cfg, session_root
+            )
+            mcp_session = McpSession.from_config(
+                mcp_cfg,
+                policy=policy,
+                approver=approver_cb,
+                project_approval=proj_approval,
+                interactive_project_approval=True,
+                client_overrides=mcp_client_overrides,
+            )
+            await mcp_session.connect()
         effective_cache_ttl = resolve_cache_ttl(
             "web", cli_override=cache_ttl, workspace_root=session_root
         )
@@ -1778,6 +2009,7 @@ def create_app(
                 approver=approver_cb,
                 sandbox=sandbox,
                 workspace_root=session_root,
+                no_workspace=is_folderless,
                 autonomous=False,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
@@ -1785,7 +2017,8 @@ def create_app(
                 model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as e:
-            await mcp_session.aclose()
+            if mcp_session is not None:
+                await mcp_session.aclose()
             sandbox.close()
             if sess_lock is not None:
                 sess_lock.release()
@@ -1849,7 +2082,8 @@ def create_app(
                 stream_text=True,
                 emit_live_stages=True,
                 thinking_quiet_seconds=thinking_quiet_interval,
-                verify_command=verify_command,
+                verify_command=None if is_folderless else verify_command,
+                verify_enabled=not is_folderless,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
                 session_id=stored.session_id,
@@ -1951,7 +2185,7 @@ def create_app(
             )
 
     def _resolve_session_summarizer(
-        session_root: Path, main_model: str
+        session_root: Path | None, main_model: str
     ) -> HistorySummarizer | None:
         if default_summarizer is not None:
             return default_summarizer
@@ -1972,7 +2206,9 @@ def create_app(
         return make_llm_summarizer(res.model_spec) if res.model_spec else None
 
     def _roles_snapshot(pool: Any) -> dict[str, Any]:
-        cfg = load_models_config(server_workspace_root)
+        cfg = load_models_config(
+            server_workspace_root, user_path=resolved_user_config_path
+        )
         loaded_workers = load_worker_catalog(server_workspace_root)
         worker_models_by_role: dict[str, tuple[str, ...]] = {}
         for role_name in ("explore", "plan", "reviewer"):
@@ -1994,7 +2230,11 @@ def create_app(
             )
         roles = resolve_all_roles(
             pool=pool,
-            main_model=default_model or (pool.all_models[0] if pool.all_models else ""),
+            main_model=(
+                default_model
+                if cli_model_explicit
+                else (pool.all_models[0] if pool.all_models else "")
+            ),
             config=cfg,
             worker_models_by_role=worker_models_by_role,
             probe_ollama=False,
@@ -2005,12 +2245,180 @@ def create_app(
             "routing_warnings": list(cfg.warnings),
         }
 
+    def _build_pool_with_cache(*, probe_local: bool = False) -> Any:
+        if probe_local:
+            ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+            lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
+            ollama_models = _detect_ollama_models(ollama_url)
+            lmstudio_models = _detect_lmstudio_models(lmstudio_url)
+            cached_local_models["ollama"] = list(ollama_models)
+            cached_local_models["lmstudio"] = list(lmstudio_models)
+        else:
+            ollama_models = list(cached_local_models["ollama"])
+            lmstudio_models = list(cached_local_models["lmstudio"])
+        return build_model_pool(
+            default_model if cli_model_explicit else None,
+            ollama_models=ollama_models,
+            lmstudio_models=lmstudio_models,
+            health=GLOBAL_PROVIDER_HEALTH,
+            load_env=False,
+        )
+
+    def _pick_first_fitting_candidate(
+        candidates: Sequence[str], live_pool: Any
+    ) -> str | None:
+        cleaned = [str(c).strip() for c in candidates if str(c).strip()]
+        if not cleaned:
+            return None
+        if live_pool.is_empty:
+            return cleaned[0]
+        for cand in cleaned:
+            fits, _reason, _cap = check_candidate_fits(
+                cand,
+                pool=live_pool,
+                req=CapabilityRequirement(requires_tools=True),
+                probe_ollama=False,
+            )
+            if fits:
+                return cand
+        return None
+
+    def _resolve_new_chat_model(
+        workspace_root: Path | None,
+        *,
+        agent_name: str = "build",
+        explicit_model: str | None = None,
+        pool: Any | None = None,
+        probe_local: bool = False,
+    ) -> tuple[str, str]:
+        """Single source of truth for new-chat, swarm, and eval model selection.
+
+        Used by both ``GET /api/sessions/default-model`` and ``POST /api/sessions``
+        (which passes the result with ``model_override_explicit=True`` so the agent
+        always uses the exact model shown).
+
+        Precedence:
+        1. Explicit model picked on the first screen / request
+        2. For non-build agents: agent's own model (worker file or role, project before user)
+        2b. For build: model set in a project's ``build`` worker file
+        3. Project's own ``main`` model (``<project>/.maverick/config.toml``)
+        4. Default model in Settings (``~/.maverick/settings.json``)
+        4b. CLI ``--model`` given at start (wins over 5 and 6)
+        5. User ``build`` worker file (for build) and ``main`` in user's ``~/.maverick/config.toml``
+        6. Mel's automatic choice (live pool first entry, or startup fallback)
+        """
+        picked = (explicit_model or "").strip()
+        if picked:
+            return picked, "picked"
+
+        live_pool = (
+            pool
+            if pool is not None
+            else _build_pool_with_cache(probe_local=probe_local)
+        )
+        clean_agent = (agent_name or "build").strip() or "build"
+
+        loaded_workers = load_worker_catalog(workspace_root)
+        spec = loaded_workers.workers.get(clean_agent)
+        worker_models: tuple[str, ...] = ()
+        worker_source = "builtin"
+        if spec is not None:
+            worker_source = getattr(spec, "source", "builtin")
+            worker_models = (
+                tuple(spec.model_candidates)
+                if spec.model_candidates
+                else ((spec.model_override,) if spec.model_override else ())
+            )
+
+        cfg = load_models_config(workspace_root, user_path=resolved_user_config_path)
+
+        # 2. Non-build agent's own model: worker file or role, project before user.
+        if clean_agent != "build":
+            if worker_source == "project" and worker_models:
+                chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+                if chosen:
+                    return chosen, "project_worker"
+            if clean_agent in MODEL_ROLES and cfg.source_for_key(clean_agent) == "repo":
+                chosen = _pick_first_fitting_candidate(
+                    cfg.candidates_for_role(clean_agent), live_pool
+                )
+                if chosen:
+                    return chosen, "project_role"
+            if worker_source == "user" and worker_models:
+                chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+                if chosen:
+                    return chosen, "user_worker"
+            if clean_agent in MODEL_ROLES and cfg.source_for_key(clean_agent) == "user":
+                chosen = _pick_first_fitting_candidate(
+                    cfg.candidates_for_role(clean_agent), live_pool
+                )
+                if chosen:
+                    return chosen, "user_role"
+            if worker_source == "builtin" and worker_models:
+                chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+                if chosen:
+                    return chosen, "builtin_worker"
+        elif worker_source == "project" and worker_models:
+            # 2b. Keep a model set in a project's build worker file working.
+            chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+            if chosen:
+                return chosen, "project_worker"
+
+        # 3. Project's own `main` model (<project>/.maverick/config.toml)
+        if workspace_root is not None and cfg.source_for_key("main") == "repo":
+            chosen = _pick_first_fitting_candidate(
+                cfg.candidates_for_role("main"), live_pool
+            )
+            if chosen:
+                return chosen, "project"
+
+        # 4. Default model in Settings (~/.maverick/settings.json), read fresh each time
+        loaded_settings = load_user_settings(resolved_settings_path)
+        settings_default = loaded_settings.settings.default_model.strip()
+        if settings_default:
+            return settings_default, "settings"
+
+        # 4b. CLI `--model` given at start wins over user config.toml `main` (5) and auto (6)
+        if cli_model_explicit and (default_model or "").strip():
+            return default_model.strip(), "cli"
+
+        # 5. User build worker file (if any) and `main` in user's ~/.maverick/config.toml
+        if clean_agent == "build" and worker_source == "user" and worker_models:
+            chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+            if chosen:
+                return chosen, "user_worker"
+
+        user_cfg = (
+            cfg
+            if workspace_root is None
+            else load_models_config(None, user_path=resolved_user_config_path)
+        )
+        if user_cfg.source_for_key("main") == "user":
+            chosen = _pick_first_fitting_candidate(
+                user_cfg.candidates_for_role("main"), live_pool
+            )
+            if chosen:
+                return chosen, "user_config"
+
+        # 6. Mel's automatic choice
+        if live_pool.all_models:
+            return live_pool.all_models[0], "auto"
+        fallback_default = (default_model or "").strip()
+        if fallback_default:
+            return fallback_default, "auto"
+        return "", "auto"
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         loaded_workers = load_worker_catalog(server_workspace_root)
-        pool = build_model_pool(default_model or None)
+        pool = await asyncio.to_thread(_build_pool_with_cache, probe_local=True)
+        effective_default, _src = _resolve_new_chat_model(
+            server_workspace_root, pool=pool
+        )
         picker_supported = workspace_picker_fn is not None or sys.platform == "darwin"
-        active_chat_turns = sum(1 for s in sessions.values() if s.active_turn)
+        active_chat_turns = sum(
+            1 for s in sessions.values() if s.active_turn or bool(s.queued_prompts)
+        )
         active_total = active_chat_turns + active_swarm_runs + active_eval_runs
         return {
             "status": "ok",
@@ -2028,6 +2436,11 @@ def create_app(
                 "workspaces": True,
                 "workspace_picker": picker_supported,
                 "detached_turns": True,
+                "queue_edit": True,
+                "pending_model": True,
+                "file_mentions": True,
+                "no_workspace": True,
+                "settings": True,
             },
             "session_locks": session_locks,
             "active_turns": active_total,
@@ -2035,7 +2448,7 @@ def create_app(
             "active_eval_runs": active_eval_runs,
             "agents": sorted(loaded_workers.workers),
             "providers": list(SUPPORTED_PROVIDERS),
-            "default_model": default_model,
+            "default_model": effective_default,
             "models": pool.all_models,
             "models_by_provider": {
                 k: list(v) for k, v in pool.models_by_provider.items()
@@ -2069,9 +2482,12 @@ def create_app(
 
     @app.get("/api/models")
     async def get_models() -> dict[str, Any]:
-        pool = build_model_pool(default_model or None)
+        pool = await asyncio.to_thread(_build_pool_with_cache, probe_local=True)
+        effective_default, _src = _resolve_new_chat_model(
+            server_workspace_root, pool=pool
+        )
         return {
-            "default_model": default_model,
+            "default_model": effective_default,
             "models": pool.all_models,
             "models_by_provider": {
                 k: list(v) for k, v in pool.models_by_provider.items()
@@ -2080,16 +2496,52 @@ def create_app(
             **_roles_snapshot(pool),
         }
 
+    @app.get("/api/sessions/default-model")
+    async def get_new_chat_default_model(
+        workspace_root: str | None = None,
+        no_workspace: bool = False,
+        agent_name: str = "build",
+    ) -> dict[str, Any]:
+        """Return the model that will be used for a new chat in the given folder and agent (fast, no local probe)."""
+        target_root: Path | None
+        if no_workspace:
+            target_root = None
+        elif workspace_root and workspace_root.strip():
+            try:
+                target_root = _resolve_workspace_root(workspace_root)
+            except HTTPException:
+                target_root = None
+        else:
+            target_root = server_workspace_root
+        clean_agent = (agent_name or "build").strip() or "build"
+        model_spec, source = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            target_root,
+            agent_name=clean_agent,
+            probe_local=False,
+        )
+        return {
+            "model_spec": model_spec,
+            "source": source,
+            "project_override": source in {"project", "project_worker", "project_role"},
+        }
+
     def _provider_settings_snapshot() -> dict[str, Any]:
         openai_key = os.getenv("OPENAI_API_KEY")
         anthropic_key = os.getenv("ANTHROPIC_API_KEY")
         openrouter_key = os.getenv("OPENROUTER_API_KEY")
         ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
         lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
-        ollama_models = detect_local_ollama_models(ollama_url)
-        lmstudio_models = detect_local_lmstudio_models(lmstudio_url)
+        ollama_models = _detect_ollama_models(ollama_url)
+        lmstudio_models = _detect_lmstudio_models(lmstudio_url)
+        cached_local_models["ollama"] = list(ollama_models)
+        cached_local_models["lmstudio"] = list(lmstudio_models)
+        ollama_display_url, ollama_has_pw = _sanitize_provider_base_url(ollama_url)
+        lmstudio_display_url, lmstudio_has_pw = _sanitize_provider_base_url(
+            lmstudio_url
+        )
         pool = build_model_pool(
-            default_model or None,
+            default_model if cli_model_explicit else None,
             ollama_models=ollama_models,
             lmstudio_models=lmstudio_models,
             load_env=False,
@@ -2112,13 +2564,15 @@ def create_app(
             },
             "ollama": {
                 "configured": bool(ollama_models),
-                "base_url": ollama_url,
+                "base_url": ollama_display_url,
+                "has_password": ollama_has_pw,
                 "detected_models": ollama_models,
                 "unavailable_reason": pool.unavailable_providers.get("ollama"),
             },
             "lmstudio": {
                 "configured": bool(lmstudio_models),
-                "base_url": lmstudio_url,
+                "base_url": lmstudio_display_url,
+                "has_password": lmstudio_has_pw,
                 "detected_models": lmstudio_models,
                 "unavailable_reason": pool.unavailable_providers.get("lmstudio"),
             },
@@ -2129,7 +2583,7 @@ def create_app(
 
     @app.get("/api/settings/providers")
     async def get_provider_settings() -> dict[str, Any]:
-        return _provider_settings_snapshot()
+        return await asyncio.to_thread(_provider_settings_snapshot)
 
     @app.post("/api/settings/providers")
     async def update_provider_settings(req: ProviderSettingsUpdate) -> dict[str, Any]:
@@ -2144,28 +2598,382 @@ def create_app(
             updates.append(
                 ("OPENROUTER_API_KEY", req.openrouter_api_key.strip(), "openrouter")
             )
-        if req.ollama_base_url and req.ollama_base_url.strip():
-            updates.append(("OLLAMA_BASE_URL", req.ollama_base_url.strip(), "ollama"))
-        if req.lmstudio_base_url and req.lmstudio_base_url.strip():
-            updates.append(
-                ("LMSTUDIO_BASE_URL", req.lmstudio_base_url.strip(), "lmstudio")
-            )
+        resolved_ollama = _resolve_provider_url_update(
+            req.ollama_base_url, env_key="OLLAMA_BASE_URL", label="Ollama"
+        )
+        if resolved_ollama is not None:
+            updates.append(("OLLAMA_BASE_URL", resolved_ollama, "ollama"))
+        resolved_lms = _resolve_provider_url_update(
+            req.lmstudio_base_url, env_key="LMSTUDIO_BASE_URL", label="LM Studio"
+        )
+        if resolved_lms is not None:
+            updates.append(("LMSTUDIO_BASE_URL", resolved_lms, "lmstudio"))
         saved_path: Path | None = None
+        if req.save_to_env and updates:
+            old_env_bytes: bytes | None = None
+            if resolved_user_env_path.exists():
+                with suppress(OSError):
+                    old_env_bytes = resolved_user_env_path.read_bytes()
+            try:
+                for key_name, val, _prov in updates:
+                    saved_path = save_env_key(
+                        key_name, val, env_path=resolved_user_env_path
+                    )
+            except OSError as exc:
+                if old_env_bytes is not None:
+                    with suppress(OSError):
+                        resolved_user_env_path.write_bytes(old_env_bytes)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Could not write ~/.maverick/.env; check file permissions and try again.",
+                ) from exc
         for key_name, val, prov in updates:
             os.environ[key_name] = val
             GLOBAL_PROVIDER_HEALTH.clear_provider(prov)
             for live_sess in sessions.values():
                 live_sess.runner.provider_health.clear_provider(prov)
-            if req.save_to_env:
-                saved_path = save_env_key(key_name, val)
-        snapshot = _provider_settings_snapshot()
+        snapshot = await asyncio.to_thread(_provider_settings_snapshot)
         if saved_path is not None:
             snapshot["saved_path"] = str(saved_path)
         return snapshot
 
+    def _read_dotenv_map() -> dict[str, str]:
+        if not resolved_user_env_path.is_file():
+            return {}
+        try:
+            raw = dotenv_values(resolved_user_env_path)
+        except OSError:
+            return {}
+        return {
+            str(k): str(v)
+            for k, v in raw.items()
+            if isinstance(k, str) and v is not None
+        }
+
+    def _env_key_source(
+        key_name: str, dotenv_map: Mapping[str, str]
+    ) -> tuple[Literal["none", "session", "dotenv", "env"], bool]:
+        val = os.getenv(key_name)
+        if not val:
+            return "none", False
+        if key_name in session_only_env_keys:
+            return "session", False
+        if dotenv_map.get(key_name) == val:
+            return "dotenv", False
+        return "env", True
+
+    def _settings_snapshot(*, probe_local: bool = True) -> dict[str, Any]:
+        loaded = load_user_settings(resolved_settings_path)
+        dotenv_map = _read_dotenv_map()
+
+        openai_src, openai_env_override = _env_key_source("OPENAI_API_KEY", dotenv_map)
+        anthropic_src, anthropic_env_override = _env_key_source(
+            "ANTHROPIC_API_KEY", dotenv_map
+        )
+        openrouter_src, openrouter_env_override = _env_key_source(
+            "OPENROUTER_API_KEY", dotenv_map
+        )
+        ollama_src, ollama_env_override = _env_key_source("OLLAMA_BASE_URL", dotenv_map)
+        lmstudio_src, lmstudio_env_override = _env_key_source(
+            "LMSTUDIO_BASE_URL", dotenv_map
+        )
+
+        ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+        lmstudio_url = os.getenv("LMSTUDIO_BASE_URL", "http://localhost:1234/v1")
+        ollama_display_url, ollama_has_pw = _sanitize_provider_base_url(ollama_url)
+        lmstudio_display_url, lmstudio_has_pw = _sanitize_provider_base_url(
+            lmstudio_url
+        )
+
+        if probe_local:
+            ollama_models = _detect_ollama_models(ollama_url)
+            lmstudio_models = _detect_lmstudio_models(lmstudio_url)
+            cached_local_models["ollama"] = list(ollama_models)
+            cached_local_models["lmstudio"] = list(lmstudio_models)
+        else:
+            ollama_models = list(cached_local_models["ollama"])
+            lmstudio_models = list(cached_local_models["lmstudio"])
+
+        pool = build_model_pool(
+            default_model if cli_model_explicit else None,
+            ollama_models=ollama_models,
+            lmstudio_models=lmstudio_models,
+            load_env=False,
+        )
+        effective_default_model, effective_default_source = _resolve_new_chat_model(
+            server_workspace_root, pool=pool
+        )
+
+        cfg = load_models_config(
+            server_workspace_root, user_path=resolved_user_config_path
+        )
+        user_roles, config_error = read_user_role_models(resolved_user_config_path)
+        roles_snap = _roles_snapshot(pool)
+        resolved_by_role = {
+            r["role"]: r for r in roles_snap.get("roles", []) if isinstance(r, dict)
+        }
+
+        role_entries: list[dict[str, Any]] = []
+        for role_name in MODEL_ROLES:
+            res = resolved_by_role.get(role_name, {})
+            proj_override = cfg.sources.get(role_name) == "repo"
+            role_entries.append(
+                {
+                    "role": role_name,
+                    "user_value": list(user_roles.get(role_name, ())),
+                    "project_value": list(cfg.roles.get(role_name, ()))
+                    if proj_override
+                    else [],
+                    "effective_model": res.get("model_spec"),
+                    "source": res.get("source"),
+                    "project_override": proj_override,
+                    "skipped": res.get("skipped", []),
+                }
+            )
+
+        fallback_proj_override = cfg.sources.get("fallback") == "repo"
+        fallback_info = {
+            "user_value": list(user_roles.get("fallback", ())),
+            "project_value": list(cfg.fallback) if fallback_proj_override else [],
+            "effective_models": list(cfg.fallback),
+            "project_override": fallback_proj_override,
+        }
+
+        budget_resolved = load_budget_config(
+            workspace_root=server_workspace_root,
+            cli_max_turn_cost=max_turn_cost,
+            cli_max_session_cost=max_session_cost,
+            cli_max_turn_tokens=max_turn_tokens,
+            cli_max_session_tokens=max_session_tokens,
+        )
+
+        mcp_servers: list[dict[str, Any]] = []
+        mcp_errors: list[str] = []
+        if mcp_enabled:
+            try:
+                mcp_cfg = resolve_mcp_config(
+                    workspace_root=server_workspace_root,
+                    mcp_config_path=mcp_config_path,
+                    mcp_enabled=mcp_enabled,
+                    check_command_exists=False,
+                )
+                for srv in mcp_cfg.servers:
+                    mcp_servers.append(
+                        {
+                            "name": srv.name,
+                            "status": srv.status,
+                            "transport": srv.transport,
+                            "source": srv.source,
+                            "reason": srv.reason,
+                        }
+                    )
+                mcp_errors = [f"{err.source}: {err.message}" for err in mcp_cfg.errors]
+            except Exception:  # noqa: BLE001
+                mcp_errors = ["Could not read MCP server configuration."]
+
+        return {
+            "settings": loaded.settings.to_dict(),
+            "existed": loaded.existed,
+            "warnings": list(loaded.warnings),
+            "settings_path": str(loaded.path),
+            "config_path": str(resolved_user_config_path),
+            "env_path": str(resolved_user_env_path),
+            "workspace_root": str(server_workspace_root),
+            "allow_api_auto_approve": allow_api_auto_approve,
+            "effective_default_model": effective_default_model,
+            "effective_default_model_source": effective_default_source,
+            "providers": {
+                "openai": {
+                    "configured": openai_src != "none",
+                    "status": "saved" if openai_src != "none" else "not_set",
+                    "source": openai_src,
+                    "env_override": openai_env_override,
+                    "unavailable_reason": pool.unavailable_providers.get("openai"),
+                },
+                "anthropic": {
+                    "configured": anthropic_src != "none",
+                    "status": "saved" if anthropic_src != "none" else "not_set",
+                    "source": anthropic_src,
+                    "env_override": anthropic_env_override,
+                    "unavailable_reason": pool.unavailable_providers.get("anthropic"),
+                },
+                "openrouter": {
+                    "configured": openrouter_src != "none",
+                    "status": "saved" if openrouter_src != "none" else "not_set",
+                    "source": openrouter_src,
+                    "env_override": openrouter_env_override,
+                    "unavailable_reason": pool.unavailable_providers.get("openrouter"),
+                },
+                "ollama": {
+                    "configured": bool(ollama_models),
+                    "base_url": ollama_display_url,
+                    "has_password": ollama_has_pw,
+                    "source": "default" if ollama_src == "none" else ollama_src,
+                    "env_override": ollama_env_override,
+                    "detected_models": ollama_models,
+                    "unavailable_reason": pool.unavailable_providers.get("ollama"),
+                },
+                "lmstudio": {
+                    "configured": bool(lmstudio_models),
+                    "base_url": lmstudio_display_url,
+                    "has_password": lmstudio_has_pw,
+                    "source": "default" if lmstudio_src == "none" else lmstudio_src,
+                    "env_override": lmstudio_env_override,
+                    "detected_models": lmstudio_models,
+                    "unavailable_reason": pool.unavailable_providers.get("lmstudio"),
+                },
+            },
+            "models": pool.all_models,
+            "models_by_provider": {
+                k: list(v) for k, v in pool.models_by_provider.items()
+            },
+            "unavailable_providers": dict(pool.unavailable_providers),
+            "role_models": role_entries,
+            "fallback": fallback_info,
+            "config_error": config_error,
+            "routing_warnings": list(cfg.warnings),
+            "budget_limits": {
+                **budget_resolved.limits.to_dict(),
+                "summary": budget_resolved.limits.summary(),
+                "warnings": list(budget_resolved.warnings),
+            },
+            "mcp_servers": mcp_servers,
+            "mcp_errors": mcp_errors,
+        }
+
+    @app.get("/api/settings")
+    async def get_settings(probe_local: bool = True) -> dict[str, Any]:
+        return await asyncio.to_thread(_settings_snapshot, probe_local=probe_local)
+
+    @app.patch("/api/settings")
+    async def patch_settings(req: Request) -> dict[str, Any]:
+        try:
+            body = await req.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Settings update must be a JSON object."
+            )
+        try:
+            save_user_settings_patch(body, path=resolved_settings_path)
+        except SettingsValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500, detail="Could not save settings file."
+            ) from exc
+        return await asyncio.to_thread(_settings_snapshot, probe_local=False)
+
+    @app.patch("/api/settings/roles")
+    async def patch_role_models(req: Request) -> dict[str, Any]:
+        try:
+            body = await req.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=400, detail="Role updates must be a JSON object."
+            )
+        raw_roles = body.get("roles", body)
+        if not isinstance(raw_roles, dict):
+            raise HTTPException(
+                status_code=400, detail="'roles' must be a JSON object."
+            )
+        cfg = load_models_config(
+            server_workspace_root, user_path=resolved_user_config_path
+        )
+        for key in raw_roles:
+            if isinstance(key, str) and cfg.sources.get(key) == "repo":
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Role '{key}' is set by the project's .maverick/config.toml "
+                        "and cannot be overwritten here."
+                    ),
+                )
+        try:
+            update_user_role_models(raw_roles, config_path=resolved_user_config_path)
+        except SettingsValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ConfigFileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500, detail="Could not update config.toml."
+            ) from exc
+        return await asyncio.to_thread(_settings_snapshot, probe_local=False)
+
+    @app.post("/api/settings/keys")
+    async def save_settings_keys(req: ProviderSettingsUpdate) -> dict[str, Any]:
+        dotenv_map = _read_dotenv_map()
+        requested: list[tuple[str, str, str]] = []
+        if req.openai_api_key and req.openai_api_key.strip():
+            requested.append(("OPENAI_API_KEY", req.openai_api_key.strip(), "openai"))
+        if req.anthropic_api_key and req.anthropic_api_key.strip():
+            requested.append(
+                ("ANTHROPIC_API_KEY", req.anthropic_api_key.strip(), "anthropic")
+            )
+        if req.openrouter_api_key and req.openrouter_api_key.strip():
+            requested.append(
+                ("OPENROUTER_API_KEY", req.openrouter_api_key.strip(), "openrouter")
+            )
+        resolved_ollama = _resolve_provider_url_update(
+            req.ollama_base_url, env_key="OLLAMA_BASE_URL", label="Ollama"
+        )
+        if resolved_ollama is not None:
+            requested.append(("OLLAMA_BASE_URL", resolved_ollama, "ollama"))
+        resolved_lms = _resolve_provider_url_update(
+            req.lmstudio_base_url, env_key="LMSTUDIO_BASE_URL", label="LM Studio"
+        )
+        if resolved_lms is not None:
+            requested.append(("LMSTUDIO_BASE_URL", resolved_lms, "lmstudio"))
+
+        for key_name, _val, _prov in requested:
+            _src, env_override = _env_key_source(key_name, dotenv_map)
+            if env_override:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"'{key_name}' is set by your environment and was not overwritten. "
+                        "Unset it in your shell to manage it from Settings."
+                    ),
+                )
+
+        # F268: write ~/.maverick/.env FIRST before mutating os.environ or provider health.
+        if req.save_to_env and requested:
+            old_env_bytes: bytes | None = None
+            if resolved_user_env_path.exists():
+                with suppress(OSError):
+                    old_env_bytes = resolved_user_env_path.read_bytes()
+            try:
+                for key_name, val, _prov in requested:
+                    save_env_key(key_name, val, env_path=resolved_user_env_path)
+            except OSError as exc:
+                if old_env_bytes is not None:
+                    with suppress(OSError):
+                        resolved_user_env_path.write_bytes(old_env_bytes)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Could not write ~/.maverick/.env; check file permissions and try again.",
+                ) from exc
+
+        for key_name, val, prov in requested:
+            os.environ[key_name] = val
+            GLOBAL_PROVIDER_HEALTH.clear_provider(prov)
+            for live_sess in sessions.values():
+                live_sess.runner.provider_health.clear_provider(prov)
+            if req.save_to_env:
+                session_only_env_keys.discard(key_name)
+            else:
+                session_only_env_keys.add(key_name)
+
+        return await asyncio.to_thread(_settings_snapshot, probe_local=True)
+
     @app.get("/api/workspace")
     async def workspace_context(session_id: str | None = None) -> dict[str, Any]:
-        project_root: Path = server_workspace_root
+        root: Path | None = server_workspace_root
+        project_root: Path | None = server_workspace_root
         if session_id is not None:
             live = sessions.get(session_id)
             if live is not None:
@@ -2177,19 +2985,33 @@ def create_app(
                     raise HTTPException(
                         status_code=404, detail=f"Session '{session_id}' not found."
                     )
-                root = Path(stored.workspace_root).expanduser()
-                with suppress(OSError):
-                    root = root.resolve()
-                proj_raw = stored.worktree_repo_root or stored.workspace_root
-                project_root = Path(proj_raw).expanduser()
-                with suppress(OSError):
-                    project_root = project_root.resolve()
-        else:
-            root = server_workspace_root
+                if not stored.has_workspace:
+                    root = None
+                    project_root = None
+                else:
+                    root = Path(stored.workspace_root).expanduser()
+                    with suppress(OSError):
+                        root = root.resolve()
+                    proj_raw = stored.worktree_repo_root or stored.workspace_root
+                    project_root = Path(proj_raw).expanduser()
+                    with suppress(OSError):
+                        project_root = project_root.resolve()
+        if root is None:
+            return {
+                "workspace": "",
+                "project_root": "",
+                "has_workspace": False,
+                "exists": False,
+                "is_git_repo": False,
+                "instruction_files": [],
+                "skills": [],
+                "missing_reason": "",
+            }
         exists = root.is_dir()
         return {
             "workspace": str(root),
-            "project_root": str(project_root),
+            "project_root": str(project_root or root),
+            "has_workspace": True,
             "exists": exists,
             "is_git_repo": is_git_project(root) if exists else False,
             "instruction_files": (
@@ -2219,6 +3041,23 @@ def create_app(
             "picker_supported": (
                 workspace_picker_fn is not None or sys.platform == "darwin"
             ),
+        }
+
+    @app.post("/api/workspaces/inspect")
+    async def inspect_workspace_folder(req: InspectWorkspaceRequest) -> dict[str, Any]:
+        """Validate a typed folder path and report whether it is a Git project (F264)."""
+        raw = (req.path or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="A folder path is required.")
+        try:
+            validated = validate_workspace_root(raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {
+            "workspace": workspace_entry_dict(
+                validated,
+                is_current=validated == server_workspace_root,
+            )
         }
 
     @app.post("/api/workspaces/pick")
@@ -2509,36 +3348,35 @@ def create_app(
                 status_code=403,
                 detail="full_access (auto_approve) over API is disabled (start with --allow-api-auto-approve to enable).",
             )
-        session_root = _resolve_workspace_root(req.workspace_root)
+        is_folderless = bool(req.no_workspace)
+        if is_folderless and req.use_worktree:
+            raise HTTPException(
+                status_code=400,
+                detail="Own copy (worktree) requires a Git project folder.",
+            )
+        session_root: Path | None = (
+            None if is_folderless else _resolve_workspace_root(req.workspace_root)
+        )
         loaded_workers = load_worker_catalog(session_root)
         if req.agent_name not in loaded_workers.workers:
             raise HTTPException(
                 status_code=400, detail=f"Unknown agent '{req.agent_name}'."
             )
-        resolved_model = (req.model_spec or "").strip()
+        selected_worker = loaded_workers.workers[req.agent_name]
+        if req.plan_mode and selected_worker.read_only:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Plan mode cannot be enabled for read-only agent '{req.agent_name}'.",
+            )
+        resolved_model, _resolved_src = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            session_root,
+            agent_name=req.agent_name,
+            explicit_model=req.model_spec,
+            probe_local=True,
+        )
         if not resolved_model:
-            session_cfg = load_models_config(session_root)
-            if session_cfg.source_for_key(
-                "main"
-            ) == "repo" and session_cfg.candidates_for_role("main"):
-                live_pool = build_model_pool(health=GLOBAL_PROVIDER_HEALTH)
-                if not live_pool.is_empty:
-                    main_res = resolve_role_model(
-                        "main",
-                        pool=live_pool,
-                        main_model=default_model or "",
-                        config=session_cfg,
-                        req=CapabilityRequirement(requires_tools=True),
-                    )
-                    resolved_model = main_res.model_spec
-        if not resolved_model:
-            resolved_model = (default_model or "").strip()
-        if not resolved_model:
-            live_pool = build_model_pool()
-            if live_pool.all_models:
-                resolved_model = live_pool.all_models[0]
-            else:
-                raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
+            raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
         session_id = f"sess-{uuid.uuid4().hex[:8]}"
         sess_lock: SessionLock | None = None
         if session_lock_mgr is not None:
@@ -2548,7 +3386,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail=str(e)) from e
         session_ref: list[_ManagedSession] = []
         wt_info: WorktreeInfo | None = None
-        if req.use_worktree:
+        if req.use_worktree and session_root is not None:
             if req.sandbox == "docker":
                 if sess_lock is not None:
                     sess_lock.release()
@@ -2590,34 +3428,52 @@ def create_app(
                         "new worktree. Commit it first, or turn off Worktree."
                     ),
                 )
-        policy = build_policy(
-            mode=requested_mode,
-            sandbox_type="docker" if req.sandbox == "docker" else "local",
-            workspace_root=session_root,
-            provenance_check=provenance_check,
-            provenance_tracker=_make_provenance_tracker(session_id, session_root),
-            project_command_store=cmd_store,
-        )
-        sandbox = _make_sandbox(req.sandbox, session_root)
+        if is_folderless or session_root is None:
+            policy = build_policy(
+                mode=requested_mode,
+                sandbox_type="docker" if req.sandbox == "docker" else "local",
+                workspace_root=None,
+                load_project_file=False,
+                provenance_check=provenance_check,
+                provenance_tracker=None,
+                project_command_store=None,
+                allow_project_commands=False,
+            )
+            sandbox: SandboxBackend = NoWorkspaceSandbox()
+        else:
+            policy = build_policy(
+                mode=requested_mode,
+                sandbox_type="docker" if req.sandbox == "docker" else "local",
+                workspace_root=session_root,
+                provenance_check=provenance_check,
+                provenance_tracker=_make_provenance_tracker(session_id, session_root),
+                project_command_store=cmd_store,
+            )
+            sandbox = _make_sandbox(req.sandbox, session_root)
+        if req.plan_mode:
+            policy.plan_mode = True
+            policy.pre_plan_mode = None
         approver_cb = _make_async_approver(session_ref)
-        mcp_cfg = resolve_mcp_config(
-            workspace_root=session_root,
-            mcp_config_path=mcp_config_path,
-            mcp_enabled=mcp_enabled,
-        )
-        _emit_mcp_warnings(mcp_cfg)
-        proj_approval: ApprovalState | None = approval_state_for_config(
-            mcp_cfg, session_root
-        )
-        mcp_session = McpSession.from_config(
-            mcp_cfg,
-            policy=policy,
-            approver=approver_cb,
-            project_approval=proj_approval,
-            interactive_project_approval=True,
-            client_overrides=mcp_client_overrides,
-        )
-        await mcp_session.connect()
+        mcp_session: McpSession | None = None
+        if not is_folderless and session_root is not None:
+            mcp_cfg = resolve_mcp_config(
+                workspace_root=session_root,
+                mcp_config_path=mcp_config_path,
+                mcp_enabled=mcp_enabled,
+            )
+            _emit_mcp_warnings(mcp_cfg)
+            proj_approval: ApprovalState | None = approval_state_for_config(
+                mcp_cfg, session_root
+            )
+            mcp_session = McpSession.from_config(
+                mcp_cfg,
+                policy=policy,
+                approver=approver_cb,
+                project_approval=proj_approval,
+                interactive_project_approval=True,
+                client_overrides=mcp_client_overrides,
+            )
+            await mcp_session.connect()
         effective_cache_ttl = resolve_cache_ttl(
             "web", cli_override=cache_ttl, workspace_root=session_root
         )
@@ -2630,13 +3486,15 @@ def create_app(
                 approver=approver_cb,
                 sandbox=sandbox,
                 workspace_root=session_root,
+                no_workspace=is_folderless,
                 autonomous=False,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
-                model_override_explicit=bool(req.model_spec and req.model_spec.strip()),
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as e:
-            await mcp_session.aclose()
+            if mcp_session is not None:
+                await mcp_session.aclose()
             sandbox.close()
             if wt_info is not None:
                 try:
@@ -2705,7 +3563,8 @@ def create_app(
                 stream_text=True,
                 emit_live_stages=True,
                 thinking_quiet_seconds=thinking_quiet_interval,
-                verify_command=verify_command,
+                verify_command=None if is_folderless else verify_command,
+                verify_enabled=not is_folderless,
                 verify_approvals_path=verify_approvals_path,
                 surface="web",
                 session_id=session_id,
@@ -2725,8 +3584,247 @@ def create_app(
         session_ref.append(sess)
         sessions[session_id] = sess
         _persist_session(sess)
-        await _record_checkpoint(sess, 0)
+        if not is_folderless:
+            await _record_checkpoint(sess, 0)
         return sess.to_info()
+
+    @app.post("/api/sessions/{session_id}/workspace", response_model=SessionInfo)
+    async def attach_session_workspace(
+        session_id: str, req: AttachWorkspaceRequest
+    ) -> SessionInfo:
+        """Attach a project folder once to a folderless chat (M50 PR 2B, Phase 4)."""
+        sess = await _get_session(session_id)
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot choose a folder while Mel is working.",
+            )
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="A folder is already being attached to this chat.",
+            )
+        if sess.workspace_root is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="This chat already has a folder. Start a new chat to work in a different folder.",
+            )
+        # Lock the session synchronously before the first await and always release on exit.
+        sess.attaching_workspace = True
+        wt_info: WorktreeInfo | None = None
+        new_mcp_session: McpSession | None = None
+        new_sandbox: SandboxBackend | None = None
+        attach_committed = False
+        try:
+            raw_ws = (req.workspace_root or "").strip()
+            if not raw_ws:
+                raise HTTPException(
+                    status_code=400, detail="A project folder path is required."
+                )
+            try:
+                target_root = validate_workspace_root(raw_ws)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+
+            session_root = target_root
+            if req.use_worktree:
+                if sess.sandbox_type == "docker":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Worktrees aren't supported with the Docker sandbox yet; use sandbox=local.",
+                    )
+                if not is_git_project(target_root):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Own copy requires a Git project, but '{target_root.name or target_root}' "
+                            "is not a Git repository. Turn off Own copy or choose a Git folder."
+                        ),
+                    )
+                try:
+                    wt_info = create_session_worktree(target_root, session_id)
+                except (WorktreeError, ValueError) as e:
+                    raise HTTPException(status_code=400, detail=str(e)) from e
+                rel = target_root.resolve().relative_to(wt_info.repo_root.resolve())
+                session_root = (wt_info.worktree_path / rel).resolve()
+                if not session_root.is_dir():
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"'{rel.as_posix()}' isn't committed yet, so it isn't in the "
+                            "new worktree. Commit it first, or turn off Own copy."
+                        ),
+                    )
+
+            old_agent = sess.runner.agent
+            old_mcp = sess.mcp_session
+            session_ref = [sess]
+            # Choosing a folder gives no permission by itself: rebuild fresh project policy
+            # keeping the current mode and plan_mode, with project MCP/LSP/verify requiring approval.
+            new_policy = build_policy(
+                mode=old_agent.policy.mode,
+                sandbox_type="docker" if sess.sandbox_type == "docker" else "local",
+                workspace_root=session_root,
+                provenance_check=provenance_check,
+                provenance_tracker=_make_provenance_tracker(session_id, session_root),
+                project_command_store=cmd_store,
+            )
+            if old_agent.policy.plan_mode:
+                new_policy.plan_mode = True
+                new_policy.pre_plan_mode = old_agent.policy.pre_plan_mode
+            # Preserve only web-access session approvals from before the folder was attached;
+            # never carry over any project/file/command permissions.
+            web_allowed = old_agent.policy.allowed_tools & WEB_ACCESS_TOOLS
+            if web_allowed:
+                new_policy.allowed_tools.update(web_allowed)
+            new_sandbox = _make_sandbox(sess.sandbox_type, session_root)
+            new_approver = _make_async_approver(session_ref)
+            mcp_cfg = resolve_mcp_config(
+                workspace_root=session_root,
+                mcp_config_path=mcp_config_path,
+                mcp_enabled=mcp_enabled,
+            )
+            _emit_mcp_warnings(mcp_cfg)
+            proj_approval: ApprovalState | None = approval_state_for_config(
+                mcp_cfg, session_root
+            )
+            new_mcp_session = McpSession.from_config(
+                mcp_cfg,
+                policy=new_policy,
+                approver=new_approver,
+                project_approval=proj_approval,
+                interactive_project_approval=True,
+                client_overrides=mcp_client_overrides,
+            )
+            await new_mcp_session.connect()
+            effective_cache_ttl = resolve_cache_ttl(
+                "web", cli_override=cache_ttl, workspace_root=session_root
+            )
+            loaded_workers = load_worker_catalog(session_root)
+            target_agent_name = (
+                old_agent.agent_name
+                if old_agent.agent_name in loaded_workers.workers
+                else "build"
+            )
+            try:
+                new_agent = _build_session_agent(
+                    target_agent_name,
+                    model_spec=old_agent.model_spec,
+                    max_steps_override=sess.max_steps_override,
+                    policy=new_policy,
+                    approver=new_approver,
+                    sandbox=new_sandbox,
+                    workspace_root=session_root,
+                    no_workspace=False,
+                    catalog=loaded_workers.workers,
+                    autonomous=False,
+                    mcp_session=new_mcp_session,
+                    cache_ttl=effective_cache_ttl,
+                    model_override_explicit=True,
+                )
+            except (ValueError, RuntimeError) as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+
+            new_agent.message_history = list(old_agent.message_history)
+            new_agent.approved_plan = old_agent.approved_plan
+            new_agent.context_window = sess.context_window
+            new_agent.max_context_tokens = sess.max_context_tokens
+            new_agent.compaction_target_tokens = sess.compaction_target_tokens
+            new_agent.trace_summaries = bool(sess.trace_summaries)
+            new_agent.summarizer = _resolve_session_summarizer(
+                session_root, new_agent.model_spec
+            )
+            if old_agent.output_store.is_disk_backed:
+                new_agent.output_store.rebind_session_dir(
+                    old_agent.output_store.session_dir,
+                    base_dir=old_agent.output_store.base_dir,
+                )
+
+            sess.workspace_root = session_root
+            sess.worktree_path = wt_info.worktree_path if wt_info is not None else None
+            sess.worktree_repo_root = wt_info.repo_root if wt_info is not None else None
+            sess.worktree_branch = wt_info.branch_name if wt_info is not None else ""
+            sess.mcp_session = new_mcp_session
+            sess.runner.agent = new_agent
+            sess.runner.verify_command = verify_command
+            sess.runner.verify_enabled = True
+            # Re-resolve project budget limits while preserving accumulated session totals.
+            prev_budget = sess.runner.budget_tracker
+            new_budget = _make_budget_tracker(
+                session_root, cache_ttl=new_agent.cache_ttl
+            )
+            new_budget.seed_session_totals(
+                cost_usd=prev_budget.session_cost_usd,
+                tokens=prev_budget.session_tokens,
+                has_priced_calls=prev_budget.session_cost_usd_or_none is not None,
+                warning=prev_budget.telemetry_warning,
+            )
+            sess.runner.budget_tracker = new_budget
+            new_agent.budget_tracker = new_budget
+
+            if old_mcp is not None:
+                await old_mcp.aclose()
+            old_agent.close()
+
+            display_name = (
+                (wt_info.repo_root.name or str(wt_info.repo_root))
+                if wt_info is not None
+                else (session_root.name or str(session_root))
+            )
+            note_prefix = (
+                f"Folder attached: {display_name} (own copy on {wt_info.branch_name})."
+                if wt_info is not None
+                else f"Folder attached: {display_name}."
+            )
+            note_text = (
+                f"{note_prefix} Project tools are now available. "
+                "Local models may reread the chat once, and undo points start from here."
+            )
+            attached_ev = _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "WorkspaceAttached",
+                    "workspace_root": str(session_root),
+                    "project_root": (
+                        str(wt_info.repo_root)
+                        if wt_info is not None
+                        else str(session_root)
+                    ),
+                    "use_worktree": wt_info is not None,
+                    "worktree_branch": wt_info.branch_name
+                    if wt_info is not None
+                    else "",
+                    "note": note_text,
+                },
+            )
+            sess.publish_event(attached_ev)
+            _persist_session(sess)
+            attach_committed = True
+            await _record_checkpoint(sess, sess.turns)
+            return sess.to_info()
+        finally:
+            if not attach_committed:
+                if (
+                    new_mcp_session is not None
+                    and sess.mcp_session is not new_mcp_session
+                ):
+                    with suppress(Exception):
+                        await new_mcp_session.aclose()
+                if (
+                    new_sandbox is not None
+                    and sess.runner.agent.sandbox is not new_sandbox
+                ):
+                    with suppress(Exception):
+                        new_sandbox.close()
+                if wt_info is not None:
+                    with suppress(WorktreeError, DirtyWorktreeError, OSError):
+                        remove_session_worktree(
+                            wt_info.repo_root,
+                            wt_info.worktree_path,
+                            branch_name=wt_info.branch_name,
+                        )
+            sess.attaching_workspace = False
 
     def _tui_db_path() -> Path:
         return (
@@ -2866,10 +3964,16 @@ def create_app(
         )
         await mcp_session.connect()
 
+        fallback_model, _fb_src = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            session_root,
+            agent_name=agent_name,
+            probe_local=True,
+        )
         target_model = (
             req.model_spec
             if req is not None and req.model_spec
-            else (stored.model_spec or default_model)
+            else (stored.model_spec or fallback_model)
         )
         effective_cache_ttl = resolve_cache_ttl(
             "web", cli_override=cache_ttl, workspace_root=session_root
@@ -2896,11 +4000,11 @@ def create_app(
                 model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as first_err:
-            if target_model != default_model:
+            if fallback_model and target_model != fallback_model:
                 try:
                     agent = _build_session_agent(
                         agent_name,
-                        model_spec=default_model,
+                        model_spec=fallback_model,
                         max_steps_override=stored.max_steps,
                         policy=policy,
                         approver=approver_cb,
@@ -2910,6 +4014,7 @@ def create_app(
                         mcp_session=mcp_session,
                         cache_ttl=effective_cache_ttl,
                         system_prompt_override=resumed_prompt,
+                        model_override_explicit=True,
                     )
                 except (ValueError, RuntimeError) as second_err:
                     await mcp_session.aclose()
@@ -3100,6 +4205,8 @@ def create_app(
         if not all_projects:
             if session_id:
                 sess = await _get_session(session_id)
+                if sess.workspace_root is None:
+                    return {"project_root": None, "entries": [], "warning": None}
                 target_root = sess.workspace_root
             elif workspace_root:
                 target_root = _resolve_workspace_root(workspace_root)
@@ -3135,6 +4242,8 @@ def create_app(
         if not all_projects:
             if session_id:
                 sess = await _get_session(session_id)
+                if sess.workspace_root is None:
+                    return {"removed": 0}
                 target_root = sess.workspace_root
             elif workspace_root:
                 target_root = _resolve_workspace_root(workspace_root)
@@ -3146,6 +4255,18 @@ def create_app(
     @app.patch("/api/sessions/{session_id}", response_model=SessionInfo)
     async def update_session(session_id: str, req: UpdateSessionRequest) -> SessionInfo:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace and (
+            req.agent_name is not None
+            or req.model_spec is not None
+            or req.permission_mode is not None
+            or req.auto_approve is not None
+            or req.plan_mode is not None
+            or req.verify_enabled is not None
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot change chat settings while a folder is being attached.",
+            )
         stripped = 0
         if req.permission_mode is not None:
             if req.permission_mode == "full_access" and not allow_api_auto_approve:
@@ -3186,49 +4307,72 @@ def create_app(
                         **pm_ev.model_dump(),
                     },
                 )
-        if (
-            req.model_spec is not None
-            and req.model_spec != sess.runner.agent.model_spec
-        ):
-            if sess.active_turn:
+        if req.model_spec is not None:
+            requested_model = req.model_spec.strip()
+            if not requested_model:
                 raise HTTPException(
-                    status_code=409,
-                    detail="Cannot switch model while a turn is running.",
+                    status_code=400, detail="Model spec must not be empty."
                 )
-            try:
-                stripped = sess.runner.agent.switch_model(req.model_spec)
-            except (ValueError, RuntimeError) as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
-            _record_and_persist_event(
-                sess,
-                {
-                    "ts": _utc_now(),
-                    "event_type": "ModelSwitched",
-                    "model_spec": sess.runner.agent.model_spec,
-                },
-            )
-            if sess.runner.agent.last_compaction is not None:
-                sess.compactions += 1
-                before_m, after_m, before_t, after_t = sess.runner.agent.last_compaction
-                rep = sess.runner.agent.last_compaction_report
-                _record_and_persist_event(
-                    sess,
+            if sess.active_turn:
+                # M50 PR 2B: hold model selection on the server and apply before
+                # the next turn (including queued turns) without disrupting the
+                # running turn.
+                if requested_model == sess.runner.agent.model_spec:
+                    sess.pending_model_spec = None
+                else:
+                    sess.pending_model_spec = requested_model
+                sess.publish_live_event(
                     {
                         "ts": _utc_now(),
-                        "event_type": "ContextCompacted",
-                        "before_messages": before_m,
-                        "after_messages": after_m,
-                        "tokens_before": before_t,
-                        "tokens_after": after_t,
-                        "stages": rep.stages if rep else [],
-                        "decision_tokens": rep.decision_tokens if rep else before_t,
-                        "decision_source": rep.decision_source if rep else "estimate",
-                        "estimated_tokens": rep.estimated_tokens if rep else before_t,
-                        "summary_sha256": rep.summary_sha256 if rep else "",
-                        "summary_chars": rep.summary_chars if rep else 0,
-                        "summary_text": rep.summary_text if rep else "",
-                    },
+                        "event_type": "PendingModelChanged",
+                        "pending_model_spec": sess.pending_model_spec,
+                    }
                 )
+            else:
+                sess.pending_model_spec = None
+                if requested_model != sess.runner.agent.model_spec:
+                    try:
+                        stripped = sess.runner.agent.switch_model(requested_model)
+                    except (ValueError, RuntimeError) as e:
+                        raise HTTPException(status_code=400, detail=str(e)) from e
+                    _record_and_persist_event(
+                        sess,
+                        {
+                            "ts": _utc_now(),
+                            "event_type": "ModelSwitched",
+                            "model_spec": sess.runner.agent.model_spec,
+                        },
+                    )
+                    if sess.runner.agent.last_compaction is not None:
+                        sess.compactions += 1
+                        before_m, after_m, before_t, after_t = (
+                            sess.runner.agent.last_compaction
+                        )
+                        rep = sess.runner.agent.last_compaction_report
+                        _record_and_persist_event(
+                            sess,
+                            {
+                                "ts": _utc_now(),
+                                "event_type": "ContextCompacted",
+                                "before_messages": before_m,
+                                "after_messages": after_m,
+                                "tokens_before": before_t,
+                                "tokens_after": after_t,
+                                "stages": rep.stages if rep else [],
+                                "decision_tokens": (
+                                    rep.decision_tokens if rep else before_t
+                                ),
+                                "decision_source": (
+                                    rep.decision_source if rep else "estimate"
+                                ),
+                                "estimated_tokens": (
+                                    rep.estimated_tokens if rep else before_t
+                                ),
+                                "summary_sha256": rep.summary_sha256 if rep else "",
+                                "summary_chars": rep.summary_chars if rep else 0,
+                                "summary_text": rep.summary_text if rep else "",
+                            },
+                        )
         if (
             req.agent_name is not None
             and req.agent_name != sess.runner.agent.agent_name
@@ -3245,7 +4389,12 @@ def create_app(
                 )
             session_ref = [sess]
             old_agent = sess.runner.agent
-            new_sandbox = _make_sandbox(sess.sandbox_type, sess.workspace_root)
+            is_folderless = sess.workspace_root is None
+            new_sandbox: SandboxBackend = (
+                NoWorkspaceSandbox()
+                if is_folderless or sess.workspace_root is None
+                else _make_sandbox(sess.sandbox_type, sess.workspace_root)
+            )
             new_approver = _make_async_approver(session_ref)
             if sess.mcp_session is not None:
                 sess.mcp_session.set_policy(old_agent.policy)
@@ -3259,9 +4408,10 @@ def create_app(
                     approver=new_approver,
                     sandbox=new_sandbox,
                     workspace_root=sess.workspace_root,
+                    no_workspace=is_folderless,
                     catalog=loaded_workers.workers,
                     autonomous=False,
-                    mcp_session=sess.mcp_session,
+                    mcp_session=None if is_folderless else sess.mcp_session,
                     cache_ttl=old_agent.cache_ttl,
                 )
             except (ValueError, RuntimeError) as e:
@@ -3304,13 +4454,14 @@ def create_app(
             return {"released": session_id}
         if (
             sess.active_turn
+            or sess.attaching_workspace
             or sess.pending_approvals
             or sess.pending_inputs
             or sess.queued_prompts
         ):
             raise HTTPException(
                 status_code=409,
-                detail="Cannot release a session while a turn, approval, question, or queued prompt is active.",
+                detail="Cannot release a session while a turn, folder attach, approval, question, or queued prompt is active.",
             )
         sessions.pop(session_id, None)
         for fut in sess.pending_approvals.values():
@@ -3337,6 +4488,11 @@ def create_app(
         if sess is None and stored is None:
             raise HTTPException(
                 status_code=404, detail=f"Session '{session_id}' not found."
+            )
+        if sess is not None and sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete a chat while a folder is being attached.",
             )
         if (
             sess is None
@@ -3374,8 +4530,14 @@ def create_app(
             if sess is not None
             else (stored.worktree_branch if stored else "")
         )
-        ws_path = (
-            sess.workspace_root if sess is not None else Path(stored.workspace_root)  # type: ignore[union-attr]
+        ws_path: Path | None = (
+            sess.workspace_root
+            if sess is not None
+            else (
+                Path(stored.workspace_root)
+                if stored and stored.has_workspace and stored.workspace_root
+                else None
+            )
         )
 
         # Refuse deleting a dirty worktree BEFORE removing the session or its records;
@@ -3392,7 +4554,7 @@ def create_app(
                 raise HTTPException(status_code=400, detail=str(e)) from e
 
         ref_cleanup_root = wt_repo_root if wt_repo_root is not None else ws_path
-        if ref_cleanup_root.is_dir():
+        if ref_cleanup_root is not None and ref_cleanup_root.is_dir():
             try:
                 delete_session_checkpoints(ref_cleanup_root, session_id)
             except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
@@ -3450,6 +4612,7 @@ def create_app(
         scope: DiffScope = "uncommitted",
     ) -> dict[str, Any]:
         live = sessions.get(session_id)
+        ws_root: Path | None
         if live is not None:
             ws_root = live.workspace_root
         else:
@@ -3458,7 +4621,20 @@ def create_app(
                 raise HTTPException(
                     status_code=404, detail=f"Session '{session_id}' not found."
                 )
-            ws_root = Path(stored.workspace_root)
+            ws_root = (
+                Path(stored.workspace_root)
+                if stored.has_workspace and stored.workspace_root
+                else None
+            )
+        if ws_root is None:
+            return {
+                "is_git_repo": False,
+                "scope": scope,
+                "base_ref": "",
+                "head_object": "",
+                "files": [],
+                "truncated": False,
+            }
         if not ws_root.is_dir():
             raise HTTPException(
                 status_code=400,
@@ -3475,6 +4651,7 @@ def create_app(
 
     def _session_workspace_path(session_id: str) -> Path:
         live = sessions.get(session_id)
+        ws_root: Path | None
         if live is not None:
             ws_root = live.workspace_root
         else:
@@ -3483,7 +4660,16 @@ def create_app(
                 raise HTTPException(
                     status_code=404, detail=f"Session '{session_id}' not found."
                 )
-            ws_root = Path(stored.workspace_root)
+            ws_root = (
+                Path(stored.workspace_root)
+                if stored.has_workspace and stored.workspace_root
+                else None
+            )
+        if ws_root is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No project folder is attached to this chat yet.",
+            )
         if not ws_root.is_dir():
             raise HTTPException(
                 status_code=400,
@@ -3632,9 +4818,19 @@ def create_app(
         req: RevertRequest | None = None,
     ) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot revert while a folder is being attached.",
+            )
         if sess.active_turn:
             raise HTTPException(
                 status_code=409, detail="Cannot revert while a turn is running."
+            )
+        if sess.workspace_root is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No project folder is attached to this chat yet.",
             )
         stored_cp = store.get_checkpoint(session_id, turn)
         if stored_cp is None:
@@ -3701,6 +4897,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/compact")
     async def compact_session(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot compact while a folder is being attached.",
+            )
         if sess.active_turn:
             raise HTTPException(
                 status_code=409, detail="Cannot compact while a turn is running."
@@ -3732,6 +4933,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/reset")
     async def reset_session(session_id: str) -> SessionInfo:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot reset while a folder is being attached.",
+            )
         if sess.active_turn or (
             sess.producer_task is not None and not sess.producer_task.done()
         ):
@@ -3742,12 +4948,15 @@ def create_app(
         sess.next_seq = 1
         store.clear_events(session_id)
         store.clear_thinking(session_id)
-        try:
-            delete_session_checkpoints(sess.workspace_root, session_id)
-        except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
-            pass
+        if sess.workspace_root is not None:
+            try:
+                delete_session_checkpoints(sess.workspace_root, session_id)
+            except (CheckpointError, ValueError, OSError, subprocess.SubprocessError):
+                pass
         store.clear_checkpoints(session_id)
         sess.checkpoints.clear()
+        sess.queued_prompts.clear()
+        sess.pending_model_spec = None
         sess.turns = 0
         sess.input_tokens = 0
         sess.output_tokens = 0
@@ -3772,7 +4981,7 @@ def create_app(
                 status_code=409,
                 detail="Cannot change project MCP approval while a turn is running.",
             )
-        if sess.mcp_session is None:
+        if sess.mcp_session is None or sess.workspace_root is None:
             raise HTTPException(
                 status_code=404,
                 detail="No MCP session available for this session.",
@@ -3900,6 +5109,11 @@ def create_app(
                 status_code=400,
                 detail="LSP is disabled in the Docker sandbox.",
             )
+        if sess.workspace_root is None:
+            raise HTTPException(
+                status_code=400,
+                detail="No project folder is attached to this chat yet.",
+            )
         artifacts = discover_project_lsp_artifacts(sess.workspace_root)
         if not artifacts.has_any:
             raise HTTPException(
@@ -4025,7 +5239,7 @@ def create_app(
                     status_code=400,
                     detail="This prompt is once-only and cannot enable session Git viewing commands.",
                 )
-            if not policy.allow_project_commands:
+            if not policy.allow_project_commands or sess.workspace_root is None:
                 raise HTTPException(
                     status_code=400,
                     detail="Session Git viewing allowance is not available in this session.",
@@ -4060,7 +5274,7 @@ def create_app(
             cmd_text = str(approval_args.get("command", ""))
             workdir_text = str(approval_args.get("workdir", "."))
             eligible, elig_reason = is_always_allow_eligible(cmd_text)
-            if not eligible:
+            if not eligible or sess.workspace_root is None:
                 raise HTTPException(
                     status_code=400,
                     detail=f"Cannot always-allow this command ({elig_reason or 'not eligible'}).",
@@ -4266,7 +5480,9 @@ def create_app(
             target_sbx = added_command_entry["sandbox_type"]
             for other_sess in list(sessions.values()):
                 if (
-                    str(resolve_project_root(other_sess.workspace_root)) != target_proj
+                    other_sess.workspace_root is None
+                    or str(resolve_project_root(other_sess.workspace_root))
+                    != target_proj
                     or other_sess.sandbox_type != target_sbx
                 ):
                     continue
@@ -4408,6 +5624,21 @@ def create_app(
         redacted = _record_and_persist_event(sess, record)
         sess.publish_event(redacted)
 
+    @app.get("/api/sessions/{session_id}/files")
+    async def list_session_files(
+        session_id: str,
+        q: str = Query(default=""),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        """List non-ignored workspace files inside the session's folder for ``@`` mentions."""
+        sess = await _get_session(session_id)
+        if sess.workspace_root is None or not sess.workspace_root.is_dir():
+            return {"files": [], "truncated": False}
+        files, truncated = await asyncio.to_thread(
+            list_workspace_files, sess.workspace_root, query=q, limit=limit
+        )
+        return {"files": files, "truncated": truncated}
+
     @app.get("/api/sessions/{session_id}/queue")
     async def list_queued_prompts(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
@@ -4416,6 +5647,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/queue")
     async def queue_prompt(session_id: str, req: TurnRequest) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="A folder is being attached to this chat. Please wait a moment and try again.",
+            )
         prompt = req.prompt.strip()
         if not prompt:
             raise HTTPException(status_code=400, detail="Prompt must not be empty.")
@@ -4436,6 +5672,127 @@ def create_app(
             "status": "queued",
             "queue_id": item.queue_id,
             "queued": sess.queued_list(),
+        }
+
+    @app.patch("/api/sessions/{session_id}/queue/{queue_id}")
+    async def update_queued_prompt(
+        session_id: str, queue_id: str, req: UpdateQueuedPromptRequest
+    ) -> dict[str, Any]:
+        """Edit a waiting message's text and/or toggle its hold state while editing (M50 PR 2B)."""
+        sess = await _get_session(session_id)
+        target = next((q for q in sess.queued_prompts if q.queue_id == queue_id), None)
+        if target is None:
+            raise HTTPException(
+                status_code=404, detail=f"Queued message '{queue_id}' not found."
+            )
+        if req.prompt is not None:
+            cleaned = req.prompt.strip()
+            if not cleaned:
+                raise HTTPException(status_code=400, detail="Prompt must not be empty.")
+            if len(cleaned.encode("utf-8")) > MAX_QUEUED_PROMPT_BYTES:
+                raise HTTPException(
+                    status_code=413, detail="Queued message is too long (max 32 KB)."
+                )
+            target.prompt = cleaned
+        if req.held is not None:
+            target.held = req.held
+            if not req.held and sess.active_turn:
+                target.paused = False
+            elif not sess.active_turn:
+                target.paused = True
+        await _emit_queue_updated(sess)
+        return {"item": target.to_dict(), "queued": sess.queued_list()}
+
+    @app.post("/api/sessions/{session_id}/queue/reorder")
+    async def reorder_queued_prompts(
+        session_id: str, req: ReorderQueuedPromptsRequest
+    ) -> dict[str, Any]:
+        """Reorder waiting messages without losing or duplicating concurrently drained items."""
+        sess = await _get_session(session_id)
+        if len(set(req.queue_ids)) != len(req.queue_ids):
+            raise HTTPException(
+                status_code=400, detail="queue_ids must not contain duplicates."
+            )
+        by_id = {q.queue_id: q for q in sess.queued_prompts}
+        reordered: list[_QueuedPrompt] = []
+        seen: set[str] = set()
+        for qid in req.queue_ids:
+            item = by_id.get(qid)
+            if item is not None:
+                reordered.append(item)
+                seen.add(qid)
+        for item in sess.queued_prompts:
+            if item.queue_id not in seen:
+                reordered.append(item)
+        sess.queued_prompts = reordered
+        await _emit_queue_updated(sess)
+        return {"queued": sess.queued_list()}
+
+    @app.post("/api/sessions/{session_id}/queue/{queue_id}/send")
+    async def send_queued_prompt_now(session_id: str, queue_id: str) -> dict[str, Any]:
+        """Atomically send a waiting message now (steer if busy, or start a turn if paused/idle)."""
+        sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="A folder is being attached to this chat. Please wait a moment and try again.",
+            )
+        idx = next(
+            (i for i, q in enumerate(sess.queued_prompts) if q.queue_id == queue_id),
+            None,
+        )
+        if idx is None:
+            raise HTTPException(
+                status_code=404, detail=f"Queued message '{queue_id}' not found."
+            )
+        if sess.active_turn:
+            if len(sess.runner.pending_steers()) >= MAX_QUEUED_PROMPTS:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many waiting steer messages (max 20).",
+                )
+            item = sess.queued_prompts.pop(idx)
+            steer_item = sess.runner.steer(item.prompt)
+            if steer_item is None:
+                # Turn is finalizing right now; place at front so it runs next without loss.
+                item.held = False
+                item.paused = False
+                sess.queued_prompts.insert(0, item)
+                await _emit_queue_updated(sess)
+                return {
+                    "status": "queued",
+                    "queue_id": item.queue_id,
+                    "queued": sess.queued_list(),
+                    "pending_steers": sess.pending_steers_list(),
+                }
+            await _emit_queue_updated(sess)
+            return {
+                "status": "steering",
+                "steer_id": steer_item.steer_id,
+                "queue_id": queue_id,
+                "queued": sess.queued_list(),
+                "pending_steers": sess.pending_steers_list(),
+            }
+        # Idle (paused queue): validate workspace before popping so nothing is lost on error.
+        if sess.workspace_root is not None and not sess.workspace_root.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"This chat's folder no longer exists: '{sess.workspace_root}'. "
+                    "Start a new session in an existing folder."
+                ),
+            )
+        item = sess.queued_prompts.pop(idx)
+        for remaining in sess.queued_prompts:
+            if not remaining.held:
+                remaining.paused = False
+        await _emit_queue_updated(sess)
+        _start_session_producer(sess, item.prompt)
+        return {
+            "status": "started",
+            "queue_id": queue_id,
+            "queued": sess.queued_list(),
+            "session": sess.to_info().model_dump(),
         }
 
     @app.delete("/api/sessions/{session_id}/queue/{queue_id}")
@@ -4638,6 +5995,11 @@ def create_app(
     @app.post("/api/sessions/{session_id}/verify")
     async def verify_session_now(session_id: str) -> dict[str, Any]:
         sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot run checks while a folder is being attached.",
+            )
         if sess.active_turn:
             raise HTTPException(
                 status_code=409,
@@ -4709,27 +6071,71 @@ def create_app(
             "session": sess.to_info().model_dump(),
         }
 
-    @app.post("/api/sessions/{session_id}/turns")
-    async def stream_turn(
-        session_id: str,
-        req: TurnRequest,
-        live: bool = Query(default=False),
-    ) -> StreamingResponse:
-        sess = await _get_session(session_id)
-        if not sess.workspace_root.is_dir():
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"This chat's folder no longer exists: '{sess.workspace_root}'. "
-                    "Start a new session in an existing folder."
-                ),
+    def _apply_pending_model_if_needed(sess: _ManagedSession) -> None:
+        """Apply a mid-turn selected model before the next turn or on turn end (M50 PR 2B)."""
+        target = sess.pending_model_spec
+        if not target:
+            return
+        sess.pending_model_spec = None
+        if target == sess.runner.agent.model_spec:
+            return
+        old_model = sess.runner.agent.model_spec
+        try:
+            sess.runner.agent.switch_model(target)
+        except Exception as exc:  # noqa: BLE001 - keep previous model on any switch failure
+            fail_rec = _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "ModelSwitchFailed",
+                    "requested_model_spec": target,
+                    "model_spec": old_model,
+                    "error": f"Could not switch to {target} ({exc}). Keeping {old_model}.",
+                },
             )
-        if sess.active_turn:
-            raise HTTPException(
-                status_code=409,
-                detail=f"A turn is already running for session '{session_id}'.",
+            sess.publish_event(fail_rec)
+            return
+        switched_rec = _record_and_persist_event(
+            sess,
+            {
+                "ts": _utc_now(),
+                "event_type": "ModelSwitched",
+                "model_spec": sess.runner.agent.model_spec,
+            },
+        )
+        sess.publish_event(switched_rec)
+        if sess.runner.agent.last_compaction is not None:
+            sess.compactions += 1
+            before_m, after_m, before_t, after_t = sess.runner.agent.last_compaction
+            rep = sess.runner.agent.last_compaction_report
+            comp_rec = _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "ContextCompacted",
+                    "before_messages": before_m,
+                    "after_messages": after_m,
+                    "tokens_before": before_t,
+                    "tokens_after": after_t,
+                    "stages": rep.stages if rep else [],
+                    "decision_tokens": rep.decision_tokens if rep else before_t,
+                    "decision_source": rep.decision_source if rep else "estimate",
+                    "estimated_tokens": rep.estimated_tokens if rep else before_t,
+                    "summary_sha256": rep.summary_sha256 if rep else "",
+                    "summary_chars": rep.summary_chars if rep else 0,
+                    "summary_text": rep.summary_text if rep else "",
+                },
             )
-        stripped_prompt = req.prompt.strip()
+            sess.publish_event(comp_rec)
+
+    def _start_session_producer(
+        sess: _ManagedSession,
+        initial_prompt: str,
+        *,
+        initial_subscriber: _EventSubscriber | None = None,
+    ) -> None:
+        """Start the server-owned turn producer for ``sess`` (shared by /turns and /queue/.../send)."""
+        stripped_prompt = initial_prompt.strip()
         if (
             sess.turns == 0
             and not sess.title_user_set
@@ -4743,11 +6149,28 @@ def create_app(
             if auto_title:
                 sess.title = auto_title
 
-        sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        sub = _EventSubscriber(queue=sub_q, include_live=bool(req.include_live or live))
         sess.active_turn = True
-        sess.subscribers.add(sub)
+        if initial_subscriber is not None:
+            sess.subscribers.add(initial_subscriber)
         sess.status = "running"
+        # M50 PR 2B Check 1: when a new turn starts, paused messages that are no
+        # longer being edited count as waiting again in their order; only items
+        # still held for editing hold up themselves and items after them.
+        unpaused_any = False
+        for q_item in sess.queued_prompts:
+            if q_item.paused and not q_item.held:
+                q_item.paused = False
+                unpaused_any = True
+        if unpaused_any:
+            q_rec = _record_and_persist_event(
+                sess,
+                {
+                    "ts": _utc_now(),
+                    "event_type": "QueueUpdated",
+                    "queued": sess.queued_list(),
+                },
+            )
+            sess.publish_event(q_rec)
         _persist_session(sess, touch_updated_at=True)
 
         async def _run_single_turn(prompt_text: str) -> bool:
@@ -4823,7 +6246,24 @@ def create_app(
             if trimmed == "/verify" or trimmed.startswith("/verify "):
                 arg = trimmed[len("/verify") :].strip().lower()
                 try:
-                    if arg == "now":
+                    if sess.workspace_root is None:
+                        reply_ev = AssistantReply(
+                            text=(
+                                "No project folder is attached to this chat yet. "
+                                "Choose a folder first to run checks."
+                            ),
+                            model_spec=sess.runner.agent.model_spec,
+                        )
+                        record = {
+                            "ts": _utc_now(),
+                            "event_type": "AssistantReply",
+                            **reply_ev.model_dump(),
+                            "context_tokens": sess.current_context_tokens(),
+                            "context_window": sess.current_context_window(),
+                        }
+                        redacted_record = _record_and_persist_event(sess, record)
+                        sess.publish_event(redacted_record)
+                    elif arg == "now":
                         async for event in sess.runner.run_verify_now():
                             if sess.tracer is not None:
                                 sess.tracer.log_event(event)
@@ -5560,13 +7000,15 @@ def create_app(
         async def _producer() -> None:
             had_error = False
             outer_cancelled = False
-            next_prompt: str | None = req.prompt
+            user_cancelled = False
+            next_prompt: str | None = initial_prompt
             try:
                 while next_prompt is not None:
                     sess.cancel_reason = ""
                     sess.turn_cancel_requested = False
                     sess.finalizing_turn = False
                     sess.status = "running"
+                    _apply_pending_model_if_needed(sess)
                     turn_task = asyncio.create_task(_run_single_turn(next_prompt))
                     sess.active_turn_task = turn_task
                     try:
@@ -5594,6 +7036,7 @@ def create_app(
                             "reason": reason,
                         }
                         if reason == "cancelled":
+                            user_cancelled = True
                             extra_steers = sess.runner.drain_undelivered_steers()
                             if extra_steers and sess.tracer is not None:
                                 for s_txt in extra_steers:
@@ -5618,11 +7061,23 @@ def create_app(
                     finally:
                         sess.active_turn_task = None
 
-                    if sess.queued_prompts:
+                    if (
+                        sess.queued_prompts
+                        and not sess.queued_prompts[0].held
+                        and not sess.queued_prompts[0].paused
+                    ):
                         queued_item = sess.queued_prompts.pop(0)
                         await _emit_queue_updated(sess)
                         next_prompt = queued_item.prompt
                     else:
+                        if sess.queued_prompts:
+                            changed_pause = False
+                            for q_item in sess.queued_prompts:
+                                if not q_item.paused:
+                                    q_item.paused = True
+                                    changed_pause = True
+                            if changed_pause:
+                                await _emit_queue_updated(sess)
                         next_prompt = None
             except asyncio.CancelledError:
                 outer_cancelled = True
@@ -5633,11 +7088,20 @@ def create_app(
                         sess, {"ts": _utc_now(), "event_type": "TurnStopped"}
                     )
                     sess.publish_event(redacted_outer)
+                    sess.queued_prompts.clear()
+                elif user_cancelled:
+                    sess.queued_prompts.clear()
+                else:
+                    _apply_pending_model_if_needed(sess)
+                    if sess.queued_prompts:
+                        for q_item in sess.queued_prompts:
+                            q_item.paused = True
+                if user_cancelled:
+                    _apply_pending_model_if_needed(sess)
                 sess.active_turn_task = None
                 sess.cancel_reason = ""
                 sess.turn_cancel_requested = False
                 sess.finalizing_turn = False
-                sess.queued_prompts.clear()
                 sess.active_turn = False
                 sess.status = "error" if had_error else "idle"
                 if sess.producer_task is asyncio.current_task():
@@ -5647,6 +7111,35 @@ def create_app(
 
         # Server owns the producer task: closing/reloading the page only detaches sub_q (F146).
         sess.producer_task = asyncio.create_task(_producer())
+
+    @app.post("/api/sessions/{session_id}/turns")
+    async def stream_turn(
+        session_id: str,
+        req: TurnRequest,
+        live: bool = Query(default=False),
+    ) -> StreamingResponse:
+        sess = await _get_session(session_id)
+        if sess.attaching_workspace:
+            raise HTTPException(
+                status_code=409,
+                detail="A folder is being attached to this chat. Please wait a moment and try again.",
+            )
+        if sess.workspace_root is not None and not sess.workspace_root.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"This chat's folder no longer exists: '{sess.workspace_root}'. "
+                    "Start a new session in an existing folder."
+                ),
+            )
+        if sess.active_turn:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A turn is already running for session '{session_id}'.",
+            )
+        sub_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        sub = _EventSubscriber(queue=sub_q, include_live=bool(req.include_live or live))
+        _start_session_producer(sess, req.prompt, initial_subscriber=sub)
 
         async def _event_stream() -> AsyncIterator[str]:
             try:
@@ -5683,8 +7176,16 @@ def create_app(
                 detail="auto_approve / full_access over API is disabled (start with --allow-api-auto-approve to enable).",
             )
         swarm_root = _resolve_workspace_root(req.workspace_root)
+        swarm_model, _swarm_src = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            swarm_root,
+            explicit_model=req.model_spec,
+            probe_local=True,
+        )
+        if not swarm_model:
+            raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
         swarm = SwarmRunner(
-            default_model=req.model_spec or default_model,
+            default_model=swarm_model,
             max_concurrency=req.concurrency,
             auto_approve=req.auto_approve,
             read_only=req.read_only,
@@ -5756,9 +7257,17 @@ def create_app(
             if req.save_traces
             else None
         )
+        eval_model, _eval_src = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            server_workspace_root,
+            explicit_model=req.model_spec,
+            probe_local=True,
+        )
+        if not eval_model:
+            raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
         runner = EvalRunner(
             suite_name=eval_path.stem,
-            default_model=req.model_spec or default_model,
+            default_model=eval_model,
             max_concurrency=req.concurrency,
             read_only=req.read_only,
             workspace=server_workspace_root,

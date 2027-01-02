@@ -522,7 +522,12 @@ def snapshot_agent_session(
         agent_name=agent.agent_name,
         model_spec=agent.model_spec,
         sandbox_type=sandbox_type,
-        workspace_root=str(agent.workspace_root.resolve()),
+        workspace_root=(
+            str(agent.workspace_root.resolve())
+            if agent.workspace_root is not None
+            else ""
+        ),
+        has_workspace=agent.workspace_root is not None,
         permission_mode=agent.policy.mode,
         auto_approve=agent.policy.mode == "full_access",
         plan_mode=agent.policy.plan_mode,

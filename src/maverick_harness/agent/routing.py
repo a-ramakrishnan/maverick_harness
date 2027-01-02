@@ -161,8 +161,8 @@ def _parse_models_section(
         return {}, []
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        return {}, [f"Ignoring invalid config file '{path}': {exc}"]
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}, [f"Ignoring invalid config file '{path.name}'."]
     if not isinstance(data, dict):
         return {}, []
     raw_models = data.get("models")

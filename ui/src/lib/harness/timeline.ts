@@ -231,6 +231,15 @@ export type TimelineItem =
       message: string;
     }
   | {
+      kind: "workspace_attached";
+      id: string;
+      ts: string;
+      workspace_root: string;
+      use_worktree?: boolean;
+      worktree_branch?: string;
+      note: string;
+    }
+  | {
       kind: "question_answered";
       id: string;
       ts: string;
@@ -800,9 +809,28 @@ export function buildTimeline(events: readonly TimelineEntry[]): TimelineItem[] 
           message: ev.message,
         });
         break;
+      case "WorkspaceAttached":
+        items.push({
+          kind: "workspace_attached",
+          id,
+          ts: ev.ts,
+          workspace_root: ev.workspace_root,
+          ...(ev.use_worktree !== undefined ? { use_worktree: ev.use_worktree } : {}),
+          ...(ev.worktree_branch ? { worktree_branch: ev.worktree_branch } : {}),
+          note: ev.note,
+        });
+        break;
       case "ModelSwitched":
         model = ev.model_spec;
         items.push({ kind: "model_switch", id, ts: ev.ts, model_spec: ev.model_spec });
+        break;
+      case "ModelSwitchFailed":
+        items.push({
+          kind: "mel_note",
+          id,
+          ts: ev.ts,
+          message: ev.error,
+        });
         break;
       case "SteerQueued":
         items.push({

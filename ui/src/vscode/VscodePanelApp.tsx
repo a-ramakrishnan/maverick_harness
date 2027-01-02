@@ -15,7 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { PermissionMode } from "@/api/client";
 import { ApprovalQueue } from "@/components/chat/ApprovalBanner";
-import { Composer } from "@/components/chat/Composer";
+import { Composer, type QueueEditDraft } from "@/components/chat/Composer";
 import { InteractionCard } from "@/components/chat/InteractionCard";
 import {
   LiveAnswerCard,
@@ -193,6 +193,7 @@ export function VscodePanelApp({
     (initialSnapshot ?? INITIAL_SNAPSHOT).liveTurnState ?? null,
   );
   const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
+  const [queueEdits, setQueueEdits] = useState<Map<string, QueueEditDraft | null>>(() => new Map());
   const [focusTick, setFocusTick] = useState(0);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [awaitingStreamCloseAfterReply, setAwaitingStreamCloseAfterReply] = useState(false);
@@ -207,6 +208,12 @@ export function VscodePanelApp({
   };
   const consumedRestoreTokensRef = useRef<Set<string>>(new Set());
   const pendingRestoresRef = useRef<Map<string, string[]>>(new Map());
+  const fileListReqIdRef = useRef(0);
+  const pendingFileRequestsRef = useRef<
+    Map<number, (res: { files: string[]; truncated: boolean }) => void>
+  >(new Map());
+  const queueEditReqIdRef = useRef(0);
+  const pendingQueueEditRequestsRef = useRef<Map<number, (ok: boolean) => void>>(new Map());
   const activeSessionIdRef = useRef<string | null>(
     (initialSnapshot ?? INITIAL_SNAPSHOT).activeSessionId,
   );
@@ -416,6 +423,31 @@ export function VscodePanelApp({
                   : (prev.pendingQuestion ?? null),
           };
         });
+      } else if (msg.type === "fileList") {
+        if (
+          typeof msg.requestId === "number" &&
+          pendingFileRequestsRef.current.has(msg.requestId)
+        ) {
+          const resolver = pendingFileRequestsRef.current.get(msg.requestId);
+          pendingFileRequestsRef.current.delete(msg.requestId);
+          if (typeof resolver === "function") {
+            const safeFiles = Array.isArray(msg.files)
+              ? msg.files.filter((f): f is string => typeof f === "string")
+              : [];
+            resolver({ files: safeFiles, truncated: Boolean(msg.truncated) });
+          }
+        }
+      } else if (msg.type === "queueEditResult") {
+        if (
+          typeof msg.requestId === "number" &&
+          pendingQueueEditRequestsRef.current.has(msg.requestId)
+        ) {
+          const resolver = pendingQueueEditRequestsRef.current.get(msg.requestId);
+          pendingQueueEditRequestsRef.current.delete(msg.requestId);
+          if (typeof resolver === "function") {
+            resolver(Boolean(msg.ok));
+          }
+        }
       } else if (msg.type === "error") {
         setBannerError(msg.message);
       }
@@ -650,6 +682,17 @@ export function VscodePanelApp({
     setDraft("");
   };
 
+  const listFiles = useCallback(
+    (query: string): Promise<{ files: string[]; truncated: boolean }> => {
+      const requestId = ++fileListReqIdRef.current;
+      return new Promise((resolve) => {
+        pendingFileRequestsRef.current.set(requestId, resolve);
+        api.postMessage({ type: "listFiles", requestId, query });
+      });
+    },
+    [api],
+  );
+
   const checkpoints = new Set(session?.checkpoints ?? []);
 
   return (
@@ -728,11 +771,16 @@ export function VscodePanelApp({
             <div className={snapshot.readOnly ? "pointer-events-none opacity-60" : ""}>
               <MonoSelect
                 label="Model"
-                value={session.model_spec}
+                value={session.pending_model_spec || session.model_spec}
                 options={modelOptions}
                 onChange={(v) => api.postMessage({ type: "setModel", model_spec: v })}
                 className="h-7 w-full text-xs"
               />
+              {session.pending_model_spec && (
+                <p className="mt-0.5 text-xs text-info">
+                  Using {session.pending_model_spec} from the next message
+                </p>
+              )}
             </div>
 
             {/* Compact usage, budget & context strip */}
@@ -1199,12 +1247,41 @@ export function VscodePanelApp({
             pendingSteers={waitingSteers}
             queuedPrompts={session.queued_prompts}
             onRemoveQueued={(queueId) => api.postMessage({ type: "removeQueuedPrompt", queueId })}
+            onEditQueued={(queueId, patch) =>
+              new Promise<boolean>((resolve) => {
+                const requestId = ++queueEditReqIdRef.current;
+                pendingQueueEditRequestsRef.current.set(requestId, resolve);
+                api.postMessage({ type: "editQueuedPrompt", requestId, queueId, ...patch });
+                window.setTimeout(() => {
+                  const stale = pendingQueueEditRequestsRef.current.get(requestId);
+                  if (stale) {
+                    pendingQueueEditRequestsRef.current.delete(requestId);
+                    stale(false);
+                  }
+                }, 10_000);
+              })
+            }
+            onReorderQueued={(queueIds) =>
+              api.postMessage({ type: "reorderQueuedPrompts", queueIds })
+            }
+            onSendQueued={(queueId) => api.postMessage({ type: "sendQueuedPrompt", queueId })}
+            editingQueue={queueEdits.get(draftKey) ?? null}
+            onEditingQueueChange={(next) =>
+              setQueueEdits((prev) => {
+                const copy = new Map(prev);
+                copy.set(draftKey, next);
+                return copy;
+              })
+            }
             supportsSteer={supportsSteer}
             supportsInterrupt={supportsInterrupt}
             busy={busy}
             model={session.model_spec}
+            pendingModel={session.pending_model_spec ?? null}
             focusTick={focusTick}
             onArrowUpFromEmpty={() => approvalFocusRef.current?.() ?? false}
+            hasOpenCard={approvals.length > 0 || Boolean(openQuestion)}
+            onListFiles={listFiles}
           />
         </footer>
       )}

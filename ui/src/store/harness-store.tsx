@@ -13,6 +13,8 @@ import type {
   TerminalSessionInfo,
 } from "@/api/client";
 import * as mock from "@/api/mock/engine";
+import { applyAppearance, applyTextSize, THEME_STORAGE_KEY } from "@/components/shell/ThemeToggle";
+import { writeSendKeyMode } from "@/lib/harness/composerPrefs";
 import { appendLiveOutputRaw } from "@/lib/harness/liveOutput";
 import { applyEvent } from "@/lib/harness/session";
 import { pendingApproval, pendingApprovals, type TimelineEntry } from "@/lib/harness/timeline";
@@ -27,12 +29,52 @@ export interface LiveTurnState {
   toolOutputs?: Record<string, string>;
 }
 
+export type FirstScreenFolderChoice =
+  { kind: "none" } | { kind: "folder"; path: string; name: string; isGitRepo: boolean };
+
+export interface FirstScreenDraft {
+  draft: string;
+  folderChoice: FirstScreenFolderChoice | null;
+  folderTouched: boolean;
+  useWorktree: boolean;
+  worktreeTouched: boolean;
+  agentName: AgentName;
+  modelSpec: string;
+  modelTouched: boolean;
+  permissionMode: PermissionMode | null;
+  permissionTouched: boolean;
+  planMode: boolean;
+}
+
+export function emptyFirstScreenDraft(): FirstScreenDraft {
+  return {
+    draft: "",
+    folderChoice: null,
+    folderTouched: false,
+    useWorktree: false,
+    worktreeTouched: false,
+    agentName: "build",
+    modelSpec: "",
+    modelTouched: false,
+    permissionMode: null,
+    permissionTouched: false,
+    planMode: false,
+  };
+}
+
 export interface HarnessState {
+  loaded?: boolean;
   sessions: SessionInfo[];
   terminalSessions?: TerminalSessionInfo[];
   events: Record<string, TimelineEntry[]>;
   thinking?: Record<string, SavedThinkingEntry[]>;
   liveTurnState?: Record<string, LiveTurnState>;
+  drafts?: Record<string, string>;
+  firstScreenDraft?: FirstScreenDraft;
+  lastChatSearch?: { session?: string; new?: boolean };
+  serverVersion?: string;
+  userSettings?: api.UserSettings;
+  settingsSnapshot?: api.SettingsSnapshot | null;
   sandbox: Sandbox;
   useWorktree: boolean;
   permissionMode: PermissionMode;
@@ -95,11 +137,25 @@ function initialState(): HarnessState {
     ? Array.from(new Set(mock.SEED_SESSION_INFOS.map((s) => s.model_spec)))
     : [];
   return {
+    loaded: api.USE_MOCK_DATA,
     sessions: api.USE_MOCK_DATA ? mock.SEED_SESSION_INFOS : [],
     terminalSessions: api.USE_MOCK_DATA ? [...mock.SEED_TERMINAL_SESSIONS] : [],
     events: api.USE_MOCK_DATA ? mock.seedEvents() : {},
     thinking: {},
     liveTurnState: {},
+    drafts: {},
+    firstScreenDraft: emptyFirstScreenDraft(),
+    userSettings: {
+      appearance: "system",
+      text_size: "default",
+      send_key: "enter",
+      default_model: "",
+      default_permission_mode: "supervised",
+      default_use_worktree: false,
+      default_sandbox: "local",
+      trace_summaries: false,
+    },
+    settingsSnapshot: null,
     sandbox: "local",
     useWorktree: false,
     permissionMode: "supervised",
@@ -162,6 +218,7 @@ export class HarnessStore {
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private onWindowFocus: (() => void) | null = null;
   private onVisibilityChange: (() => void) | null = null;
+  private onStorageChange: ((e: StorageEvent) => void) | null = null;
 
   constructor(options?: { reconnectDelaysMs?: readonly number[]; syncPollIntervalMs?: number }) {
     this.reconnectDelaysMs =
@@ -550,6 +607,10 @@ export class HarnessStore {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
       this.onVisibilityChange = null;
     }
+    if (typeof window !== "undefined" && this.onStorageChange) {
+      window.removeEventListener("storage", this.onStorageChange);
+      this.onStorageChange = null;
+    }
   }
 
   private isTabVisible(): boolean {
@@ -559,13 +620,24 @@ export class HarnessStore {
   private setupBackgroundSync() {
     if (typeof window === "undefined") return;
     this.onWindowFocus = () => {
-      if (!this.disposed) void this.syncRunningSessions();
+      if (!this.disposed) {
+        void this.syncRunningSessions();
+        // F266: read only saved settings on focus without probing local Ollama/LM Studio.
+        void this.refreshSettings({ probeLocal: false });
+      }
     };
     window.addEventListener("focus", this.onWindowFocus);
+    this.onStorageChange = (event: StorageEvent) => {
+      if (!this.disposed && event.key === "mel.settingsUpdatedAt") {
+        void this.refreshSettings({ probeLocal: false });
+      }
+    };
+    window.addEventListener("storage", this.onStorageChange);
     if (typeof document !== "undefined") {
       this.onVisibilityChange = () => {
         if (!this.disposed && this.isTabVisible()) {
           void this.syncRunningSessions();
+          void this.refreshSettings({ probeLocal: false });
         }
       };
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -795,14 +867,141 @@ export class HarnessStore {
     }
   }
 
+  private applySettingsSnapshot(
+    snap: api.SettingsSnapshot,
+    options?: { fromExplicitUpdate?: boolean },
+  ) {
+    // F269: when no settings.json exists yet, take over the browser's existing light/dark
+    // choice once so Dark mode from v0.14.0 isn't lost on the first changed setting.
+    let effectiveAppearance: api.AppearanceMode = snap.settings.appearance;
+    if (!snap.existed && !options?.fromExplicitUpdate) {
+      try {
+        const storedTheme =
+          typeof window !== "undefined" ? window.localStorage?.getItem(THEME_STORAGE_KEY) : null;
+        if (storedTheme === "dark" || storedTheme === "light") {
+          effectiveAppearance = storedTheme;
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    const us: api.UserSettings = {
+      ...snap.settings,
+      appearance: effectiveAppearance,
+    };
+    if (typeof document !== "undefined") {
+      applyTextSize(us.text_size, true);
+      if (options?.fromExplicitUpdate || snap.existed) {
+        applyAppearance(us.appearance, true);
+      }
+    }
+    writeSendKeyMode(us.send_key);
+    this.set((s) => ({
+      ...s,
+      userSettings: us,
+      settingsSnapshot: snap,
+      sandbox: us.default_sandbox,
+      useWorktree: us.default_sandbox === "docker" ? false : us.default_use_worktree,
+      permissionMode: us.default_permission_mode,
+      autoApprove: false,
+      traceSummaries: us.trace_summaries,
+      ...(snap.effective_default_model !== undefined
+        ? { defaultModel: snap.effective_default_model }
+        : us.default_model
+          ? { defaultModel: us.default_model }
+          : {}),
+      ...(Array.isArray(snap.models) && snap.models.length > 0 ? { models: snap.models } : {}),
+      unavailableProviders: snap.unavailable_providers ?? s.unavailableProviders,
+      allowApiAutoApprove: snap.allow_api_auto_approve,
+    }));
+  }
+
+  setLastChatSearch(search: { session?: string; new?: boolean }) {
+    const prev = this.state.lastChatSearch;
+    if (prev?.session === search.session && Boolean(prev?.new) === Boolean(search.new)) {
+      return;
+    }
+    this.set((s) => ({ ...s, lastChatSearch: search }));
+  }
+
+  async refreshSettings(options?: { probeLocal?: boolean }): Promise<api.SettingsSnapshot | null> {
+    if (api.USE_MOCK_DATA) return this.state.settingsSnapshot ?? null;
+    try {
+      const snap = await api.getUserSettings(options);
+      this.applySettingsSnapshot(snap);
+      return snap;
+    } catch {
+      return null;
+    }
+  }
+
+  async updateUserSettings(patch: Partial<api.UserSettings>): Promise<api.SettingsSnapshot | null> {
+    if ((patch.default_permission_mode as string | undefined) === "full_access") {
+      toast.error("Full access cannot be saved as a default permission level.");
+      return null;
+    }
+    // F269: if no settings.json exists yet and the user didn't explicitly change appearance,
+    // carry over the browser's migrated light/dark choice into the first saved settings file.
+    let finalPatch = patch;
+    if (
+      this.state.settingsSnapshot?.existed === false &&
+      patch.appearance === undefined &&
+      (this.state.userSettings?.appearance === "dark" ||
+        this.state.userSettings?.appearance === "light")
+    ) {
+      finalPatch = { appearance: this.state.userSettings.appearance, ...patch };
+    }
+    try {
+      const snap = await api.patchUserSettings(finalPatch);
+      this.applySettingsSnapshot(snap, { fromExplicitUpdate: true });
+      try {
+        window.localStorage?.setItem("mel.settingsUpdatedAt", String(Date.now()));
+      } catch {
+        // ignore storage errors
+      }
+      return snap;
+    } catch (error) {
+      const msg = api.extractApiErrorMessage(error, "Could not save settings");
+      toast.error(msg);
+      return null;
+    }
+  }
+
+  async updateRoleModels(
+    roles: Record<string, string | string[] | null>,
+  ): Promise<api.SettingsSnapshot | null> {
+    try {
+      const snap = await api.patchUserRoleModels(roles);
+      this.applySettingsSnapshot(snap);
+      return snap;
+    } catch (error) {
+      const msg = api.extractApiErrorMessage(error, "Could not update role models");
+      toast.error(msg);
+      return null;
+    }
+  }
+
+  async saveSettingsKeys(req: api.ProviderSettingsUpdate): Promise<api.SettingsSnapshot | null> {
+    try {
+      const snap = await api.saveSettingsKeys(req);
+      this.applySettingsSnapshot(snap);
+      return snap;
+    } catch (error) {
+      const msg = api.extractApiErrorMessage(error, "Could not save keys");
+      toast.error(msg);
+      return null;
+    }
+  }
+
   async refresh() {
     if (api.USE_MOCK_DATA) return;
     try {
-      const [health, sessions, terminalSessions, recentWs] = await Promise.all([
+      const [health, sessions, terminalSessions, recentWs, settingsSnap] = await Promise.all([
         api.getHealth(),
         api.listSessions(),
         api.listTerminalSessions().catch(() => [] as TerminalSessionInfo[]),
         api.getRecentWorkspaces().catch(() => null),
+        api.getUserSettings({ probeLocal: false }).catch(() => null),
       ]);
       const historyEntries = await Promise.all(
         sessions.map(
@@ -831,6 +1030,8 @@ export class HarnessStore {
         : null;
       this.set((s) => ({
         ...s,
+        loaded: true,
+        ...(health.version ? { serverVersion: health.version } : {}),
         sessions,
         terminalSessions,
         events: { ...s.events, ...eventsMap },
@@ -867,6 +1068,9 @@ export class HarnessStore {
         autoApprove: health.allow_api_auto_approve ? s.autoApprove : false,
         connectionError: null,
       }));
+      if (settingsSnap) {
+        this.applySettingsSnapshot(settingsSnap);
+      }
       // Re-attach live SSE streams for any server-owned turns still active after reload (F146).
       if (health.capabilities?.detached_turns) {
         for (const sess of sessions) {
@@ -881,7 +1085,7 @@ export class HarnessStore {
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Unable to reach engine";
-      this.set((s) => ({ ...s, connectionError: msg }));
+      this.set((s) => ({ ...s, loaded: true, connectionError: msg }));
     }
   }
 
@@ -906,6 +1110,10 @@ export class HarnessStore {
           }
           if (ev.event_type === "QueueUpdated") {
             this.updateInfo(id, (i) => ({ ...i, queued_prompts: ev.queued }));
+            continue;
+          }
+          if (ev.event_type === "PendingModelChanged") {
+            this.updateInfo(id, (i) => ({ ...i, pending_model_spec: ev.pending_model_spec }));
             continue;
           }
           // Ephemeral live-streaming events: never persisted into s.events[id].
@@ -1025,7 +1233,25 @@ export class HarnessStore {
             this.emitRestore(id, ev.returned_messages);
           }
           if (ev.event_type === "ModelSwitch") {
-            this.updateInfo(id, (i) => ({ ...i, model_spec: ev.to_model }));
+            this.updateInfo(id, (i) => ({
+              ...i,
+              model_spec: ev.to_model,
+              pending_model_spec: null,
+            }));
+          }
+          if (ev.event_type === "ModelSwitched") {
+            this.updateInfo(id, (i) => ({
+              ...i,
+              model_spec: ev.model_spec,
+              pending_model_spec: null,
+            }));
+          }
+          if (ev.event_type === "ModelSwitchFailed") {
+            this.updateInfo(id, (i) => ({
+              ...i,
+              model_spec: ev.model_spec,
+              pending_model_spec: null,
+            }));
           }
           if (ev.event_type === "ProviderUnavailable") {
             this.set((s) => ({
@@ -1067,16 +1293,27 @@ export class HarnessStore {
           reconnectHasActiveTask = !(pending && !pending.acknowledged);
           this.setReconnecting(id, true, reconnectHasActiveTask);
         } else {
+          const pending = this.pendingSends.get(id);
           this.pendingSends.delete(id);
-          this.append(id, {
-            event_type: "RunError",
-            ts: now(),
-            message: `runtime_error: ${error instanceof Error ? error.message : "stream failed"}`,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            requests: 0,
-          });
+          if (
+            pending &&
+            !pending.acknowledged &&
+            error instanceof api.HttpError &&
+            error.status === 409
+          ) {
+            toast.error(api.extractApiErrorMessage(error, "Please wait a moment and try again."));
+            this.emitRestore(id, [pending.prompt]);
+          } else {
+            this.append(id, {
+              event_type: "RunError",
+              ts: now(),
+              message: `runtime_error: ${error instanceof Error ? error.message : "stream failed"}`,
+              input_tokens: 0,
+              output_tokens: 0,
+              cache_read_tokens: 0,
+              requests: 0,
+            });
+          }
         }
       } finally {
         if (this.controllers.get(id) === controller) this.controllers.delete(id);
@@ -1086,6 +1323,7 @@ export class HarnessStore {
           this.pendingSends.delete(id);
           if (!controller.signal.aborted || api.USE_MOCK_DATA) {
             this.clearLiveTurn(id);
+            const wasStopped = this.stopRequestedInWindow.has(id);
             this.updateInfo(id, (i) => ({
               ...i,
               status:
@@ -1094,7 +1332,9 @@ export class HarnessStore {
                 i.status === "awaiting_input"
                   ? "idle"
                   : i.status,
-              queued_prompts: [],
+              queued_prompts: wasStopped
+                ? []
+                : (i.queued_prompts ?? []).filter((q) => q.held || q.paused),
               pending_steers: [],
             }));
           }
@@ -1163,10 +1403,35 @@ export class HarnessStore {
     }
   }
 
+  setSessionDraft(id: string, value: string): void {
+    this.set((s) => ({
+      ...s,
+      drafts: { ...(s.drafts ?? {}), [id]: value },
+    }));
+  }
+
+  updateFirstScreenDraft(patch: Partial<FirstScreenDraft>): void {
+    this.set((s) => ({
+      ...s,
+      firstScreenDraft: { ...(s.firstScreenDraft ?? emptyFirstScreenDraft()), ...patch },
+    }));
+  }
+
+  clearFirstScreenDraft(): void {
+    this.set((s) => ({
+      ...s,
+      firstScreenDraft: emptyFirstScreenDraft(),
+    }));
+  }
+
   async createSession(opts?: {
+    agent_name?: AgentName;
+    model_spec?: string;
     permission_mode?: PermissionMode;
     workspace_root?: string;
+    no_workspace?: boolean;
     use_worktree?: boolean;
+    plan_mode?: boolean;
     throwOnError?: boolean;
   }): Promise<SessionInfo | null> {
     this.beginSessionMutation();
@@ -1176,16 +1441,29 @@ export class HarnessStore {
         requestedMode === "full_access" && !this.state.allowApiAutoApprove
           ? "supervised"
           : requestedMode;
-      const requestedWorktree =
-        opts?.use_worktree !== undefined ? opts.use_worktree : this.state.useWorktree;
+      const isNoWorkspace = Boolean(opts?.no_workspace);
+      const requestedWorktree = isNoWorkspace
+        ? false
+        : opts?.use_worktree !== undefined
+          ? opts.use_worktree
+          : this.state.useWorktree;
+      // Only send model_spec when explicitly chosen by the caller (e.g. picked on the
+      // FirstScreen). Otherwise let the server resolve it fresh using the precedence order:
+      // project main -> Settings default -> --model -> user config main -> auto.
+      const explicitModel = opts?.model_spec?.trim() || "";
       const info = await api.createSession({
-        agent_name: "build",
-        ...(this.state.defaultModel ? { model_spec: this.state.defaultModel } : {}),
-        ...(opts?.workspace_root ? { workspace_root: opts.workspace_root } : {}),
+        agent_name: opts?.agent_name ?? "build",
+        ...(explicitModel ? { model_spec: explicitModel } : {}),
+        ...(isNoWorkspace
+          ? { no_workspace: true }
+          : opts?.workspace_root
+            ? { workspace_root: opts.workspace_root }
+            : {}),
         sandbox: this.state.sandbox,
         use_worktree: this.state.sandbox === "docker" ? false : requestedWorktree,
         permission_mode: effectiveMode,
         auto_approve: effectiveMode === "full_access",
+        ...(opts?.plan_mode ? { plan_mode: true } : {}),
         trace_summaries: this.state.traceSummaries,
       });
       this.set((s) => ({
@@ -1199,6 +1477,42 @@ export class HarnessStore {
     } catch (error) {
       const msg = api.extractApiErrorMessage(error, "Failed to create session");
       if (opts?.throwOnError) {
+        throw new Error(msg);
+      }
+      toast.error(msg);
+      return null;
+    } finally {
+      this.finishSessionMutation();
+    }
+  }
+
+  async attachWorkspace(
+    id: string,
+    opts: {
+      workspace_root: string;
+      use_worktree?: boolean;
+      throwOnError?: boolean;
+    },
+  ): Promise<SessionInfo | null> {
+    this.beginSessionMutation();
+    try {
+      const updated = await api.attachSessionWorkspace(id, {
+        workspace_root: opts.workspace_root,
+        use_worktree: Boolean(opts.use_worktree),
+      });
+      const latestEvents = api.USE_MOCK_DATA
+        ? (this.state.events[id] ?? [])
+        : await api.getSessionEvents(id).catch(() => this.state.events[id] ?? []);
+      this.set((s) => ({
+        ...s,
+        sessions: s.sessions.map((item) => (item.session_id === id ? updated : item)),
+        events: { ...s.events, [id]: latestEvents },
+      }));
+      void this.refreshWorkspaces();
+      return updated;
+    } catch (error) {
+      const msg = api.extractApiErrorMessage(error, "Could not attach folder");
+      if (opts.throwOnError) {
         throw new Error(msg);
       }
       toast.error(msg);
@@ -1434,6 +1748,53 @@ export class HarnessStore {
     }
   }
 
+  async editQueued(
+    id: string,
+    queueId: string,
+    patch: { prompt?: string; held?: boolean },
+  ): Promise<boolean> {
+    try {
+      const res = await api.updateQueuedPrompt(id, queueId, patch);
+      this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to update waiting message";
+      toast.error(msg);
+      return false;
+    }
+  }
+
+  async reorderQueued(id: string, queueIds: string[]): Promise<boolean> {
+    try {
+      const res = await api.reorderQueuedPrompts(id, queueIds);
+      this.updateInfo(id, (i) => ({ ...i, queued_prompts: res.queued }));
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to reorder waiting messages";
+      toast.error(msg);
+      return false;
+    }
+  }
+
+  async sendQueuedNow(id: string, queueId: string): Promise<boolean> {
+    try {
+      const res = await api.sendQueuedPromptNow(id, queueId);
+      this.updateInfo(id, (i) => ({
+        ...(res.session ? res.session : i),
+        queued_prompts: res.queued,
+        ...(res.pending_steers !== undefined ? { pending_steers: res.pending_steers } : {}),
+      }));
+      if (res.status === "started" && !api.USE_MOCK_DATA) {
+        this.attachLiveStream(id);
+      }
+      return true;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Failed to send waiting message";
+      toast.error(msg);
+      return false;
+    }
+  }
+
   stop(id: string) {
     this.stopRequestedInWindow.add(id);
     this.stopRestoredCount.set(id, 0);
@@ -1557,11 +1918,21 @@ export class HarnessStore {
 
   async setModel(id: string, model_spec: string) {
     const info = this.info(id);
-    if (!info || info.model_spec === model_spec) return;
+    if (!info) return;
+    if (info.model_spec === model_spec && !info.pending_model_spec) return;
     this.beginSessionMutation();
     try {
-      await api.patchSession(id, { model_spec });
-      this.append(id, { event_type: "ModelSwitched", ts: now(), model_spec });
+      const updated = await api.patchSession(id, { model_spec });
+      const nextPending = updated?.pending_model_spec ?? null;
+      const nextModel = updated?.model_spec ?? model_spec;
+      this.updateInfo(id, (i) => ({
+        ...i,
+        model_spec: nextModel,
+        pending_model_spec: nextPending,
+      }));
+      if (!nextPending && nextModel !== info.model_spec) {
+        this.append(id, { event_type: "ModelSwitched", ts: now(), model_spec: nextModel });
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Cannot switch model";
       toast.error(msg);

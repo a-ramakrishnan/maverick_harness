@@ -37,7 +37,7 @@ from maverick_harness.permissions.policy import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 DEFAULT_MAX_STORED_EVENTS = 500
 MAX_SESSION_TITLE_LEN = 120
 
@@ -216,6 +216,7 @@ class StoredSession:
     model_spec: str
     sandbox_type: Literal["local", "docker"]
     workspace_root: str
+    has_workspace: bool = True
     title_user_set: bool = False
     worktree_path: str = ""
     worktree_repo_root: str = ""
@@ -462,6 +463,17 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v9(conn: sqlite3.Connection) -> None:
+    cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+    }
+    if "has_workspace" not in cols:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN has_workspace INTEGER NOT NULL DEFAULT 1"
+        )
+
+
 _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -471,6 +483,7 @@ _MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (6, _migrate_v6),
     (7, _migrate_v7),
     (8, _migrate_v8),
+    (9, _migrate_v9),
 ]
 
 
@@ -693,6 +706,9 @@ class SessionStore:
             model_spec=str(row["model_spec"]),
             sandbox_type=sandbox,
             workspace_root=str(row["workspace_root"]),
+            has_workspace=(
+                bool(row["has_workspace"]) if "has_workspace" in col_names else True
+            ),
             worktree_path=str(row["worktree_path"]),
             worktree_repo_root=str(row["worktree_repo_root"]),
             worktree_branch=str(row["worktree_branch"]),
@@ -740,7 +756,7 @@ class SessionStore:
                 """
                 INSERT INTO sessions (
                     session_id, title, title_user_set, agent_name, model_spec, sandbox_type,
-                    workspace_root, worktree_path, worktree_repo_root, worktree_branch,
+                    workspace_root, has_workspace, worktree_path, worktree_repo_root, worktree_branch,
                     permission_mode, auto_approve, plan_mode, pre_plan_mode,
                     approved_plan, max_steps,
                     context_window, max_context_tokens, compaction_target_tokens,
@@ -749,7 +765,7 @@ class SessionStore:
                     cache_read_tokens, requests, compactions, context_tokens,
                     status, conversation_json, created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     title = excluded.title,
@@ -758,6 +774,7 @@ class SessionStore:
                     model_spec = excluded.model_spec,
                     sandbox_type = excluded.sandbox_type,
                     workspace_root = excluded.workspace_root,
+                    has_workspace = excluded.has_workspace,
                     worktree_path = excluded.worktree_path,
                     worktree_repo_root = excluded.worktree_repo_root,
                     worktree_branch = excluded.worktree_branch,
@@ -794,6 +811,7 @@ class SessionStore:
                     record.model_spec,
                     record.sandbox_type,
                     record.workspace_root,
+                    int(record.has_workspace),
                     record.worktree_path,
                     record.worktree_repo_root,
                     record.worktree_branch,

@@ -51,7 +51,7 @@ def load_keep_awake_setting(
         return True, warnings
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         warnings.append(f"Ignoring invalid config file '{path}': {exc}")
         return True, warnings
     if not isinstance(data, dict):

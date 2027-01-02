@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { SessionInfo, WorkspaceContext, WorkspaceEntry } from "@/api/client";
+import { FirstScreen } from "@/components/chat/FirstScreen";
 import { Inspector } from "@/components/chat/Inspector";
 import { AppSidebar } from "@/components/shell/AppSidebar";
 import type { HarnessState } from "@/store/harness-store";
@@ -11,8 +12,10 @@ const mockNavigate = vi.fn();
 const mockRefresh = vi.fn().mockResolvedValue(undefined);
 const mockRefreshWorkspaces = vi.fn().mockResolvedValue(undefined);
 const mockCreateSession = vi.fn();
+const mockSendPrompt = vi.fn();
 const mockSetUseWorktree = vi.fn();
 const mockPickWorkspaceFolder = vi.fn();
+const mockInspectWorkspaceFolder = vi.fn();
 const mockGetWorkspaceContext = vi.fn();
 const mockGetSessionPolicy = vi.fn();
 
@@ -30,23 +33,30 @@ vi.mock("@/api/client", async () => {
     ...actual,
     USE_MOCK_DATA: false,
     pickWorkspaceFolder: (...args: unknown[]) => mockPickWorkspaceFolder(...args),
+    inspectWorkspaceFolder: (...args: unknown[]) => mockInspectWorkspaceFolder(...args),
     getWorkspaceContext: (...args: unknown[]) => mockGetWorkspaceContext(...args),
     getSessionPolicy: (...args: unknown[]) => mockGetSessionPolicy(...args),
   };
 });
 
-vi.mock("@/store/harness-store", () => ({
-  useHarnessStore: () => ({
-    refresh: mockRefresh,
-    refreshWorkspaces: mockRefreshWorkspaces,
-    createSession: mockCreateSession,
-    setSandbox: vi.fn(),
-    setUseWorktree: mockSetUseWorktree,
-    setDefaultPermissionMode: vi.fn(),
-    setAutoApprove: vi.fn(),
-  }),
-  useHarnessState: () => mockState,
-}));
+vi.mock("@/store/harness-store", async () => {
+  const actual =
+    await vi.importActual<typeof import("@/store/harness-store")>("@/store/harness-store");
+  return {
+    ...actual,
+    useHarnessStore: () => ({
+      refresh: mockRefresh,
+      refreshWorkspaces: mockRefreshWorkspaces,
+      createSession: mockCreateSession,
+      sendPrompt: mockSendPrompt,
+      setSandbox: vi.fn(),
+      setUseWorktree: mockSetUseWorktree,
+      setDefaultPermissionMode: vi.fn(),
+      setAutoApprove: vi.fn(),
+    }),
+    useHarnessState: () => mockState,
+  };
+});
 
 const CURRENT_WS: WorkspaceEntry = {
   path: "/Users/dev/alpha",
@@ -93,14 +103,16 @@ function makeSession(overrides: Partial<SessionInfo>): SessionInfo {
   };
 }
 
-describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Context", () => {
+describe("M46 PR 1: Folder picker, sidebar grouping, and Loaded Context", () => {
   beforeEach(() => {
     mockNavigate.mockReset();
     mockRefresh.mockClear();
     mockRefreshWorkspaces.mockClear();
     mockCreateSession.mockReset();
+    mockSendPrompt.mockReset();
     mockSetUseWorktree.mockReset();
     mockPickWorkspaceFolder.mockReset();
+    mockInspectWorkspaceFolder.mockReset();
     mockGetWorkspaceContext.mockReset();
     mockGetSessionPolicy.mockReset().mockResolvedValue({
       mode: "supervised",
@@ -118,6 +130,7 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
       warnings: [],
     });
     mockState = {
+      loaded: true,
       sessions: [],
       terminalSessions: [],
       events: {},
@@ -136,43 +149,45 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
     };
   });
 
-  it("offers current folder, recent folders, and Choose folder…, and sends chosen folder", async () => {
+  it("offers recent folders and Choose folder… on FirstScreen, and sends chosen folder", async () => {
     mockCreateSession.mockResolvedValue(
       makeSession({ session_id: "sess-beta", workspace_root: RECENT_GIT_WS.path }),
     );
-    render(<AppSidebar />);
+    const onCreatedAndSent = vi.fn();
+    render(<FirstScreen onCreatedAndSent={onCreatedAndSent} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
-    expect(screen.getByText("Current folder")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Project folder" }));
     expect(screen.getByText("Recent folders")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Choose folder…/i })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /beta/i }));
+    const box = screen.getByRole("textbox", { name: /Prompt/i });
+    fireEvent.change(box, { target: { value: "Hello beta" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
     await waitFor(() => {
       expect(mockCreateSession).toHaveBeenCalledWith(
         expect.objectContaining({ workspace_root: "/Users/dev/beta", throwOnError: true }),
       );
     });
-    expect(mockNavigate).toHaveBeenCalledWith({ to: "/", search: { session: "sess-beta" } });
+    expect(onCreatedAndSent).toHaveBeenCalledWith("sess-beta");
   });
 
   it("keeps the menu open and shows why when a picked folder is refused, and ignores Cancel", async () => {
-    // Cancel changes nothing
     mockPickWorkspaceFolder.mockResolvedValueOnce({
       cancelled: true,
       path: null,
       workspace: null,
     });
-    render(<AppSidebar />);
+    render(<FirstScreen onCreatedAndSent={vi.fn()} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Project folder" }));
     fireEvent.click(screen.getByRole("button", { name: /Choose folder…/i }));
 
     await waitFor(() => expect(mockPickWorkspaceFolder).toHaveBeenCalledTimes(1));
     expect(mockCreateSession).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /Choose folder…/i })).toBeInTheDocument();
 
-    // Refused home directory keeps menu open and displays refusal detail
     mockPickWorkspaceFolder.mockRejectedValueOnce(
       new Error(
         "POST /api/workspaces/pick failed (400: Refusing to use overly broad home directory '/Users/dev' as workspace_root.)",
@@ -182,27 +197,26 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/overly broad home directory/i);
-    // Menu stays open so the user can choose another folder
     expect(screen.getByRole("button", { name: /Choose folder…/i })).toBeInTheDocument();
   });
 
-  it("explains when Worktree is on for a non-Git folder and offers to turn it off", async () => {
+  it("hides Own copy for non-Git folders and disables worktree when sending", async () => {
     mockState = { ...mockState, useWorktree: true };
     mockCreateSession.mockResolvedValue(
       makeSession({ session_id: "sess-notes", workspace_root: RECENT_NONGIT_WS.path }),
     );
-    render(<AppSidebar />);
+    render(<FirstScreen onCreatedAndSent={vi.fn()} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Project folder" }));
     fireEvent.click(screen.getByRole("button", { name: /notes/i }));
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/Worktree is on, but notes is not a Git project/i);
-    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Own copy" })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Turn off Worktree & start here/i }));
+    const box = screen.getByRole("textbox", { name: /Prompt/i });
+    fireEvent.change(box, { target: { value: "Work in notes" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
     await waitFor(() => {
-      expect(mockSetUseWorktree).toHaveBeenCalledWith(false);
       expect(mockCreateSession).toHaveBeenCalledWith(
         expect.objectContaining({
           workspace_root: "/Users/dev/notes",
@@ -325,62 +339,57 @@ describe("M46 PR 1: New Session folder picker, sidebar grouping, and Loaded Cont
     expect(screen.getByText(/no longer exists/i)).toBeInTheDocument();
   });
 
-  it("F137: does not offer Default workspace when started in home/root (currentWorkspace is null)", () => {
+  it("F137: starts on No folder yet when started in home/root (currentWorkspace is null)", () => {
     mockState = {
       ...mockState,
       currentWorkspace: null,
       recentWorkspaces: [RECENT_GIT_WS],
     };
-    render(<AppSidebar />);
+    render(<FirstScreen onCreatedAndSent={vi.fn()} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
+    expect(screen.getByRole("button", { name: "Project folder" })).toHaveTextContent(
+      /No folder yet/i,
+    );
     expect(screen.queryByRole("button", { name: /Default workspace/i })).not.toBeInTheDocument();
-    expect(screen.getByText(/can't be used as a project workspace/i)).toBeInTheDocument();
   });
 
-  it("F138: Current folder follows the open chat and non-Mac systems get a path input", async () => {
+  it("F138 & F264: non-Mac systems get a path input that inspects Git status and surfaces invalid paths", async () => {
     mockState = {
       ...mockState,
       workspacePickerSupported: false,
       currentWorkspace: CURRENT_WS,
       recentWorkspaces: [RECENT_GIT_WS],
-      sessions: [
-        makeSession({
-          session_id: "sess-open-beta",
-          title: "Open in beta",
-          workspace_root: RECENT_GIT_WS.path,
-          project_root: RECENT_GIT_WS.path,
-        }),
-      ],
     };
-    mockCreateSession.mockRejectedValueOnce(new Error("Workspace directory not found: '/bad'"));
-    mockCreateSession.mockResolvedValueOnce(
-      makeSession({ session_id: "sess-manual", workspace_root: "/Users/dev/gamma" }),
+    mockInspectWorkspaceFolder.mockRejectedValueOnce(
+      new Error("Workspace directory not found: '/bad'"),
     );
-    render(<AppSidebar />);
+    mockInspectWorkspaceFolder.mockResolvedValueOnce({
+      workspace: {
+        path: "/Users/dev/gamma",
+        name: "gamma",
+        is_git_repo: true,
+        is_current: false,
+        session_count: 0,
+      },
+    });
+    render(<FirstScreen onCreatedAndSent={vi.fn()} />);
 
-    fireEvent.click(screen.getByRole("button", { name: /New Session/i }));
-    // Open chat is in beta, so beta is tagged "current" instead of alpha
-    const betaButton = screen.getByRole("button", { name: /beta.*current/i });
-    expect(betaButton).toBeInTheDocument();
-    // Non-Mac shows manual Folder path input instead of Choose folder…
+    fireEvent.click(screen.getByRole("button", { name: "Project folder" }));
     expect(screen.queryByRole("button", { name: /Choose folder…/i })).not.toBeInTheDocument();
     const pathInput = screen.getByLabelText("Folder path");
 
     // Refused manual path keeps menu open and displays error
     fireEvent.change(pathInput, { target: { value: "/bad" } });
-    fireEvent.click(screen.getByRole("button", { name: /^Open$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Use$/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/not found/i);
     expect(screen.getByLabelText("Folder path")).toBeInTheDocument();
 
-    // Valid manual path creates session and navigates
+    // Valid Git manual path selects gamma AND offers Own copy
     fireEvent.change(pathInput, { target: { value: "/Users/dev/gamma" } });
-    fireEvent.click(screen.getByRole("button", { name: /^Open$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Use$/i }));
     await waitFor(() => {
-      expect(mockCreateSession).toHaveBeenLastCalledWith(
-        expect.objectContaining({ workspace_root: "/Users/dev/gamma", throwOnError: true }),
-      );
+      expect(screen.getByRole("button", { name: "Project folder" })).toHaveTextContent("gamma");
     });
-    expect(mockNavigate).toHaveBeenCalledWith({ to: "/", search: { session: "sess-manual" } });
+    expect(screen.getByRole("button", { name: "Own copy" })).toBeInTheDocument();
   });
 });

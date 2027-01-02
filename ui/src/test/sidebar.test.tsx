@@ -2,11 +2,16 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getApiToken, setApiToken } from "@/api/client";
+import { setApiToken } from "@/api/client";
 import { AppSidebar } from "@/components/shell/AppSidebar";
 import type { HarnessState } from "@/store/harness-store";
 
 const mockRefresh = vi.fn().mockResolvedValue(undefined);
+const mockNavigate = vi.fn();
+let mockLocation: { pathname: string; search: Record<string, unknown> } = {
+  pathname: "/",
+  search: {},
+};
 let mockState: HarnessState = {
   sessions: [],
   terminalSessions: [],
@@ -23,9 +28,13 @@ let mockState: HarnessState = {
 };
 
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children, to }: { children: ReactNode; to?: string }) => <a href={to}>{children}</a>,
-  useLocation: () => ({ pathname: "/", search: {} }),
-  useNavigate: () => vi.fn(),
+  Link: ({ children, to, ...rest }: { children: ReactNode; to?: string; [k: string]: unknown }) => (
+    <a href={to} data-testid={rest["data-testid"] as string | undefined}>
+      {children}
+    </a>
+  ),
+  useLocation: () => mockLocation,
+  useNavigate: () => mockNavigate,
 }));
 
 vi.mock("@/api/client", async () => {
@@ -45,10 +54,12 @@ vi.mock("@/store/harness-store", () => ({
   useHarnessState: () => mockState,
 }));
 
-describe("AppSidebar live connection & token", () => {
+describe("AppSidebar plain navigation & Settings switch", () => {
   beforeEach(() => {
     window.sessionStorage.clear();
     mockRefresh.mockClear();
+    mockNavigate.mockClear();
+    mockLocation = { pathname: "/", search: {} };
     mockState = {
       sessions: [],
       terminalSessions: [],
@@ -65,32 +76,16 @@ describe("AppSidebar live connection & token", () => {
     };
   });
 
-  it("refreshes when a new token is entered and skips refresh when unchanged", () => {
-    render(<AppSidebar />);
-    const input = screen.getByLabelText("API Bearer Token");
-
-    fireEvent.blur(input, { target: { value: "" } });
-    expect(mockRefresh).not.toHaveBeenCalled();
-
-    fireEvent.change(input, { target: { value: "tok-123" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(getApiToken()).toBe("tok-123");
-    expect(mockRefresh).toHaveBeenCalledTimes(1);
-
-    fireEvent.blur(input, { target: { value: "tok-123" } });
-    expect(mockRefresh).toHaveBeenCalledTimes(1);
-  });
-
-  it("displays Disconnected status and alert when connectionError is set", () => {
+  it("displays an alert with link to Advanced settings when connectionError is set", () => {
     setApiToken("bad-token");
     mockState = { ...mockState, connectionError: "401 Unauthorized" };
     render(<AppSidebar />);
 
-    expect(screen.getByText("Disconnected")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent("401 Unauthorized");
+    expect(screen.getByRole("link", { name: /Open Advanced settings/i })).toBeInTheDocument();
   });
 
-  it("renders the active session status and context gauge", () => {
+  it("shows New Session, chats grouped by folder, and Settings pinned at the bottom", () => {
     mockState = {
       ...mockState,
       sessions: [
@@ -110,61 +105,41 @@ describe("AppSidebar live connection & token", () => {
           context_tokens: 16_000,
           context_window: 32_000,
           compactions: 1,
+          workspace_root: "/tmp/proj-alpha",
+          project_root: "/tmp/proj-alpha",
         },
       ],
     };
     render(<AppSidebar />);
-    expect(screen.getByLabelText("Session status")).toBeInTheDocument();
-    expect(screen.getByLabelText("Context gauge")).toHaveAttribute("aria-valuenow", "50");
-    expect(screen.getByText(/1 compact$/)).toBeInTheDocument();
+
+    expect(screen.getByRole("button", { name: /New Session/i })).toBeInTheDocument();
+    expect(screen.getByText("proj-alpha")).toBeInTheDocument();
+    expect(screen.getByText("Gauge session")).toBeInTheDocument();
+    const settingsLink = screen.getByTestId("sidebar-settings-link");
+    expect(settingsLink).toHaveAttribute("href", "/settings");
+    expect(settingsLink.closest('[data-testid="sidebar-settings-footer"]')).not.toBeNull();
   });
 
-  it("disables the Worktree switch when Docker sandbox is selected and explains HEAD behavior", () => {
-    mockState = { ...mockState, sandbox: "local", useWorktree: false };
-    const { rerender } = render(<AppSidebar />);
-    // F244: open the folded Settings panel in the sidebar first.
-    fireEvent.click(screen.getByTestId("sidebar-settings-toggle"));
-    const wtSwitch = screen.getByRole("switch", { name: "Isolated Worktree (new sessions)" });
-    expect(wtSwitch).not.toBeDisabled();
-    expect(wtSwitch.closest("label")).toHaveAttribute(
-      "title",
-      expect.stringContaining("Starts from HEAD"),
-    );
+  it("turns the left panel itself into the Settings sections list with Back (no second menu)", () => {
+    mockLocation = { pathname: "/settings", search: { section: "models" } };
+    mockState = { ...mockState, lastChatSearch: { session: "sess-42" } };
+    render(<AppSidebar />);
 
-    mockState = { ...mockState, sandbox: "docker", useWorktree: true };
-    rerender(<AppSidebar />);
-    const disabledSwitch = screen.getByRole("switch", { name: "Isolated Worktree (new sessions)" });
-    expect(disabledSwitch).toBeDisabled();
-    expect(disabledSwitch).toHaveAttribute("aria-checked", "false");
-  });
-
-  it("M51 PR 1: shows Check for updates button at the bottom of the sidebar only inside Mel.app", () => {
-    // Normal web browser: button is hidden
-    const uaSpy = vi
-      .spyOn(window.navigator, "userAgent", "get")
-      .mockReturnValue(
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0",
-      );
-    try {
-      const { unmount } = render(<AppSidebar />);
-      expect(screen.queryByRole("link", { name: /Check for updates/i })).not.toBeInTheDocument();
-      unmount();
-
-      // Mel.app (Electron): button is shown, links ONLY to mel-action://check-for-updates,
-      // and is pinned in a non-scrolling footer directly inside <aside> (F215) so it stays
-      // fully visible at the default window size without scrolling.
-      uaSpy.mockReturnValue(
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Electron/45.8.2 Chrome/130.0.0.0",
-      );
-      render(<AppSidebar />);
-      const link = screen.getByRole("link", { name: /Check for updates/i });
-      expect(link).toBeInTheDocument();
-      expect(link).toHaveAttribute("href", "mel-action://check-for-updates");
-      const footer = screen.getByTestId("desktop-updates-footer");
-      expect(footer.className).toContain("shrink-0");
-      expect(footer.parentElement?.tagName).toBe("ASIDE");
-    } finally {
-      uaSpy.mockRestore();
+    // Chat list and New Session are replaced by the Settings navigation
+    expect(screen.queryByRole("button", { name: /New Session/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("navigation", { name: "Settings sections" })).toBeInTheDocument();
+    for (const label of [
+      "General",
+      "New chats",
+      "Models",
+      "Permissions",
+      "Advanced",
+      "Developer",
+    ]) {
+      expect(screen.getByRole("link", { name: label })).toBeInTheDocument();
     }
+
+    fireEvent.click(screen.getByTestId("settings-back-button"));
+    expect(mockNavigate).toHaveBeenCalledWith({ to: "/", search: { session: "sess-42" } });
   });
 });

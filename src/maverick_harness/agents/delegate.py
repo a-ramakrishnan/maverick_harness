@@ -64,7 +64,7 @@ from maverick_harness.permissions.policy import (
     build_policy,
     tighten_permission_mode,
 )
-from maverick_harness.sandbox.base import SandboxBackend
+from maverick_harness.sandbox.base import NoWorkspaceSandbox, SandboxBackend
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +198,7 @@ def make_delegate_tool(
     catalog: dict[str, AgentSpec] | None = None,
     sandbox: SandboxBackend | None = None,
     workspace_root: Path | None = None,
+    no_workspace: bool = False,
     container_mode: bool = False,
     allow_mutating_subagents: bool = False,
     context_window: int | Callable[[], int | None] | None = None,
@@ -245,9 +246,13 @@ def make_delegate_tool(
             task: Clear, self-contained task description and what to return.
         """
         effective_root = (
-            workspace_root
-            if workspace_root is not None
-            else getattr(sandbox, "workspace_root", None)
+            None
+            if no_workspace
+            else (
+                workspace_root
+                if workspace_root is not None
+                else getattr(sandbox, "workspace_root", None)
+            )
         )
         active_catalog = (
             catalog
@@ -286,7 +291,10 @@ def make_delegate_tool(
 
         resolved_default = default_model() if callable(default_model) else default_model
         base_prompt = build_system_prompt(
-            workspace=effective_root, read_only=spec.read_only, autonomous=True
+            workspace=effective_root,
+            read_only=spec.read_only,
+            autonomous=True,
+            no_workspace=no_workspace,
         )
         sub_prompt = f"{base_prompt}\nRole instructions ({spec.name}):\n{spec.role_instructions}\n"
 
@@ -375,10 +383,10 @@ def make_delegate_tool(
             if mode_warn:
                 logger.warning(mode_warn)
             sub_policy = _clone_policy_with_mode(sub_policy, sub_mode)
-        if mcp_session is not None:
-            sub_toolsets: Sequence[AbstractToolset[Any]] | None = (
-                mcp_session.toolsets_for(read_only=spec.read_only)
-            )
+        if no_workspace:
+            sub_toolsets: Sequence[AbstractToolset[Any]] | None = None
+        elif mcp_session is not None:
+            sub_toolsets = mcp_session.toolsets_for(read_only=spec.read_only)
         elif spec.read_only:
             sub_toolsets = read_only_toolsets
         else:
@@ -441,12 +449,14 @@ def make_delegate_tool(
             max_steps=spec.max_steps,
             policy=sub_policy,
             approver=None,
-            sandbox=sandbox,
+            sandbox=NoWorkspaceSandbox() if no_workspace else sandbox,
             workspace_root=effective_root,
+            no_workspace=no_workspace,
             autonomous=True,
             include_todo=False,
             include_ask_user=True,
             include_plan_mode=False,
+            include_lsp=not no_workspace,
             toolsets=sub_toolsets,
             system_prompt=sub_prompt,
             agent_name=spec.name,
@@ -644,6 +654,7 @@ def build_agent_from_spec(
     approver: Approver | None = None,
     sandbox: SandboxBackend | None = None,
     workspace_root: Path | None = None,
+    no_workspace: bool = False,
     autonomous: bool = False,
     catalog: dict[str, AgentSpec] | None = None,
     context_window: int | None = None,
@@ -660,9 +671,13 @@ def build_agent_from_spec(
 ) -> CodingAgent:
     """Build a CodingAgent configured from an AgentSpec (with delegate_task if allowed)."""
     effective_root = (
-        workspace_root
-        if workspace_root is not None
-        else getattr(sandbox, "workspace_root", None)
+        None
+        if no_workspace
+        else (
+            workspace_root
+            if workspace_root is not None
+            else getattr(sandbox, "workspace_root", None)
+        )
     )
     resolved_catalog = (
         catalog if catalog is not None else load_worker_catalog(effective_root).workers
@@ -715,6 +730,8 @@ def build_agent_from_spec(
             "docker" if getattr(sandbox, "name", "") == "docker" else "local"
         ),
         workspace_root=effective_root,
+        load_project_file=not no_workspace,
+        allow_project_commands=not no_workspace,
     )
     effective_mode, mode_warn = tighten_permission_mode(
         effective_policy.mode, spec.permission_mode, worker_name=spec.name
@@ -728,7 +745,8 @@ def build_agent_from_spec(
 
     lsp_allowed = not spec.tools or "lsp" in spec.tools
     has_lsp_for_spec = (
-        lsp_allowed
+        not no_workspace
+        and lsp_allowed
         and isinstance(effective_root, Path)
         and has_any_discoverable_lsp_server(
             effective_root,
@@ -740,6 +758,7 @@ def build_agent_from_spec(
         read_only=effective_read_only,
         autonomous=autonomous,
         has_lsp=has_lsp_for_spec,
+        no_workspace=no_workspace,
     )
     prompt_parts = [
         base_prompt,
@@ -806,12 +825,16 @@ def build_agent_from_spec(
         return parent_ref[0].trace_summaries if parent_ref else trace_summaries
 
     unfiltered_toolsets: list[AbstractToolset[Any]] = (
-        list(toolsets)
-        if toolsets is not None
+        []
+        if no_workspace
         else (
-            mcp_session.toolsets_for(read_only=effective_read_only)
-            if mcp_session is not None
-            else []
+            list(toolsets)
+            if toolsets is not None
+            else (
+                mcp_session.toolsets_for(read_only=effective_read_only)
+                if mcp_session is not None
+                else []
+            )
         )
     )
     effective_toolsets: list[AbstractToolset[Any]] = filter_toolsets_by_names(
@@ -830,16 +853,17 @@ def build_agent_from_spec(
             make_delegate_tool(
                 default_model=_current_parent_model,
                 catalog=resolved_catalog,
-                sandbox=sandbox,
+                sandbox=None if no_workspace else sandbox,
                 workspace_root=effective_root,
+                no_workspace=no_workspace,
                 container_mode=effective_policy.container_mode,
                 context_window=_current_context_window,
                 max_context_tokens=_current_max_context_tokens,
                 compaction_target_tokens=_current_compaction_target,
                 get_summarizer=_current_summarizer,
                 trace_summaries=_current_trace_summaries,
-                mcp_session=mcp_session,
-                toolsets=unfiltered_toolsets or None,
+                mcp_session=None if no_workspace else mcp_session,
+                toolsets=None if no_workspace else (unfiltered_toolsets or None),
                 parent_policy=(
                     lambda: parent_ref[0].policy if parent_ref else effective_policy
                 ),
@@ -870,11 +894,13 @@ def build_agent_from_spec(
         max_steps=effective_max_steps,
         policy=effective_policy,
         approver=approver,
-        sandbox=sandbox,
+        sandbox=NoWorkspaceSandbox() if no_workspace else sandbox,
         workspace_root=effective_root,
+        no_workspace=no_workspace,
         autonomous=autonomous,
         include_ask_user=True,
         include_plan_mode=not effective_read_only,
+        include_lsp=not no_workspace,
         extra_tools=extra_tools,
         toolsets=effective_toolsets or None,
         system_prompt=(

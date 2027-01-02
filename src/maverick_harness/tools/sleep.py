@@ -49,7 +49,7 @@ def _read_sleep_toml(path: Path) -> tuple[float | None, float | None]:
         return None, None
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         logger.warning("Ignoring invalid config file '%s': %s", path, exc)
         return None, None
     if not isinstance(data, dict):

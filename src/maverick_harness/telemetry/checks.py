@@ -350,7 +350,7 @@ def _parse_checks_file(
     file_label = str(path)
     try:
         raw_text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         err = CheckLoadError(
             file_path=file_label,
             check_id="",

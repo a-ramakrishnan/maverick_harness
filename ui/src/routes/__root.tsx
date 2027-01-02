@@ -135,18 +135,72 @@ export function DesktopSessionBridge() {
   const router = useRouter();
   const store = useHarnessStore();
 
+  // Remember the active chat URL so Back from Settings returns to the exact chat + draft.
+  useEffect(() => {
+    const syncLastChat = () => {
+      const loc = (
+        router as unknown as {
+          state?: { location?: { pathname?: string; search?: Record<string, unknown> } };
+        }
+      )?.state?.location;
+      if (loc?.pathname === "/") {
+        const search = (loc.search ?? {}) as { session?: string; new?: boolean };
+        store.setLastChatSearch?.({
+          ...(search.session ? { session: search.session } : {}),
+          ...(search.new ? { new: true } : {}),
+        });
+      }
+    };
+    syncLastChat();
+    const unsub =
+      typeof (router as unknown as { subscribe?: unknown }).subscribe === "function"
+        ? router.subscribe("onResolved", syncLastChat)
+        : undefined;
+    return () => {
+      unsub?.();
+    };
+  }, [router, store]);
+
   useEffect(() => {
     const onOpenSession = (event: Event) => {
-      const detail = (event as CustomEvent<{ sessionId?: unknown }>).detail;
+      const detail = (event as CustomEvent<{ sessionId?: unknown; promise?: Promise<void> | null }>)
+        .detail;
       const sessionId = typeof detail?.sessionId === "string" ? detail.sessionId.trim() : "";
       if (!sessionId) return;
       event.preventDefault();
-      void router.navigate({ to: "/", search: { session: sessionId } });
-      void store.syncRunningSessions().then(() => store.ensureSessionEventsLoaded(sessionId));
-      void store.refreshWorkspaces();
+      const work = (async () => {
+        await store.syncRunningSessions();
+        await router.navigate({ to: "/", search: { session: sessionId } });
+        await store.ensureSessionEventsLoaded(sessionId);
+        void store.refreshWorkspaces();
+      })();
+      if (detail && typeof detail === "object") {
+        detail.promise = work;
+      }
+    };
+    const onOpenSettings = (event: Event) => {
+      event.preventDefault();
+      void router.navigate({ to: "/settings", search: { section: "general" } });
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key === ","
+      ) {
+        event.preventDefault();
+        void router.navigate({ to: "/settings", search: { section: "general" } });
+      }
     };
     window.addEventListener("mel:open-session", onOpenSession);
-    return () => window.removeEventListener("mel:open-session", onOpenSession);
+    window.addEventListener("mel:open-settings", onOpenSettings);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mel:open-session", onOpenSession);
+      window.removeEventListener("mel:open-settings", onOpenSettings);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [router, store]);
 
   return null;

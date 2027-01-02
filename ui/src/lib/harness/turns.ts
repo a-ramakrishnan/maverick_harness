@@ -503,7 +503,19 @@ const MAIN_CHAT_NOTICE_KINDS = new Set<TimelineItem["kind"]>([
   "budget_warning",
   "checks_note",
   "pin",
+  "workspace_attached",
 ]);
+
+/**
+ * Detect when an assistant reply in a folderless chat explains that a project
+ * folder is needed so we can offer an inline "Choose folder" action in chat.
+ */
+export function replySuggestsChoosingFolder(text: string): boolean {
+  if (!text) return false;
+  return /\b(?:no\s+(?:project\s+)?folder(?:\s+is)?\s+attached|without\s+a\s+(?:project\s+)?folder|(?:choose|select|pick|attach)\s+a?\s*(?:project\s+)?folder|need(?:s)?\s+a\s+(?:project\s+)?folder)\b/i.test(
+    text,
+  );
+}
 
 function finalizeTurn(
   turn: {

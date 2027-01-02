@@ -617,7 +617,8 @@ def test_phase1_revert_clear_delete_and_v7_db_migration(tmp_path: Path) -> None:
 
     store1 = SessionStore(v7_db)
     try:
-        assert store1.schema_version() == SCHEMA_VERSION == 8
+        assert store1.schema_version() == SCHEMA_VERSION
+        assert store1.schema_version() >= 8
         assert store1.get_session("old-v7") is not None
         assert store1.load_thinking("old-v7") == []
     finally:
@@ -626,7 +627,7 @@ def test_phase1_revert_clear_delete_and_v7_db_migration(tmp_path: Path) -> None:
     # Re-opening is idempotent (migrated once)
     store2 = SessionStore(v7_db)
     try:
-        assert store2.schema_version() == 8
+        assert store2.schema_version() == SCHEMA_VERSION
         with sqlite3.connect(str(v7_db)) as c:
             vers = [
                 r[0]
@@ -634,7 +635,7 @@ def test_phase1_revert_clear_delete_and_v7_db_migration(tmp_path: Path) -> None:
                     "SELECT version FROM schema_version ORDER BY version"
                 ).fetchall()
             ]
-            assert vers == list(range(1, 9))
+            assert vers == list(range(1, SCHEMA_VERSION + 1))
     finally:
         store2.close()
 

@@ -127,3 +127,30 @@ class SandboxBackend(Protocol):
     def close(self) -> None:
         """Release any resources (e.g., stop/remove container)."""
         ...
+
+
+class NoWorkspaceSandbox:
+    """Fail-closed sandbox for folderless chats (M50 PR 2B).
+
+    Never executes commands and never falls back to ``Path.cwd()``.
+    """
+
+    name: str = "none"
+    workspace_root: None = None
+
+    def run(
+        self,
+        command: str,
+        workdir: str = ".",
+        timeout_seconds: int = 30,
+        *,
+        on_output: OutputChunkCallback | None = None,
+    ) -> CommandResult:
+        del command, workdir, timeout_seconds, on_output
+        raise RuntimeError("No project folder is attached to this chat.")
+
+    def cancel_running(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        return None
