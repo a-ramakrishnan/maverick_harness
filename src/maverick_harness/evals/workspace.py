@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
-from maverick_harness.vcs.safe_git import run_safe_git
+from maverick_harness.vcs.safe_git import SafeGitConfigError, run_safe_git
 
 EvalIsolation = Literal["copy", "none"]
 VALID_EVAL_ISOLATIONS: frozenset[str] = frozenset({"copy", "none"})
@@ -64,7 +64,7 @@ def _list_git_snapshot_files(source_root: Path) -> list[str]:
             text=False,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except (OSError, subprocess.TimeoutExpired, SafeGitConfigError) as e:
         raise WorkspaceSnapshotError(
             f"Failed to list git files in '{source_root}': {e}"
         ) from e

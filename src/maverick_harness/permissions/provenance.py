@@ -31,7 +31,7 @@ from typing import Any, Literal, cast
 from urllib.parse import unquote, urlparse
 
 from maverick_harness.context.compaction import redact_secrets
-from maverick_harness.vcs.safe_git import run_safe_git
+from maverick_harness.vcs.safe_git import SafeGitConfigError, run_safe_git
 
 logger = logging.getLogger(__name__)
 
@@ -879,7 +879,7 @@ def snapshot_git_workspace(
             text=False,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, SafeGitConfigError):
         return None, None
 
     if proc.returncode != 0:

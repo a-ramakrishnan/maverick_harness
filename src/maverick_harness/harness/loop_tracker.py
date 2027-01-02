@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from maverick_harness.vcs.safe_git import run_safe_git
+from maverick_harness.vcs.safe_git import SafeGitConfigError, run_safe_git
 
 # Fixed loop-detection thresholds (single source of truth; M8 can expose them later).
 REPEAT_NOTE_THRESHOLD = 3
@@ -324,7 +324,7 @@ def workspace_snapshot(workspace_root: Path | None) -> str | None:
                 hasher.update(b"\n--stats--\n")
                 hasher.update(_stat_digest_for_paths(root, rel_paths).encode("ascii"))
                 return hasher.hexdigest()
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, SafeGitConfigError):
             pass
 
     # Fallback for non-git workspaces (e.g., isolated eval copies): bounded stat walk.

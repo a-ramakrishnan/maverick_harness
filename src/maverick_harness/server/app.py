@@ -4696,7 +4696,10 @@ def create_app(
     @app.get("/api/sessions/{session_id}/git/status")
     async def session_git_status(session_id: str) -> dict[str, Any]:
         ws_root = _session_workspace_path(session_id)
-        return get_git_status_summary(ws_root).to_dict()
+        try:
+            return get_git_status_summary(ws_root).to_dict()
+        except (CheckpointError, GitPrError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
     @app.post("/api/sessions/{session_id}/git/draft-commit")
     async def draft_session_commit(

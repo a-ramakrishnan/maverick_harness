@@ -19,7 +19,7 @@ from maverick_harness.context.compaction import (
     redact_secrets,
 )
 from maverick_harness.context.diagnostics import check_file_diagnostics
-from maverick_harness.vcs.safe_git import run_safe_git
+from maverick_harness.vcs.safe_git import SafeGitConfigError, run_safe_git
 
 MAX_OUTPUT_CHARS = 12_000
 PREVIEW_MAX_BYTES = 256 * 1024  # 256 KiB cap for write/edit approval previews (M38)
@@ -233,7 +233,7 @@ def list_workspace_files(
                     key = _rank_workspace_file_match(rel_posix, query_lower)
                     if key is not None:
                         ranked.append(key)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, SafeGitConfigError):
         used_git = False
 
     if not used_git:

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +28,10 @@ from maverick_harness.vcs.checkpoints import (
 )
 from maverick_harness.vcs.safe_git import (
     OWN_COPY_FILTERS_DISABLED_NOTE,
+    FilterOverrides,
+    SafeGitConfigError,
     inspect_repo_filter_overrides,
+    run_safe_git,
 )
 
 _BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
@@ -87,6 +92,24 @@ def _ensure_secure_dir(path: Path) -> None:
         os.chmod(path, 0o700)
 
 
+def _cleanup_failed_worktree(repo_root: Path, target: Path, branch: str) -> None:
+    """Best-effort cleanup of a newly created worktree and branch after checkout failure."""
+    shutil.rmtree(target, ignore_errors=True)
+    for cleanup_args in (
+        ["worktree", "prune"],
+        ["update-ref", "-d", f"refs/heads/{branch}"],
+    ):
+        try:
+            run_safe_git(
+                cleanup_args,
+                cwd=repo_root,
+                inspect_filters=False,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError, SafeGitConfigError):
+            pass
+
+
 def create_session_worktree(
     repo_path: Path,
     session_id: str,
@@ -116,37 +139,64 @@ def create_session_worktree(
         raise WorktreeError(f"Worktree directory already exists: '{target}'.")
 
     branch = validate_branch_name(branch_name or f"mel/{sid}")
-    filter_overrides = inspect_repo_filter_overrides(repo_root)
+    worktree_created = False
     try:
+        # Create the copy without checking out files first so conditional settings
+        # (includeIf "onbranch:mel/**" or "gitdir:**/worktrees/**") are read inside
+        # the copy before any file is written.
         _run_git(
-            ["worktree", "add", "-b", branch, str(target), "HEAD"],
+            ["worktree", "add", "--no-checkout", "-b", branch, str(target), "HEAD"],
             cwd=repo_root,
         )
-    except CheckpointError as e:
+        worktree_created = True
+        target_overrides = inspect_repo_filter_overrides(target)
+        _run_git(
+            ["reset", "--hard", "-q"],
+            cwd=target,
+            overrides=target_overrides,
+        )
+    except (
+        CheckpointError,
+        SafeGitConfigError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as e:
+        if worktree_created:
+            _cleanup_failed_worktree(repo_root, target, branch)
         raise WorktreeError(f"Failed to create git worktree: {e}") from e
 
     filter_note = (
-        OWN_COPY_FILTERS_DISABLED_NOTE if filter_overrides.disabled_filters else ""
+        OWN_COPY_FILTERS_DISABLED_NOTE if target_overrides.disabled_filters else ""
     )
     return WorktreeInfo(
         session_id=sid,
         repo_root=repo_root,
         worktree_path=target,
         branch_name=branch,
-        disabled_filters=filter_overrides.disabled_filters,
+        disabled_filters=target_overrides.disabled_filters,
         filter_note=filter_note,
     )
 
 
-def is_worktree_dirty(worktree_path: Path) -> tuple[bool, list[str]]:
+def is_worktree_dirty(
+    worktree_path: Path,
+    *,
+    overrides: FilterOverrides | None = None,
+) -> tuple[bool, list[str]]:
     """Return (dirty, status_lines) for a git worktree without touching .git/index."""
     if not worktree_path.is_dir():
         return False, []
-    proc = _run_git(
-        ["--no-optional-locks", "status", "--porcelain"],
-        cwd=worktree_path,
-        check=False,
-    )
+    try:
+        proc = _run_git(
+            ["--no-optional-locks", "status", "--porcelain"],
+            cwd=worktree_path,
+            check=False,
+            overrides=overrides,
+        )
+    except CheckpointError as e:
+        raise WorktreeError(
+            f"Unable to inspect worktree status for '{worktree_path}': {e}"
+        ) from e
     if proc.returncode != 0:
         raise WorktreeError(
             f"Unable to inspect worktree status for '{worktree_path}': {proc.stderr.strip()}"
@@ -170,12 +220,22 @@ def remove_session_worktree(
     git_root = git_repo_root(repo_root) or repo_root
     removed = False
     if worktree_path.exists():
-        dirty, entries = is_worktree_dirty(worktree_path)
+        try:
+            wt_overrides = inspect_repo_filter_overrides(worktree_path)
+        except SafeGitConfigError as e:
+            raise WorktreeError(
+                f"Failed to remove git worktree '{worktree_path}': {e}"
+            ) from e
+        dirty, entries = is_worktree_dirty(worktree_path, overrides=wt_overrides)
         if dirty:
             raise DirtyWorktreeError(worktree_path, entries)
         try:
-            # Deliberately NEVER pass --force
-            _run_git(["worktree", "remove", str(worktree_path)], cwd=git_root)
+            # Deliberately NEVER pass --force; run with settings read inside the copy.
+            _run_git(
+                ["worktree", "remove", str(worktree_path)],
+                cwd=worktree_path,
+                overrides=wt_overrides,
+            )
         except CheckpointError as e:
             raise WorktreeError(
                 f"Failed to remove git worktree '{worktree_path}': {e}"

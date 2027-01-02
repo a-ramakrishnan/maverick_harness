@@ -70,16 +70,30 @@ _DIFF_SUBCOMMANDS: frozenset[str] = frozenset(
 # Only ``config`` itself must skip filter inspection (to avoid recursion).
 # All other Git commands (including ``write-tree``, which can run ``clean`` on
 # racy-clean index entries) receive filter overrides by default.
-_NO_FILTER_SUBCOMMANDS: frozenset[str] = frozenset({"config"})
+_NO_FILTER_SUBCOMMANDS: frozenset[str] = frozenset(
+    {
+        "config",
+        "rev-parse",
+        "update-ref",
+        "commit-tree",
+        "for-each-ref",
+        "symbolic-ref",
+    }
+)
+
+
+class SafeGitConfigError(RuntimeError):
+    """Raised when a repository's Git config cannot be read safely before running Git."""
 
 
 @dataclass(frozen=True)
 class FilterOverrides:
-    """Computed filter overrides for a repository's local/worktree config."""
+    """Computed filter and fetch-safety overrides for a repository's local/worktree config."""
 
     cli_args: tuple[str, ...] = ()
     env_config_pairs: tuple[tuple[str, str], ...] = ()
     disabled_filters: tuple[str, ...] = ()
+    block_fetch: bool = False
 
 
 def _find_git_subcommand(args: Sequence[str]) -> tuple[int | None, str | None]:
@@ -155,19 +169,52 @@ def _apply_env_config_pairs(
     merged_env["GIT_CONFIG_COUNT"] = str(base_count + len(pairs))
 
 
+def _names_lfs_program(key: str) -> bool:
+    """True if a config key names a program git-lfs may start."""
+    low = key.lower()
+    if not low.startswith("lfs."):
+        return False
+    leaf = low.rpartition(".")[2]
+    return low.startswith(("lfs.extension.", "lfs.customtransfer.")) or leaf in {
+        "clean",
+        "smudge",
+        "path",
+        "args",
+        "standalonetransferagent",
+    }
+
+
+def _names_transport_program(key: str) -> bool:
+    """True if a config key names a program Git may start when fetching a missing object."""
+    low = key.lower()
+    section, _, _ = low.partition(".")
+    leaf = low.rpartition(".")[2]
+    return (
+        low in {"core.sshcommand", "core.gitproxy", "core.askpass"}
+        or (section == "credential" and leaf == "helper")
+        or (section == "remote" and leaf in {"uploadpack", "vcs"})
+        or section == "protocol"
+    )
+
+
 def inspect_repo_filter_overrides(
     cwd: Path,
     *,
     env: Mapping[str, str] | None = None,
     git_bin: str | None = None,
 ) -> FilterOverrides:
-    """Read Git config via ``git config --list --show-scope --includes -z`` and build filter overrides.
+    """Read Git config via ``git config --list --show-scope --includes -z`` and build safety overrides.
 
     ``git config --list`` starts no hooks, fsmonitor, or filters.  For every
     ``filter.<name>`` touched in ``local`` or ``worktree`` scope, neutralizes
     ``clean``, ``smudge``, ``process``, and ``required`` unless the user's own
     ``global`` or ``system`` config defines that filter attribute, in which case
-    the user's value is restored.
+    the user's value is restored.  Also switches off ``lfs`` if the repo names
+    ``lfs.extension.*``, ``lfs.customtransfer.*``, or a standalone transfer
+    agent, and sets ``block_fetch=True`` if the repo names a transport program.
+
+    Raises ``SafeGitConfigError`` if the config cannot be read (error, timeout,
+    or malformed output) so callers never proceed blindly without overrides.
     """
     exe = git_bin or "git"
     merged_env = _build_base_env(env, safe_defaults=True)
@@ -188,29 +235,50 @@ def inspect_repo_filter_overrides(
             timeout=_CONFIG_PROBE_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return FilterOverrides()
+    except (OSError, subprocess.SubprocessError) as e:
+        raise SafeGitConfigError(f"Unable to read Git config in '{cwd}': {e}") from e
 
-    if res.returncode != 0 or not res.stdout:
+    if res.returncode != 0:
+        detail = (
+            res.stderr.decode("utf-8", errors="replace").strip()
+            or res.stdout.decode("utf-8", errors="replace").strip()
+            or f"exit {res.returncode}"
+        )
+        raise SafeGitConfigError(f"Unable to read Git config in '{cwd}': {detail}")
+
+    if not res.stdout:
         return FilterOverrides()
 
     raw_parts = res.stdout.split(b"\x00")
     if raw_parts and raw_parts[-1] == b"":
         raw_parts = raw_parts[:-1]
     if len(raw_parts) % 2 != 0:
-        return FilterOverrides()
+        raise SafeGitConfigError(
+            f"Unable to parse Git config output in '{cwd}': unexpected record count"
+        )
 
     user_filters: dict[tuple[str, str], str] = {}
     repo_filter_attrs: dict[str, set[str]] = {}
     repo_filters_with_program: set[str] = set()
+    lfs_programs = False
+    block_fetch = False
+    protocol_allow_keys: set[str] = set()
 
     for idx in range(0, len(raw_parts), 2):
         scope = raw_parts[idx].decode("utf-8", errors="replace").strip().lower()
-        kv = raw_parts[idx + 1].decode("utf-8", errors="replace")
+        kv = raw_parts[idx + 1].decode("utf-8", errors="surrogateescape")
         if "\n" in kv:
             key, val = kv.split("\n", 1)
         else:
             key, val = kv, ""
+
+        if scope in {"local", "worktree"} and _names_lfs_program(key):
+            lfs_programs = True
+        if scope in {"local", "worktree"} and _names_transport_program(key):
+            block_fetch = True
+            key_low = key.lower()
+            if key_low.startswith("protocol.") and key_low.endswith(".allow"):
+                protocol_allow_keys.add(key)
 
         if key[:7].lower() != "filter.":
             continue
@@ -229,12 +297,29 @@ def inspect_repo_filter_overrides(
             if attr_lower in {"clean", "smudge", "process"} and val.strip():
                 repo_filters_with_program.add(filter_name)
 
-    if not repo_filter_attrs:
-        return FilterOverrides()
+    if lfs_programs:
+        # git-lfs itself starts the programs the folder names, so switch it off.
+        repo_filter_attrs["lfs"] = set(_FILTER_ATTRS)
+        repo_filters_with_program.add("lfs")
+        for attr in _FILTER_ATTRS:
+            user_filters.pop(("lfs", attr), None)
 
     cli_args: list[str] = []
     env_pairs: list[tuple[str, str]] = []
     disabled_filters: list[str] = []
+
+    for pkey in sorted(protocol_allow_keys):
+        if any(ch in pkey for ch in ("=", "\n", "\x00")):
+            env_pairs.append((pkey, "never"))
+        else:
+            cli_args.extend(("-c", f"{pkey}=never"))
+
+    if not repo_filter_attrs:
+        return FilterOverrides(
+            cli_args=tuple(cli_args),
+            env_config_pairs=tuple(env_pairs),
+            block_fetch=block_fetch,
+        )
 
     for fname in sorted(repo_filter_attrs):
         repo_attrs = repo_filter_attrs[fname]
@@ -277,6 +362,7 @@ def inspect_repo_filter_overrides(
         cli_args=tuple(cli_args),
         env_config_pairs=tuple(env_pairs),
         disabled_filters=tuple(disabled_filters),
+        block_fetch=block_fetch,
     )
 
 
@@ -317,29 +403,38 @@ def build_safe_git_command(
     env: Mapping[str, str] | None = None,
     git_bin: str | None = None,
     inspect_filters: bool | None = None,
+    overrides: FilterOverrides | None = None,
 ) -> tuple[list[str], dict[str, str], FilterOverrides]:
     """Build a hardened Git command argv, env, and filter-override summary."""
     exe = git_bin or "git"
     safe_args = _inject_diff_safety_flags(args)
     _sub_idx, subcmd = _find_git_subcommand(safe_args)
 
-    should_inspect = (
-        inspect_filters
-        if inspect_filters is not None
-        else (subcmd not in _NO_FILTER_SUBCOMMANDS)
-    )
-    probe_cwd = _effective_git_cwd(cwd, safe_args)
-    overrides = (
-        inspect_repo_filter_overrides(probe_cwd, env=env, git_bin=exe)
-        if should_inspect
-        else FilterOverrides()
-    )
+    if overrides is not None:
+        eff_overrides = overrides
+    else:
+        should_inspect = (
+            inspect_filters
+            if inspect_filters is not None
+            else (subcmd not in _NO_FILTER_SUBCOMMANDS)
+        )
+        probe_cwd = _effective_git_cwd(cwd, safe_args)
+        eff_overrides = (
+            inspect_repo_filter_overrides(probe_cwd, env=env, git_bin=exe)
+            if should_inspect
+            else FilterOverrides()
+        )
 
     merged_env = _build_base_env(env, safe_defaults=True)
-    _apply_env_config_pairs(merged_env, overrides.env_config_pairs)
+    _apply_env_config_pairs(merged_env, eff_overrides.env_config_pairs)
 
-    cmd = [exe, *SAFE_GIT_CONFIG_ARGS, *overrides.cli_args, *safe_args]
-    return cmd, merged_env, overrides
+    fetch_args: list[str] = []
+    if eff_overrides.block_fetch:
+        merged_env["GIT_NO_LAZY_FETCH"] = "1"
+        fetch_args = ["-c", "protocol.allow=never"]
+
+    cmd = [exe, *SAFE_GIT_CONFIG_ARGS, *fetch_args, *eff_overrides.cli_args, *safe_args]
+    return cmd, merged_env, eff_overrides
 
 
 @overload
@@ -353,6 +448,7 @@ def run_safe_git(
     check: bool = False,
     git_bin: str | None = None,
     inspect_filters: bool | None = None,
+    overrides: FilterOverrides | None = None,
 ) -> subprocess.CompletedProcess[str]: ...
 
 
@@ -367,6 +463,7 @@ def run_safe_git(
     check: bool = False,
     git_bin: str | None = None,
     inspect_filters: bool | None = None,
+    overrides: FilterOverrides | None = None,
 ) -> subprocess.CompletedProcess[bytes]: ...
 
 
@@ -380,6 +477,7 @@ def run_safe_git(
     check: bool = False,
     git_bin: str | None = None,
     inspect_filters: bool | None = None,
+    overrides: FilterOverrides | None = None,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Run a Git command Mel initiates on its own, blocking repo-local code execution."""
     cmd, merged_env, _overrides = build_safe_git_command(
@@ -388,6 +486,7 @@ def run_safe_git(
         env=env,
         git_bin=git_bin,
         inspect_filters=inspect_filters,
+        overrides=overrides,
     )
     return subprocess.run(
         cmd,
@@ -407,6 +506,7 @@ def popen_safe_git(
     env: Mapping[str, str] | None = None,
     git_bin: str | None = None,
     inspect_filters: bool | None = None,
+    overrides: FilterOverrides | None = None,
     stdout: int | None = subprocess.PIPE,
     stderr: int | None = subprocess.PIPE,
 ) -> subprocess.Popen[bytes]:
@@ -417,6 +517,7 @@ def popen_safe_git(
         env=env,
         git_bin=git_bin,
         inspect_filters=inspect_filters,
+        overrides=overrides,
     )
     return subprocess.Popen(
         cmd,

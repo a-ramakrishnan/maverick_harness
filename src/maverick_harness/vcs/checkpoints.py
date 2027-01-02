@@ -19,7 +19,12 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from maverick_harness.vcs.safe_git import run_safe_git
+from maverick_harness.vcs.safe_git import (
+    FilterOverrides,
+    SafeGitConfigError,
+    inspect_repo_filter_overrides,
+    run_safe_git,
+)
 
 CHECKPOINT_REF_PREFIX = "refs/mel/checkpoints"
 TURN_START_REF_PREFIX = "refs/mel/turn-starts"
@@ -102,15 +107,20 @@ def _run_git(
     cwd: Path,
     env: dict[str, str] | None = None,
     check: bool = True,
+    overrides: FilterOverrides | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    proc = run_safe_git(
-        args,
-        cwd=cwd,
-        env=env,
-        timeout=_GIT_TIMEOUT_SECONDS,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = run_safe_git(
+            args,
+            cwd=cwd,
+            env=env,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            text=True,
+            check=False,
+            overrides=overrides,
+        )
+    except SafeGitConfigError as e:
+        raise CheckpointError(f"Refusing to run git {' '.join(args[:3])}: {e}") from e
     if check and proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
         raise CheckpointError(f"git {' '.join(args[:3])} failed: {detail}")
@@ -125,7 +135,7 @@ def git_repo_root(workspace_root: Path) -> Path | None:
             cwd=workspace_root,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, CheckpointError):
         return None
     if proc.returncode != 0:
         return None
@@ -138,13 +148,30 @@ def is_git_repo(workspace_root: Path) -> bool:
     return git_repo_root(workspace_root) is not None
 
 
-def _snapshot_worktree_tree_sha(repo_root: Path) -> str:
+def _read_overrides_for_work(repo_root: Path) -> FilterOverrides:
+    """Read repo Git config once for a single unit of work (F275)."""
+    try:
+        return inspect_repo_filter_overrides(repo_root)
+    except SafeGitConfigError as e:
+        raise CheckpointError(f"Refusing to run git in '{repo_root}': {e}") from e
+
+
+def _snapshot_worktree_tree_sha(
+    repo_root: Path,
+    *,
+    overrides: FilterOverrides | None = None,
+) -> str:
     """Index the entire non-ignored worktree into a temporary GIT_INDEX_FILE and return its tree SHA."""
+    eff_overrides = (
+        overrides if overrides is not None else _read_overrides_for_work(repo_root)
+    )
     with tempfile.TemporaryDirectory(prefix="mel_git_idx_") as tmpdir:
         tmp_index = str(Path(tmpdir) / "index")
         idx_env = {"GIT_INDEX_FILE": tmp_index}
-        _run_git(["add", "-A"], cwd=repo_root, env=idx_env)
-        tree_proc = _run_git(["write-tree"], cwd=repo_root, env=idx_env)
+        _run_git(["add", "-A"], cwd=repo_root, env=idx_env, overrides=eff_overrides)
+        tree_proc = _run_git(
+            ["write-tree"], cwd=repo_root, env=idx_env, overrides=eff_overrides
+        )
         return tree_proc.stdout.strip()
 
 
@@ -401,7 +428,8 @@ def has_outside_changes(
     if not existing:
         return False, []
     latest = existing[-1]
-    current_tree = _snapshot_worktree_tree_sha(repo_root)
+    overrides = _read_overrides_for_work(repo_root)
+    current_tree = _snapshot_worktree_tree_sha(repo_root, overrides=overrides)
     if current_tree == latest.tree_sha:
         return False, []
     pathspec = _workspace_pathspec(workspace_root, repo_root)
@@ -419,6 +447,7 @@ def has_outside_changes(
             pathspec,
         ],
         cwd=repo_root,
+        overrides=overrides,
     )
     changed = [p for p in proc.stdout.split("\0") if p]
     return bool(changed), changed
@@ -489,7 +518,8 @@ def revert_to_checkpoint(
         )
 
     latest = existing[-1]
-    current_tree = _snapshot_worktree_tree_sha(repo_root)
+    overrides = _read_overrides_for_work(repo_root)
+    current_tree = _snapshot_worktree_tree_sha(repo_root, overrides=overrides)
     pathspec = _workspace_pathspec(workspace_root, repo_root)
     if not force and current_tree != latest.tree_sha:
         diff_out = _run_git(
@@ -506,6 +536,7 @@ def revert_to_checkpoint(
                 pathspec,
             ],
             cwd=repo_root,
+            overrides=overrides,
         ).stdout
         outside = [p for p in diff_out.split("\0") if p]
         if outside:
@@ -531,6 +562,7 @@ def revert_to_checkpoint(
                 pathspec,
             ],
             cwd=repo_root,
+            overrides=overrides,
         ).stdout
         # Validate every diff path up front before mutating anything on disk.
         to_delete: list[tuple[str, Path]] = []
@@ -562,6 +594,7 @@ def revert_to_checkpoint(
                         ["checkout", target.commit_sha, "--", *batch],
                         cwd=repo_root,
                         env=idx_env,
+                        overrides=overrides,
                     )
 
     removed_refs = 0
