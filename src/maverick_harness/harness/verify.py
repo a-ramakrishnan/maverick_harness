@@ -521,7 +521,7 @@ def _read_verify_auto_from_toml(path: Path) -> bool | None:
         return None
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         logger.warning("Ignoring invalid config file '%s': %s", path, exc)
         return None
     if not isinstance(data, dict):

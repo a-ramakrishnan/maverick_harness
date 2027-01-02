@@ -116,18 +116,19 @@ export function FirstScreen({
   const [resolvedDefaultModel, setResolvedDefaultModel] = useState<string>("");
   const selectedFolderPath = folderChoice.kind === "folder" ? folderChoice.path : "";
   const settingsDefaultModel = state.userSettings?.default_model ?? "";
-  const mainRoleKey = JSON.stringify(
-    state.settingsSnapshot?.role_models?.find((r) => r.role === "main")?.user_value ?? [],
+  const roleModelsKey = JSON.stringify(
+    state.settingsSnapshot?.role_models?.map((r) => [r.role, r.user_value, r.project_value]) ?? [],
   );
 
   // Keep the displayed model in sync with what the server will actually use for the
-  // chosen folder (project main -> Settings default -> --model -> user config main -> auto).
+  // chosen folder and agent (agent worker/role -> project main -> Settings default -> --model -> user main -> auto).
   useEffect(() => {
     if (savedDraft.modelTouched && savedDraft.modelSpec) return;
     let cancelled = false;
-    const reqOpts = selectedFolderPath
-      ? { workspaceRoot: selectedFolderPath }
-      : { noWorkspace: true };
+    const reqOpts = {
+      ...(selectedFolderPath ? { workspaceRoot: selectedFolderPath } : { noWorkspace: true }),
+      agentName,
+    };
     void getNewChatDefaultModel(reqOpts)
       .then((res) => {
         if (!cancelled && res && typeof res.model_spec === "string") {
@@ -142,11 +143,12 @@ export function FirstScreen({
     };
   }, [
     selectedFolderPath,
+    agentName,
     savedDraft.modelTouched,
     savedDraft.modelSpec,
     state.defaultModel,
     settingsDefaultModel,
-    mainRoleKey,
+    roleModelsKey,
   ]);
 
   const effectiveModel =

@@ -546,4 +546,84 @@ describe("M50 PR 2B Check 3 UI fixes (Model precedence, F266, F269, F270, F272)"
     expect(createSpy.mock.calls[0]?.[0]?.workspace_root).toBe("/tmp/proj-b");
     store.dispose();
   });
+
+  it("Check 4: FirstScreen sends agent_name and updates displayed model when switching between Build and Plan", async () => {
+    const snap = makeSnapshot({ effective_default_model: "openai:gpt-5.4" });
+    mockBaseApi(snap);
+    vi.spyOn(api, "getUserSettings").mockResolvedValue(snap);
+    const defaultModelSpy = vi
+      .spyOn(api, "getNewChatDefaultModel")
+      .mockImplementation(async (opts) => {
+        if (opts?.agentName === "plan") {
+          return {
+            model_spec: "anthropic:claude-sonnet-4-6",
+            source: "user_role",
+            project_override: false,
+          };
+        }
+        return {
+          model_spec: "openai:gpt-5.4",
+          source: "settings",
+          project_override: false,
+        };
+      });
+    const createSpy = vi.spyOn(api, "createSession").mockResolvedValue({
+      session_id: "sess-plan",
+      title: "New session",
+      agent_name: "plan",
+      model_spec: "anthropic:claude-sonnet-4-6",
+      sandbox: "local",
+      auto_approve: false,
+      permission_mode: "supervised",
+      status: "idle",
+      turns: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      requests: 0,
+      workspace_root: "/tmp/proj-a",
+      project_root: "/tmp/proj-a",
+      has_workspace: true,
+    } as SessionInfo);
+
+    const store = new HarnessStore({ syncPollIntervalMs: 0 });
+    await store.refresh();
+    const sendSpy = vi.spyOn(store, "sendPrompt").mockResolvedValue(undefined);
+
+    render(
+      <HarnessContext.Provider value={store}>
+        <FirstScreen onCreatedAndSent={vi.fn()} />
+      </HarnessContext.Provider>,
+    );
+
+    // Initially Build shows openai:gpt-5.4
+    await waitFor(() => {
+      expect(screen.getByLabelText("Model")).toHaveTextContent("gpt-5.4");
+    });
+    expect(defaultModelSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceRoot: "/tmp/proj-a", agentName: "build" }),
+    );
+
+    // Switch Agent to Plan via the '+' menu -> asks server again with agentName="plan" and shows claude-sonnet-4-6
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /^plan/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Model")).toHaveTextContent("claude-sonnet-4-6");
+    });
+    expect(defaultModelSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceRoot: "/tmp/proj-a", agentName: "plan" }),
+    );
+
+    // Sending omits model_spec and passes agent_name="plan"
+    const prompt = screen.getByLabelText("Prompt");
+    fireEvent.change(prompt, { target: { value: "make a plan" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy).toHaveBeenCalledWith("sess-plan", "make a plan");
+    });
+    expect(createSpy.mock.calls[0]?.[0]?.agent_name).toBe("plan");
+    expect(createSpy.mock.calls[0]?.[0]?.model_spec).toBeUndefined();
+    store.dispose();
+  });
 });

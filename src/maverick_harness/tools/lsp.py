@@ -76,7 +76,7 @@ def _python_server_include_roots(workspace_root: Path) -> list[Path]:
             parsed = json.loads(pyright_cfg.read_text(encoding="utf-8"))
             if isinstance(parsed, dict) and isinstance(parsed.get("include"), list):
                 raw_includes = [x for x in parsed["include"] if isinstance(x, str)]
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             pass
     if not raw_includes:
         pyproject = root / "pyproject.toml"
@@ -94,7 +94,7 @@ def _python_server_include_roots(workspace_root: Path) -> list[Path]:
                                 x for x in sec["include"] if isinstance(x, str)
                             ]
                             break
-            except (OSError, tomllib.TOMLDecodeError):
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
                 pass
     roots: list[Path] = []
     for entry in raw_includes:

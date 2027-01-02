@@ -2494,6 +2494,7 @@ export interface NewChatDefaultModelResponse {
 export const getNewChatDefaultModel = (options?: {
   workspaceRoot?: string;
   noWorkspace?: boolean;
+  agentName?: string;
 }): Promise<NewChatDefaultModelResponse> => {
   if (USE_MOCK_DATA) {
     return Promise.resolve({
@@ -2507,6 +2508,9 @@ export const getNewChatDefaultModel = (options?: {
     params.set("no_workspace", "true");
   } else if (options?.workspaceRoot) {
     params.set("workspace_root", options.workspaceRoot);
+  }
+  if (options?.agentName) {
+    params.set("agent_name", options.agentName);
   }
   const qs = params.toString();
   return http(`/api/sessions/default-model${qs ? `?${qs}` : ""}`);

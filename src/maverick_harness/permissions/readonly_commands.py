@@ -150,7 +150,7 @@ def _read_readonly_setting_from_toml(path: Path) -> tuple[bool | None, str | Non
         return None, None
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return None, f"Ignoring invalid config file '{path}': {exc}"
     if not isinstance(data, dict):
         return None, None

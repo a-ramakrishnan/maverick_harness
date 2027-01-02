@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -46,6 +46,7 @@ from maverick_harness.agent.pydantic_adapter import from_pydantic_messages
 from maverick_harness.agent.routing import (
     MODEL_ROLES,
     CapabilityRequirement,
+    check_candidate_fits,
     load_models_config,
     resolve_all_roles,
     resolve_role_model,
@@ -317,24 +318,94 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _strip_raw_url_password(url: str) -> tuple[str, bool]:
+    """Best-effort password removal for malformed URLs that urlsplit/port rejects (F274)."""
+    scheme_sep = url.find("://")
+    if scheme_sep == -1:
+        return url, False
+    auth_start = scheme_sep + 3
+    path_idx = len(url)
+    for ch in ("/", "?", "#"):
+        idx = url.find(ch, auth_start)
+        if idx != -1 and idx < path_idx:
+            path_idx = idx
+    authority = url[auth_start:path_idx]
+    userinfo, sep, hostport = authority.rpartition("@")
+    if not sep or ":" not in userinfo:
+        return url, False
+    user, _colon, _pw = userinfo.partition(":")
+    clean_authority = f"{user}@{hostport}" if user else hostport
+    return f"{url[:auth_start]}{clean_authority}{url[path_idx:]}", True
+
+
 def _sanitize_provider_base_url(url: str) -> tuple[str, bool]:
-    """Strip any embedded password from a provider URL for safe API/UI display (F272)."""
+    """Strip any embedded password from a provider URL for safe API/UI display (F272, F274).
+
+    Never raises even when a malformed URL (e.g. an out-of-range port) is already stored in .env.
+    """
     try:
         parts = urlsplit(url)
     except ValueError:
-        return url, False
+        return _strip_raw_url_password(url)
     if parts.password is None:
         return url, False
-    host = parts.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"{parts.username}@{host}" if parts.username else host
-    if parts.port is not None:
-        netloc = f"{netloc}:{parts.port}"
-    sanitized = urlunsplit(
-        (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
-    )
-    return sanitized, True
+    try:
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{parts.username}@{host}" if parts.username else host
+        port = parts.port
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+        sanitized = urlunsplit(
+            (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+        )
+        return sanitized, True
+    except ValueError:
+        return _strip_raw_url_password(url)
+
+
+def _validate_provider_base_url(url: str, *, label: str) -> str:
+    """Validate an Ollama/LM Studio base URL before saving it (F274)."""
+    cleaned = url.strip()
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {label} address: must not contain line breaks.",
+        )
+    try:
+        parts = urlsplit(cleaned)
+        _ = parts.port
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {label} address: URL or port is out of range.",
+        ) from exc
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {label} address: expected an http:// or https:// URL with a host.",
+        )
+    return cleaned
+
+
+def _resolve_provider_url_update(
+    incoming_raw: str | None, *, env_key: str, label: str
+) -> str | None:
+    """Validate an incoming provider URL, returning None if it only echoes the sanitized existing URL."""
+    if not incoming_raw or not incoming_raw.strip():
+        return None
+    incoming = incoming_raw.strip()
+    existing = os.getenv(env_key, "")
+    existing_sanitized, existing_has_pw = _sanitize_provider_base_url(existing)
+    incoming_has_pw = False
+    try:
+        incoming_has_pw = urlsplit(incoming).password is not None
+    except ValueError:
+        incoming_has_pw = _strip_raw_url_password(incoming)[1]
+    if existing_has_pw and not incoming_has_pw and incoming == existing_sanitized:
+        return None
+    return _validate_provider_base_url(incoming, label=label)
 
 
 def _extract_dropped_queue(events: list[dict[str, Any]]) -> list[str]:
@@ -2193,20 +2264,48 @@ def create_app(
             load_env=False,
         )
 
+    def _pick_first_fitting_candidate(
+        candidates: Sequence[str], live_pool: Any
+    ) -> str | None:
+        cleaned = [str(c).strip() for c in candidates if str(c).strip()]
+        if not cleaned:
+            return None
+        if live_pool.is_empty:
+            return cleaned[0]
+        for cand in cleaned:
+            fits, _reason, _cap = check_candidate_fits(
+                cand,
+                pool=live_pool,
+                req=CapabilityRequirement(requires_tools=True),
+                probe_ollama=False,
+            )
+            if fits:
+                return cand
+        return None
+
     def _resolve_new_chat_model(
         workspace_root: Path | None,
         *,
+        agent_name: str = "build",
         explicit_model: str | None = None,
         pool: Any | None = None,
         probe_local: bool = False,
     ) -> tuple[str, str]:
-        """Resolve the model for a new chat in strict precedence order:
+        """Single source of truth for new-chat, swarm, and eval model selection.
+
+        Used by both ``GET /api/sessions/default-model`` and ``POST /api/sessions``
+        (which passes the result with ``model_override_explicit=True`` so the agent
+        always uses the exact model shown).
+
+        Precedence:
         1. Explicit model picked on the first screen / request
-        2. Project's own `main` model (<project>/.maverick/config.toml)
-        3. Default model in Settings (~/.maverick/settings.json)
-        3b. CLI `--model` given at start (wins over 4 and 5)
-        4. `main` in user's ~/.maverick/config.toml, read fresh each time
-        5. Mel's automatic choice (live pool first entry, or startup fallback)
+        2. For non-build agents: agent's own model (worker file or role, project before user)
+        2b. For build: model set in a project's ``build`` worker file
+        3. Project's own ``main`` model (``<project>/.maverick/config.toml``)
+        4. Default model in Settings (``~/.maverick/settings.json``)
+        4b. CLI ``--model`` given at start (wins over 5 and 6)
+        5. User ``build`` worker file (for build) and ``main`` in user's ``~/.maverick/config.toml``
+        6. Mel's automatic choice (live pool first entry, or startup fallback)
         """
         picked = (explicit_model or "").strip()
         if picked:
@@ -2217,59 +2316,91 @@ def create_app(
             if pool is not None
             else _build_pool_with_cache(probe_local=probe_local)
         )
+        clean_agent = (agent_name or "build").strip() or "build"
 
-        # 2. Project's own `main` model (<project>/.maverick/config.toml)
-        if workspace_root is not None:
-            proj_cfg = load_models_config(
-                workspace_root, user_path=resolved_user_config_path
+        loaded_workers = load_worker_catalog(workspace_root)
+        spec = loaded_workers.workers.get(clean_agent)
+        worker_models: tuple[str, ...] = ()
+        worker_source = "builtin"
+        if spec is not None:
+            worker_source = getattr(spec, "source", "builtin")
+            worker_models = (
+                tuple(spec.model_candidates)
+                if spec.model_candidates
+                else ((spec.model_override,) if spec.model_override else ())
             )
-            if proj_cfg.source_for_key(
-                "main"
-            ) == "repo" and proj_cfg.candidates_for_role("main"):
-                if not live_pool.is_empty:
-                    main_res = resolve_role_model(
-                        "main",
-                        pool=live_pool,
-                        main_model="",
-                        config=proj_cfg,
-                        req=CapabilityRequirement(requires_tools=True),
-                        probe_ollama=False,
-                    )
-                    if main_res.source == "repo" and main_res.model_spec:
-                        return main_res.model_spec, "project"
-                else:
-                    return proj_cfg.candidates_for_role("main")[0], "project"
 
-        # 3. Default model in Settings (~/.maverick/settings.json), read fresh each time
+        cfg = load_models_config(workspace_root, user_path=resolved_user_config_path)
+
+        # 2. Non-build agent's own model: worker file or role, project before user.
+        if clean_agent != "build":
+            if worker_source == "project" and worker_models:
+                chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+                if chosen:
+                    return chosen, "project_worker"
+            if clean_agent in MODEL_ROLES and cfg.source_for_key(clean_agent) == "repo":
+                chosen = _pick_first_fitting_candidate(
+                    cfg.candidates_for_role(clean_agent), live_pool
+                )
+                if chosen:
+                    return chosen, "project_role"
+            if worker_source == "user" and worker_models:
+                chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+                if chosen:
+                    return chosen, "user_worker"
+            if clean_agent in MODEL_ROLES and cfg.source_for_key(clean_agent) == "user":
+                chosen = _pick_first_fitting_candidate(
+                    cfg.candidates_for_role(clean_agent), live_pool
+                )
+                if chosen:
+                    return chosen, "user_role"
+            if worker_source == "builtin" and worker_models:
+                chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+                if chosen:
+                    return chosen, "builtin_worker"
+        elif worker_source == "project" and worker_models:
+            # 2b. Keep a model set in a project's build worker file working.
+            chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+            if chosen:
+                return chosen, "project_worker"
+
+        # 3. Project's own `main` model (<project>/.maverick/config.toml)
+        if workspace_root is not None and cfg.source_for_key("main") == "repo":
+            chosen = _pick_first_fitting_candidate(
+                cfg.candidates_for_role("main"), live_pool
+            )
+            if chosen:
+                return chosen, "project"
+
+        # 4. Default model in Settings (~/.maverick/settings.json), read fresh each time
         loaded_settings = load_user_settings(resolved_settings_path)
         settings_default = loaded_settings.settings.default_model.strip()
         if settings_default:
             return settings_default, "settings"
 
-        # 3b. CLI `--model` given at start wins over user config.toml `main` (4) and auto (5)
+        # 4b. CLI `--model` given at start wins over user config.toml `main` (5) and auto (6)
         if cli_model_explicit and (default_model or "").strip():
             return default_model.strip(), "cli"
 
-        # 4. `main` in user's ~/.maverick/config.toml, read fresh each time
-        user_cfg = load_models_config(None, user_path=resolved_user_config_path)
-        if user_cfg.source_for_key("main") == "user" and user_cfg.candidates_for_role(
-            "main"
-        ):
-            if not live_pool.is_empty:
-                main_res = resolve_role_model(
-                    "main",
-                    pool=live_pool,
-                    main_model="",
-                    config=user_cfg,
-                    req=CapabilityRequirement(requires_tools=True),
-                    probe_ollama=False,
-                )
-                if main_res.source == "user" and main_res.model_spec:
-                    return main_res.model_spec, "user_config"
-            else:
-                return user_cfg.candidates_for_role("main")[0], "user_config"
+        # 5. User build worker file (if any) and `main` in user's ~/.maverick/config.toml
+        if clean_agent == "build" and worker_source == "user" and worker_models:
+            chosen = _pick_first_fitting_candidate(worker_models, live_pool)
+            if chosen:
+                return chosen, "user_worker"
 
-        # 5. Mel's automatic choice
+        user_cfg = (
+            cfg
+            if workspace_root is None
+            else load_models_config(None, user_path=resolved_user_config_path)
+        )
+        if user_cfg.source_for_key("main") == "user":
+            chosen = _pick_first_fitting_candidate(
+                user_cfg.candidates_for_role("main"), live_pool
+            )
+            if chosen:
+                return chosen, "user_config"
+
+        # 6. Mel's automatic choice
         if live_pool.all_models:
             return live_pool.all_models[0], "auto"
         fallback_default = (default_model or "").strip()
@@ -2369,8 +2500,9 @@ def create_app(
     async def get_new_chat_default_model(
         workspace_root: str | None = None,
         no_workspace: bool = False,
+        agent_name: str = "build",
     ) -> dict[str, Any]:
-        """Return the model that will be used for a new chat in the given folder (fast, no local probe)."""
+        """Return the model that will be used for a new chat in the given folder and agent (fast, no local probe)."""
         target_root: Path | None
         if no_workspace:
             target_root = None
@@ -2381,11 +2513,17 @@ def create_app(
                 target_root = None
         else:
             target_root = server_workspace_root
-        model_spec, source = _resolve_new_chat_model(target_root, probe_local=False)
+        clean_agent = (agent_name or "build").strip() or "build"
+        model_spec, source = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            target_root,
+            agent_name=clean_agent,
+            probe_local=False,
+        )
         return {
             "model_spec": model_spec,
             "source": source,
-            "project_override": source == "project",
+            "project_override": source in {"project", "project_worker", "project_role"},
         }
 
     def _provider_settings_snapshot() -> dict[str, Any]:
@@ -2460,16 +2598,36 @@ def create_app(
             updates.append(
                 ("OPENROUTER_API_KEY", req.openrouter_api_key.strip(), "openrouter")
             )
-        if req.ollama_base_url and req.ollama_base_url.strip():
-            updates.append(("OLLAMA_BASE_URL", req.ollama_base_url.strip(), "ollama"))
-        if req.lmstudio_base_url and req.lmstudio_base_url.strip():
-            updates.append(
-                ("LMSTUDIO_BASE_URL", req.lmstudio_base_url.strip(), "lmstudio")
-            )
+        resolved_ollama = _resolve_provider_url_update(
+            req.ollama_base_url, env_key="OLLAMA_BASE_URL", label="Ollama"
+        )
+        if resolved_ollama is not None:
+            updates.append(("OLLAMA_BASE_URL", resolved_ollama, "ollama"))
+        resolved_lms = _resolve_provider_url_update(
+            req.lmstudio_base_url, env_key="LMSTUDIO_BASE_URL", label="LM Studio"
+        )
+        if resolved_lms is not None:
+            updates.append(("LMSTUDIO_BASE_URL", resolved_lms, "lmstudio"))
         saved_path: Path | None = None
+        if req.save_to_env and updates:
+            old_env_bytes: bytes | None = None
+            if resolved_user_env_path.exists():
+                with suppress(OSError):
+                    old_env_bytes = resolved_user_env_path.read_bytes()
+            try:
+                for key_name, val, _prov in updates:
+                    saved_path = save_env_key(
+                        key_name, val, env_path=resolved_user_env_path
+                    )
+            except OSError as exc:
+                if old_env_bytes is not None:
+                    with suppress(OSError):
+                        resolved_user_env_path.write_bytes(old_env_bytes)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Could not write ~/.maverick/.env; check file permissions and try again.",
+                ) from exc
         for key_name, val, prov in updates:
-            if req.save_to_env:
-                saved_path = save_env_key(key_name, val)
             os.environ[key_name] = val
             GLOBAL_PROVIDER_HEALTH.clear_provider(prov)
             for live_sess in sessions.values():
@@ -2760,36 +2918,16 @@ def create_app(
             requested.append(
                 ("OPENROUTER_API_KEY", req.openrouter_api_key.strip(), "openrouter")
             )
-        if req.ollama_base_url and req.ollama_base_url.strip():
-            incoming_ollama = req.ollama_base_url.strip()
-            existing_ollama = os.getenv("OLLAMA_BASE_URL", "")
-            existing_sanitized, existing_has_pw = _sanitize_provider_base_url(
-                existing_ollama
-            )
-            incoming_has_pw = False
-            with suppress(ValueError):
-                incoming_has_pw = urlsplit(incoming_ollama).password is not None
-            if not (
-                existing_has_pw
-                and not incoming_has_pw
-                and incoming_ollama == existing_sanitized
-            ):
-                requested.append(("OLLAMA_BASE_URL", incoming_ollama, "ollama"))
-        if req.lmstudio_base_url and req.lmstudio_base_url.strip():
-            incoming_lms = req.lmstudio_base_url.strip()
-            existing_lms = os.getenv("LMSTUDIO_BASE_URL", "")
-            existing_sanitized, existing_has_pw = _sanitize_provider_base_url(
-                existing_lms
-            )
-            incoming_has_pw = False
-            with suppress(ValueError):
-                incoming_has_pw = urlsplit(incoming_lms).password is not None
-            if not (
-                existing_has_pw
-                and not incoming_has_pw
-                and incoming_lms == existing_sanitized
-            ):
-                requested.append(("LMSTUDIO_BASE_URL", incoming_lms, "lmstudio"))
+        resolved_ollama = _resolve_provider_url_update(
+            req.ollama_base_url, env_key="OLLAMA_BASE_URL", label="Ollama"
+        )
+        if resolved_ollama is not None:
+            requested.append(("OLLAMA_BASE_URL", resolved_ollama, "ollama"))
+        resolved_lms = _resolve_provider_url_update(
+            req.lmstudio_base_url, env_key="LMSTUDIO_BASE_URL", label="LM Studio"
+        )
+        if resolved_lms is not None:
+            requested.append(("LMSTUDIO_BASE_URL", resolved_lms, "lmstudio"))
 
         for key_name, _val, _prov in requested:
             _src, env_override = _env_key_source(key_name, dotenv_map)
@@ -3233,6 +3371,7 @@ def create_app(
         resolved_model, _resolved_src = await asyncio.to_thread(
             _resolve_new_chat_model,
             session_root,
+            agent_name=req.agent_name,
             explicit_model=req.model_spec,
             probe_local=True,
         )
@@ -3351,7 +3490,7 @@ def create_app(
                 autonomous=False,
                 mcp_session=mcp_session,
                 cache_ttl=effective_cache_ttl,
-                model_override_explicit=bool(req.model_spec and req.model_spec.strip()),
+                model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as e:
             if mcp_session is not None:
@@ -3825,10 +3964,16 @@ def create_app(
         )
         await mcp_session.connect()
 
+        fallback_model, _fb_src = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            session_root,
+            agent_name=agent_name,
+            probe_local=True,
+        )
         target_model = (
             req.model_spec
             if req is not None and req.model_spec
-            else (stored.model_spec or default_model)
+            else (stored.model_spec or fallback_model)
         )
         effective_cache_ttl = resolve_cache_ttl(
             "web", cli_override=cache_ttl, workspace_root=session_root
@@ -3855,11 +4000,11 @@ def create_app(
                 model_override_explicit=True,
             )
         except (ValueError, RuntimeError) as first_err:
-            if target_model != default_model:
+            if fallback_model and target_model != fallback_model:
                 try:
                     agent = _build_session_agent(
                         agent_name,
-                        model_spec=default_model,
+                        model_spec=fallback_model,
                         max_steps_override=stored.max_steps,
                         policy=policy,
                         approver=approver_cb,
@@ -3869,6 +4014,7 @@ def create_app(
                         mcp_session=mcp_session,
                         cache_ttl=effective_cache_ttl,
                         system_prompt_override=resumed_prompt,
+                        model_override_explicit=True,
                     )
                 except (ValueError, RuntimeError) as second_err:
                     await mcp_session.aclose()
@@ -7030,8 +7176,16 @@ def create_app(
                 detail="auto_approve / full_access over API is disabled (start with --allow-api-auto-approve to enable).",
             )
         swarm_root = _resolve_workspace_root(req.workspace_root)
+        swarm_model, _swarm_src = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            swarm_root,
+            explicit_model=req.model_spec,
+            probe_local=True,
+        )
+        if not swarm_model:
+            raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
         swarm = SwarmRunner(
-            default_model=req.model_spec or default_model,
+            default_model=swarm_model,
             max_concurrency=req.concurrency,
             auto_approve=req.auto_approve,
             read_only=req.read_only,
@@ -7103,9 +7257,17 @@ def create_app(
             if req.save_traces
             else None
         )
+        eval_model, _eval_src = await asyncio.to_thread(
+            _resolve_new_chat_model,
+            server_workspace_root,
+            explicit_model=req.model_spec,
+            probe_local=True,
+        )
+        if not eval_model:
+            raise HTTPException(status_code=400, detail=NO_MODEL_AVAILABLE_ERROR)
         runner = EvalRunner(
             suite_name=eval_path.stem,
-            default_model=req.model_spec or default_model,
+            default_model=eval_model,
             max_concurrency=req.concurrency,
             read_only=req.read_only,
             workspace=server_workspace_root,
