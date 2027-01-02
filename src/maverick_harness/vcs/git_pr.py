@@ -18,6 +18,7 @@ from typing import Any
 from maverick_harness.tools.files import _is_secret_path
 from maverick_harness.vcs.checkpoints import (
     CheckpointError,
+    _read_overrides_for_work,
     _resolve_ref,
     _run_git,
     _safe_worktree_path,
@@ -30,6 +31,7 @@ from maverick_harness.vcs.diffs import (
     compute_session_diff,
     resolve_branch_base,
 )
+from maverick_harness.vcs.safe_git import FilterOverrides, run_user_git
 from maverick_harness.vcs.worktree import validate_branch_name
 
 _REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -145,7 +147,11 @@ def _strip_remote_prefix(base_ref: str | None) -> str:
     return base_ref
 
 
-def get_git_status_summary(workspace_root: Path) -> GitStatusSummary:
+def get_git_status_summary(
+    workspace_root: Path,
+    *,
+    overrides: FilterOverrides | None = None,
+) -> GitStatusSummary:
     """Inspect current git branch, dirty files, ahead commit count, and gh availability."""
     repo_root = git_repo_root(workspace_root)
     if repo_root is None:
@@ -154,6 +160,9 @@ def get_git_status_summary(workspace_root: Path) -> GitStatusSummary:
             gh_available=shutil.which("gh") is not None,
         )
 
+    eff_overrides = (
+        overrides if overrides is not None else _read_overrides_for_work(repo_root)
+    )
     branch = _current_branch(repo_root)
     raw_base = resolve_branch_base(repo_root)
     base_branch = _strip_remote_prefix(raw_base)
@@ -162,6 +171,7 @@ def get_git_status_summary(workspace_root: Path) -> GitStatusSummary:
         ["--no-optional-locks", "status", "--porcelain"],
         cwd=repo_root,
         check=False,
+        overrides=eff_overrides,
     )
     changed = [line.strip() for line in status_proc.stdout.splitlines() if line.strip()]
 
@@ -171,6 +181,7 @@ def get_git_status_summary(workspace_root: Path) -> GitStatusSummary:
             ["--no-optional-locks", "rev-list", "--count", f"{raw_base}..HEAD"],
             cwd=repo_root,
             check=False,
+            overrides=eff_overrides,
         )
         if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit():
             ahead = int(cnt_proc.stdout.strip())
@@ -214,7 +225,12 @@ def _suggest_branch_name(session_id: str, files: list[str]) -> str:
         return validate_branch_name(f"mel/{sid_clean}")
 
 
-def _session_changed_paths(repo_root: Path, session_id: str) -> set[str] | None:
+def _session_changed_paths(
+    repo_root: Path,
+    session_id: str,
+    *,
+    overrides: FilterOverrides | None = None,
+) -> set[str] | None:
     """Return paths changed since this session's turn-0 checkpoint, or None if unavailable."""
     try:
         checkpoints = list_checkpoints(repo_root, session_id)
@@ -224,7 +240,7 @@ def _session_changed_paths(repo_root: Path, session_id: str) -> set[str] | None:
     if cp0 is None:
         return None
     try:
-        current_tree = _snapshot_worktree_tree_sha(repo_root)
+        current_tree = _snapshot_worktree_tree_sha(repo_root, overrides=overrides)
     except CheckpointError:
         return None
     proc = _run_git(
@@ -241,6 +257,7 @@ def _session_changed_paths(repo_root: Path, session_id: str) -> set[str] | None:
         ],
         cwd=repo_root,
         check=False,
+        overrides=overrides,
     )
     if proc.returncode != 0:
         return None
@@ -288,13 +305,17 @@ def build_draft_context(
     agent_paths: set[str] | None = None,
 ) -> tuple[CommitDraft, str]:
     """Build a deterministic secret-free CommitDraft alongside a safe diff snippet for model drafting."""
-    summary = get_git_status_summary(workspace_root)
+    repo_root = git_repo_root(workspace_root)
+    if repo_root is None:
+        raise GitPrError(f"Workspace '{workspace_root}' is not a git repository.")
+    overrides = _read_overrides_for_work(repo_root)
+    summary = get_git_status_summary(workspace_root, overrides=overrides)
     if not summary.is_git_repo:
         raise GitPrError(f"Workspace '{workspace_root}' is not a git repository.")
-    repo_root = git_repo_root(workspace_root)
-    assert repo_root is not None
 
-    uncommitted = compute_session_diff(workspace_root, session_id, "uncommitted")
+    uncommitted = compute_session_diff(
+        workspace_root, session_id, "uncommitted", overrides=overrides
+    )
     excluded_secrets = sorted(
         {f.path for f in uncommitted.files if _is_secret_file_diff(f)}
     )
@@ -303,7 +324,7 @@ def build_draft_context(
     session_changed = (
         None
         if agent_paths is not None
-        else _session_changed_paths(repo_root, session_id)
+        else _session_changed_paths(repo_root, session_id, overrides=overrides)
     )
     file_entries: list[DraftFileEntry] = [
         DraftFileEntry(
@@ -327,7 +348,9 @@ def build_draft_context(
         )
         all_non_secret_paths = [f.path for f in safe_uncommitted]
     else:
-        branch_diff = compute_session_diff(workspace_root, session_id, "branch")
+        branch_diff = compute_session_diff(
+            workspace_root, session_id, "branch", overrides=overrides
+        )
         safe_branch = [f for f in branch_diff.files if not _is_secret_file_diff(f)]
         summary_diffs = safe_branch
         all_non_secret_paths = [f.path for f in safe_branch]
@@ -437,20 +460,28 @@ def commit_changes(
         cur = _current_branch(repo_root)
         if target_branch != cur:
             exists = _resolve_ref(repo_root, f"refs/heads/{target_branch}") is not None
-            try:
-                if exists:
-                    _run_git(["checkout", target_branch], cwd=repo_root)
-                else:
-                    _run_git(["checkout", "-b", target_branch], cwd=repo_root)
-            except CheckpointError as e:
-                raise GitPrError(
-                    f"Failed to switch branch '{target_branch}': {e}"
-                ) from e
+            checkout_args = (
+                ["checkout", target_branch]
+                if exists
+                else ["checkout", "-b", target_branch]
+            )
+            proc_co = run_user_git(checkout_args, cwd=repo_root)
+            if proc_co.returncode != 0:
+                detail = (
+                    proc_co.stderr.strip()
+                    or proc_co.stdout.strip()
+                    or f"exit {proc_co.returncode}"
+                )
+                raise GitPrError(f"Failed to switch branch '{target_branch}': {detail}")
 
-    try:
-        _run_git(["add", "--", *clean_paths], cwd=repo_root)
-    except CheckpointError as e:
-        raise GitPrError(f"Failed to stage files: {e}") from e
+    proc_add = run_user_git(["add", "--", *clean_paths], cwd=repo_root)
+    if proc_add.returncode != 0:
+        detail = (
+            proc_add.stderr.strip()
+            or proc_add.stdout.strip()
+            or f"exit {proc_add.returncode}"
+        )
+        raise GitPrError(f"Failed to stage files: {detail}")
 
     # Verify changes exist in the selected paths and double-check none are secrets
     staged_proc = _run_git(
@@ -461,10 +492,9 @@ def commit_changes(
     staged_files = [ln.strip() for ln in staged_proc.stdout.splitlines() if ln.strip()]
     secret_staged = [sp for sp in staged_files if _is_secret_path(Path(sp))]
     if secret_staged:
-        _run_git(
+        run_user_git(
             ["reset", "HEAD", "--", *secret_staged],
             cwd=repo_root,
-            check=False,
         )
         raise GitPrError(
             f"Refusing to commit sensitive file(s): {', '.join(secret_staged)}."
@@ -472,11 +502,17 @@ def commit_changes(
     if not staged_files:
         raise GitPrError("No changes to commit in the selected files.")
 
-    # Use git's configured user identity (never override with a synthetic author)
-    try:
-        _run_git(["commit", "-m", clean_msg, "--", *clean_paths], cwd=repo_root)
-    except CheckpointError as e:
-        raise GitPrError(f"git commit failed: {e}") from e
+    # Explicit user click: keep git hooks (pre-commit, commit-msg), signing, and user identity active.
+    proc_commit = run_user_git(
+        ["commit", "-m", clean_msg, "--", *clean_paths], cwd=repo_root
+    )
+    if proc_commit.returncode != 0:
+        detail = (
+            proc_commit.stderr.strip()
+            or proc_commit.stdout.strip()
+            or f"exit {proc_commit.returncode}"
+        )
+        raise GitPrError(f"git commit failed: {detail}")
 
     sha = _run_git(["rev-parse", "HEAD"], cwd=repo_root).stdout.strip()
     active_branch = _current_branch(repo_root)
@@ -516,13 +552,14 @@ def push_branch(
             "Switch to a feature branch, or pass allow_base_push=true to override."
         )
 
-    try:
-        proc = _run_git(
-            ["push", "-u", clean_remote, target_branch],
-            cwd=repo_root,
-        )
-    except CheckpointError as e:
-        raise GitPrError(f"git push failed: {e}") from e
+    # Explicit user click: keep pre-push hooks, signing, and credential/SSH helpers active.
+    proc = run_user_git(
+        ["push", "-u", clean_remote, target_branch],
+        cwd=repo_root,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise GitPrError(f"git push failed: {detail}")
 
     output = (proc.stdout + "\n" + proc.stderr).strip()
     return PushResult(remote=clean_remote, branch=target_branch, output=output)

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from maverick_harness.permissions.project_commands import resolve_project_root
+from maverick_harness.vcs.safe_git import run_safe_git
 
 logger = logging.getLogger(__name__)
 
@@ -1661,9 +1662,8 @@ def _is_safe_git_repo_config(target_dir: Path, ws_real: Path) -> bool:
 
     # 1. Inspect repo layout (bare repo, inside .git/, worktree root, common dir).
     try:
-        rp = subprocess.run(
+        rp = run_safe_git(
             [
-                git_bin,
                 "--no-pager",
                 "rev-parse",
                 "--is-bare-repository",
@@ -1671,12 +1671,13 @@ def _is_safe_git_repo_config(target_dir: Path, ws_real: Path) -> bool:
                 "--show-toplevel",
                 "--git-common-dir",
             ],
-            cwd=str(target_dir),
-            check=False,
-            capture_output=True,
-            text=True,
+            cwd=target_dir,
             timeout=5.0,
+            text=True,
+            check=False,
             env=env,
+            git_bin=git_bin,
+            inspect_filters=False,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1713,19 +1714,19 @@ def _is_safe_git_repo_config(target_dir: Path, ws_real: Path) -> bool:
     except OSError:
         return False
     try:
-        sp = subprocess.run(
+        sp = run_safe_git(
             [
-                git_bin,
                 "--no-pager",
                 "rev-parse",
                 "--show-superproject-working-tree",
             ],
-            cwd=str(target_dir),
-            check=False,
-            capture_output=True,
-            text=True,
+            cwd=target_dir,
             timeout=5.0,
+            text=True,
+            check=False,
             env=env,
+            git_bin=git_bin,
+            inspect_filters=False,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1734,9 +1735,8 @@ def _is_safe_git_repo_config(target_dir: Path, ws_real: Path) -> bool:
 
     # 3. Inspect local and worktree config entries using Git's own parser.
     try:
-        cfg_res = subprocess.run(
+        cfg_res = run_safe_git(
             [
-                git_bin,
                 "--no-pager",
                 "config",
                 "--list",
@@ -1744,11 +1744,13 @@ def _is_safe_git_repo_config(target_dir: Path, ws_real: Path) -> bool:
                 "--includes",
                 "-z",
             ],
-            cwd=str(target_dir),
-            check=False,
-            capture_output=True,
+            cwd=target_dir,
             timeout=5.0,
+            text=False,
+            check=False,
             env=env,
+            git_bin=git_bin,
+            inspect_filters=False,
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1775,13 +1777,15 @@ def _is_safe_git_repo_config(target_dir: Path, ws_real: Path) -> bool:
     # 4. After the config check passes, refuse if the repository contains any nested
     #    gitlink repository (mode 160000) anywhere in the repo, even without .gitmodules.
     try:
-        ls_res = subprocess.run(
-            [git_bin, "--no-pager", "ls-files", "--stage", "-z"],
-            cwd=str(toplevel),
-            check=False,
-            capture_output=True,
+        ls_res = run_safe_git(
+            ["--no-pager", "ls-files", "--stage", "-z"],
+            cwd=toplevel,
             timeout=5.0,
+            text=False,
+            check=False,
             env=env,
+            git_bin=git_bin,
+            inspect_filters=False,
         )
     except (OSError, subprocess.SubprocessError):
         return False

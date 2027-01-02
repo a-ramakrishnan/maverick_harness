@@ -43,6 +43,16 @@ from maverick_harness.vcs.git_pr import (
     push_branch,
     validate_remote_name,
 )
+from maverick_harness.vcs.safe_git import (
+    OWN_COPY_FILTERS_DISABLED_NOTE,
+    SAFE_GIT_CONFIG_ARGS,
+    FilterOverrides,
+    SafeGitConfigError,
+    inspect_repo_filter_overrides,
+    popen_safe_git,
+    run_safe_git,
+    run_user_git,
+)
 from maverick_harness.vcs.worktree import (
     DirtyWorktreeError,
     WorktreeError,
@@ -56,7 +66,9 @@ from maverick_harness.vcs.worktree import (
 
 __all__ = [
     "CHECKPOINT_REF_PREFIX",
+    "OWN_COPY_FILTERS_DISABLED_NOTE",
     "PRE_REVERT_REF_PREFIX",
+    "SAFE_GIT_CONFIG_ARGS",
     "VALID_DIFF_SCOPES",
     "CheckpointError",
     "CheckpointInfo",
@@ -69,6 +81,7 @@ __all__ = [
     "DirtyWorktreeError",
     "DraftFileEntry",
     "FileDiff",
+    "FilterOverrides",
     "GitPrError",
     "GitStatusSummary",
     "OutsideChangesError",
@@ -76,6 +89,7 @@ __all__ = [
     "PullRequestResult",
     "PushResult",
     "RevertResult",
+    "SafeGitConfigError",
     "SessionDiff",
     "WorktreeError",
     "WorktreeInfo",
@@ -92,14 +106,18 @@ __all__ = [
     "get_git_status_summary",
     "git_repo_root",
     "has_outside_changes",
+    "inspect_repo_filter_overrides",
     "is_git_repo",
     "is_worktree_dirty",
     "list_checkpoints",
     "parse_unified_diff",
+    "popen_safe_git",
     "push_branch",
     "remove_session_worktree",
     "resolve_branch_base",
     "revert_to_checkpoint",
+    "run_safe_git",
+    "run_user_git",
     "validate_branch_name",
     "validate_remote_name",
 ]

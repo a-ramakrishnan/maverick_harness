@@ -19,6 +19,7 @@ from maverick_harness.context.compaction import (
     redact_secrets,
 )
 from maverick_harness.context.diagnostics import check_file_diagnostics
+from maverick_harness.vcs.safe_git import SafeGitConfigError, run_safe_git
 
 MAX_OUTPUT_CHARS = 12_000
 PREVIEW_MAX_BYTES = 256 * 1024  # 256 KiB cap for write/edit approval previews (M38)
@@ -203,20 +204,19 @@ def list_workspace_files(
 
     used_git = False
     try:
-        probe = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
+        probe = run_safe_git(
+            ["rev-parse", "--is-inside-work-tree"],
+            cwd=root,
             timeout=1.5,
+            text=True,
             check=False,
         )
         if probe.returncode == 0 and probe.stdout.strip() == "true":
-            proc = subprocess.run(
-                ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-                cwd=str(root),
-                capture_output=True,
+            proc = run_safe_git(
+                ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                cwd=root,
                 timeout=5.0,
+                text=False,
                 check=False,
             )
             if proc.returncode == 0:
@@ -233,7 +233,7 @@ def list_workspace_files(
                     key = _rank_workspace_file_match(rel_posix, query_lower)
                     if key is not None:
                         ranked.append(key)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, SafeGitConfigError):
         used_git = False
 
     if not used_git:

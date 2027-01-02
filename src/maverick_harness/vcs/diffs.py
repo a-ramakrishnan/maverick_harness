@@ -13,7 +13,6 @@ overall hunk budget.
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 from dataclasses import asdict, dataclass, field
@@ -23,12 +22,19 @@ from typing import Any, Literal
 from maverick_harness.tools.files import _is_secret_path
 from maverick_harness.vcs.checkpoints import (
     _GIT_TIMEOUT_SECONDS,
+    CheckpointError,
+    _read_overrides_for_work,
     _resolve_ref,
     _run_git,
     _snapshot_worktree_tree_sha,
     git_repo_root,
     list_checkpoints,
     list_turn_starts,
+)
+from maverick_harness.vcs.safe_git import (
+    FilterOverrides,
+    SafeGitConfigError,
+    popen_safe_git,
 )
 
 DiffScope = Literal["turn", "uncommitted", "branch"]
@@ -282,7 +288,13 @@ def resolve_branch_base(repo_root: Path) -> str | None:
     return None
 
 
-def _collect_file_inventory(repo_root: Path, left: str, right: str) -> list[FileDiff]:
+def _collect_file_inventory(
+    repo_root: Path,
+    left: str,
+    right: str,
+    *,
+    overrides: FilterOverrides | None = None,
+) -> list[FileDiff]:
     """Build the complete FileDiff inventory (every file + accurate +/- counts) via git --name-status & --numstat."""
     if left == right:
         return []
@@ -301,6 +313,7 @@ def _collect_file_inventory(repo_root: Path, left: str, right: str) -> list[File
         ],
         cwd=repo_root,
         check=False,
+        overrides=overrides,
     )
     if ns_proc.returncode != 0 or not ns_proc.stdout:
         return []
@@ -358,6 +371,7 @@ def _collect_file_inventory(repo_root: Path, left: str, right: str) -> list[File
         ],
         cwd=repo_root,
         check=False,
+        overrides=overrides,
     )
     if num_proc.returncode == 0 and num_proc.stdout:
         num_tokens = num_proc.stdout.split("\0")
@@ -403,6 +417,7 @@ def _stream_patch_for_paths(
     remaining_budget: int,
     max_file_chars: int = MAX_FILE_DIFF_CHARS,
     max_file_lines: int = MAX_FILE_DIFF_LINES,
+    overrides: FilterOverrides | None = None,
 ) -> tuple[list[str], int, bool]:
     """Stream git diff for a batch of files, capping per-file and total hunk bytes without dropping files."""
     if not targets:
@@ -424,27 +439,30 @@ def _stream_patch_for_paths(
     if not path_args:
         return [], remaining_budget, False
 
-    proc = subprocess.Popen(
-        [
-            "git",
-            "-c",
-            "core.quotePath=false",
-            "--no-optional-locks",
-            "diff",
-            "--unified=3",
-            "--no-color",
-            "--no-ext-diff",
-            "--find-renames",
-            left,
-            right,
-            "--",
-            *path_args,
-        ],
-        cwd=str(repo_root),
-        env=os.environ.copy(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    try:
+        proc = popen_safe_git(
+            [
+                "-c",
+                "core.quotePath=false",
+                "--no-optional-locks",
+                "diff",
+                "--unified=3",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--find-renames",
+                left,
+                right,
+                "--",
+                *path_args,
+            ],
+            cwd=repo_root,
+            overrides=overrides,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except SafeGitConfigError as e:
+        raise CheckpointError(f"Refusing to run git diff: {e}") from e
     assert proc.stdout is not None
 
     kept_patches: list[str] = []
@@ -526,6 +544,7 @@ def _populate_file_hunks(
     max_file_chars: int = MAX_FILE_DIFF_CHARS,
     max_file_lines: int = MAX_FILE_DIFF_LINES,
     max_total_chars: int = MAX_TOTAL_HUNK_CHARS,
+    overrides: FilterOverrides | None = None,
 ) -> tuple[str, bool]:
     """Populate hunks for all eligible files: normal source files first, then generated files."""
     normal_eligible: list[FileDiff] = []
@@ -569,6 +588,7 @@ def _populate_file_hunks(
                 remaining_budget=remaining,
                 max_file_chars=max_file_chars,
                 max_file_lines=max_file_lines,
+                overrides=overrides,
             )
             patches.extend(sub_patches)
             if hit:
@@ -589,6 +609,7 @@ def compute_session_diff(
     max_file_chars: int = MAX_FILE_DIFF_CHARS,
     max_file_lines: int = MAX_FILE_DIFF_LINES,
     max_total_chars: int = MAX_TOTAL_HUNK_CHARS,
+    overrides: FilterOverrides | None = None,
 ) -> SessionDiff:
     """Compute a structured git diff for a session under scope 'turn', 'uncommitted', or 'branch'."""
     if scope not in VALID_DIFF_SCOPES:
@@ -598,6 +619,9 @@ def compute_session_diff(
     if repo_root is None:
         return SessionDiff(scope=scope, is_git_repo=False, base_ref="")
 
+    eff_overrides = (
+        overrides if overrides is not None else _read_overrides_for_work(repo_root)
+    )
     head_object = ""
 
     if scope == "turn":
@@ -613,7 +637,9 @@ def compute_session_diff(
             and latest_start is not None
             and latest_start.turn > latest_cp_turn
         ):
-            current_tree = _snapshot_worktree_tree_sha(repo_root)
+            current_tree = _snapshot_worktree_tree_sha(
+                repo_root, overrides=eff_overrides
+            )
             left = latest_start.tree_sha
             right = current_tree
             base_ref = latest_start.ref
@@ -636,7 +662,9 @@ def compute_session_diff(
                 head_object = latest_cp.tree_sha
             else:
                 # Legacy turns without a start copy keep the previous checkpoint comparison.
-                current_tree = _snapshot_worktree_tree_sha(repo_root)
+                current_tree = _snapshot_worktree_tree_sha(
+                    repo_root, overrides=eff_overrides
+                )
                 if current_tree != latest_cp.tree_sha:
                     left = latest_cp.tree_sha
                     right = current_tree
@@ -658,7 +686,7 @@ def compute_session_diff(
                         repo_root=str(repo_root),
                     )
     elif scope == "uncommitted":
-        current_tree = _snapshot_worktree_tree_sha(repo_root)
+        current_tree = _snapshot_worktree_tree_sha(repo_root, overrides=eff_overrides)
         head_sha = _resolve_ref(repo_root, "HEAD")
         if head_sha is not None:
             left = head_sha
@@ -668,7 +696,7 @@ def compute_session_diff(
             base_ref = "(empty)"
         right = current_tree
     else:  # scope == "branch"
-        current_tree = _snapshot_worktree_tree_sha(repo_root)
+        current_tree = _snapshot_worktree_tree_sha(repo_root, overrides=eff_overrides)
         head_sha = _resolve_ref(repo_root, "HEAD")
         branch_base = resolve_branch_base(repo_root)
         if branch_base is not None and head_sha is not None:
@@ -676,6 +704,7 @@ def compute_session_diff(
                 ["--no-optional-locks", "merge-base", branch_base, head_sha],
                 cwd=repo_root,
                 check=False,
+                overrides=eff_overrides,
             )
             left = (
                 mb.stdout.strip()
@@ -691,7 +720,7 @@ def compute_session_diff(
             base_ref = "(empty)"
         right = current_tree
 
-    files = _collect_file_inventory(repo_root, left, right)
+    files = _collect_file_inventory(repo_root, left, right, overrides=eff_overrides)
     raw_diff, truncated = _populate_file_hunks(
         repo_root,
         left,
@@ -700,6 +729,7 @@ def compute_session_diff(
         max_file_chars=max_file_chars,
         max_file_lines=max_file_lines,
         max_total_chars=max_total_chars,
+        overrides=eff_overrides,
     )
     return SessionDiff(
         scope=scope,

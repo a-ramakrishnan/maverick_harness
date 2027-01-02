@@ -368,6 +368,7 @@ export interface SessionInfo {
   workspace_missing?: boolean;
   use_worktree?: boolean;
   worktree_branch?: string;
+  worktree_note?: string;
   permission_mode?: PermissionMode;
   auto_approve: boolean;
   status: "idle" | "running" | "awaiting_approval" | "awaiting_input" | "error";

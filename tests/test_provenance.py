@@ -1074,9 +1074,12 @@ def test_performance_snapshot_under_50ms_and_large_repo_skip_warning(
         f"?? file_{i}.txt\x00".encode() for i in range(PROVENANCE_MAX_GIT_FILES + 1)
     )
 
-    def _fake_git_run(
-        *_args: Any, **_kwargs: Any
-    ) -> subprocess.CompletedProcess[bytes]:
+    def _fake_git_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        cmd = args[0] if args else kwargs.get("args")
+        if isinstance(cmd, list) and "config" in cmd:
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=b"", stderr=b""
+            )
         return subprocess.CompletedProcess(
             args=["git"], returncode=0, stdout=fake_stdout, stderr=b""
         )
@@ -1268,7 +1271,7 @@ def test_f56_snapshot_cache_reuses_post_snapshot_between_bash_calls(
             isinstance(cmd, list)
             and len(cmd) >= 3
             and cmd[0] == "git"
-            and cmd[2] == "status"
+            and "status" in cmd
         ):
             git_calls["n"] += 1
         return real_run(*args, **kwargs)
